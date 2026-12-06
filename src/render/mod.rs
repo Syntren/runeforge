@@ -1097,6 +1097,43 @@ impl GpuState {
                 _pad: 0.0,
             });
 
+            // Stage 11: Real-time orbiting rune glyphs around Main Hand & Off Hand!
+            for (buf, hx, hy) in [
+                (&m.main_buf, staff_tip_x, staff_tip_y),
+                (&m.off_buf, off_hx, off_hy),
+            ] {
+                let n_r = buf.runes.len();
+                if n_r > 0 {
+                    let orbit_r = 16.0 + (n_r as f32) * 3.0;
+                    // Growing pre-cast runic mandala ring signaling impending CAST!
+                    let col0 = buf.runes[n_r - 1].color();
+                    self.instances.push(InstanceGpu {
+                        pos: [hx, hy],
+                        size: [orbit_r * 2.2, orbit_r * 2.2],
+                        color_a: [col0[0], col0[1], col0[2], 0.55],
+                        color_b: [1.0; 4],
+                        rot: 0.0,
+                        kind: 1,
+                        aux: 1.0,
+                        _pad: 0.0,
+                    });
+                    for (k, &rune) in buf.runes.iter().enumerate() {
+                        let ang = sim.time * 4.2 + (k as f32) * std::f32::consts::TAU / (n_r as f32);
+                        let rc = rune.color();
+                        self.instances.push(InstanceGpu {
+                            pos: [hx + ang.cos() * orbit_r, hy + ang.sin() * orbit_r],
+                            size: [11.0, 11.0],
+                            color_a: [rc[0], rc[1], rc[2], 0.96],
+                            color_b: [1.0, 1.0, 1.0, 1.0],
+                            rot: ang,
+                            kind: 0,
+                            aux: 2.0,
+                            _pad: 0.0,
+                        });
+                    }
+                }
+            }
+
             if m.statuses.shield_hp > 0.0 {
                 self.instances.push(InstanceGpu {
                     pos: [m.x, m.y],
@@ -1303,6 +1340,9 @@ impl RuneForgeApp {
         self.ui_state.selected_mode = ArenaMode::Tournament;
         self.ui_state.fighter_controllers[0] = FighterController::NeuralNet(tm.a_id);
         self.ui_state.fighter_controllers[1] = FighterController::NeuralNet(tm.b_id);
+        self.ui_state.tourney_score_a = 0;
+        self.ui_state.tourney_score_b = 0;
+        self.ui_state.tourney_round = 1;
         self.sim = SimState::new(self.seed, ArenaMode::Tournament, self.ui_state.selected_biome);
         self.sync_sim_fighters();
         self.ui_state.auto_camera = true;
@@ -1449,13 +1489,29 @@ impl RuneForgeApp {
                     let a_won = self.sim.winner_team == Some(self.sim.mages[0].team)
                         || (self.sim.winner_team.is_none()
                             && self.sim.mages[0].hp >= self.sim.mages[1].hp);
-                    tourney.record_match_result(
-                        a_won,
-                        self.sim.mages[0].damage_dealt,
-                        self.sim.mages[1].damage_dealt,
-                        self.sim.mages[0].weaves,
-                        self.sim.mages[1].weaves,
-                    );
+                    if a_won {
+                        self.ui_state.tourney_score_a += 1;
+                    } else {
+                        self.ui_state.tourney_score_b += 1;
+                    }
+                    let wins_needed = if self.ui_state.tournament_bo3 { 2 } else { 1 };
+                    if self.ui_state.tourney_score_a >= wins_needed || self.ui_state.tourney_score_b >= wins_needed {
+                        tourney.record_match_result(
+                            self.ui_state.tourney_score_a >= self.ui_state.tourney_score_b,
+                            self.sim.mages[0].damage_dealt,
+                            self.sim.mages[1].damage_dealt,
+                            self.sim.mages[0].weaves,
+                            self.sim.mages[1].weaves,
+                        );
+                    } else {
+                        // Next round of the SAME Bo3 series: preserve self.gru_h!
+                        self.ui_state.tourney_round += 1;
+                        self.seed = self.seed.wrapping_add(1);
+                        let saved_h = self.gru_h;
+                        self.sim = SimState::new(self.seed, ArenaMode::Tournament, self.ui_state.selected_biome);
+                        self.sync_sim_fighters();
+                        self.gru_h = saved_h;
+                    }
                 }
             }
         }
@@ -1906,7 +1962,7 @@ impl ApplicationHandler for RuneForgeApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gpu.is_none() {
             let attrs = Window::default_attributes()
-                .with_title("RuneForge v1.1 — 2D Deep RL Mage Arena")
+                .with_title("RuneForge v2.0 — 40-Rune Live Weaving & Spatial Deep RL")
                 .with_inner_size(LogicalSize::new(1440.0, 860.0));
             let window = Arc::new(
                 event_loop
@@ -1966,6 +2022,9 @@ impl ApplicationHandler for RuneForgeApp {
                         KeyCode::KeyE => self.input.e_key = pressed,
                         KeyCode::KeyC if pressed && !kev.repeat => {
                             self.ui_state.reset_cam_req = true;
+                        }
+                        KeyCode::KeyV if pressed && !kev.repeat => {
+                            self.ui_state.show_ai_vision = !self.ui_state.show_ai_vision;
                         }
                         KeyCode::ShiftLeft | KeyCode::ShiftRight if pressed && !kev.repeat => {
                             self.ui_state.p1_off_mode = match self.ui_state.p1_off_mode {

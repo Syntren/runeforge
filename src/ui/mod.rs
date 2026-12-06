@@ -1,4 +1,4 @@
-use crate::rl::{FighterController, LeagueManager, LiveTournament, ModelSnapshot};
+use crate::rl::{build_spatial_observation_into, local_idx, FighterController, LeagueManager, LiveTournament, ModelSnapshot, SpatialObservation, LOCAL_H, LOCAL_W, OPP_BASE};
 use crate::runes::{Grimoire, OffHandMode, Rune, RuneCategory, WeaveType};
 use crate::sim::{
     ArenaMode, Biome, Material, ParticleKind, SimState, TimeOfDay, Weather, GRID_H, GRID_W,
@@ -74,6 +74,11 @@ pub struct UiState {
     pub skip_tournament_match_req: bool,
     pub next_tournament_match_req: bool,
     pub sim_rest_tournament_req: bool,
+    pub tournament_bo3: bool,
+    pub tourney_score_a: u8,
+    pub tourney_score_b: u8,
+    pub tourney_round: u8,
+    pub show_ai_vision: bool,
 }
 
 impl Default for UiState {
@@ -116,6 +121,11 @@ impl Default for UiState {
             skip_tournament_match_req: false,
             next_tournament_match_req: false,
             sim_rest_tournament_req: false,
+            tournament_bo3: true,
+            tourney_score_a: 0,
+            tourney_score_b: 0,
+            tourney_round: 1,
+            show_ai_vision: false,
         }
     }
 }
@@ -143,7 +153,7 @@ pub fn draw_ui(
     // 1. Top Control Bar
     egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
         ui.horizontal_wrapped(|ui| {
-            ui.strong("RuneForge v1.1");
+            ui.strong("RuneForge v2.0");
             ui.separator();
 
             for (tab, label) in [
@@ -247,6 +257,7 @@ pub fn draw_ui(
 
             ui.separator();
             ui.checkbox(&mut ui_state.auto_camera, "Auto-Cam");
+            ui.checkbox(&mut ui_state.show_ai_vision, "AI Vision (V)");
             if ui.button("Reset Cam (C)").clicked() {
                 ui_state.reset_cam_req = true;
             }
@@ -293,8 +304,9 @@ pub fn draw_ui(
                             ui.colored_label(
                                 egui::Color32::GOLD,
                                 format!(
-                                    "LIVE TOURNAMENT — {}: {} ({:.0}) vs {} ({:.0})",
-                                    tm.round_name, a.name, a.elo, b.name, b.elo
+                                    "LIVE TOURNAMENT ({}) — {}: {} {} - {} {} (Round {})",
+                                    if ui_state.tournament_bo3 { "Bo3" } else { "Bo1" },
+                                    tm.round_name, a.name, ui_state.tourney_score_a, ui_state.tourney_score_b, b.name, ui_state.tourney_round
                                 ),
                             );
                             if let Some(wid) = tm.winner_id {
@@ -447,26 +459,21 @@ fn draw_arena_overlay(
                                 );
                             }
 
-                            // Accurate spell readiness: [RDY] ONLY if cd<=0 AND mana>=cost!
-                            for s in 0..4 {
-                                let hand = if s < 2 { "R" } else { "L" };
-                                let cd = m.cooldowns[s];
-                                let cost = m.cached_mana_costs[s];
-                                let (tag, tag_col) = if cd > 0.05 {
-                                    (format!("[{cd:.1}s]"), egui::Color32::from_rgb(235, 175, 70))
-                                } else if m.mana < cost {
-                                    ("[LOW MANA]".to_string(), egui::Color32::from_rgb(130, 135, 145))
-                                } else {
-                                    ("[RDY]".to_string(), egui::Color32::from_rgb(95, 225, 125))
-                                };
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.small(format!(
-                                        "{hand}{}: {}",
-                                        s + 1,
-                                        m.grimoire.slots[s].display_formula()
-                                    ));
-                                    ui.small(egui::RichText::new(tag).color(tag_col));
-                                });
+                            // Live 40-Rune Weaving Buffers (Main & Off Hands) + Last 3 Cast Spells
+                            ui.small(
+                                egui::RichText::new(format!("R-Live: {}", m.main_buf.display_live()))
+                                    .color(egui::Color32::from_rgb(255, 200, 110)),
+                            );
+                            ui.small(
+                                egui::RichText::new(format!("L-Live: {}", m.off_buf.display_live()))
+                                    .color(egui::Color32::from_rgb(115, 215, 255)),
+                            );
+                            if !m.cast_history.is_empty() {
+                                let recent: Vec<&str> = m.cast_history.iter().rev().take(3).map(|s| s.as_str()).collect();
+                                ui.small(
+                                    egui::RichText::new(format!("Recent: {}", recent.join(" | ")))
+                                        .color(egui::Color32::from_rgb(165, 170, 185)),
+                                );
                             }
                         });
                     }
@@ -577,6 +584,64 @@ fn draw_arena_overlay(
             }
             let _ = league;
         });
+
+    if ui_state.show_ai_vision && !sim.mages.is_empty() {
+        let mid = ui_state.follow_mage.unwrap_or(0).min(sim.mages.len() - 1);
+        let mut obs = SpatialObservation::default();
+        build_spatial_observation_into(sim, mid, false, ui_state.tourney_score_a, ui_state.tourney_score_b, &mut obs);
+        let mage_name = sim.mages[mid].name.clone();
+        egui::Window::new(format!("AI Vision Inspector (V) — {mage_name}"))
+            .default_width(280.0)
+            .show(ctx, |ui| {
+                let los = obs.scalar[OPP_BASE + 15] > 0.5;
+                let opp_tel_len = (obs.scalar[OPP_BASE + 16] * 8.0).round() as i32;
+                ui.horizontal(|ui| {
+                    ui.colored_label(
+                        if los { egui::Color32::LIGHT_GREEN } else { egui::Color32::LIGHT_RED },
+                        if los { "Enemy LOS: CLEAR" } else { "Enemy LOS: BLOCKED" },
+                    );
+                    ui.label(format!("| Opp Weaving: {opp_tel_len} runes"));
+                });
+                ui.small("LocalGrid 15x11: Gray=Wall | Blue=Water/Metal | Orange=Hazard | Yellow=Proj | Red=Enemy");
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(240.0, 176.0), egui::Sense::hover());
+                let painter = ui.painter_at(rect);
+                painter.rect_filled(rect, 3.0, egui::Color32::from_rgb(14, 16, 24));
+                let cw = rect.width() / LOCAL_W as f32;
+                let ch = rect.height() / LOCAL_H as f32;
+                for ly in 0..LOCAL_H {
+                    for lx in 0..LOCAL_W {
+                        let c0 = obs.local_grid[local_idx(0, ly, lx)];
+                        let c1 = obs.local_grid[local_idx(1, ly, lx)];
+                        let c2 = obs.local_grid[local_idx(2, ly, lx)];
+                        let c3 = obs.local_grid[local_idx(3, ly, lx)];
+                        let c5 = obs.local_grid[local_idx(5, ly, lx)];
+                        let col = if lx == 7 && ly == 5 {
+                            egui::Color32::WHITE
+                        } else if c5 < -0.5 {
+                            egui::Color32::from_rgb(245, 65, 65)
+                        } else if c5 > 0.5 {
+                            egui::Color32::from_rgb(65, 245, 110)
+                        } else if c3 > 0.2 {
+                            egui::Color32::YELLOW
+                        } else if c2 > 0.1 {
+                            egui::Color32::from_rgb(255, 120, 35)
+                        } else if c1 > 0.1 {
+                            egui::Color32::from_rgb(55, 165, 255)
+                        } else if c0 > 0.1 {
+                            let v = (80.0 + c0 * 110.0) as u8;
+                            egui::Color32::from_rgb(v, v, v + 10)
+                        } else {
+                            continue;
+                        };
+                        let r = egui::Rect::from_min_size(
+                            egui::pos2(rect.left() + lx as f32 * cw, rect.top() + ly as f32 * ch),
+                            egui::vec2(cw - 1.0, ch - 1.0),
+                        );
+                        painter.rect_filled(r, 1.0, col);
+                    }
+                }
+            });
+    }
 }
 
 fn draw_grimoire_forge(ctx: &egui::Context, ui_state: &mut UiState) {
@@ -710,6 +775,7 @@ fn draw_league_tab(ctx: &egui::Context, league: &mut LeagueManager, ui_state: &m
                 league.pbt_evolve_step();
             }
             ui.separator();
+            ui.checkbox(&mut ui_state.tournament_bo3, "Bo3 Format");
             if ui.button("Start Live Tournament (8 Mages)").clicked() {
                 ui_state.start_live_tournament_req = true;
             }
@@ -1014,6 +1080,42 @@ fn draw_analytics_tab(ctx: &egui::Context, league: &LeagueManager) {
             WeaveType::PrismaticDome,
         ];
         let max_w = league.weave_totals.iter().copied().max().unwrap_or(1).max(1) as f32;
+        let avg_len = if league.total_live_casts > 0 {
+            league.total_live_spell_len as f64 / league.total_live_casts as f64
+        } else {
+            0.0
+        };
+        let r1_wr = if league.bo3_r1_games > 0 {
+            100.0 * league.bo3_r1_wins as f64 / league.bo3_r1_games as f64
+        } else {
+            0.0
+        };
+        let ad_wr = if league.bo3_adapt_games > 0 {
+            100.0 * league.bo3_adapt_wins as f64 / league.bo3_adapt_games as f64
+        } else {
+            0.0
+        };
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.strong(format!("Avg Woven Spell Length: {:.2} runes ({} casts)", avg_len, league.total_live_casts));
+            ui.separator();
+            ui.strong(format!("Bo3 Adaptation — R1 WR: {:.1}% | R2-3 WR: {:.1}%", r1_wr, ad_wr));
+        });
+
+        // Top 10 most-used runes across all 40 runes
+        let mut r_pairs: Vec<(Rune, u32)> = Rune::ALL
+            .iter()
+            .enumerate()
+            .map(|(i, &r)| (r, league.rune_usage_totals[i]))
+            .collect();
+        r_pairs.sort_by(|a, b| b.1.cmp(&a.1));
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("Top Runes:");
+            for (r, cnt) in r_pairs.into_iter().take(10) {
+                ui.small(format!("{}({})", r.name(), cnt));
+            }
+        });
+
         for (i, wt) in weaves.iter().enumerate() {
             let cnt = league.weave_totals[i];
             ui.horizontal(|ui| {

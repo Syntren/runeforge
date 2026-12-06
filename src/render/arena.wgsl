@@ -24,8 +24,12 @@ var terrain_tex: texture_2d<f32>;
 @group(0) @binding(2)
 var terrain_sampler: sampler;
 
+struct LightsUniform {
+    items: array<Light, 48>,
+};
+
 @group(0) @binding(3)
-var<storage, read> lights: array<Light>;
+var<uniform> lights: LightsUniform;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -106,7 +110,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var light_accum = vec3<f32>(ambient, ambient, ambient);
     let max_l = min(cam.light_count, 48u);
     for (var i = 0u; i < max_l; i = i + 1u) {
-        let l = lights[i];
+        let l = lights.items[i];
         let diff = world_xy - l.pos_rad.xy;
         let dist = length(diff);
         let rad = l.pos_rad.z;

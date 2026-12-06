@@ -1,4 +1,7 @@
-use crate::rl::sensei_action;
+use crate::rl::{sensei_action, LeagueManager, PolicyNet};
+use crate::runes::OffHandMode;
+use crate::sim::MageInput;
+use winit::keyboard::{KeyCode, PhysicalKey};
 use crate::sim::{
     ArenaMode, Biome, Material, ParticleKind, SimState, TimeOfDay, GRID_H, GRID_W,
     MAGE_MAX_HP, MAGE_MAX_MANA, WORLD_H, WORLD_W,
@@ -1171,11 +1174,25 @@ impl GpuState {
     }
 }
 
+#[derive(Default)]
+struct PlayerInputState {
+    left: bool,
+    right: bool,
+    jump: bool,
+    lmb: bool,
+    rmb: bool,
+    q_key: bool,
+    e_key: bool,
+    cursor_px: [f32; 2],
+}
+
 struct RuneForgeApp {
     seed: u64,
     sim: SimState,
+    league: LeagueManager,
     cam: Camera2D,
     ui_state: UiState,
+    p1: PlayerInputState,
     gpu: Option<GpuState>,
     last_frame: Instant,
     fps_smooth: f32,
@@ -1187,8 +1204,10 @@ impl RuneForgeApp {
         Self {
             seed,
             sim: SimState::new(seed, ArenaMode::Ffa4, Biome::GrandMageSpire),
+            league: LeagueManager::new(8, seed),
             cam: Camera2D::default(),
             ui_state: UiState::default(),
+            p1: PlayerInputState::default(),
             gpu: None,
             last_frame: Instant::now(),
             fps_smooth: 60.0,
@@ -1202,6 +1221,37 @@ impl RuneForgeApp {
         self.last_frame = now;
         self.fps_smooth = self.fps_smooth * 0.9 + (1.0 / dt) * 0.1;
 
+        if let Some(target_mode) = self.ui_state.apply_p1_grimoire.take() {
+            self.ui_state.selected_mode = target_mode;
+            self.sim = SimState::new(self.seed, target_mode, self.ui_state.selected_biome);
+            if !self.sim.mages.is_empty() {
+                self.sim.mages[0].grimoire = self.ui_state.forge_grimoire.clone();
+            }
+        }
+        if self.ui_state.run_training_gen || self.ui_state.speed == SimSpeed::TurboTrain {
+            self.ui_state.run_training_gen = false;
+            let t0 = Instant::now();
+            self.league.run_parallel_training_round(4, 60);
+            let el = t0.elapsed().as_secs_f64().max(1e-4);
+            self.ui_state.turbo_steps_per_sec = (4.0 * 60.0) / el;
+        }
+        if self.ui_state.save_ckpt_req {
+            self.ui_state.save_ckpt_req = false;
+            match self.league.agents[0].policy.save_checkpoint("runeforge_champion.ckpt.json") {
+                Ok(_) => self.ui_state.status_msg = "Saved runeforge_champion.ckpt.json".to_string(),
+                Err(e) => self.ui_state.status_msg = format!("Save err: {e}"),
+            }
+        }
+        if self.ui_state.load_ckpt_req {
+            self.ui_state.load_ckpt_req = false;
+            match PolicyNet::load_checkpoint("runeforge_champion.ckpt.json") {
+                Ok(net) => {
+                    self.league.agents[0].policy = net;
+                    self.ui_state.status_msg = "Loaded runeforge_champion.ckpt.json".to_string();
+                }
+                Err(e) => self.ui_state.status_msg = format!("Load err: {e}"),
+            }
+        }
         if self.ui_state.reset_requested || self.sim.round_over {
             self.ui_state.reset_requested = false;
             self.seed = self.seed.wrapping_add(1);
@@ -1210,6 +1260,9 @@ impl RuneForgeApp {
                 self.ui_state.selected_mode,
                 self.ui_state.selected_biome,
             );
+            if self.ui_state.selected_mode == ArenaMode::PlayP1 && !self.sim.mages.is_empty() {
+                self.sim.mages[0].grimoire = self.ui_state.forge_grimoire.clone();
+            }
         }
 
         let speed_mul = match self.ui_state.speed {
@@ -1229,11 +1282,35 @@ impl RuneForgeApp {
         };
         let mut steps = 0;
         let prev_clashes = self.sim.beam_clashes + self.sim.spell_clashes;
+        let (win_w, win_h) = self
+            .gpu
+            .as_ref()
+            .map(|g| (g.config.width.max(1) as f32, g.config.height.max(1) as f32))
+            .unwrap_or((1440.0, 860.0));
+        let cam_sz_now = self.cam.view_size(win_w / win_h);
+        let p1_world_x = self.cam.x + ((self.p1.cursor_px[0] / win_w) - 0.5) * cam_sz_now[0];
+        let p1_world_y = self.cam.y + ((self.p1.cursor_px[1] / win_h) - 0.5) * cam_sz_now[1];
+
         while self.accum >= crate::sim::FIXED_DT && steps < max_steps {
             let mut inputs = Vec::with_capacity(self.sim.mages.len());
             for i in 0..self.sim.mages.len() {
-                let act = sensei_action(&self.sim, i);
-                inputs.push(act.to_mage_input(self.sim.mages[i].x, self.sim.mages[i].y));
+                if i == 0 && (self.ui_state.selected_mode == ArenaMode::PlayP1 || self.ui_state.selected_mode == ArenaMode::Sandbox) {
+                    let move_dir = (self.p1.right as i8) - (self.p1.left as i8);
+                    let main_hand_cast = if self.p1.lmb { 1 } else if self.p1.q_key { 2 } else { 0 };
+                    let off_hand_cast = if self.p1.rmb { 1 } else if self.p1.e_key { 2 } else { 0 };
+                    inputs.push(MageInput {
+                        move_dir,
+                        jump: self.p1.jump,
+                        aim_target_x: p1_world_x.clamp(0.0, WORLD_W),
+                        aim_target_y: p1_world_y.clamp(0.0, WORLD_H),
+                        main_hand_cast,
+                        off_hand_cast,
+                        off_hand_mode: self.ui_state.p1_off_mode,
+                    });
+                } else {
+                    let act = sensei_action(&self.sim, i);
+                    inputs.push(act.to_mage_input(self.sim.mages[i].x, self.sim.mages[i].y));
+                }
             }
             self.sim.step_with_inputs(&inputs);
             self.accum -= crate::sim::FIXED_DT;
@@ -1339,7 +1416,7 @@ impl RuneForgeApp {
 
         let raw_input = gpu.egui_winit.take_egui_input(&gpu.window);
         let full_output = gpu.egui_ctx.run(raw_input, |ctx| {
-            draw_ui(ctx, &mut self.sim, &mut self.ui_state, self.fps_smooth);
+            draw_ui(ctx, &mut self.sim, &mut self.league, &mut self.ui_state, self.fps_smooth);
         });
         gpu.egui_winit
             .handle_platform_output(&gpu.window, full_output.platform_output);
@@ -1533,18 +1610,42 @@ impl ApplicationHandler for RuneForgeApp {
                 self.ui_state.auto_camera = false;
                 self.cam.zoom = (self.cam.zoom * (1.0 + scroll * 0.12)).clamp(0.75, 4.0);
             }
-            WindowEvent::MouseInput {
-                state,
-                button: MouseButton::Middle,
-                ..
-            } if !consumed => {
-                self.cam.dragging = state == ElementState::Pressed;
-                if self.cam.dragging {
-                    self.ui_state.auto_camera = false;
+            WindowEvent::KeyboardInput { event: kev, .. } if !consumed => {
+                let pressed = kev.state == ElementState::Pressed;
+                if let PhysicalKey::Code(code) = kev.physical_key {
+                    match code {
+                        KeyCode::KeyA => self.p1.left = pressed,
+                        KeyCode::KeyD => self.p1.right = pressed,
+                        KeyCode::KeyW | KeyCode::Space => self.p1.jump = pressed,
+                        KeyCode::KeyQ => self.p1.q_key = pressed,
+                        KeyCode::KeyE => self.p1.e_key = pressed,
+                        KeyCode::ShiftLeft | KeyCode::ShiftRight if pressed && !kev.repeat => {
+                            self.ui_state.p1_off_mode = match self.ui_state.p1_off_mode {
+                                OffHandMode::Converge => OffHandMode::Guard,
+                                OffHandMode::Guard => OffHandMode::Converge,
+                            };
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } if !consumed => {
+                let pressed = state == ElementState::Pressed;
+                match button {
+                    MouseButton::Middle => {
+                        self.cam.dragging = pressed;
+                        if self.cam.dragging {
+                            self.ui_state.auto_camera = false;
+                        }
+                    }
+                    MouseButton::Left => self.p1.lmb = pressed,
+                    MouseButton::Right => self.p1.rmb = pressed,
+                    _ => {}
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let cur = [position.x as f32, position.y as f32];
+                self.p1.cursor_px = cur;
                 if self.cam.dragging {
                     let dx = cur[0] - self.cam.last_cursor[0];
                     let dy = cur[1] - self.cam.last_cursor[1];

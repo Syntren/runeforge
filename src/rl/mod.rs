@@ -1,65 +1,97 @@
-use crate::runes::OffHandMode;
-use serde::{Deserialize, Serialize};
+pub mod league;
+pub mod obs;
+pub mod ppo;
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-pub struct DualHandAction {
-    pub aim_dx: f32,
-    pub aim_dy: f32,
-    pub move_dir: u8,      // 0=Left, 1=Idle, 2=Right
-    pub jump: u8,          // 0=None, 1=Jump
-    pub main_hand: u8,     // 0=Idle, 1=Slot1, 2=Slot2
-    pub off_hand: u8,      // 0=Idle, 1=Slot3, 2=Slot4
-    pub off_hand_mode: OffHandMode,
-}
+pub use league::{sensei_action, HallOfFameEntry, LeagueAgent, LeagueManager};
+pub use obs::{
+    build_observation, build_observation_into, compute_action_mask, compute_step_reward,
+    ActionMask, DualHandAction, RewardSnapshot, OBS_DIM,
+};
+pub use ppo::{
+    sigmoid, softmax2, softmax3, ForwardOut, GruCache, GruCell, LinearLayer, PolicyNet, PpoStats,
+    RlConfig, Transition, CHECKPOINT_VERSION, HIDDEN_DIM,
+};
 
-impl Default for DualHandAction {
-    fn default() -> Self {
-        Self {
-            aim_dx: 0.0,
-            aim_dy: 0.0,
-            move_dir: 1,
-            jump: 0,
-            main_hand: 0,
-            off_hand: 0,
-            off_hand_mode: OffHandMode::Converge,
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sim::{ArenaMode, Biome, SimState};
+    use rand::SeedableRng;
+    use rand_xoshiro::Xoshiro256PlusPlus;
+
+    #[test]
+    fn action_masking_gives_zero_probability_to_unavailable_slots() {
+        let probs = softmax3([2.5, 9.0, -1.0], &[true, false, true]);
+        assert_eq!(probs[1], 0.0, "Masked slot must have exact 0.0 probability");
+        assert!((probs[0] + probs[2] - 1.0).abs() < 1e-5);
+
+        let mut sim = SimState::new(12, ArenaMode::Ffa4, Biome::GrandMageSpire);
+        sim.mages[0].cooldowns[0] = 1.2;
+        sim.mages[0].mana = 2.0;
+        let mask = compute_action_mask(&sim, 0);
+        assert!(mask.main_hand[0]);
+        assert!(!mask.main_hand[1]);
+        assert!(!mask.main_hand[2]);
+        assert!(!mask.off_hand[1]);
+        assert!(!mask.off_hand[2]);
     }
-}
 
-#[derive(Debug, Clone, Copy)]
-pub struct ActionMask {
-    pub main_hand: [bool; 3],
-    pub off_hand: [bool; 3],
-}
+    #[test]
+    fn ppo_gru_forward_backward_is_finite_and_updates_weights() {
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(77);
+        let mut net = PolicyNet::new(&mut rng);
+        let w_before = net.fc_in.w[0];
+        let mut batch = Vec::new();
+        let mut h = [0.0_f32; HIDDEN_DIM];
 
-impl Default for ActionMask {
-    fn default() -> Self {
-        Self {
-            main_hand: [true, true, true],
-            off_hand: [true, true, true],
+        for i in 0..32 {
+            let mut obs = [0.0_f32; OBS_DIM];
+            obs[0] = (i as f32) * 0.02;
+            obs[7] = 0.8;
+            let mask = ActionMask {
+                main_hand: [true, true, false],
+                off_hand: [true, true, true],
+            };
+            let (act, lp, val, h_next) = net.sample_action(&obs, &h, &mask, &mut rng);
+            assert_ne!(act.main_hand, 2, "Masked action must never be sampled");
+            batch.push(Transition {
+                obs,
+                h_prev: h,
+                mask,
+                action: act,
+                log_prob: lp,
+                value: val,
+                reward: if i % 5 == 0 { 0.5 } else { -0.02 },
+                done: i == 31,
+            });
+            h = h_next;
         }
+
+        let cfg = RlConfig {
+            epochs: 2,
+            minibatch_size: 16,
+            ..Default::default()
+        };
+        let stats = net.ppo_update(&batch, &cfg);
+        assert!(stats.policy_loss.is_finite());
+        assert!(stats.value_loss.is_finite());
+        assert!(stats.entropy.is_finite());
+        assert!(stats.grad_norm.is_finite());
+        assert_ne!(net.fc_in.w[0], w_before, "Weights must update after PPO step");
     }
-}
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RlConfig {
-    pub gamma: f32,
-    pub gae_lambda: f32,
-    pub clip_eps: f32,
-    pub lr: f32,
-    pub entropy_coef: f32,
-    pub hidden_dim: usize,
-}
+    #[test]
+    fn league_parallel_rollout_pbt_and_checkpoint_roundtrip() {
+        let mut league = LeagueManager::new(4, 101);
+        league.run_parallel_training_round(2, 30);
+        assert!(league.total_env_steps > 0);
+        league.pbt_evolve_step();
+        assert!(!league.hall_of_fame.is_empty());
 
-impl Default for RlConfig {
-    fn default() -> Self {
-        Self {
-            gamma: 0.99,
-            gae_lambda: 0.95,
-            clip_eps: 0.2,
-            lr: 3e-4,
-            entropy_coef: 0.015,
-            hidden_dim: 128,
-        }
+        let tmp = std::env::temp_dir().join("runeforge_test_ckpt.json");
+        league.agents[0].policy.save_checkpoint(&tmp).expect("save ckpt");
+        let loaded = PolicyNet::load_checkpoint(&tmp).expect("load ckpt");
+        assert_eq!(loaded.fc_in.w.len(), league.agents[0].policy.fc_in.w.len());
+        let _ = std::fs::remove_file(&tmp);
     }
 }

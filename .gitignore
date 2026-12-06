@@ -5,3 +5,5 @@ Cargo.lock
 checkpoints/
 *.ckpt.json
 .DS_Store
+models/*.rfv2
+models/*.tmp

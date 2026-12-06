@@ -1,12 +1,21 @@
-pub mod ppo_v2;
-pub mod spatial;
+pub mod checkpoint;
+pub mod cli_train;
 pub mod league;
 pub mod obs;
 pub mod ppo;
+pub mod ppo_v2;
+pub mod spatial;
 
+pub use checkpoint::{
+    load_checkpoint_any, load_playable_snapshot, read_checkpoint_meta, save_checkpoint_rfv2,
+    scan_checkpoints_dir, AdamStateData, CheckpointKind, CheckpointMeta, CheckpointPayload,
+    FullLeaguePayload, SingleModelPayload, CHECKPOINT_VERSION_V21,
+};
+pub use cli_train::{run_cli_training, CliTrainConfig};
 pub use league::{
-    scan_models_dir, sensei_action, FighterController, HallOfFameEntry, LeagueAgent, LeagueManager,
-    LiveTournament, ModelSnapshot, TournamentMatch,
+    scan_models_dir, sensei_action, CurriculumOverride, FighterController, HallOfFameEntry,
+    LeagueAgent, LeagueManager, LiveTournament, ModelSnapshot, TournamentMatch, TrainMetricPoint,
+    TrainMode,
 };
 pub use obs::{
     build_observation, build_observation_into, compute_action_mask, compute_step_reward,
@@ -360,6 +369,118 @@ mod tests {
         league.agents[0].policy.save_v2(&tmp).expect("save ckpt v2");
         let loaded = SpatialGRUActorCritic::load_v2(&tmp).expect("load ckpt v2");
         assert_eq!(loaded.fc_fused.w.len(), league.agents[0].policy.fc_fused.w.len());
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn test_checkpoint_save_load_resume_training() {
+        let mut league = LeagueManager::new(8, 2026);
+        league.train_mode = TrainMode::Bo3_1v1;
+        // 1 PPO update across 8 arenas so agents train and advance AdamW
+        league.run_parallel_training_round(8, 24);
+        let gen_after_1 = league.generation;
+        let steps_after_1 = league.total_env_steps;
+        let updates_after_1 = league.ppo_updates;
+        assert!(gen_after_1 >= 1 && steps_after_1 > 0 && updates_after_1 >= 1);
+
+        let top_idx = league
+            .agents
+            .iter()
+            .position(|a| a.policy.adam_t > 0)
+            .expect("at least one agent must have updated AdamW");
+        let obs = SpatialObservation::default();
+        let h0 = [0.0_f32; GRU_DIM_V2];
+        let fwd_before = league.agents[top_idx].policy.forward(&obs, &h0);
+        let w_before = league.agents[top_idx].policy.fc_fused.w[0];
+        let adam_t_before = league.agents[top_idx].policy.adam_t;
+        assert!(adam_t_before > 0, "AdamW step counter must advance after PPO update");
+
+        let tmp = std::env::temp_dir().join("rf_test_single_resume.rfv2");
+        let _ = std::fs::remove_file(&tmp);
+        league
+            .save_single_model_rfv2(top_idx, "test_resume", "unit test", &tmp)
+            .expect("save single .rfv2");
+
+        // Load into a brand-new LeagueManager and verify identical forward output + AdamW state
+        let mut resumed = LeagueManager::new(8, 9999);
+        let meta = resumed
+            .load_and_resume_from_path(&tmp, false)
+            .expect("load single .rfv2");
+        assert_eq!(meta.generation, gen_after_1);
+        assert_eq!(resumed.generation, gen_after_1);
+        assert_eq!(resumed.total_env_steps, steps_after_1);
+        assert_eq!(resumed.ppo_updates, updates_after_1);
+        assert_eq!(resumed.agents[0].policy.adam_t, adam_t_before);
+
+        let fwd_after = resumed.agents[0].policy.forward(&obs, &h0);
+        assert!(
+            (fwd_before.value - fwd_after.value).abs() < 1e-6,
+            "Loaded model must produce identical forward value before resuming"
+        );
+        for k in 0..crate::runes::RUNE_ACTION_COUNT {
+            assert!(
+                (fwd_before.logits_main_rune[k] - fwd_after.logits_main_rune[k]).abs() < 1e-6,
+                "Loaded model main rune logits must match exactly"
+            );
+        }
+
+        // Continue training for 1 more PPO update
+        resumed.train_mode = TrainMode::Bo3_1v1;
+        resumed.run_parallel_training_round(8, 24);
+        assert_eq!(resumed.generation, gen_after_1 + 1);
+        assert!(resumed.total_env_steps > steps_after_1);
+        assert_eq!(resumed.ppo_updates, updates_after_1 + 1);
+        let updated_idx = resumed
+            .agents
+            .iter()
+            .position(|a| a.policy.adam_t > adam_t_before)
+            .expect("resumed trainer must advance AdamW beyond saved step");
+        assert!(resumed.agents[updated_idx].policy.fc_fused.w[0].is_finite());
+        assert!(
+            (resumed.agents[updated_idx].policy.fc_fused.w[0] - w_before).abs() > 0.0,
+            "Weights must change after resumed PPO update"
+        );
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn test_league_autosave_roundtrip() {
+        let mut league = LeagueManager::new(8, 3030);
+        league.train_mode = TrainMode::Ffa4;
+        league.curriculum_override = CurriculumOverride::Fixed(5);
+        league.run_parallel_training_round(2, 20);
+        league.pbt_evolve_step();
+        assert!(!league.hall_of_fame.is_empty(), "Hall of Fame must have entry");
+
+        let tmp = std::env::temp_dir().join("rf_test_league_roundtrip.rfv2");
+        let _ = std::fs::remove_file(&tmp);
+        league
+            .save_full_league_rfv2("autosave_test", "roundtrip test", &tmp)
+            .expect("save full league .rfv2");
+
+        // Fast header-only meta read
+        let meta = read_checkpoint_meta(&tmp).expect("read meta");
+        assert_eq!(meta.kind, CheckpointKind::FullLeague);
+        assert_eq!(meta.generation, league.generation);
+        assert_eq!(meta.agent_count, league.agents.len());
+
+        // Full restore into fresh LeagueManager
+        let mut restored = LeagueManager::new(8, 1234);
+        restored
+            .load_and_resume_from_path(&tmp, false)
+            .expect("restore full league");
+        assert_eq!(restored.generation, league.generation);
+        assert_eq!(restored.total_env_steps, league.total_env_steps);
+        assert_eq!(restored.ppo_updates, league.ppo_updates);
+        assert_eq!(restored.hall_of_fame.len(), league.hall_of_fame.len());
+        assert_eq!(restored.agents.len(), league.agents.len());
+        assert_eq!(restored.curriculum_override, CurriculumOverride::Fixed(5));
+        assert_eq!(restored.train_mode, TrainMode::Ffa4);
+        assert_eq!(
+            restored.agents[0].policy.adam_t,
+            league.agents[0].policy.adam_t
+        );
+
         let _ = std::fs::remove_file(&tmp);
     }
 }

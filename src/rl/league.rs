@@ -1,5 +1,10 @@
 use crate::rl::obs::{compute_step_reward, DualHandAction, RewardSnapshot};
 use crate::rl::ppo::{PpoStats, RlConfig};
+use crate::rl::checkpoint::{
+    current_timestamp_label, load_checkpoint_any, save_checkpoint_rfv2, AdamStateData,
+    CheckpointKind, CheckpointMeta, CheckpointPayload, FullLeaguePayload, SingleModelPayload,
+    CHECKPOINT_VERSION_V21,
+};
 use crate::rl::ppo_v2::{
     Bo3SeriesState, SpatialGRUActorCritic, TransitionV2, CHECKPOINT_VERSION_V2, GRU_DIM_V2,
 };
@@ -464,12 +469,58 @@ impl LiveTournament {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TrainMode {
+    Bo3_1v1,
+    Ffa4,
+    VsSensei,
+}
+
+impl TrainMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            TrainMode::Bo3_1v1 => "1v1 Bo3",
+            TrainMode::Ffa4 => "4-Mage FFA",
+            TrainMode::VsSensei => "vs Sensei",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CurriculumOverride {
+    Auto,
+    Fixed(usize),
+}
+
+impl CurriculumOverride {
+    pub const fn label(self) -> &'static str {
+        match self {
+            CurriculumOverride::Auto => "Auto (Elo)",
+            CurriculumOverride::Fixed(3) => "Fixed 3 Runes",
+            CurriculumOverride::Fixed(5) => "Fixed 5 Runes",
+            CurriculumOverride::Fixed(8) => "Fixed 8 Runes",
+            CurriculumOverride::Fixed(_) => "Fixed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct TrainMetricPoint {
+    pub update: u64,
+    pub mean_reward: f32,
+    pub policy_loss: f32,
+    pub winrate_vs_sensei: f32,
+    pub mean_spell_len: f32,
+}
+
 #[derive(Debug, Clone)]
 pub struct LeagueManager {
     pub agents: Vec<LeagueAgent>,
     pub hall_of_fame: Vec<HallOfFameEntry>,
     pub generation: u32,
     pub total_env_steps: u64,
+    pub ppo_updates: u64,
+    pub active_checkpoint_name: String,
     pub sensei_pretrained: bool,
     pub elo_history: Vec<(u32, f32, f32)>,
     pub weave_totals: [u32; 6],
@@ -481,6 +532,12 @@ pub struct LeagueManager {
     pub bo3_adapt_wins: u32,
     pub bo3_adapt_games: u32,
     pub last_ppo_stats: PpoStats,
+    pub train_mode: TrainMode,
+    pub curriculum_override: CurriculumOverride,
+    pub global_lr: f32,
+    pub global_entropy_coef: f32,
+    pub train_history: Vec<TrainMetricPoint>,
+    pub last_sensei_winrate: f32,
     pub name_gen: UniqueNameGen,
     pub rng: Xoshiro256PlusPlus,
 }
@@ -512,6 +569,8 @@ impl LeagueManager {
             hall_of_fame: Vec::new(),
             generation: 0,
             total_env_steps: 0,
+            ppo_updates: 0,
+            active_checkpoint_name: "new_session".to_string(),
             sensei_pretrained: false,
             elo_history: vec![(0, 1000.0, 1000.0)],
             weave_totals: [0; 6],
@@ -523,6 +582,12 @@ impl LeagueManager {
             bo3_adapt_wins: 0,
             bo3_adapt_games: 0,
             last_ppo_stats: PpoStats::default(),
+            train_mode: TrainMode::Bo3_1v1,
+            curriculum_override: CurriculumOverride::Auto,
+            global_lr: 3e-4,
+            global_entropy_coef: 0.015,
+            train_history: Vec::new(),
+            last_sensei_winrate: 0.0,
             name_gen,
             rng,
         }
@@ -543,6 +608,9 @@ impl LeagueManager {
     }
 
     pub fn curriculum_max_runes(&self) -> usize {
+        if let CurriculumOverride::Fixed(n) = self.curriculum_override {
+            return n.clamp(2, 8);
+        }
         let top_elo = self
             .agents
             .iter()
@@ -555,6 +623,287 @@ impl LeagueManager {
         } else {
             8
         }
+    }
+
+    pub fn top_agent_index(&self) -> usize {
+        self.agents
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.elo.total_cmp(&b.elo))
+            .map(|(i, _)| i)
+            .unwrap_or(0)
+    }
+
+    pub fn apply_global_hyperparams(&mut self) {
+        let lr = self.global_lr.clamp(1e-5, 3e-3);
+        let ent = self.global_entropy_coef.clamp(0.0, 0.1);
+        for a in &mut self.agents {
+            a.rl_cfg.lr = lr;
+            a.rl_cfg.entropy_coef = ent;
+        }
+    }
+
+    pub fn top_used_runes(&self, k: usize) -> Vec<(Rune, u32)> {
+        let mut pairs: Vec<(Rune, u32)> = Rune::ALL
+            .iter()
+            .enumerate()
+            .map(|(i, &r)| (r, self.rune_usage_totals[i]))
+            .filter(|(_, c)| *c > 0)
+            .collect();
+        pairs.sort_by(|a, b| b.1.cmp(&a.1));
+        pairs.truncate(k);
+        pairs
+    }
+
+    pub fn evaluate_vs_sensei(&mut self, matches: usize) -> f32 {
+        let n = matches.max(1);
+        let top_idx = self.top_agent_index();
+        let max_len = self.curriculum_max_runes();
+        let mut wins = 0usize;
+        let mut obs = SpatialObservation::default();
+        for m in 0..n {
+            let seed = self.rng.gen();
+            let biome = Biome::ALL[m % Biome::ALL.len()];
+            let mut sim = SimState::new(seed, ArenaMode::Duel1v1, biome);
+            sim.max_live_buffer_len = max_len;
+            let mut h = [0.0_f32; GRU_DIM_V2];
+            let mut inputs = [MageInput::default(); 2];
+            for _ in 0..900 {
+                if sim.round_over {
+                    break;
+                }
+                build_spatial_observation_into(&sim, 0, false, 0, 0, &mut obs);
+                let mask = compute_live_action_mask(&sim, 0);
+                let (act0, _, _, hn, _) =
+                    self.agents[top_idx]
+                        .policy
+                        .sample_action(&obs, &h, &mask, &mut self.rng);
+                h = hn;
+                let act1 = sensei_action(&sim, 1);
+                inputs[0] = act0.to_mage_input(sim.mages[0].x, sim.mages[0].y);
+                inputs[1] = act1.to_mage_input(sim.mages[1].x, sim.mages[1].y);
+                sim.step_with_inputs(&inputs);
+            }
+            let won = if let Some(wt) = sim.winner_team {
+                wt == sim.mages[0].team
+            } else {
+                sim.mages[0].hp > sim.mages[1].hp
+            };
+            if won {
+                wins += 1;
+            }
+        }
+        wins as f32 / n as f32
+    }
+
+    pub fn save_single_model_rfv2<P: AsRef<Path>>(
+        &self,
+        agent_idx: usize,
+        name: &str,
+        description: &str,
+        path: P,
+    ) -> Result<CheckpointMeta, String> {
+        let idx = agent_idx.min(self.agents.len().saturating_sub(1));
+        let ag = &self.agents[idx];
+        let meta = CheckpointMeta {
+            format_version: CHECKPOINT_VERSION_V21,
+            kind: CheckpointKind::SingleModel,
+            name: name.to_string(),
+            description: description.to_string(),
+            saved_at: current_timestamp_label(),
+            generation: self.generation,
+            total_env_steps: self.total_env_steps,
+            ppo_updates: self.ppo_updates,
+            elo: ag.elo,
+            curriculum_max_runes: self.curriculum_max_runes(),
+            sensei_pretrained: self.sensei_pretrained,
+            agent_count: 1,
+            grimoire_preview: ag.grimoire.slots[0].display_formula(),
+            file_path: Some(path.as_ref().to_path_buf()),
+            file_size_bytes: 0,
+        };
+        let adam = AdamStateData {
+            m: ag.policy.adam_m.clone(),
+            v: ag.policy.adam_v.clone(),
+            t: ag.policy.adam_t,
+        };
+        let payload = CheckpointPayload::SingleModel(SingleModelPayload {
+            meta: meta.clone(),
+            agent: ag.clone(),
+            adam,
+        });
+        save_checkpoint_rfv2(path, &meta, &payload)?;
+        Ok(meta)
+    }
+
+    pub fn save_full_league_rfv2<P: AsRef<Path>>(
+        &self,
+        name: &str,
+        description: &str,
+        path: P,
+    ) -> Result<CheckpointMeta, String> {
+        let top_idx = self.top_agent_index();
+        let top_ag = &self.agents[top_idx];
+        let meta = CheckpointMeta {
+            format_version: CHECKPOINT_VERSION_V21,
+            kind: CheckpointKind::FullLeague,
+            name: name.to_string(),
+            description: description.to_string(),
+            saved_at: current_timestamp_label(),
+            generation: self.generation,
+            total_env_steps: self.total_env_steps,
+            ppo_updates: self.ppo_updates,
+            elo: top_ag.elo,
+            curriculum_max_runes: self.curriculum_max_runes(),
+            sensei_pretrained: self.sensei_pretrained,
+            agent_count: self.agents.len(),
+            grimoire_preview: top_ag.grimoire.slots[0].display_formula(),
+            file_path: Some(path.as_ref().to_path_buf()),
+            file_size_bytes: 0,
+        };
+        let adam_states: Vec<AdamStateData> = self
+            .agents
+            .iter()
+            .map(|a| AdamStateData {
+                m: a.policy.adam_m.clone(),
+                v: a.policy.adam_v.clone(),
+                t: a.policy.adam_t,
+            })
+            .collect();
+        let payload = CheckpointPayload::FullLeague(FullLeaguePayload {
+            meta: meta.clone(),
+            agents: self.agents.clone(),
+            adam_states,
+            hall_of_fame: self.hall_of_fame.clone(),
+            elo_history: self.elo_history.clone(),
+            weave_totals: self.weave_totals,
+            rune_usage_totals: self.rune_usage_totals.to_vec(),
+            total_live_spell_len: self.total_live_spell_len,
+            total_live_casts: self.total_live_casts,
+            bo3_r1_wins: self.bo3_r1_wins,
+            bo3_r1_games: self.bo3_r1_games,
+            bo3_adapt_wins: self.bo3_adapt_wins,
+            bo3_adapt_games: self.bo3_adapt_games,
+            train_history: self.train_history.clone(),
+            train_mode: self.train_mode,
+            curriculum_override: self.curriculum_override,
+            global_lr: self.global_lr,
+            global_entropy_coef: self.global_entropy_coef,
+            last_sensei_winrate: self.last_sensei_winrate,
+        });
+        save_checkpoint_rfv2(path, &meta, &payload)?;
+        Ok(meta)
+    }
+
+    /// Loads either a SingleModel or FullLeague checkpoint directly into the active PPO trainer.
+    /// Restores weights, AdamW optimizer state (unless reset_optimizer=true), Gen, steps, and curriculum.
+    pub fn load_and_resume_from_path<P: AsRef<Path>>(
+        &mut self,
+        path: P,
+        reset_optimizer: bool,
+    ) -> Result<CheckpointMeta, String> {
+        let path_ref = path.as_ref();
+        let fname = path_ref
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("checkpoint.rfv2")
+            .to_string();
+        match load_checkpoint_any(path_ref)? {
+            CheckpointPayload::SingleModel(mut sp) => {
+                let pc = sp.agent.policy.param_count();
+                if !reset_optimizer && sp.adam.m.len() == pc && sp.adam.v.len() == pc {
+                    sp.agent.policy.adam_m = sp.adam.m;
+                    sp.agent.policy.adam_v = sp.adam.v;
+                    sp.agent.policy.adam_t = sp.adam.t;
+                } else {
+                    sp.agent.policy.adam_m = vec![0.0; pc];
+                    sp.agent.policy.adam_v = vec![0.0; pc];
+                    sp.agent.policy.adam_t = 0;
+                }
+                // Clone loaded model across the active training pool so TURBO TRAIN continues directly from it!
+                let pop = self.agents.len().max(8);
+                let mut new_agents = Vec::with_capacity(pop);
+                for i in 0..pop {
+                    let mut clone_ag = sp.agent.clone();
+                    clone_ag.id = i;
+                    clone_ag.color = unique_mage_color(i);
+                    if i > 0 {
+                        clone_ag.name = format!("{} #{}", sp.agent.name, i + 1);
+                    }
+                    new_agents.push(clone_ag);
+                }
+                self.agents = new_agents;
+                self.hall_of_fame.push(HallOfFameEntry {
+                    generation: sp.meta.generation,
+                    name: format!("{} (Sparring)", sp.agent.name),
+                    elo: sp.meta.elo,
+                    grimoire: sp.agent.grimoire.clone(),
+                });
+                self.generation = sp.meta.generation;
+                self.total_env_steps = sp.meta.total_env_steps;
+                self.ppo_updates = sp.meta.ppo_updates;
+                self.sensei_pretrained = sp.meta.sensei_pretrained;
+                self.active_checkpoint_name = fname;
+                self.global_lr = sp.agent.rl_cfg.lr;
+                self.global_entropy_coef = sp.agent.rl_cfg.entropy_coef;
+                Ok(sp.meta)
+            }
+            CheckpointPayload::FullLeague(mut lp) => {
+                for (ag, adam) in lp.agents.iter_mut().zip(lp.adam_states.into_iter()) {
+                    let pc = ag.policy.param_count();
+                    if !reset_optimizer && adam.m.len() == pc && adam.v.len() == pc {
+                        ag.policy.adam_m = adam.m;
+                        ag.policy.adam_v = adam.v;
+                        ag.policy.adam_t = adam.t;
+                    } else {
+                        ag.policy.adam_m = vec![0.0; pc];
+                        ag.policy.adam_v = vec![0.0; pc];
+                        ag.policy.adam_t = 0;
+                    }
+                }
+                self.agents = lp.agents;
+                self.hall_of_fame = lp.hall_of_fame;
+                self.generation = lp.meta.generation;
+                self.total_env_steps = lp.meta.total_env_steps;
+                self.ppo_updates = lp.meta.ppo_updates;
+                self.sensei_pretrained = lp.meta.sensei_pretrained;
+                self.elo_history = lp.elo_history;
+                self.weave_totals = lp.weave_totals;
+                self.rune_usage_totals = [0; 40]; for (i, &v) in lp.rune_usage_totals.iter().take(40).enumerate() { self.rune_usage_totals[i] = v; }
+                self.total_live_spell_len = lp.total_live_spell_len;
+                self.total_live_casts = lp.total_live_casts;
+                self.bo3_r1_wins = lp.bo3_r1_wins;
+                self.bo3_r1_games = lp.bo3_r1_games;
+                self.bo3_adapt_wins = lp.bo3_adapt_wins;
+                self.bo3_adapt_games = lp.bo3_adapt_games;
+                self.train_history = lp.train_history;
+                self.train_mode = lp.train_mode;
+                self.curriculum_override = lp.curriculum_override;
+                self.global_lr = lp.global_lr;
+                self.global_entropy_coef = lp.global_entropy_coef;
+                self.last_sensei_winrate = lp.last_sensei_winrate;
+                self.active_checkpoint_name = fname;
+                Ok(lp.meta)
+            }
+        }
+    }
+
+    /// Atomically saves both `models/autosave_league.rfv2` and `models/best_elo.rfv2`.
+    pub fn autosave_default(&self) -> Result<(), String> {
+        let _ = std::fs::create_dir_all("models");
+        self.save_full_league_rfv2(
+            "autosave_league",
+            "Automatic league checkpoint",
+            "models/autosave_league.rfv2",
+        )?;
+        let best_idx = self.top_agent_index();
+        self.save_single_model_rfv2(
+            best_idx,
+            &format!("best_elo ({})", self.agents[best_idx].name),
+            "Top Elo champion model",
+            "models/best_elo.rfv2",
+        )?;
+        Ok(())
     }
 
     pub fn run_sensei_warmup(&mut self, episodes: usize, steps_per_ep: usize) {
@@ -685,8 +1034,10 @@ impl LeagueManager {
     }
 
     pub fn run_parallel_training_round(&mut self, num_arenas: usize, steps_per_arena: usize) {
+        self.apply_global_hyperparams();
         let pop = self.agents.len();
         let max_len = self.curriculum_max_runes();
+        let tmode = self.train_mode;
         let mut matchups: Vec<([usize; 4], u64, Biome)> = Vec::with_capacity(num_arenas);
         for a in 0..num_arenas {
             let mut ids = [0usize; 4];
@@ -712,11 +1063,16 @@ impl LeagueManager {
         )> = matchups
             .par_iter()
             .map(|&(ids, seed, biome)| {
-                let mut sim = SimState::new(seed, ArenaMode::Ffa4, biome);
+                let arena_mode = match tmode {
+                    TrainMode::Ffa4 => ArenaMode::Ffa4,
+                    TrainMode::Bo3_1v1 | TrainMode::VsSensei => ArenaMode::Duel1v1,
+                };
+                let mut sim = SimState::new(seed, arena_mode, biome);
                 sim.max_live_buffer_len = max_len;
+                let n_slots = sim.mages.len().min(4);
                 let mut local_rng = Xoshiro256PlusPlus::seed_from_u64(seed ^ 0x9E3779B9);
                 let mut h = [[0.0_f32; GRU_DIM_V2]; 4];
-                let mut transitions = Vec::with_capacity(steps_per_arena * 4);
+                let mut transitions = Vec::with_capacity(steps_per_arena * n_slots);
                 let mut inputs = [MageInput::default(); 4];
                 let mut snaps = [RewardSnapshot::default(); 4];
                 let mut obs = SpatialObservation::default();
@@ -733,8 +1089,13 @@ impl LeagueManager {
                     let mut vals = [0.0_f32; 4];
                     let h_prev = h;
 
-                    for slot in 0..4 {
+                    for slot in 0..n_slots {
                         snaps[slot] = RewardSnapshot::from_sim(&sim, slot);
+                        if tmode == TrainMode::VsSensei && slot == 1 {
+                            let act = sensei_action(&sim, slot);
+                            inputs[slot] = act.to_mage_input(sim.mages[slot].x, sim.mages[slot].y);
+                            continue;
+                        }
                         build_spatial_observation_into(&sim, slot, false, 0, 0, &mut obs);
                         masks[slot] = compute_live_action_mask(&sim, slot);
                         let (act, lp, val, h_new, pool) = policies[ids[slot]].sample_action(
@@ -752,9 +1113,12 @@ impl LeagueManager {
                         inputs[slot] = act.to_mage_input(sim.mages[slot].x, sim.mages[slot].y);
                     }
 
-                    sim.step_with_inputs(&inputs);
+                    sim.step_with_inputs(&inputs[..n_slots]);
 
-                    for slot in 0..4 {
+                    for slot in 0..n_slots {
+                        if tmode == TrainMode::VsSensei && slot == 1 {
+                            continue;
+                        }
                         let cur = RewardSnapshot::from_sim(&sim, slot);
                         let won = sim.winner_team == Some(sim.mages[slot].team);
                         let draw = sim.round_over && sim.winner_team.is_none();
@@ -777,12 +1141,10 @@ impl LeagueManager {
                 }
 
                 let winner_slot = sim.winner_team.map(|t| t as usize);
-                let mage_weaves = [
-                    sim.mages[0].weaves,
-                    sim.mages[1].weaves,
-                    sim.mages[2].weaves,
-                    sim.mages[3].weaves,
-                ];
+                let mut mage_weaves = [0u32; 4];
+                for s in 0..n_slots {
+                    mage_weaves[s] = sim.mages[s].weaves;
+                }
                 (
                     ids,
                     transitions,
@@ -797,8 +1159,23 @@ impl LeagueManager {
             .collect();
 
         let mut per_agent: Vec<Vec<TransitionV2>> = vec![Vec::new(); pop];
+        let mut reward_sum = 0.0_f32;
+        let mut reward_cnt = 0usize;
+        let mut sensei_games = 0usize;
+        let mut sensei_wins = 0usize;
         for (ids, trs, winner_slot, wc, rusage, slen, scasts, mweaves) in results {
-            self.total_env_steps += (trs.len() / 4) as u64;
+            let slot_div = match tmode {
+                TrainMode::Ffa4 => 4,
+                TrainMode::Bo3_1v1 => 2,
+                TrainMode::VsSensei => 1,
+            };
+            self.total_env_steps += (trs.len() / slot_div).max(1) as u64;
+            if tmode == TrainMode::VsSensei {
+                sensei_games += 1;
+                if winner_slot == Some(0) {
+                    sensei_wins += 1;
+                }
+            }
             for k in 0..6 {
                 self.weave_totals[k] += wc[k];
             }
@@ -819,6 +1196,8 @@ impl LeagueManager {
                 }
             }
             for (aid, tr) in trs {
+                reward_sum += tr.reward;
+                reward_cnt += 1;
                 per_agent[aid].push(tr);
             }
         }
@@ -832,11 +1211,35 @@ impl LeagueManager {
         }
 
         self.generation += 1;
+        self.ppo_updates += 1;
         for a in &mut self.agents {
             a.generation = self.generation;
         }
         if self.generation % 3 == 0 {
             self.pbt_evolve_step();
+        }
+        if sensei_games > 0 {
+            self.last_sensei_winrate = sensei_wins as f32 / sensei_games as f32;
+        }
+        let mean_reward = if reward_cnt > 0 {
+            reward_sum / reward_cnt as f32
+        } else {
+            0.0
+        };
+        let mean_spell_len = if self.total_live_casts > 0 {
+            self.total_live_spell_len as f32 / self.total_live_casts as f32
+        } else {
+            0.0
+        };
+        self.train_history.push(TrainMetricPoint {
+            update: self.ppo_updates,
+            mean_reward,
+            policy_loss: self.last_ppo_stats.policy_loss,
+            winrate_vs_sensei: self.last_sensei_winrate,
+            mean_spell_len,
+        });
+        if self.train_history.len() > 240 {
+            self.train_history.remove(0);
         }
 
         let top_elo = self.agents.iter().map(|a| a.elo).fold(0.0_f32, f32::max);

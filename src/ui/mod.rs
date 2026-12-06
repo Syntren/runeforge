@@ -1,4 +1,9 @@
-use crate::rl::{build_spatial_observation_into, local_idx, FighterController, LeagueManager, LiveTournament, ModelSnapshot, SpatialObservation, LOCAL_H, LOCAL_W, OPP_BASE};
+use crate::rl::{
+    build_spatial_observation_into, local_idx, CheckpointKind, CheckpointMeta, CurriculumOverride,
+    FighterController, LeagueManager, LiveTournament, ModelSnapshot, SpatialObservation, TrainMode,
+    LOCAL_H, LOCAL_W, OPP_BASE,
+};
+use std::path::PathBuf;
 use crate::runes::{Grimoire, OffHandMode, Rune, RuneCategory, WeaveType};
 use crate::sim::{
     ArenaMode, Biome, Material, ParticleKind, SimState, TimeOfDay, Weather, GRID_H, GRID_W,
@@ -58,16 +63,31 @@ pub struct UiState {
     pub run_sensei_warmup: bool,
     pub status_msg: String,
     pub p1_off_mode: OffHandMode,
-    // Models & Controllers
+    // Models & Train (v2.0.1)
     pub loaded_models: Vec<ModelSnapshot>,
+    pub checkpoint_metas: Vec<CheckpointMeta>,
     pub fighter_controllers: [FighterController; 4],
     pub save_model_name: String,
+    pub save_model_desc: String,
     pub save_agent_idx: usize,
     pub manual_load_path: String,
+    pub reset_optimizer_on_load: bool,
+    pub auto_save_enabled: bool,
+    pub auto_save_every: u64,
+    pub resume_banner_meta: Option<CheckpointMeta>,
+    pub toast_msg: String,
+    pub toast_timer: f32,
     pub refresh_models_req: bool,
     pub save_snapshot_req: bool,
+    pub save_league_req: bool,
     pub load_dialog_req: bool,
     pub load_manual_req: bool,
+    pub resume_checkpoint_req: Option<PathBuf>,
+    pub assign_checkpoint_req: Option<(PathBuf, usize)>,
+    pub delete_checkpoint_req: Option<PathBuf>,
+    pub rename_target_path: Option<PathBuf>,
+    pub rename_input: String,
+    pub rename_confirm_req: Option<(PathBuf, String)>,
     // Live Sequential Tournament
     pub tournament: Option<LiveTournament>,
     pub start_live_tournament_req: bool,
@@ -103,19 +123,34 @@ impl Default for UiState {
             status_msg: String::new(),
             p1_off_mode: OffHandMode::Converge,
             loaded_models: Vec::new(),
+            checkpoint_metas: Vec::new(),
             fighter_controllers: [
                 FighterController::SenseiScript,
                 FighterController::SenseiScript,
                 FighterController::NeuralNet(2),
                 FighterController::NeuralNet(3),
             ],
-            save_model_name: "champion_v1".to_string(),
+            save_model_name: "my_mage_v1".to_string(),
+            save_model_desc: "Live 40-rune mage".to_string(),
             save_agent_idx: 0,
             manual_load_path: String::new(),
+            reset_optimizer_on_load: false,
+            auto_save_enabled: true,
+            auto_save_every: 10,
+            resume_banner_meta: None,
+            toast_msg: String::new(),
+            toast_timer: 0.0,
             refresh_models_req: true,
             save_snapshot_req: false,
+            save_league_req: false,
             load_dialog_req: false,
             load_manual_req: false,
+            resume_checkpoint_req: None,
+            assign_checkpoint_req: None,
+            delete_checkpoint_req: None,
+            rename_target_path: None,
+            rename_input: String::new(),
+            rename_confirm_req: None,
             tournament: None,
             start_live_tournament_req: false,
             skip_tournament_match_req: false,
@@ -150,58 +185,80 @@ pub fn draw_ui(
     cam_rect_world: [f32; 4], // [x0, y0, w, h]
     fps: f32,
 ) {
-    // 1. Top Control Bar
+    // 1. Clean 2-Row Top Control Bar (zero clipping on 1280x720, 1366x768 & 1920x1080)
     egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
+        // ROW 1: Navigation tabs + always-visible Save/Load buttons + Active Trainer Badge
         ui.horizontal_wrapped(|ui| {
-            ui.strong("RuneForge v2.0");
+            ui.strong("RuneForge v2.0.1");
             ui.separator();
 
             for (tab, label) in [
                 (UiTab::Arena, "Arena"),
                 (UiTab::GrimoireForge, "Grimoire Forge"),
-                (UiTab::LeagueTournament, "League & Tournament"),
-                (UiTab::Models, "Models"),
+                (UiTab::LeagueTournament, "Tournament"),
                 (UiTab::Analytics, "Analytics"),
+                (UiTab::Models, "Models & Train"),
             ] {
-                if ui.selectable_label(ui_state.tab == tab, label).clicked() {
+                let selected = ui_state.tab == tab;
+                let text = if tab == UiTab::Models {
+                    egui::RichText::new(label).strong()
+                } else {
+                    egui::RichText::new(label)
+                };
+                if ui.selectable_label(selected, text).clicked() {
                     ui_state.tab = tab;
                 }
             }
 
             ui.separator();
-            for speed in [
-                SimSpeed::Pause,
-                SimSpeed::Quarter,
-                SimSpeed::Half,
-                SimSpeed::Normal,
-                SimSpeed::Double,
-                SimSpeed::FiveX,
-                SimSpeed::TurboTrain,
-            ] {
-                if ui
-                    .selectable_label(ui_state.speed == speed, speed.label())
-                    .clicked()
-                {
-                    ui_state.speed = speed;
-                }
+            if ui
+                .button(egui::RichText::new("Save Model").color(egui::Color32::from_rgb(130, 235, 160)))
+                .on_hover_text("Quick-save active top model & open Models & Train")
+                .clicked()
+            {
+                ui_state.save_snapshot_req = true;
             }
-            if ui_state.speed == SimSpeed::TurboTrain {
-                ui.checkbox(&mut ui_state.turbo_live_preview, "Preview");
-                ui.label(format!("{:.0} steps/s", ui_state.turbo_steps_per_sec));
+            if ui
+                .button(egui::RichText::new("Load Model").color(egui::Color32::from_rgb(135, 205, 255)))
+                .on_hover_text("Open Models & Train to load or resume training")
+                .clicked()
+            {
+                ui_state.tab = UiTab::Models;
+                ui_state.refresh_models_req = true;
             }
 
             ui.separator();
+            let active_badge = format!(
+                "Active: {} · Gen {} · {:.1}k steps · MaxRunes {}",
+                league.active_checkpoint_name,
+                league.generation,
+                league.total_env_steps as f64 / 1000.0,
+                league.curriculum_max_runes()
+            );
+            let badge_col = if league.generation == 0 && !league.sensei_pretrained {
+                egui::Color32::from_rgb(240, 185, 90)
+            } else {
+                egui::Color32::from_rgb(100, 235, 150)
+            };
+            ui.colored_label(badge_col, active_badge);
+        });
+
+        ui.add_space(2.0);
+
+        // ROW 2: Match controls, Time/Weather, Speeds, TURBO TRAIN, Sensei Warmup, Camera
+        ui.horizontal_wrapped(|ui| {
             egui::ComboBox::from_id_salt("mode_combo")
+                .width(108.0)
                 .selected_text(mode_name(ui_state.selected_mode))
                 .show_ui(ui, |ui| {
                     for m in [
                         ArenaMode::Duel1v1,
-                        ArenaMode::Ffa4,
                         ArenaMode::Team2v2,
-                        ArenaMode::Tournament,
-                        ArenaMode::Sandbox,
-                        ArenaMode::SenseiDojo,
+                        ArenaMode::Ffa4,
                         ArenaMode::PlayP1,
+                        ArenaMode::Sandbox,
+                        ArenaMode::Tournament,
+                        ArenaMode::SenseiDojo,
                     ] {
                         if ui
                             .selectable_value(&mut ui_state.selected_mode, m, mode_name(m))
@@ -216,6 +273,7 @@ pub fn draw_ui(
                 });
 
             egui::ComboBox::from_id_salt("biome_combo")
+                .width(136.0)
                 .selected_text(ui_state.selected_biome.name())
                 .show_ui(ui, |ui| {
                     for b in Biome::ALL {
@@ -233,7 +291,7 @@ pub fn draw_ui(
                 TimeOfDay::Dusk => "Dusk",
                 TimeOfDay::Night => "Night",
             };
-            if ui.button(format!("Time: {tod_label}")).clicked() {
+            if ui.button(tod_label).on_hover_text("Cycle Time of Day").clicked() {
                 sim.time_of_day = match sim.time_of_day {
                     TimeOfDay::Day => TimeOfDay::Dusk,
                     TimeOfDay::Dusk => TimeOfDay::Night,
@@ -243,10 +301,10 @@ pub fn draw_ui(
             let w_label = match sim.weather {
                 Weather::Clear => "Clear",
                 Weather::Rain => "Rain",
-                Weather::Windstorm => "Windstorm",
-                Weather::Ashfall => "Ashfall",
+                Weather::Windstorm => "Wind",
+                Weather::Ashfall => "Ash",
             };
-            if ui.button(format!("Weather: {w_label}")).clicked() {
+            if ui.button(w_label).on_hover_text("Cycle Weather").clicked() {
                 sim.weather = match sim.weather {
                     Weather::Clear => Weather::Rain,
                     Weather::Rain => Weather::Windstorm,
@@ -256,32 +314,105 @@ pub fn draw_ui(
             }
 
             ui.separator();
-            ui.checkbox(&mut ui_state.auto_camera, "Auto-Cam");
-            ui.checkbox(&mut ui_state.show_ai_vision, "AI Vision (V)");
-            if ui.button("Reset Cam (C)").clicked() {
-                ui_state.reset_cam_req = true;
-            }
-            if ui.button("Reset Match").clicked() {
-                ui_state.reset_requested = true;
+            for speed in [
+                SimSpeed::Pause,
+                SimSpeed::Quarter,
+                SimSpeed::Half,
+                SimSpeed::Normal,
+                SimSpeed::Double,
+                SimSpeed::FiveX,
+            ] {
+                if ui
+                    .selectable_label(ui_state.speed == speed, speed.label())
+                    .clicked()
+                {
+                    ui_state.speed = speed;
+                }
             }
 
-            ui.separator();
-            // Clear Training Status Badge + Sensei Warmup Button
-            let status_color = if league.generation == 0 && !league.sensei_pretrained {
-                egui::Color32::from_rgb(240, 175, 80)
+            let turbo_on = ui_state.speed == SimSpeed::TurboTrain;
+            let turbo_text = if turbo_on {
+                egui::RichText::new(format!(
+                    "TURBO TRAIN ({:.0} st/s · {} upd)",
+                    ui_state.turbo_steps_per_sec, league.ppo_updates
+                ))
+                .strong()
+                .color(egui::Color32::from_rgb(255, 215, 80))
             } else {
-                egui::Color32::from_rgb(95, 230, 140)
+                egui::RichText::new("TURBO TRAIN")
+                    .strong()
+                    .color(egui::Color32::from_rgb(120, 230, 255))
             };
-            ui.colored_label(status_color, league.status_label());
-            if ui.button("Run Sensei Warmup").clicked() {
+            if ui.selectable_label(turbo_on, turbo_text).clicked() {
+                ui_state.speed = if turbo_on {
+                    SimSpeed::Normal
+                } else {
+                    SimSpeed::TurboTrain
+                };
+            }
+
+            if ui.button("Sensei Warmup").clicked() {
                 ui_state.run_sensei_warmup = true;
             }
 
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(format!("{:.1}s | {:.0} FPS", sim.time, fps));
-            });
+            ui.separator();
+            ui.checkbox(&mut ui_state.auto_camera, "Auto-Cam");
+            if ui.button("Reset Cam").clicked() {
+                ui_state.reset_cam_req = true;
+            }
+            ui.checkbox(&mut ui_state.show_ai_vision, "Vision(V)");
+            if ui.button("Reset").on_hover_text("Reset Match").clicked() {
+                ui_state.reset_requested = true;
+            }
+            ui.small(format!("{:.0} FPS", fps));
         });
     });
+
+    // Startup Resume Last Session Banner (if models/autosave_league.rfv2 exists)
+    if let Some(meta) = ui_state.resume_banner_meta.clone() {
+        egui::TopBottomPanel::top("resume_session_banner").show(ctx, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(
+                    egui::Color32::GOLD,
+                    format!(
+                        "Autosave found: Gen {} · {:.1}k steps · Top Elo {:.0} (saved {})",
+                        meta.generation,
+                        meta.total_env_steps as f64 / 1000.0,
+                        meta.elo,
+                        meta.saved_at
+                    ),
+                );
+                if ui
+                    .button(
+                        egui::RichText::new(format!("Resume Last Session (Gen {})", meta.generation))
+                            .strong()
+                            .color(egui::Color32::LIGHT_GREEN),
+                    )
+                    .clicked()
+                {
+                    if let Some(p) = meta.file_path.clone() {
+                        ui_state.resume_checkpoint_req = Some(p);
+                    }
+                    ui_state.resume_banner_meta = None;
+                }
+                if ui.button("Start Fresh").clicked() {
+                    ui_state.resume_banner_meta = None;
+                }
+            });
+        });
+    }
+
+    // Prominent Toast Notification Banner
+    if ui_state.toast_timer > 0.0 && !ui_state.toast_msg.is_empty() {
+        egui::TopBottomPanel::top("toast_banner").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.colored_label(egui::Color32::from_rgb(110, 245, 165), &ui_state.toast_msg);
+                if ui.small_button("x").clicked() {
+                    ui_state.toast_timer = 0.0;
+                }
+            });
+        });
+    }
 
     // Live Tournament Top Banner when active in Arena tab
     if ui_state.tab == UiTab::Arena {
@@ -891,137 +1022,417 @@ fn draw_league_tab(ctx: &egui::Context, league: &mut LeagueManager, ui_state: &m
     });
 }
 
-fn draw_models_tab(ctx: &egui::Context, league: &LeagueManager, ui_state: &mut UiState) {
+fn draw_models_tab(ctx: &egui::Context, league: &mut LeagueManager, ui_state: &mut UiState) {
     egui::CentralPanel::default().show(ctx, |ui| {
-        ui.heading("Models & Checkpoints Manager + Honest Fighter Assignment");
-        ui.horizontal(|ui| {
-            if ui.button("Refresh models/").clicked() {
-                ui_state.refresh_models_req = true;
-            }
-            if ui.button("Load External Model... (File Dialog)").clicked() {
-                ui_state.load_dialog_req = true;
-            }
-            ui.label("or path:");
-            ui.text_edit_singleline(&mut ui_state.manual_load_path);
-            if ui.button("Load Path").clicked() {
-                ui_state.load_manual_req = true;
-            }
-        });
-
-        ui.horizontal(|ui| {
-            ui.label("Save Agent:");
-            egui::ComboBox::from_id_salt("save_agent_combo")
-                .selected_text(
-                    league
-                        .agents
-                        .get(ui_state.save_agent_idx)
-                        .map(|a| a.name.as_str())
-                        .unwrap_or("Agent 0"),
-                )
-                .show_ui(ui, |ui| {
-                    for (i, a) in league.agents.iter().enumerate() {
-                        ui.selectable_value(&mut ui_state.save_agent_idx, i, format!("{} (Elo {:.0})", a.name, a.elo));
-                    }
-                });
-            ui.label("Snapshot Name:");
-            ui.text_edit_singleline(&mut ui_state.save_model_name);
-            if ui.button("Save Snapshot As...").clicked() {
-                ui_state.save_snapshot_req = true;
-            }
-            if !ui_state.status_msg.is_empty() {
-                ui.colored_label(egui::Color32::LIGHT_GREEN, &ui_state.status_msg);
-            }
-        });
-
-        ui.separator();
+        ui.heading("Models & Train — Save, Resume Training & Fine-Tune Controls");
         ui.columns(2, |cols| {
-            // Left: Fighter Slot Assignment (Model A vs Model B, Model vs Sensei, Play P1 vs Model)
-            cols[0].strong("Arena Fighter Controllers (No Hidden Fallbacks!)");
-            for slot in 0..4 {
-                let current_label = ui_state.fighter_controllers[slot]
-                    .badge(league, &ui_state.loaded_models);
-                cols[0].horizontal(|ui| {
-                    ui.label(format!("Fighter {}:", slot + 1));
-                    egui::ComboBox::from_id_salt(format!("fighter_ctrl_{slot}"))
-                        .selected_text(current_label)
-                        .show_ui(ui, |ui| {
+            // LEFT COLUMN: Save / Auto-Save + Fine-Tune Controls + Live Training Curves + Fighter Assignment
+            egui::ScrollArea::vertical()
+                .id_salt("models_left_scroll")
+                .show(&mut cols[0], |ui| {
+                    // 1. Save Active Model / Full League + Auto-Save
+                    ui.group(|ui| {
+                        ui.strong("1. Save Checkpoints (models/*.rfv2)");
+                        ui.horizontal(|ui| {
+                            ui.label("Name:");
+                            ui.text_edit_singleline(&mut ui_state.save_model_name);
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Note:");
+                            ui.text_edit_singleline(&mut ui_state.save_model_desc);
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Agent:");
+                            egui::ComboBox::from_id_salt("save_agent_combo")
+                                .width(150.0)
+                                .selected_text(
+                                    league
+                                        .agents
+                                        .get(ui_state.save_agent_idx)
+                                        .map(|a| format!("{} ({:.0})", a.name, a.elo))
+                                        .unwrap_or_else(|| "Top Agent".to_string()),
+                                )
+                                .show_ui(ui, |ui| {
+                                    for (i, a) in league.agents.iter().enumerate() {
+                                        ui.selectable_value(
+                                            &mut ui_state.save_agent_idx,
+                                            i,
+                                            format!("{} (Elo {:.0})", a.name, a.elo),
+                                        );
+                                    }
+                                });
                             if ui
-                                .selectable_label(
-                                    ui_state.fighter_controllers[slot] == FighterController::SenseiScript,
-                                    "Sensei Script (LOS-aware)",
+                                .button(
+                                    egui::RichText::new("Save Active Model As...")
+                                        .color(egui::Color32::LIGHT_GREEN),
                                 )
                                 .clicked()
                             {
-                                ui_state.fighter_controllers[slot] = FighterController::SenseiScript;
+                                ui_state.save_snapshot_req = true;
                             }
-                            if slot == 0
-                                && ui
-                                    .selectable_label(
-                                        ui_state.fighter_controllers[slot] == FighterController::HumanP1,
-                                        "Human P1 (Keyboard + Mouse)",
-                                    )
-                                    .clicked()
+                            if ui
+                                .button(
+                                    egui::RichText::new("Save Full League As...")
+                                        .color(egui::Color32::from_rgb(130, 210, 255)),
+                                )
+                                .clicked()
                             {
-                                ui_state.fighter_controllers[slot] = FighterController::HumanP1;
-                                ui_state.selected_mode = ArenaMode::PlayP1;
+                                ui_state.save_league_req = true;
                             }
-                            ui.separator();
-                            for (ai, ag) in league.agents.iter().enumerate() {
-                                let lbl = format!("League NN: {} (Gen {}, Elo {:.0})", ag.name, ag.generation, ag.elo);
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            ui.checkbox(&mut ui_state.auto_save_enabled, "Auto-Save every");
+                            ui.add(
+                                egui::DragValue::new(&mut ui_state.auto_save_every)
+                                    .range(1..=200)
+                                    .suffix(" updates"),
+                            );
+                            ui.small("(also on clean exit -> autosave_league.rfv2 & best_elo.rfv2)");
+                        });
+                    });
+
+                    ui.add_space(6.0);
+
+                    // 2. Live Training & Fine-Tuning Hyperparameters
+                    ui.group(|ui| {
+                        ui.strong("2. Training & Fine-Tuning Controls");
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Mode:");
+                            for tm in [TrainMode::Bo3_1v1, TrainMode::Ffa4, TrainMode::VsSensei] {
+                                ui.selectable_value(&mut league.train_mode, tm, tm.label());
+                            }
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Max Runes:");
+                            for co in [
+                                CurriculumOverride::Auto,
+                                CurriculumOverride::Fixed(3),
+                                CurriculumOverride::Fixed(5),
+                                CurriculumOverride::Fixed(8),
+                            ] {
+                                ui.selectable_value(&mut league.curriculum_override, co, co.label());
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Learning Rate:");
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut league.global_lr, 1e-5..=2e-3)
+                                        .logarithmic(true)
+                                        .max_decimals(5),
+                                )
+                                .changed()
+                            {
+                                league.apply_global_hyperparams();
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Entropy Coef:");
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut league.global_entropy_coef, 0.0..=0.06)
+                                        .max_decimals(4),
+                                )
+                                .changed()
+                            {
+                                league.apply_global_hyperparams();
+                            }
+                        });
+                        ui.checkbox(
+                            &mut ui_state.reset_optimizer_on_load,
+                            "Reset optimizer (fine-tune) when loading checkpoint into Trainer",
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.button("Run 1 PPO Update").clicked() {
+                                ui_state.run_training_gen = true;
+                            }
+                            if ui.button("Sensei Warmup").clicked() {
+                                ui_state.run_sensei_warmup = true;
+                            }
+                            let turbo = ui_state.speed == SimSpeed::TurboTrain;
+                            if ui
+                                .button(if turbo { "Stop TURBO TRAIN" } else { "Start TURBO TRAIN" })
+                                .clicked()
+                            {
+                                ui_state.speed = if turbo {
+                                    SimSpeed::Normal
+                                } else {
+                                    SimSpeed::TurboTrain
+                                };
+                            }
+                        });
+                    });
+
+                    ui.add_space(6.0);
+
+                    // 3. Live Training Curves (Reward, Policy Loss, Winrate vs Sensei, Mean Spell Length)
+                    ui.group(|ui| {
+                        ui.strong(format!(
+                            "3. Live Training Metrics ({} updates | Sensei WR: {:.0}%)",
+                            league.ppo_updates,
+                            league.last_sensei_winrate * 100.0
+                        ));
+                        let (rect, _) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width().max(260.0), 120.0),
+                            egui::Sense::hover(),
+                        );
+                        let painter = ui.painter_at(rect);
+                        painter.rect_filled(rect, 4.0, egui::Color32::from_rgb(16, 20, 30));
+                        let hist = &league.train_history;
+                        if hist.len() >= 2 {
+                            let n = (hist.len() - 1) as f32;
+                            let draw_series = |vals: Vec<f32>, col: egui::Color32| {
+                                let lo = vals.iter().copied().fold(f32::MAX, f32::min);
+                                let hi = vals.iter().copied().fold(f32::MIN, f32::max);
+                                let span = (hi - lo).max(1e-4);
+                                let pts: Vec<egui::Pos2> = vals
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, &v)| {
+                                        let x = rect.left() + (i as f32 / n) * rect.width();
+                                        let y = rect.bottom()
+                                            - ((v - lo) / span).clamp(0.0, 1.0) * (rect.height() - 10.0)
+                                            - 5.0;
+                                        egui::pos2(x, y)
+                                    })
+                                    .collect();
+                                painter.add(egui::Shape::line(pts, egui::Stroke::new(1.8_f32, col)));
+                            };
+                            draw_series(
+                                hist.iter().map(|p| p.mean_reward).collect(),
+                                egui::Color32::from_rgb(100, 240, 140),
+                            );
+                            draw_series(
+                                hist.iter().map(|p| p.policy_loss).collect(),
+                                egui::Color32::from_rgb(255, 130, 110),
+                            );
+                            draw_series(
+                                hist.iter().map(|p| p.winrate_vs_sensei).collect(),
+                                egui::Color32::GOLD,
+                            );
+                            draw_series(
+                                hist.iter().map(|p| p.mean_spell_len).collect(),
+                                egui::Color32::from_rgb(110, 210, 255),
+                            );
+                        } else {
+                            painter.text(
+                                rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                "Press TURBO TRAIN or Run 1 PPO Update to plot live metrics",
+                                egui::FontId::proportional(12.0),
+                                egui::Color32::GRAY,
+                            );
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            ui.colored_label(egui::Color32::from_rgb(100, 240, 140), "Reward");
+                            ui.colored_label(egui::Color32::from_rgb(255, 130, 110), "PLoss");
+                            ui.colored_label(egui::Color32::GOLD, "SenseiWR");
+                            ui.colored_label(egui::Color32::from_rgb(110, 210, 255), "AvgSpellLen");
+                        });
+                    });
+
+                    ui.add_space(6.0);
+
+                    // 4. Arena Fighter Slot Controllers (without overwriting Trainer)
+                    ui.group(|ui| {
+                        ui.strong("4. Arena Fighter Slots (Model vs Model / vs Sensei / Play P1)");
+                        for slot in 0..4 {
+                            let current_label = ui_state.fighter_controllers[slot]
+                                .badge(league, &ui_state.loaded_models);
+                            ui.horizontal(|ui| {
+                                ui.label(format!("Fighter {}:", slot + 1));
+                                egui::ComboBox::from_id_salt(format!("fighter_ctrl_{slot}"))
+                                    .selected_text(current_label)
+                                    .show_ui(ui, |ui| {
+                                        if ui
+                                            .selectable_label(
+                                                ui_state.fighter_controllers[slot]
+                                                    == FighterController::SenseiScript,
+                                                "Sensei Script (Live 40-Rune)",
+                                            )
+                                            .clicked()
+                                        {
+                                            ui_state.fighter_controllers[slot] =
+                                                FighterController::SenseiScript;
+                                        }
+                                        if slot == 0
+                                            && ui
+                                                .selectable_label(
+                                                    ui_state.fighter_controllers[slot]
+                                                        == FighterController::HumanP1,
+                                                    "Human P1 (Keyboard + Mouse)",
+                                                )
+                                                .clicked()
+                                        {
+                                            ui_state.fighter_controllers[slot] =
+                                                FighterController::HumanP1;
+                                            ui_state.selected_mode = ArenaMode::PlayP1;
+                                        }
+                                        ui.separator();
+                                        for (ai, ag) in league.agents.iter().enumerate() {
+                                            let lbl = format!(
+                                                "Trainer NN: {} (Gen {}, Elo {:.0})",
+                                                ag.name, ag.generation, ag.elo
+                                            );
+                                            if ui
+                                                .selectable_label(
+                                                    ui_state.fighter_controllers[slot]
+                                                        == FighterController::NeuralNet(ai),
+                                                    lbl,
+                                                )
+                                                .clicked()
+                                            {
+                                                ui_state.fighter_controllers[slot] =
+                                                    FighterController::NeuralNet(ai);
+                                            }
+                                        }
+                                        if !ui_state.loaded_models.is_empty() {
+                                            ui.separator();
+                                            for (mi, md) in ui_state.loaded_models.iter().enumerate() {
+                                                let lbl = format!(
+                                                    "Loaded: {} (Gen {}, Elo {:.0})",
+                                                    md.name, md.generation, md.elo
+                                                );
+                                                if ui
+                                                    .selectable_label(
+                                                        ui_state.fighter_controllers[slot]
+                                                            == FighterController::LoadedModel(mi),
+                                                        lbl,
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    ui_state.fighter_controllers[slot] =
+                                                        FighterController::LoadedModel(mi);
+                                                }
+                                            }
+                                        }
+                                    });
+                            });
+                        }
+                        if ui.button("Apply Fighters & Watch Arena").clicked() {
+                            ui_state.reset_requested = true;
+                            ui_state.tab = UiTab::Arena;
+                        }
+                    });
+                });
+
+            // RIGHT COLUMN: Checkpoints in models/ with Load & Resume Training, Assign F1..F4, Import, Rename, Delete
+            cols[1].horizontal_wrapped(|ui| {
+                ui.strong(format!("Checkpoints in models/ ({})", ui_state.checkpoint_metas.len()));
+                if ui.button("Refresh").clicked() {
+                    ui_state.refresh_models_req = true;
+                }
+                if ui.button("Import File...").clicked() {
+                    ui_state.load_dialog_req = true;
+                }
+            });
+            cols[1].horizontal(|ui| {
+                ui.label("Path:");
+                ui.text_edit_singleline(&mut ui_state.manual_load_path);
+                if ui.button("Load & Resume Path").clicked() {
+                    ui_state.load_manual_req = true;
+                }
+            });
+            cols[1].separator();
+
+            egui::ScrollArea::vertical()
+                .id_salt("models_right_scroll")
+                .show(&mut cols[1], |ui| {
+                    if ui_state.checkpoint_metas.is_empty() {
+                        ui.label("No .rfv2 checkpoints in models/ yet. Click 'Save Active Model As...' or run TURBO TRAIN.");
+                    }
+                    let metas = ui_state.checkpoint_metas.clone();
+                    for meta in metas {
+                        let Some(path) = meta.file_path.clone() else {
+                            continue;
+                        };
+                        let fname = path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("checkpoint.rfv2")
+                            .to_string();
+                        ui.group(|ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                let kind_col = match meta.kind {
+                                    CheckpointKind::FullLeague => egui::Color32::from_rgb(130, 210, 255),
+                                    CheckpointKind::SingleModel => egui::Color32::from_rgb(255, 200, 110),
+                                };
+                                ui.colored_label(kind_col, format!("[{}]", meta.kind.badge()));
+                                ui.strong(&meta.name);
+                                ui.small(format!("({})", fname));
+                            });
+                            ui.small(format!(
+                                "Gen {} · {:.1}k steps · {} upd · Elo {:.0} · MaxRunes {} · {:.0} KB · {}",
+                                meta.generation,
+                                meta.total_env_steps as f64 / 1000.0,
+                                meta.ppo_updates,
+                                meta.elo,
+                                meta.curriculum_max_runes,
+                                meta.file_size_bytes as f64 / 1024.0,
+                                meta.saved_at
+                            ));
+                            if !meta.description.is_empty() {
+                                ui.small(format!("Note: {}", meta.description));
+                            }
+
+                            ui.horizontal_wrapped(|ui| {
                                 if ui
-                                    .selectable_label(
-                                        ui_state.fighter_controllers[slot] == FighterController::NeuralNet(ai),
-                                        lbl,
+                                    .button(
+                                        egui::RichText::new("Load & Resume Training")
+                                            .strong()
+                                            .color(egui::Color32::from_rgb(110, 245, 160)),
                                     )
                                     .clicked()
                                 {
-                                    ui_state.fighter_controllers[slot] = FighterController::NeuralNet(ai);
+                                    ui_state.resume_checkpoint_req = Some(path.clone());
                                 }
-                            }
-                            if !ui_state.loaded_models.is_empty() {
-                                ui.separator();
-                                for (mi, md) in ui_state.loaded_models.iter().enumerate() {
-                                    let lbl = format!("Model: {} (Gen {}, Elo {:.0})", md.name, md.generation, md.elo);
+                                for slot in 0..4 {
                                     if ui
-                                        .selectable_label(
-                                            ui_state.fighter_controllers[slot] == FighterController::LoadedModel(mi),
-                                            lbl,
-                                        )
+                                        .small_button(format!("F{}", slot + 1))
+                                        .on_hover_text(format!("Assign to Fighter {} (no trainer overwrite)", slot + 1))
                                         .clicked()
                                     {
-                                        ui_state.fighter_controllers[slot] = FighterController::LoadedModel(mi);
+                                        ui_state.assign_checkpoint_req = Some((path.clone(), slot));
                                     }
                                 }
+                                if ui.small_button("Rename").clicked() {
+                                    ui_state.rename_target_path = Some(path.clone());
+                                    ui_state.rename_input = path
+                                        .file_stem()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or("model")
+                                        .to_string();
+                                }
+                                if ui
+                                    .small_button(
+                                        egui::RichText::new("Delete").color(egui::Color32::from_rgb(255, 120, 110)),
+                                    )
+                                    .clicked()
+                                {
+                                    ui_state.delete_checkpoint_req = Some(path.clone());
+                                }
+                            });
+
+                            if ui_state.rename_target_path.as_ref() == Some(&path) {
+                                ui.horizontal(|ui| {
+                                    ui.label("New filename:");
+                                    ui.text_edit_singleline(&mut ui_state.rename_input);
+                                    if ui.small_button("OK").clicked() {
+                                        let new_name = ui_state.rename_input.trim().to_string();
+                                        if !new_name.is_empty() {
+                                            ui_state.rename_confirm_req = Some((path.clone(), new_name));
+                                        }
+                                        ui_state.rename_target_path = None;
+                                    }
+                                    if ui.small_button("Cancel").clicked() {
+                                        ui_state.rename_target_path = None;
+                                    }
+                                });
                             }
                         });
+                        ui.add_space(4.0);
+                    }
                 });
-            }
-            if cols[0].button("Apply Fighters & Start Match").clicked() {
-                ui_state.reset_requested = true;
-                ui_state.tab = UiTab::Arena;
-            }
-
-            // Right: Saved Models List
-            cols[1].strong(format!("Saved Models in models/ ({})", ui_state.loaded_models.len()));
-            egui::ScrollArea::vertical().show(&mut cols[1], |ui| {
-                if ui_state.loaded_models.is_empty() {
-                    ui.label("No .rfmodel.json files in models/ yet. Save a snapshot or click 'Load External Model...'.");
-                }
-                for md in &ui_state.loaded_models {
-                    ui.group(|ui| {
-                        ui.strong(format!("{} (Elo {:.0})", md.name, md.elo));
-                        ui.small(format!(
-                            "Gen {} | {} steps | Saved: {} | Sensei: {}",
-                            md.generation, md.total_steps, md.saved_at, md.sensei_pretrained
-                        ));
-                        ui.small(format!(
-                            "S1: {} | S3: {}",
-                            md.grimoire.slots[0].display_formula(),
-                            md.grimoire.slots[2].display_formula()
-                        ));
-                    });
-                }
-            });
         });
     });
 }

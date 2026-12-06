@@ -1,7 +1,7 @@
 use crate::rl::{
-    build_spatial_observation_into, compute_live_action_mask, scan_models_dir, sensei_action,
-    FighterController, LeagueManager, LiveTournament, ModelSnapshot, SpatialObservation,
-    CHECKPOINT_VERSION_V2, GRU_DIM_V2,
+    build_spatial_observation_into, compute_live_action_mask, load_playable_snapshot,
+    read_checkpoint_meta, scan_checkpoints_dir, sensei_action, FighterController, LeagueManager,
+    LiveTournament, SpatialObservation, GRU_DIM_V2,
 };
 use crate::runes::OffHandMode;
 use crate::sim::{
@@ -1279,7 +1279,13 @@ struct RuneForgeApp {
 impl RuneForgeApp {
     fn new(seed: u64) -> Self {
         let league = LeagueManager::new(8, seed);
-        let ui_state = UiState::default();
+        let mut ui_state = UiState::default();
+        let autosave_path = PathBuf::from("models/autosave_league.rfv2");
+        if autosave_path.is_file() {
+            if let Ok(meta) = read_checkpoint_meta(&autosave_path) {
+                ui_state.resume_banner_meta = Some(meta);
+            }
+        }
         let sim = SimState::new(seed, ui_state.selected_mode, ui_state.selected_biome);
         let mut app = Self {
             seed,
@@ -1348,72 +1354,164 @@ impl RuneForgeApp {
         self.ui_state.auto_camera = true;
     }
 
+    fn show_toast(&mut self, msg: String) {
+        self.ui_state.status_msg = msg.clone();
+        self.ui_state.toast_msg = msg;
+        self.ui_state.toast_timer = 7.0;
+    }
+
     fn handle_ui_requests(&mut self, dt: f32) {
+        if self.ui_state.toast_timer > 0.0 {
+            self.ui_state.toast_timer = (self.ui_state.toast_timer - dt).max(0.0);
+        }
         if self.ui_state.refresh_models_req {
             self.ui_state.refresh_models_req = false;
-            self.ui_state.loaded_models = scan_models_dir("models");
+            self.ui_state.checkpoint_metas = scan_checkpoints_dir("models");
         }
         if self.ui_state.save_snapshot_req {
             self.ui_state.save_snapshot_req = false;
             let idx = self.ui_state.save_agent_idx.min(self.league.agents.len().saturating_sub(1));
-            let ag = &self.league.agents[idx];
             let safe_name = self.ui_state.save_model_name.trim().replace(['/', '\\', ' '], "_");
-            let file_name = if safe_name.is_empty() { "snapshot".to_string() } else { safe_name };
-            let path = PathBuf::from("models").join(format!("{file_name}.rfmodel.json"));
-            let snap = ModelSnapshot {
-                format_version: CHECKPOINT_VERSION_V2,
-                name: format!("{} ({})", ag.name, file_name),
-                saved_at: format!("Gen {}", self.league.generation),
-                generation: self.league.generation,
-                elo: ag.elo,
-                total_steps: self.league.total_env_steps,
-                sensei_pretrained: self.league.sensei_pretrained,
-                grimoire: ag.grimoire.clone(),
-                policy: ag.policy.clone(),
-                file_path: Some(path.clone()),
-            };
-            match snap.save_to_path(&path) {
+            let file_name = if safe_name.is_empty() { "model_v2".to_string() } else { safe_name };
+            let path = PathBuf::from("models").join(format!("{file_name}.rfv2"));
+            let desc = self.ui_state.save_model_desc.clone();
+            match self.league.save_single_model_rfv2(idx, &file_name, &desc, &path) {
                 Ok(_) => {
-                    self.ui_state.status_msg = format!("Saved {}", path.display());
-                    self.ui_state.loaded_models = scan_models_dir("models");
+                    self.league.active_checkpoint_name = format!("{file_name}.rfv2");
+                    self.ui_state.checkpoint_metas = scan_checkpoints_dir("models");
+                    self.show_toast(format!(
+                        "Saved Single Model '{}.rfv2' (Gen {}, {:.1}k steps, AdamW preserved)",
+                        file_name,
+                        self.league.generation,
+                        self.league.total_env_steps as f64 / 1000.0
+                    ));
                 }
-                Err(e) => self.ui_state.status_msg = format!("Save error: {e}"),
+                Err(e) => self.show_toast(format!("Save error: {e}")),
+            }
+        }
+        if self.ui_state.save_league_req {
+            self.ui_state.save_league_req = false;
+            let safe_name = self.ui_state.save_model_name.trim().replace(['/', '\\', ' '], "_");
+            let file_name = if safe_name.is_empty() {
+                "league_v2".to_string()
+            } else {
+                format!("{safe_name}_league")
+            };
+            let path = PathBuf::from("models").join(format!("{file_name}.rfv2"));
+            let desc = self.ui_state.save_model_desc.clone();
+            match self.league.save_full_league_rfv2(&file_name, &desc, &path) {
+                Ok(_) => {
+                    self.league.active_checkpoint_name = format!("{file_name}.rfv2");
+                    self.ui_state.checkpoint_metas = scan_checkpoints_dir("models");
+                    self.show_toast(format!(
+                        "Saved Full League '{}.rfv2' ({} agents + HoF, Gen {})",
+                        file_name,
+                        self.league.agents.len(),
+                        self.league.generation
+                    ));
+                }
+                Err(e) => self.show_toast(format!("Save league error: {e}")),
+            }
+        }
+        if let Some(path) = self.ui_state.resume_checkpoint_req.take() {
+            let reset_opt = self.ui_state.reset_optimizer_on_load;
+            match self.league.load_and_resume_from_path(&path, reset_opt) {
+                Ok(meta) => {
+                    let fname = path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("checkpoint.rfv2");
+                    self.ui_state.resume_banner_meta = None;
+                    self.ui_state.fighter_controllers[0] = FighterController::NeuralNet(0);
+                    if self.ui_state.fighter_controllers[1] == FighterController::SenseiScript {
+                        self.ui_state.fighter_controllers[1] = FighterController::NeuralNet(1);
+                    }
+                    self.sync_sim_fighters();
+                    self.show_toast(format!(
+                        "Loaded '{}' into Trainer (Gen {}, {:.1}k steps{}) — press TURBO TRAIN to continue",
+                        fname,
+                        meta.generation,
+                        meta.total_env_steps as f64 / 1000.0,
+                        if reset_opt { ", optimizer reset" } else { "" }
+                    ));
+                }
+                Err(e) => self.show_toast(format!("Load & Resume error: {e}")),
+            }
+        }
+        if let Some((path, slot)) = self.ui_state.assign_checkpoint_req.take() {
+            match load_playable_snapshot(&path) {
+                Ok(snap) => {
+                    let sname = snap.name.clone();
+                    let mid = if let Some(pos) = self
+                        .ui_state
+                        .loaded_models
+                        .iter()
+                        .position(|m| m.file_path.as_ref() == Some(&path))
+                    {
+                        self.ui_state.loaded_models[pos] = snap;
+                        pos
+                    } else {
+                        self.ui_state.loaded_models.push(snap);
+                        self.ui_state.loaded_models.len() - 1
+                    };
+                    self.ui_state.fighter_controllers[slot % 4] = FighterController::LoadedModel(mid);
+                    self.sync_sim_fighters();
+                    self.show_toast(format!(
+                        "Assigned '{}' to Fighter {} (active Trainer untouched)",
+                        sname,
+                        slot + 1
+                    ));
+                }
+                Err(e) => self.show_toast(format!("Assign Fighter error: {e}")),
             }
         }
         if self.ui_state.load_dialog_req {
             self.ui_state.load_dialog_req = false;
             if let Some(path) = rfd::FileDialog::new()
-                .add_filter("RuneForge Model", &["json", "rfmodel"])
+                .add_filter("RuneForge Checkpoint", &["rfv2", "json", "rfmodel"])
                 .pick_file()
             {
-                match ModelSnapshot::load_from_path(&path) {
-                    Ok(snap) => {
-                        self.ui_state.status_msg = format!("Loaded {}", snap.name);
-                        self.ui_state.loaded_models.push(snap);
-                    }
-                    Err(e) => self.ui_state.status_msg = format!("Load error: {e}"),
-                }
+                self.ui_state.resume_checkpoint_req = Some(path);
             }
         }
         if self.ui_state.load_manual_req {
             self.ui_state.load_manual_req = false;
             let p = self.ui_state.manual_load_path.trim().to_string();
             if !p.is_empty() {
-                match ModelSnapshot::load_from_path(&p) {
-                    Ok(snap) => {
-                        self.ui_state.status_msg = format!("Loaded {}", snap.name);
-                        self.ui_state.loaded_models.push(snap);
-                    }
-                    Err(e) => self.ui_state.status_msg = format!("Load error: {e}"),
+                self.ui_state.resume_checkpoint_req = Some(PathBuf::from(p));
+            }
+        }
+        if let Some(del_path) = self.ui_state.delete_checkpoint_req.take() {
+            match std::fs::remove_file(&del_path) {
+                Ok(_) => {
+                    self.ui_state.checkpoint_metas = scan_checkpoints_dir("models");
+                    self.show_toast(format!("Deleted {}", del_path.display()));
                 }
+                Err(e) => self.show_toast(format!("Delete error: {e}")),
+            }
+        }
+        if let Some((old_path, new_stem)) = self.ui_state.rename_confirm_req.take() {
+            let safe = new_stem.replace(['/', '\\', ' '], "_");
+            let ext = old_path.extension().and_then(|s| s.to_str()).unwrap_or("rfv2");
+            let new_path = old_path.with_file_name(format!("{safe}.{ext}"));
+            match std::fs::rename(&old_path, &new_path) {
+                Ok(_) => {
+                    self.ui_state.checkpoint_metas = scan_checkpoints_dir("models");
+                    self.show_toast(format!("Renamed to {}", new_path.display()));
+                }
+                Err(e) => self.show_toast(format!("Rename error: {e}")),
             }
         }
 
         if self.ui_state.run_sensei_warmup {
             self.ui_state.run_sensei_warmup = false;
             self.league.run_sensei_warmup(4, 150);
-            self.ui_state.status_msg = "Sensei Warmup complete!".to_string();
             self.sync_sim_fighters();
+            self.show_toast(format!(
+                "Sensei Warmup complete! ({:.1}k steps, PLoss {:.4})",
+                self.league.total_env_steps as f64 / 1000.0,
+                self.league.last_ppo_stats.policy_loss
+            ));
         }
         if self.ui_state.run_training_gen || self.ui_state.speed == SimSpeed::TurboTrain {
             self.ui_state.run_training_gen = false;
@@ -1421,6 +1519,15 @@ impl RuneForgeApp {
             self.league.run_parallel_training_round(4, 60);
             let el = t0.elapsed().as_secs_f64().max(1e-4);
             self.ui_state.turbo_steps_per_sec = (4.0 * 60.0) / el;
+
+            if self.ui_state.auto_save_enabled
+                && self.ui_state.auto_save_every > 0
+                && self.league.ppo_updates % self.ui_state.auto_save_every == 0
+            {
+                if self.league.autosave_default().is_ok() {
+                    self.ui_state.checkpoint_metas = scan_checkpoints_dir("models");
+                }
+            }
         }
         if let Some(target_mode) = self.ui_state.apply_p1_grimoire.take() {
             self.ui_state.selected_mode = target_mode;
@@ -1962,7 +2069,7 @@ impl ApplicationHandler for RuneForgeApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gpu.is_none() {
             let attrs = Window::default_attributes()
-                .with_title("RuneForge v2.0 — 40-Rune Live Weaving & Spatial Deep RL")
+                .with_title("RuneForge v2.0.1 — 40-Rune Live Weaving, Spatial Deep RL & Model Trainer")
                 .with_inner_size(LogicalSize::new(1440.0, 860.0));
             let window = Arc::new(
                 event_loop
@@ -1996,6 +2103,9 @@ impl ApplicationHandler for RuneForgeApp {
 
         match event {
             WindowEvent::CloseRequested => {
+                if self.ui_state.auto_save_enabled && self.league.ppo_updates > 0 {
+                    let _ = self.league.autosave_default();
+                }
                 self.gpu = None;
                 event_loop.exit();
             }

@@ -1,0 +1,360 @@
+use crate::rl::league::{
+    CurriculumOverride, HallOfFameEntry, LeagueAgent, ModelSnapshot, TrainMetricPoint, TrainMode,
+};
+use flate2::read::ZlibDecoder;
+use flate2::write::ZlibEncoder;
+use flate2::Compression;
+use serde::{Deserialize, Serialize};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const RFV2_MAGIC: &[u8; 4] = b"RFV2";
+pub const CHECKPOINT_VERSION_V21: u32 = 21;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CheckpointKind {
+    SingleModel,
+    FullLeague,
+}
+
+impl CheckpointKind {
+    pub const fn badge(self) -> &'static str {
+        match self {
+            CheckpointKind::SingleModel => "Single",
+            CheckpointKind::FullLeague => "League",
+        }
+    }
+}
+
+/// Lightweight JSON header stored uncompressed right after the `RFV2` magic bytes
+/// so scanning `models/` takes < 0.2 ms per file without decompressing neural weights.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckpointMeta {
+    pub format_version: u32,
+    pub kind: CheckpointKind,
+    pub name: String,
+    pub description: String,
+    pub saved_at: String,
+    pub generation: u32,
+    pub total_env_steps: u64,
+    pub ppo_updates: u64,
+    pub elo: f32,
+    pub curriculum_max_runes: usize,
+    pub sensei_pretrained: bool,
+    pub agent_count: usize,
+    pub grimoire_preview: String,
+    #[serde(skip)]
+    pub file_path: Option<PathBuf>,
+    #[serde(skip)]
+    pub file_size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdamStateData {
+    pub m: Vec<f32>,
+    pub v: Vec<f32>,
+    pub t: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SingleModelPayload {
+    pub meta: CheckpointMeta,
+    pub agent: LeagueAgent,
+    pub adam: AdamStateData,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FullLeaguePayload {
+    pub meta: CheckpointMeta,
+    pub agents: Vec<LeagueAgent>,
+    pub adam_states: Vec<AdamStateData>,
+    pub hall_of_fame: Vec<HallOfFameEntry>,
+    pub elo_history: Vec<(u32, f32, f32)>,
+    pub weave_totals: [u32; 6],
+    pub rune_usage_totals: Vec<u32>,
+    pub total_live_spell_len: u64,
+    pub total_live_casts: u64,
+    pub bo3_r1_wins: u32,
+    pub bo3_r1_games: u32,
+    pub bo3_adapt_wins: u32,
+    pub bo3_adapt_games: u32,
+    pub train_history: Vec<TrainMetricPoint>,
+    pub train_mode: TrainMode,
+    pub curriculum_override: CurriculumOverride,
+    pub global_lr: f32,
+    pub global_entropy_coef: f32,
+    pub last_sensei_winrate: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum CheckpointPayload {
+    SingleModel(SingleModelPayload),
+    FullLeague(FullLeaguePayload),
+}
+
+/// Formats current UTC-ish timestamp cleanly without pulling in heavy chrono crates.
+pub fn current_timestamp_label() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    // Civil date from Unix timestamp (Howard Hinnant algorithm)
+    let days = (secs / 86400) as i64;
+    let rem = secs % 86400;
+    let hh = rem / 3600;
+    let mm = (rem % 3600) / 60;
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let yr = if m <= 2 { y + 1 } else { y };
+    format!("{yr:04}-{m:02}-{d:02} {hh:02}:{mm:02}")
+}
+
+/// Atomic file write: writes to `<path>.tmp`, flushes, and renames into place.
+pub fn atomic_write_bytes<P: AsRef<Path>>(path: P, data: &[u8]) -> Result<(), String> {
+    let path = path.as_ref();
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+        }
+    }
+    let tmp_path = path.with_extension(format!(
+        "{}.tmp",
+        path.extension().and_then(|s| s.to_str()).unwrap_or("rfv2")
+    ));
+    {
+        let mut f = std::fs::File::create(&tmp_path)
+            .map_err(|e| format!("create tmp {}: {e}", tmp_path.display()))?;
+        f.write_all(data)
+            .map_err(|e| format!("write tmp {}: {e}", tmp_path.display()))?;
+        let _ = f.sync_all();
+    }
+    std::fs::rename(&tmp_path, path)
+        .map_err(|e| format!("rename {} -> {}: {e}", tmp_path.display(), path.display()))
+}
+
+pub fn save_checkpoint_rfv2<P: AsRef<Path>>(
+    path: P,
+    meta: &CheckpointMeta,
+    payload: &CheckpointPayload,
+) -> Result<(), String> {
+    let meta_bytes = serde_json::to_vec(meta).map_err(|e| format!("meta json: {e}"))?;
+    let raw_payload = bincode::serialize(payload).map_err(|e| format!("bincode encode: {e}"))?;
+
+    let mut enc = ZlibEncoder::new(Vec::with_capacity(raw_payload.len() / 2), Compression::fast());
+    enc.write_all(&raw_payload)
+        .map_err(|e| format!("zlib write: {e}"))?;
+    let comp_payload = enc.finish().map_err(|e| format!("zlib finish: {e}"))?;
+
+    let mut buf = Vec::with_capacity(8 + meta_bytes.len() + comp_payload.len());
+    buf.extend_from_slice(RFV2_MAGIC);
+    buf.extend_from_slice(&(meta_bytes.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&meta_bytes);
+    buf.extend_from_slice(&comp_payload);
+
+    atomic_write_bytes(path, &buf)
+}
+
+/// Fast header-only read of `.rfv2` (or legacy `.rfmodel.json`) metadata without decompressing weights.
+pub fn read_checkpoint_meta<P: AsRef<Path>>(path: P) -> Result<CheckpointMeta, String> {
+    let path = path.as_ref();
+    let file_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let mut f = std::fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let mut header = [0u8; 8];
+    if f.read_exact(&mut header).is_ok() && &header[0..4] == RFV2_MAGIC {
+        let meta_len = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
+        if meta_len > 2 * 1024 * 1024 {
+            return Err("Corrupted .rfv2 header (meta_len too large)".to_string());
+        }
+        let mut meta_buf = vec![0u8; meta_len];
+        f.read_exact(&mut meta_buf)
+            .map_err(|e| format!("read meta {}: {e}", path.display()))?;
+        let mut meta: CheckpointMeta =
+            serde_json::from_slice(&meta_buf).map_err(|e| format!("parse meta: {e}"))?;
+        meta.file_path = Some(path.to_path_buf());
+        meta.file_size_bytes = file_size;
+        return Ok(meta);
+    }
+
+    // Legacy v2.0 JSON ModelSnapshot fallback
+    let snap = ModelSnapshot::load_from_path(path)?;
+    Ok(CheckpointMeta {
+        format_version: snap.format_version,
+        kind: CheckpointKind::SingleModel,
+        name: snap.name,
+        description: "Legacy v2.0 JSON snapshot".to_string(),
+        saved_at: snap.saved_at,
+        generation: snap.generation,
+        total_env_steps: snap.total_steps,
+        ppo_updates: snap.generation as u64,
+        elo: snap.elo,
+        curriculum_max_runes: 5,
+        sensei_pretrained: snap.sensei_pretrained,
+        agent_count: 1,
+        grimoire_preview: snap.grimoire.slots[0].display_formula(),
+        file_path: Some(path.to_path_buf()),
+        file_size_bytes: file_size,
+    })
+}
+
+/// Full load of `.rfv2` or legacy `.rfmodel.json` checkpoint (including full AdamW optimizer state).
+pub fn load_checkpoint_any<P: AsRef<Path>>(path: P) -> Result<CheckpointPayload, String> {
+    let path = path.as_ref();
+    let data = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    if data.len() >= 8 && &data[0..4] == RFV2_MAGIC {
+        let meta_len = u32::from_le_bytes([data[4], data[5], data[6], data[7]]) as usize;
+        if 8 + meta_len > data.len() {
+            return Err("Truncated .rfv2 file".to_string());
+        }
+        let mut dec = ZlibDecoder::new(&data[8 + meta_len..]);
+        let mut raw = Vec::new();
+        dec.read_to_end(&mut raw)
+            .map_err(|e| format!("zlib decompress {}: {e}", path.display()))?;
+        let mut payload: CheckpointPayload =
+            bincode::deserialize(&raw).map_err(|e| format!("bincode decode {}: {e}", path.display()))?;
+        match &mut payload {
+            CheckpointPayload::SingleModel(sp) => {
+                if sp.meta.format_version != CHECKPOINT_VERSION_V21 {
+                    return Err(format!(
+                        "Unsupported .rfv2 version {} (expected {})",
+                        sp.meta.format_version, CHECKPOINT_VERSION_V21
+                    ));
+                }
+                sp.meta.file_path = Some(path.to_path_buf());
+                sp.meta.file_size_bytes = data.len() as u64;
+            }
+            CheckpointPayload::FullLeague(lp) => {
+                if lp.meta.format_version != CHECKPOINT_VERSION_V21 {
+                    return Err(format!(
+                        "Unsupported .rfv2 version {} (expected {})",
+                        lp.meta.format_version, CHECKPOINT_VERSION_V21
+                    ));
+                }
+                lp.meta.file_path = Some(path.to_path_buf());
+                lp.meta.file_size_bytes = data.len() as u64;
+            }
+        }
+        return Ok(payload);
+    }
+
+    // Legacy v2.0 JSON ModelSnapshot fallback
+    let snap = ModelSnapshot::load_from_path(path)?;
+    let pc = snap.policy.param_count();
+    let meta = CheckpointMeta {
+        format_version: snap.format_version,
+        kind: CheckpointKind::SingleModel,
+        name: snap.name.clone(),
+        description: "Legacy v2.0 JSON snapshot".to_string(),
+        saved_at: snap.saved_at.clone(),
+        generation: snap.generation,
+        total_env_steps: snap.total_steps,
+        ppo_updates: snap.generation as u64,
+        elo: snap.elo,
+        curriculum_max_runes: 5,
+        sensei_pretrained: snap.sensei_pretrained,
+        agent_count: 1,
+        grimoire_preview: snap.grimoire.slots[0].display_formula(),
+        file_path: Some(path.to_path_buf()),
+        file_size_bytes: data.len() as u64,
+    };
+    let agent = LeagueAgent {
+        id: 0,
+        name: snap.name,
+        color: [0.35, 0.80, 1.0],
+        generation: snap.generation,
+        elo: snap.elo,
+        wins: 0,
+        matches: 0,
+        total_weaves: 0,
+        grimoire: snap.grimoire,
+        rl_cfg: crate::rl::RlConfig::default(),
+        policy: snap.policy,
+    };
+    Ok(CheckpointPayload::SingleModel(SingleModelPayload {
+        meta,
+        agent,
+        adam: AdamStateData {
+            m: vec![0.0; pc],
+            v: vec![0.0; pc],
+            t: 0,
+        },
+    }))
+}
+
+/// Scans `models/` directory (creating it automatically if absent) and returns sorted checkpoint metadata.
+pub fn scan_checkpoints_dir<P: AsRef<Path>>(dir: P) -> Vec<CheckpointMeta> {
+    let dir = dir.as_ref();
+    let _ = std::fs::create_dir_all(dir);
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() {
+            let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if name.ends_with(".rfv2")
+                || name.ends_with(".rfmodel")
+                || name.ends_with(".rfmodel.json")
+                || name.ends_with(".json")
+            {
+                if let Ok(meta) = read_checkpoint_meta(&path) {
+                    out.push(meta);
+                }
+            }
+        }
+    }
+    // Sort by newest/highest generation then Elo
+    out.sort_by(|a, b| {
+        b.generation
+            .cmp(&a.generation)
+            .then_with(|| b.elo.total_cmp(&a.elo))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    out
+}
+
+/// Extracts a playable ModelSnapshot (top agent) from any `.rfv2` or legacy file for Fighter slot assignment.
+pub fn load_playable_snapshot<P: AsRef<Path>>(path: P) -> Result<ModelSnapshot, String> {
+    let path_buf = path.as_ref().to_path_buf();
+    match load_checkpoint_any(path)? {
+        CheckpointPayload::SingleModel(sp) => Ok(ModelSnapshot {
+            format_version: sp.meta.format_version,
+            name: sp.meta.name,
+            saved_at: sp.meta.saved_at,
+            generation: sp.meta.generation,
+            elo: sp.meta.elo,
+            total_steps: sp.meta.total_env_steps,
+            sensei_pretrained: sp.meta.sensei_pretrained,
+            grimoire: sp.agent.grimoire,
+            policy: sp.agent.policy,
+            file_path: Some(path_buf),
+        }),
+        CheckpointPayload::FullLeague(lp) => {
+            let best = lp
+                .agents
+                .into_iter()
+                .max_by(|a, b| a.elo.total_cmp(&b.elo))
+                .ok_or_else(|| "Empty league checkpoint".to_string())?;
+            Ok(ModelSnapshot {
+                format_version: lp.meta.format_version,
+                name: format!("{} [{}]", best.name, lp.meta.name),
+                saved_at: lp.meta.saved_at,
+                generation: lp.meta.generation,
+                elo: best.elo,
+                total_steps: lp.meta.total_env_steps,
+                sensei_pretrained: lp.meta.sensei_pretrained,
+                grimoire: best.grimoire,
+                policy: best.policy,
+                file_path: Some(path_buf),
+            })
+        }
+    }
+}

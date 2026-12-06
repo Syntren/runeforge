@@ -103,6 +103,9 @@ pub struct TerrainGrid {
     pub hp: Vec<u8>,
     pub dirty_mask: [u64; DIRTY_WORDS],
     pub visual_dirty: bool,
+    pub global_solid: [f32; 128],
+    pub global_metal: [f32; 128],
+    pub global_cache_dirty: bool,
 }
 
 impl TerrainGrid {
@@ -112,7 +115,45 @@ impl TerrainGrid {
             hp: vec![0; GRID_W * GRID_H],
             dirty_mask: [u64::MAX; DIRTY_WORDS],
             visual_dirty: true,
+            global_solid: [0.0; 128],
+            global_metal: [0.0; 128],
+            global_cache_dirty: true,
         }
+    }
+
+    /// Recomputes the 16x8 coarse GlobalGrid terrain/metal cache only when terrain was modified.
+    pub fn refresh_global_cache(&mut self) {
+        if !self.global_cache_dirty {
+            return;
+        }
+        const GW: usize = 16;
+        const GH: usize = 8;
+        const CELL_STEP_X: usize = GRID_W / GW; // 50
+        const CELL_STEP_Y: usize = GRID_H / GH; // 50
+        for gy in 0..GH {
+            let ty0 = gy * CELL_STEP_Y;
+            for gx in 0..GW {
+                let tx0 = gx * CELL_STEP_X;
+                let mut solid = 0.0_f32;
+                let mut metal = 0.0_f32;
+                for sy in [12usize, 37] {
+                    let row = (ty0 + sy).min(GRID_H - 1) * GRID_W;
+                    for sx in [12usize, 37] {
+                        let mat = self.cells[row + (tx0 + sx).min(GRID_W - 1)];
+                        if mat != Material::Empty {
+                            solid += 0.25;
+                            if mat == Material::Metal {
+                                metal += 0.25;
+                            }
+                        }
+                    }
+                }
+                let idx = gy * GW + gx;
+                self.global_solid[idx] = solid;
+                self.global_metal[idx] = metal;
+            }
+        }
+        self.global_cache_dirty = false;
     }
 
     #[inline]
@@ -172,6 +213,7 @@ impl TerrainGrid {
             let cidx = cy * CHUNKS_X + cx;
             self.dirty_mask[cidx >> 6] |= 1u64 << (cidx & 63);
             self.visual_dirty = true;
+            self.global_cache_dirty = true;
         }
     }
 
@@ -541,10 +583,14 @@ impl TerrainGrid {
                 }
                 if moved_any {
                     self.visual_dirty = true;
+                    self.global_cache_dirty = true;
                 } else {
                     self.dirty_mask[w] &= !(1u64 << bit);
                 }
             }
+        }
+        if self.global_cache_dirty {
+            self.refresh_global_cache();
         }
     }
 
@@ -554,7 +600,7 @@ impl TerrainGrid {
         self.dirty_mask.fill(u64::MAX);
         self.visual_dirty = true;
 
-        match biome {
+        let spawns = match biome {
             Biome::GrandMageSpire => {
                 // Main stepped stone foundation with abyssal flanks
                 self.fill_rect(80, 340, 720, 360, Material::Stone);
@@ -657,7 +703,10 @@ impl TerrainGrid {
                     (1940.0, 660.0),
                 ]
             }
-        }
+        };
+        self.global_cache_dirty = true;
+        self.refresh_global_cache();
+        spawns
     }
 }
 

@@ -1,6 +1,6 @@
 use crate::runes::{valid_rune_mask, RUNE_ACTION_COUNT};
 use crate::sim::{
-    ArenaMode, Material, ParticleKind, SimState, CELL_SIZE, GRID_H, GRID_W, MAGE_MAX_HP,
+    ArenaMode, Material, ParticleKind, SimState, GRID_H, GRID_W, MAGE_MAX_HP,
     MAGE_MAX_MANA, SUDDEN_DEATH_START, WORLD_H, WORLD_W,
 };
 
@@ -111,66 +111,68 @@ pub fn build_spatial_observation_into(
     let origin_x = me.x - half_w * LOCAL_CELL_WORLD;
     let origin_y = me.y - half_h * LOCAL_CELL_WORLD;
 
+    let cells = &sim.terrain.cells;
     for ly in 0..LOCAL_H {
         let wy = origin_y + (ly as f32) * LOCAL_CELL_WORLD;
+        let row_base = ly * LOCAL_W;
+        if wy < 0.0 || wy >= WORLD_H {
+            for lx in 0..LOCAL_W {
+                out.local_grid[row_base + lx] = 1.0;
+            }
+            continue;
+        }
+        let gcy = (wy * 0.25) as isize;
+        let gy_a = (gcy - 4).clamp(0, (GRID_H - 1) as isize) as usize * GRID_W;
+        let gy_b = (gcy + 4).clamp(0, (GRID_H - 1) as isize) as usize * GRID_W;
+
         for lx in 0..LOCAL_W {
             let wx = origin_x + (lx as f32) * LOCAL_CELL_WORLD;
-            if wx < 0.0 || wx >= WORLD_W || wy < 0.0 || wy >= WORLD_H {
-                out.local_grid[local_idx(0, ly, lx)] = 1.0; // arena boundary / abyss wall
+            if wx < 0.0 || wx >= WORLD_W {
+                out.local_grid[row_base + lx] = 1.0;
                 continue;
             }
-            // Sample 2x2 terrain cells inside this 64x64 local tile
+            let gcx = (wx * 0.25) as isize;
+            let gx_a = (gcx - 4).clamp(0, (GRID_W - 1) as isize) as usize;
+            let gx_b = (gcx + 4).clamp(0, (GRID_W - 1) as isize) as usize;
+
+            let m0 = cells[gy_a + gx_a];
+            let m1 = cells[gy_a + gx_b];
+            let m2 = cells[gy_b + gx_a];
+            let m3 = cells[gy_b + gx_b];
+
             let mut solid_hits = 0.0_f32;
             let mut metal_hits = 0.0_f32;
-            for oy in [-16.0_f32, 16.0] {
-                for ox in [-16.0_f32, 16.0] {
-                    let mat = sim.terrain.material_at_world(wx + ox, wy + oy);
-                    if mat != Material::Empty {
-                        solid_hits += 0.25;
-                        if mat == Material::Metal {
-                            metal_hits += 0.25;
-                        }
+            for mat in [m0, m1, m2, m3] {
+                if mat != Material::Empty {
+                    solid_hits += 0.25;
+                    if mat == Material::Metal {
+                        metal_hits += 0.25;
                     }
                 }
             }
-            out.local_grid[local_idx(0, ly, lx)] = solid_hits;
+            let cell_off = row_base + lx;
+            out.local_grid[cell_off] = solid_hits;
             if metal_hits > 0.0 {
-                out.local_grid[local_idx(1, ly, lx)] = metal_hits;
+                out.local_grid[LOCAL_H * LOCAL_W + cell_off] = metal_hits;
             }
             let (f_wx, f_wy) = sim.fields.sample_wind(wx, wy);
-            let wmag = ((f_wx * f_wx + f_wy * f_wy).sqrt() / 600.0).min(1.0);
-            out.local_grid[local_idx(4, ly, lx)] = wmag;
+            let w2 = f_wx * f_wx + f_wy * f_wy;
+            if w2 > 1.0 {
+                out.local_grid[4 * LOCAL_H * LOCAL_W + cell_off] = (w2.sqrt() * (1.0 / 600.0)).min(1.0);
+            }
         }
     }
 
-    // 2. Global Arena Overview Map (4 x 16 x 8 covering 3200x1600 -> 200x200 world units per cell)
+    // 2. Global Arena Overview Map (4 x 16 x 8) — O(1) copy from incremental terrain cache!
     const GW_STEP: f32 = WORLD_W / GLOBAL_W as f32; // 200.0
     const GH_STEP: f32 = WORLD_H / GLOBAL_H as f32; // 200.0
+    let g_plane = GLOBAL_H * GLOBAL_W;
+    out.global_grid[0..g_plane].copy_from_slice(&sim.terrain.global_solid);
+    out.global_grid[g_plane..2 * g_plane].copy_from_slice(&sim.terrain.global_metal);
     for gy in 0..GLOBAL_H {
-        let wy0 = (gy as f32) * GH_STEP;
-        for gx in 0..GLOBAL_W {
-            let wx0 = (gx as f32) * GW_STEP;
-            let mut solid = 0.0_f32;
-            let mut metal = 0.0_f32;
-            // Fast 2x2 coarse sample per 200x200 tile
-            for sy in [50.0_f32, 150.0] {
-                for sx in [50.0_f32, 150.0] {
-                    let tgx = (((wx0 + sx) / CELL_SIZE) as usize).min(GRID_W - 1);
-                    let tgy = (((wy0 + sy) / CELL_SIZE) as usize).min(GRID_H - 1);
-                    let mat = sim.terrain.cells[tgy * GRID_W + tgx];
-                    if mat != Material::Empty {
-                        solid += 0.25;
-                        if mat == Material::Metal {
-                            metal += 0.25;
-                        }
-                    }
-                }
-            }
-            out.global_grid[global_idx(0, gy, gx)] = solid;
-            out.global_grid[global_idx(1, gy, gx)] = metal;
-            if wy0 + GH_STEP > sim.void_level_y {
-                out.global_grid[global_idx(2, gy, gx)] = 1.0;
-            }
+        if ((gy + 1) as f32) * GH_STEP > sim.void_level_y {
+            let row = 2 * g_plane + gy * GLOBAL_W;
+            out.global_grid[row..row + GLOBAL_W].fill(1.0);
         }
     }
 
@@ -292,14 +294,23 @@ pub fn build_spatial_observation_into(
     s[44] = (me.off_buf.estimated_mana() / MAGE_MAX_MANA).min(1.5);
     s[45] = me.off_hand_glow;
 
-    // 5. 8 Exact DDA Radial Terrain Rays [46..54]
+    // 5. 8 Exact DDA Radial Terrain Rays [46..54] (precomputed unit directions)
     const RAY_DIST: f32 = 336.0;
-    for r in 0..8 {
-        let ang = (r as f32) * std::f32::consts::FRAC_PI_4;
-        let ex = me.x + ang.cos() * RAY_DIST;
-        let ey = me.y + ang.sin() * RAY_DIST;
-        s[46 + r] = match sim.terrain.raycast_dda(me.x, me.y, ex, ey) {
-            Some(d) => (d / RAY_DIST).clamp(0.0, 1.0),
+    const INV_RAY_DIST: f32 = 1.0 / RAY_DIST;
+    const D45: f32 = std::f32::consts::FRAC_1_SQRT_2 * RAY_DIST;
+    const RAY8: [(f32, f32); 8] = [
+        (RAY_DIST, 0.0),
+        (D45, D45),
+        (0.0, RAY_DIST),
+        (-D45, D45),
+        (-RAY_DIST, 0.0),
+        (-D45, -D45),
+        (0.0, -RAY_DIST),
+        (D45, -D45),
+    ];
+    for (r, &(dx, dy)) in RAY8.iter().enumerate() {
+        s[46 + r] = match sim.terrain.raycast_dda(me.x, me.y, me.x + dx, me.y + dy) {
+            Some(d) => (d * INV_RAY_DIST).clamp(0.0, 1.0),
             None => 1.0,
         };
     }

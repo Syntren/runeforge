@@ -94,7 +94,7 @@ impl LinearLayer {
         }
     }
 
-    /// 4-way batched forward: streams each weight row ONCE from cache for all 4 mages simultaneously!
+    /// 4-way batched forward with 2-row output tiling and zero-bounds-check chunks_exact(8).
     #[inline]
     pub fn forward_batch4<const IN: usize, const OUT: usize>(
         &self,
@@ -102,45 +102,115 @@ impl LinearLayer {
         outs: &mut [[f32; OUT]; 4],
     ) {
         let simd_end = IN & !7;
-        for o in 0..OUT {
+        let x0_chunks = xs[0].chunks_exact(8);
+        let x1_chunks = xs[1].chunks_exact(8);
+        let x2_chunks = xs[2].chunks_exact(8);
+        let x3_chunks = xs[3].chunks_exact(8);
+
+        let mut o = 0;
+        while o + 2 <= OUT {
+            let row0 = &self.w[o * IN..(o + 1) * IN];
+            let row1 = &self.w[(o + 1) * IN..(o + 2) * IN];
+            let mut a00 = f32x8::ZERO;
+            let mut a01 = f32x8::ZERO;
+            let mut a02 = f32x8::ZERO;
+            let mut a03 = f32x8::ZERO;
+            let mut a10 = f32x8::ZERO;
+            let mut a11 = f32x8::ZERO;
+            let mut a12 = f32x8::ZERO;
+            let mut a13 = f32x8::ZERO;
+
+            for (((((w0c, w1c), c0), c1), c2), c3) in row0
+                .chunks_exact(8)
+                .zip(row1.chunks_exact(8))
+                .zip(x0_chunks.clone())
+                .zip(x1_chunks.clone())
+                .zip(x2_chunks.clone())
+                .zip(x3_chunks.clone())
+            {
+                let vw0 = f32x8::from(<[f32; 8]>::try_from(w0c).unwrap());
+                let vw1 = f32x8::from(<[f32; 8]>::try_from(w1c).unwrap());
+                let vx0 = f32x8::from(<[f32; 8]>::try_from(c0).unwrap());
+                let vx1 = f32x8::from(<[f32; 8]>::try_from(c1).unwrap());
+                let vx2 = f32x8::from(<[f32; 8]>::try_from(c2).unwrap());
+                let vx3 = f32x8::from(<[f32; 8]>::try_from(c3).unwrap());
+                a00 += vw0 * vx0;
+                a01 += vw0 * vx1;
+                a02 += vw0 * vx2;
+                a03 += vw0 * vx3;
+                a10 += vw1 * vx0;
+                a11 += vw1 * vx1;
+                a12 += vw1 * vx2;
+                a13 += vw1 * vx3;
+            }
+            let b0 = self.b[o];
+            let b1 = self.b[o + 1];
+            let mut s00 = b0 + a00.reduce_add();
+            let mut s01 = b0 + a01.reduce_add();
+            let mut s02 = b0 + a02.reduce_add();
+            let mut s03 = b0 + a03.reduce_add();
+            let mut s10 = b1 + a10.reduce_add();
+            let mut s11 = b1 + a11.reduce_add();
+            let mut s12 = b1 + a12.reduce_add();
+            let mut s13 = b1 + a13.reduce_add();
+            for i in simd_end..IN {
+                let w0 = row0[i];
+                let w1 = row1[i];
+                s00 += w0 * xs[0][i];
+                s01 += w0 * xs[1][i];
+                s02 += w0 * xs[2][i];
+                s03 += w0 * xs[3][i];
+                s10 += w1 * xs[0][i];
+                s11 += w1 * xs[1][i];
+                s12 += w1 * xs[2][i];
+                s13 += w1 * xs[3][i];
+            }
+            outs[0][o] = s00;
+            outs[1][o] = s01;
+            outs[2][o] = s02;
+            outs[3][o] = s03;
+            outs[0][o + 1] = s10;
+            outs[1][o + 1] = s11;
+            outs[2][o + 1] = s12;
+            outs[3][o + 1] = s13;
+            o += 2;
+        }
+        while o < OUT {
             let row = &self.w[o * IN..(o + 1) * IN];
             let mut a0 = f32x8::ZERO;
             let mut a1 = f32x8::ZERO;
             let mut a2 = f32x8::ZERO;
             let mut a3 = f32x8::ZERO;
-            let mut i = 0;
-            while i < simd_end {
-                let vw = f32x8::new([
-                    row[i], row[i + 1], row[i + 2], row[i + 3],
-                    row[i + 4], row[i + 5], row[i + 6], row[i + 7],
-                ]);
-                let x0 = f32x8::new([xs[0][i], xs[0][i+1], xs[0][i+2], xs[0][i+3], xs[0][i+4], xs[0][i+5], xs[0][i+6], xs[0][i+7]]);
-                let x1 = f32x8::new([xs[1][i], xs[1][i+1], xs[1][i+2], xs[1][i+3], xs[1][i+4], xs[1][i+5], xs[1][i+6], xs[1][i+7]]);
-                let x2 = f32x8::new([xs[2][i], xs[2][i+1], xs[2][i+2], xs[2][i+3], xs[2][i+4], xs[2][i+5], xs[2][i+6], xs[2][i+7]]);
-                let x3 = f32x8::new([xs[3][i], xs[3][i+1], xs[3][i+2], xs[3][i+3], xs[3][i+4], xs[3][i+5], xs[3][i+6], xs[3][i+7]]);
-                a0 += vw * x0;
-                a1 += vw * x1;
-                a2 += vw * x2;
-                a3 += vw * x3;
-                i += 8;
+            for ((((wc, c0), c1), c2), c3) in row
+                .chunks_exact(8)
+                .zip(x0_chunks.clone())
+                .zip(x1_chunks.clone())
+                .zip(x2_chunks.clone())
+                .zip(x3_chunks.clone())
+            {
+                let vw = f32x8::from(<[f32; 8]>::try_from(wc).unwrap());
+                a0 += vw * f32x8::from(<[f32; 8]>::try_from(c0).unwrap());
+                a1 += vw * f32x8::from(<[f32; 8]>::try_from(c1).unwrap());
+                a2 += vw * f32x8::from(<[f32; 8]>::try_from(c2).unwrap());
+                a3 += vw * f32x8::from(<[f32; 8]>::try_from(c3).unwrap());
             }
             let b = self.b[o];
             let mut s0 = b + a0.reduce_add();
             let mut s1 = b + a1.reduce_add();
             let mut s2 = b + a2.reduce_add();
             let mut s3 = b + a3.reduce_add();
-            while i < IN {
+            for i in simd_end..IN {
                 let w = row[i];
                 s0 += w * xs[0][i];
                 s1 += w * xs[1][i];
                 s2 += w * xs[2][i];
                 s3 += w * xs[3][i];
-                i += 1;
             }
             outs[0][o] = s0;
             outs[1][o] = s1;
             outs[2][o] = s2;
             outs[3][o] = s3;
+            o += 1;
         }
     }
 
@@ -160,6 +230,67 @@ impl LinearLayer {
             {
                 *gw += dy * xi;
                 *dx_i += dy * wi;
+            }
+        }
+    }
+    /// 4-sample batched backward: streams each weight row and grad row ONCE from cache for 4 samples!
+    #[inline]
+    pub fn backward_batch4<const IN: usize, const OUT: usize>(
+        &self,
+        xs: &[[f32; IN]; 4],
+        d_outs: &[[f32; OUT]; 4],
+        d_xs: &mut [[f32; IN]; 4],
+        g_w: &mut [f32],
+        g_b: &mut [f32],
+    ) {
+        let x0 = &xs[0];
+        let x1 = &xs[1];
+        let x2 = &xs[2];
+        let x3 = &xs[3];
+        let [dx0, dx1, dx2, dx3] = d_xs;
+        for o in 0..OUT {
+            let dy0 = d_outs[0][o];
+            let dy1 = d_outs[1][o];
+            let dy2 = d_outs[2][o];
+            let dy3 = d_outs[3][o];
+            g_b[o] += dy0 + dy1 + dy2 + dy3;
+            let off = o * IN;
+            let row = &self.w[off..off + IN];
+            let grow = &mut g_w[off..off + IN];
+            for i in 0..IN {
+                let w = row[i];
+                grow[i] += dy0 * x0[i] + dy1 * x1[i] + dy2 * x2[i] + dy3 * x3[i];
+                dx0[i] += dy0 * w;
+                dx1[i] += dy1 * w;
+                dx2[i] += dy2 * w;
+                dx3[i] += dy3 * w;
+            }
+        }
+    }
+
+    /// 4-sample batched backward when d_x is not needed (skips reading w and writing d_x!).
+    #[inline]
+    pub fn backward_batch4_no_dx<const IN: usize, const OUT: usize>(
+        &self,
+        xs: &[[f32; IN]; 4],
+        d_outs: &[[f32; OUT]; 4],
+        g_w: &mut [f32],
+        g_b: &mut [f32],
+    ) {
+        let x0 = &xs[0];
+        let x1 = &xs[1];
+        let x2 = &xs[2];
+        let x3 = &xs[3];
+        for o in 0..OUT {
+            let dy0 = d_outs[0][o];
+            let dy1 = d_outs[1][o];
+            let dy2 = d_outs[2][o];
+            let dy3 = d_outs[3][o];
+            g_b[o] += dy0 + dy1 + dy2 + dy3;
+            let off = o * IN;
+            let grow = &mut g_w[off..off + IN];
+            for i in 0..IN {
+                grow[i] += dy0 * x0[i] + dy1 * x1[i] + dy2 * x2[i] + dy3 * x3[i];
             }
         }
     }

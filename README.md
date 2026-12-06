@@ -1,47 +1,54 @@
-# RuneForge
+# RuneForge (v2.0.0)
 
-**RuneForge** is a high-performance 2D Deep RL elemental mage combat arena built from scratch in **100% stable Rust**. Inspired by the physical dual-hand combat of *ElementaRL* and the sequential spellcrafting of *Noita / Ars Nouveau / Magicka*, mages compose custom 2–8 rune spells from **40 runes**, cast from **both hands simultaneously**, weave resonant **Dual-Cast** combinations, clash spells mid-air, and evolve their **Grimoires** through **Multi-Agent PPO + GRU** and **Population-Based Training (PBT)**.
+**RuneForge** is a high-performance 2D Deep RL elemental mage combat arena built from scratch in **100% stable Rust**. Inspired by the physical dual-hand combat of *ElementaRL* and the sequential spellcrafting of *Noita / Ars Nouveau / Magicka*, mages in **v2.0.0** weave custom spells **live during combat from all 40 runes**, perceive the entire arena through **2D Spatial Vision**, read their opponent's live hand telegraphs & cast history, and adapt across **Best-of-3** rounds using a persistent **GRU** hidden state.
+
+---
+
+## What's New in v2.0.0
+
+- **Real-Time 40-Rune Live Weaving**: No fixed 4-slot loadout lock-in. Both Main Hand and Off Hand maintain independent `LiveRuneBuffer` states (`4 ticks/rune`, `43` discrete actions: `Wait`, `Cast`, `Clear`, + all `40` runes) enforced by strict step-wise `-1e9` grammar & mana masking so every cast is 100% valid.
+- **Full 2D Spatial Vision (`SpatialObservation`)**:
+  - **Local Egocentric Grid (`6 × 15 × 11`)** centered on the mage (`64` world units/cell, strict world-Y alignment): solid terrain, conductive metal & water, fire/blue-fire/acid/lava hazards, incoming enemy projectiles & gravity wells, wind & boulders, and ally/enemy positions.
+  - **Global Arena Overview (`4 × 16 × 8`)**: incremental dirty-chunk cached terrain/metal map, rising Sudden Death void, hazards, and all living mages.
+  - **Live Opponent Telegraphing & Behavioral Profile (`192`-dim scalar)**: what the opponent is actively weaving in both hands right now, last-4 cast embeddings, and a 10-feature style profile (offense, defense, weave rate, elemental tendencies, mobility).
+- **Best-of-3 Opponent Adaptation (`SpatialGRUActorCritic`)**: `SpatialEncoder (152→64)` + `MLP (256→192)` + `GRU(160)` with dual 43-way grammar-masked rune heads. Across rounds of the same Bo3 match, the GRU hidden state is preserved while a `round_boundary` flag signals the reset—resetting to zero only when facing a new opponent.
+- **Live Rune Telemetry & AI Vision Inspector (`V`)**: Orbiting live rune glyphs and growing pre-cast mandalas around both hands, floating `AI Vision Inspector` window showing the `15×11` `LocalGrid` + LOS + live opponent telegraph, `Models` checkpoint manager (format `v2`), and live sequential Bo1/Bo3 Tournament Bracket.
 
 ---
 
 ## Core Mechanics & Architecture
 
-### 1. Dual-Hand Casting, Dual-Cast Weaving & Mid-Air Spell Clashing
-- **Physical Cursor Inertia**: Each mage steers a single 2D cursor with bounded angular velocity (`7.5 rad/s`), making dodging, leading shots, and projectile interception genuine skills.
-- **Main Hand & Off Hand Grimoires**:
-  - **Main Hand (Slots 1–2)** always targets the primary inertial cursor.
-  - **Off Hand (Slots 3–4)** can fire simultaneously in the same tick in either **`Converge`** mode (aimed at the primary cursor for double salvos & Weaving) or **`Guard`** mode (auto-oriented locally toward self for `Shield`/`Heal`/`Cleanse`, toward incoming enemy projectiles for `Reflect`/`Earth` blocks, or opposite velocity for reactive flight without disturbing Main Hand aim).
+### 1. Dual-Hand Live Weaving, Resonance & Mid-Air Spell Clashing
+- **Physical Cursor Inertia**: Bounded angular cursor velocity (`7.5 rad/s`) makes dodging, leading shots, and mid-air interception genuine mechanical skills.
+- **Main Hand & Off Hand (`Converge` vs `Guard`)**:
+  - Both hands weave runes independently at `4 ticks/rune` (`15 runes/sec`) and can release simultaneously in **`Converge`** mode (aimed at the primary cursor for **Dual-Cast Weaving**) or **`Guard`** mode (self-defense/cleanse/heal, incoming projectile `Reflect`/`Earth` blocks, or reactive flight recoil without disturbing Main Hand aim).
 - **Dual-Cast Weaving (`0.15s` resonance window in `Converge` mode, `+15%` power + dual counter-rotating mandala)**:
-  - `Fire + Wind` → **Blue Fire Jet** (extreme temperature + high reactive flight recoil)
+  - `Fire + Wind` → **Blue Fire Jet** (extreme heat + high reactive flight recoil)
   - `Earth + Fire` → **Magma Boulder** (shatters into `Lava` craters on impact)
   - `Water + Ice` → **Cryo Wall** (instant solid ice barrier + ice shards)
   - `Water + Lightning` → **Storm Arc** (wet trail + immediate conductive chain lightning)
   - `GravityWell + Bolt/Earth/ForcePush` → **Orbital Singularity** (amplified gravity pull & projectile capture)
   - `Shield + Reflect` → **Prismatic Dome** (extended barrier + mirror reflection)
-- **Mid-Air Spell Clashing**: Crossing `Beam` vs `Beam` creates a shockwave intersection explosion; `Fire` vs `Water` vaporizes into `Steam`; `Ice` vs `Water` freezes mid-air; heavy `Earth` crushes light `Bolt`; `Wind` and `ForcePush` deflect trajectories; `GravityWell` captures enemy projectiles into spiral orbits; `Reflect` mirrors projectiles and beams back with flipped ownership.
+- **Mid-Air Spell Clashing**: Crossing `Beam` vs `Beam` triggers an intersection shockwave; `Fire` vs `Water` vaporizes into `Steam`; `Ice` vs `Water` freezes mid-air; heavy `Earth` crushes light `Bolt`; `Wind` and `ForcePush` deflect trajectories; `GravityWell` captures projectiles into spiral orbits; `Reflect` mirrors spells back with flipped ownership.
 
 ### 2. Large `3200 × 1600` Destructible Arena & 3-Layer Physics
-- **Layer 1 — Destructible Terrain (`800 × 400` grid, 4 units/cell)**: `Soil`, `Stone`, `Bedrock`, `Ice`, `Metal`, `Wood`, `CorrodedStone` with dirty-chunk `[u64; 20]` bitmask collapse across **5 biomes** (*Grand Mage Spire*, *Obsidian Magma Rift*, *Sunken Flooded Temple*, *Shattered Sky Islands*, *Alchemical Vault*), dynamic `Day/Dusk/Night`, and `Clear/Rain/Windstorm/Ashfall` weather.
-- **Layer 2 — Eulerian Fields & Hybrid Fluids**: SIMD `f32x8` 2D wind/pressure/temperature/steam fields (`160 × 80`), SoA particle pool (`Water`, `Acid`, `Lava`, `Fire`, `BlueFire`, `Steam`, `IceShard`, `Ember`, `Spark`), full phase transitions (`Fire+Water→Steam`, `Water+Ice→Solid Ice`, `Lava+Water→Stone+Steam`, `Fire+Wind→BlueFire`), and stamped-BFS `Lightning` conductivity across `Water`/`Metal` (`2.2×` crit on `Wet`).
-- **Layer 3 — Rigid-Body Mages, Boulders & Long-Fight Rules**: `250 HP / 150 Mana`, grounded vs airborne mana regen (`+22/s` vs `+9/s`), Verlet capes, and **Sudden Death** after `90s` (`+15%` damage and `-15%` **Healing Dampening** every `15s` + rising arcane void).
+- **Layer 1 — Destructible Terrain (`800 × 400`, 4 units/cell)**: `Soil`, `Stone`, `Bedrock`, `Ice`, `Metal`, `Wood`, `CorrodedStone` with dirty-chunk `[u64; 20]` bitmask collapse and incremental `16×8` global cache across **5 biomes** (*Grand Mage Spire*, *Obsidian Magma Rift*, *Sunken Flooded Temple*, *Shattered Sky Islands*, *Alchemical Vault*), dynamic `Day/Dusk/Night`, and `Clear/Rain/Windstorm/Ashfall` weather.
+- **Layer 2 — Eulerian Fields & Hybrid Fluids**: SIMD `f32x8` 2D wind/pressure/temperature/steam fields (`160 × 80`), SoA particle pool (`Water`, `Acid`, `Lava`, `Fire`, `BlueFire`, `Steam`, `IceShard`, `Ember`, `Spark`), full phase transitions, and stamped-BFS `Lightning` conductivity across `Water`/`Metal` (`2.2×` crit on `Wet`).
+- **Layer 3 — Rigid-Body Mages, Boulders & Long-Fight Rules**: `250 HP / 150 Mana`, grounded vs airborne mana regen (`+22/s` vs `+9/s`), Verlet capes, guaranteed safe spawns (`find_safe_spawn`), and **Sudden Death** after `90s` (`+15%` damage, `-15%` Healing Dampening every `15s`, rising arcane void).
 
-### 3. Multi-Agent Deep RL (`PPO + GRU` + Action Masking + PBT League)
-- **148-dim Observation**: Self state, 3 nearest mages (ally/enemy/statuses), 8 radial terrain rays, nearest threat projectile & gravity well, local wind, all 4 Grimoire spell embeddings, cooldown/mana flags, and pairwise Dual-Cast Weaving compatibility.
-- **Factorized Dual-Hand Action Space**: Continuous 2D `tanh`-Gaussian aim + 5 discrete heads (`Move`, `Jump`, `MainHand`, `OffHand`, `OffHandMode`) with **strict `-1e9` Action Masking** before softmax.
-- **Honest Combat Rewards**: Purely tied to net damage dealt, eliminations, projectile reflects, clutch low-HP heals, and match victory (zero cast-spam or spell-length shaping).
-- **Sensei Dojo, Arcane Curriculum & PBT**: Scripted Sensei pre-training, Elo-driven curriculum (`2–3 → 4 → 5–6 → 8 runes`), multi-agent Elo, Hall of Fame archive, and PBT Grimoire mutation/crossover.
-
-### 4. Custom `wgpu` WGSL Rendering Pipeline
-1. **Arena + 2D Raymarched Shadowed Lighting** (`arena.wgsl`)
-2. **Instanced Effects, Dual Mandalas, Beams, Lightning & Verlet Capes** (`effects.wgsl`)
-3. **Dual-Kawase HDR Bloom** (`bloom_kawase.wgsl`)
-4. **GravityWell Gravitational Lensing + ACES Tone Mapping** (`composite.wgsl`) + **`egui` Interactive Lab**
+### 3. Transparent AI Control & Custom `wgpu` WGSL Renderer
+- **Zero Hidden Fallbacks**: Every fighter displays its exact brain badge (`[NN · Gen N]`, `[NN · Untrained]`, `[Sensei Script]`, `[Human P1]`). Sighted Dynamic **Sensei v2** weaves real-time counter-spells using all 40 runes for Dojo pre-training and sparring.
+- **4-Pass Custom WGSL Pipeline**:
+  1. Arena + 2D Raymarched Shadowed Lighting (`arena.wgsl`)
+  2. Instanced Effects, Orbiting Live Rune Glyphs, Growing Pre-Cast Mandalas, Beams, Lightning & Verlet Capes (`effects.wgsl`)
+  3. Dual-Kawase HDR Bloom (`bloom_kawase.wgsl`)
+  4. GravityWell Gravitational Lensing + ACES Tone Mapping (`composite.wgsl`) + **`egui` Interactive Lab**
 
 ---
 
 ## Complete 40-Rune Specification
 
-Grammar: `[Delivery] -> [Modifiers*] -> [Effect+] -> ([Trigger] -> [Delivery? -> Modifiers* -> Effect+])*` (2–8 runes)
+Grammar: `[Delivery] -> [Modifiers*] -> [Effect+] -> ([Trigger] -> [Delivery? -> Modifiers* -> Effect+])*` (`2–8` runes)
 
 | Category | Count | Runes |
 | :--- | :---: | :--- |
@@ -53,40 +60,41 @@ Grammar: `[Delivery] -> [Modifiers*] -> [Effect+] -> ([Trigger] -> [Delivery? ->
 
 ---
 
-## `Play P1` Controls
+## `Play P1` & Camera Controls
 - **`A / D`**: Move left / right
 - **`W / Space`**: Jump / Double-jump
 - **Mouse**: Steer inertial aim cursor
-- **`LMB` / `Q`**: Cast **Main Hand** Slot 1 / Slot 2
-- **`RMB` / `E`**: Cast **Off Hand** Slot 3 / Slot 4 (`LMB + RMB` triggers **Dual-Cast Weaving**)
+- **`LMB` / `Q`**: Queue **Main Hand** live recipe (`4 ticks/rune` fair weaving cadence)
+- **`RMB` / `E`**: Queue **Off Hand** live recipe (`LMB + RMB` triggers **Dual-Cast Weaving**)
 - **`Shift`**: Toggle `OffHandMode` (`Converge` / `Guard`)
-- **Middle Mouse Drag / Scroll**: Manual camera pan & zoom
+- **`V`**: Toggle floating **AI Vision Inspector** (`LocalGrid 15×11` + LOS + live opponent telegraph)
+- **Middle Mouse Drag / Scroll / `F` / `C`**: Free camera pan, zoom, follow toggle, and reset
 
 ---
 
 ## Building, Running & Performance
 
 ```bash
-# Run full GUI arena, Grimoire Forge, League & TURBO TRAIN
+# Run full GUI arena (defaults to 1v1 Duel), Models v2, Live Tournament & TURBO TRAIN
 cargo run --release
 
-# Run all unit tests
+# Run all 27 unit & GPU WGSL validation tests
 cargo test --release
 
-# Run reproducible 4-scenario headless benchmarks
+# Run reproducible v2.0.0 4-scenario headless benchmarks
 cargo run --release -- --bench --runs 5
 
 # Build with native AVX2/FMA optimizations & benchmark
 ./scripts/build_native.sh
 ```
 
-### Benchmark Highlights (Intel Core i7-1165G7, native AVX2/FMA + LTO Fat + `mimalloc`)
-- **`Arena_Chaos_4M`** (4,000 ticks, 4 mages): **61.11 ms** (**65,451 steps/s**, **4.02×** over Stage 6)
-- **`Elemental_Stress`** (3,000 ticks, 2.8k particles): **167.89 ms** (**17,869 steps/s**, **1.97×**)
-- **`Parallel_Rollout_4M`** (16 arenas / 64 agents): **27.02 ms** (**74,009 arena-steps/s** = **296k agent-steps/s**, **8.69×**)
-- **`PPO_Update`** (8,192 transitions, 4 epochs): **1,337.10 ms** (**2.88×**)
+### v2.0.0 Benchmark Highlights (Intel Core i7-1165G7, native AVX2/FMA + LTO Fat + `mimalloc`)
+- **`Arena_Chaos_4M`** (4,000 ticks, Sighted Live-Weaving Sensei v2): **54.96 ms** (**72,775 steps/s**, **1.12×** over v2.0 baseline)
+- **`Elemental_Stress`** (3,000 ticks, 2.8k particles + wind + craters + lightning): **159.47 ms** (**18,813 steps/s**, **1.10×**)
+- **`Parallel_Rollout_Bo3`** (16 arenas / 64 v2 agents with 2D Spatial Vision + GRU(160) + dual 43-rune heads): **59.87 ms** (**33,408 arena-steps/s** = **133.6k agent-steps/s**, **7.69×** over v2.0 baseline)
+- **`PPO_Update_v2`** (8,192 transitions, 4 epochs, 200K-param `SpatialGRUActorCritic`): **962.33 ms** (**3.13×** over v2.0 baseline)
 
-See **[BENCHMARKS.md](BENCHMARKS.md)** for the full 11-experiment optimization log, compiler matrix, and reproduction instructions.
+See **[BENCHMARKS.md](BENCHMARKS.md)** for the full Stage 7, Stage 8, and Stage 12 A/B optimization logs (18 total experiments) and reproduction instructions.
 
 ## License
 MIT License — see [LICENSE](LICENSE).

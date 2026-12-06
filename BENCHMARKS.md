@@ -89,3 +89,46 @@ llvm-profdata merge -o /tmp/runeforge-pgo/merged.profdata /tmp/runeforge-pgo/*.p
 RUSTFLAGS="-C target-cpu=native -C profile-use=/tmp/runeforge-pgo/merged.profdata" cargo build --release
 ./target/release/runeforge --bench --runs 5
 ```
+
+---
+
+## 6. RuneForge v2.0.0 Benchmarks & Stage 12 A/B Optimization Log
+
+RuneForge **v2.0.0** introduced a significantly richer neural and perceptual pipeline:
+- **Real-Time 40-Rune Live Weaving** (`RUNE_ACTION_COUNT = 43` grammar-masked heads for both Main Hand and Off Hand, `4 ticks/rune`).
+- **Full 2D Spatial Vision** (`LocalGrid 6×15×11` egocentric terrain/liquids/hazards/projectiles/wind/mages + `GlobalGrid 4×16×8` arena overview + `SCALAR_OBS_DIM = 192` with live opponent telegraphing, last-4 cast history, and 10-feature behavioral style profile).
+- **`SpatialGRUActorCritic` (~200K params)**: `SpatialEncoder (152→64)` + `MLP (256→192)` + `GRU(160)` with Best-of-3 persistent hidden state across rounds.
+
+### 6.1 Cumulative v2.0.0 Speedup Summary (Stage 12 Baseline → v2.0.0 Final, Native AVX2/FMA + LTO Fat + `mimalloc`)
+
+| Scenario | v2.0.0 Baseline (median / p95) | v2.0.0 Optimized (median / p95) | Throughput (Final) | Speedup |
+| :--- | ---: | ---: | ---: | ---: |
+| **Arena_Chaos_4M** (4,000 ticks, Sighted Live-Weaving Sensei v2) | 61.63 ms / 62.11 ms | **54.96 ms** / 56.20 ms | **72,775 steps/s** (`0.0137 ms/step`) | **1.12×** |
+| **Elemental_Stress** (3,000 ticks, 2.8k fluid/fire/acid/lava + wind + craters + lightning) | 175.45 ms / 176.42 ms | **159.47 ms** / 166.98 ms | **18,813 steps/s** (`0.0532 ms/step`) | **1.10×** |
+| **Parallel_Rollout_Bo3** (16 arenas × 4 mages = 64 v2 agents, 2,000 arena-steps) | 460.55 ms / 474.77 ms | **59.87 ms** / 65.57 ms | **33,408 arena-steps/s** (133.6k agent-steps/s) | **7.69×** |
+| **PPO_Update_v2** (8,192 transitions, 4 epochs, mb=256, `SpatialGRUActorCritic`) | 3,016.76 ms / 3,077.59 ms | **962.33 ms** / 969.94 ms | **0.96 s / update** | **3.13×** |
+
+### 6.2 Per-Phase Profile Comparison v2.0 (avg over 400 ticks, 4 mages)
+
+| Phase | v2.0.0 Baseline | v2.0.0 Optimized | Phase Speedup |
+| :--- | ---: | ---: | ---: |
+| `gru_and_heads_fwd` (`SpatialEncoder` + `MLP` + `GRU(160)` + dual 43-rune heads) | 0.6563 ms/step (79.0%) | **0.0582 ms/step** (28.8%) | **11.28×** |
+| `spatial_grid_build` (4 × `LocalGrid 6×15×11` + `GlobalGrid 4×16×8` + 8 DDA rays) | 0.0659 ms/step (7.9%) | **0.0415 ms/step** (20.6%) | **1.59×** |
+| `particles_physics` (1.2k active) | 0.0721 ms/step (8.7%) | **0.0686 ms/step** (34.0%) | **1.05×** |
+| `terrain_grid` (`800×400` dirty-chunk cellular) | 0.0181 ms/step (2.2%) | **0.0175 ms/step** (8.7%) | **1.03×** |
+| `fluid_wind_fields` (`160×80` SIMD Eulerian) | 0.0140 ms/step (1.7%) | **0.0116 ms/step** (5.7%) | **1.21×** |
+| `spatial_encoder_fwd` (strided spatial pooling) | 0.0045 ms/step (0.5%) | **0.0044 ms/step** (2.2%) | **1.02×** |
+| `grammar_masking` (4 × dual 43-action masks) | 0.0001 ms/step (0.0%) | **0.0001 ms/step** (0.1%) | **1.00×** |
+| **Total 4-Mage Tick (Physics + Vision + NN)** | **0.8309 ms/step** | **0.2019 ms/step** | **4.12×** |
+
+### 6.3 Stage 12 — Isolated A/B Optimization Log (7 Experiments)
+
+| Exp | Hypothesis / Optimization | Key Metric Before → After (median / p95) | Verdict | Technical Explanation |
+| :--- | :--- | :--- | :--- | :--- |
+| **v2-Exp 1** | 4-way Batched SIMD Inference (`GruCellV2::forward_batch4` + `SpatialGRUActorCritic::sample_action_batch4`) | `Parallel_Rollout_Bo3`: `460.55 → 68.80 ms` (**6.69× faster**, p95 `474.77 → 73.37 ms`); `gru_and_heads_fwd`: `0.6563 → 0.0731 ms/step` (**8.98×**) | **Accepted** | Streams every weight matrix (`spatial_fc`, `fc_fused`, all 6 `GRU(160)` matrices, and both 43-way rune heads) from L2/L3 cache **once** across all 4 mages simultaneously. |
+| **v2-Exp 2** | Manual `wide::f32x8::new([..])` + `to_array()` in `LinearLayer::backward` + `backward_no_dx` | `PPO_Update_v2`: `3,039.17 → 4,146.31 ms` (**-36.4% regression!**) | **Rejected & Reverted** | On `target-cpu=native` (AVX2/AVX-512), LLVM's auto-vectorizer already emits optimal FMA loops on clean slice zips; manual `f32x8::new([arr[i], ...])` + `copy_from_slice` added bounds checks and inhibited 16-wide AVX-512 auto-vectorization. |
+| **v2-Exp 3** | 4-Sample Batched PPO Forward + Clean Auto-Vectorized `LinearLayer::backward_batch4` & `backward_batch4_no_dx` (skips unused `d_x` on `u_r`, `u_z`, `spatial_fc`) | `PPO_Update_v2`: `3,016.76 → 1,198.65 ms` (**2.52× faster**, `-60.3%`, p95 `3,077.59 → 1,211.65 ms`) | **Accepted** | Combines 4× weight/gradient cache reuse per row with zero-bounds-check `const IN` loops that LLVM auto-vectorizes cleanly into native FMA instructions, plus eliminates 33% memory traffic on terminal layers. |
+| **v2-Exp 4** | Rayon `par_chunks(64).fold(...)` per-thread gradient buffers (replacing `par_chunks(32).map(...)` per-chunk heap allocations) | `PPO_Update_v2`: `1,198.65 → 983.67 ms` (**-17.9% / 1.22× faster**, p95 `1,211.65 → 1,000.84 ms`) | **Accepted** | Unlike v1.0 (80K params), v2.0's 200K-param gradient buffer (~800 KB) made per-chunk allocation & reduction bandwidth-bound; `fold` + `par_chunks(64)` cut gradient reduction traffic by >50% and broke the **< 1.0 s** barrier. |
+| **v2-Exp 5** | Incremental dirty-chunk `global_solid` / `global_metal` (`16×8`) cache on `TerrainGrid` + direct integer `LocalGrid` indexing + zero-wind `sqrt` skip + precomputed 8-ray directions | `spatial_grid_build`: `0.0490 → 0.0412 ms/step` (**-15.9%**); `Parallel_Rollout_Bo3`: `66.33 → 63.44 ms` (**-4.4%**, p95 `72.35 → 69.34 ms`) | **Accepted** | Replaced 512 random terrain reads per mage per tick with O(1) `copy_from_slice` from the terrain's dirty-tracked global cache and removed redundant `floor()`/`cos()`/`sin()`/`sqrt()` calls. |
+| **v2-Exp 6** | 2-Row Output Tiling (`o, o+1`) + zero-bounds-check `chunks_exact(8)` in `LinearLayer::forward_batch4` | `Parallel_Rollout_Bo3`: `63.44 → 59.87 ms` (**-5.6%**, p95 `69.34 → 65.57 ms`); `PPO_Update_v2`: `983.67 → 962.33 ms` (**-2.2%**, p95 `1,000.84 → 969.94 ms`) | **Accepted** | Halved input vector reloads (`vx0..vx3`) per output pair and removed per-lane slice indexing overhead via `chunks_exact(8)` + `try_from`. |
+| **v2-Exp 7** | Compact `u64` bitmask (`mask43_to_u64` + `trailing_zeros()`) inside `softmax_masked_43` | `Parallel_Rollout_Bo3`: `59.87 → 61.71 ms` (`-3.1%`); `PPO_Update_v2`: `962.33 → 1,028.17 ms` (`-6.8%`) | **Rejected & Reverted** | Packing 43 bools + data-dependent `while m != 0` loops introduced branch mispredictions compared to the fixed `0..43` unrolled `cmov` loop. |

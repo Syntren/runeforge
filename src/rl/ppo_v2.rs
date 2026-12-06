@@ -118,6 +118,90 @@ impl GruCellV2 {
         }
         GruCacheV2 { z, r, n, rh, h }
     }
+    pub fn forward_batch4(
+        &self,
+        xs: &[[f32; MLP_DIM_V2]; 4],
+        h_prevs: &[[f32; GRU_DIM_V2]; 4],
+    ) -> [[f32; GRU_DIM_V2]; 4] {
+        let mut wz_x = [[0.0_f32; GRU_DIM_V2]; 4];
+        let mut uz_h = [[0.0_f32; GRU_DIM_V2]; 4];
+        let mut wr_x = [[0.0_f32; GRU_DIM_V2]; 4];
+        let mut ur_h = [[0.0_f32; GRU_DIM_V2]; 4];
+        let mut wn_x = [[0.0_f32; GRU_DIM_V2]; 4];
+        let mut un_rh = [[0.0_f32; GRU_DIM_V2]; 4];
+
+        self.w_z.forward_batch4(xs, &mut wz_x);
+        self.u_z.forward_batch4(h_prevs, &mut uz_h);
+        self.w_r.forward_batch4(xs, &mut wr_x);
+        self.u_r.forward_batch4(h_prevs, &mut ur_h);
+        self.w_n.forward_batch4(xs, &mut wn_x);
+
+        let mut z = [[0.0_f32; GRU_DIM_V2]; 4];
+        let mut rh = [[0.0_f32; GRU_DIM_V2]; 4];
+        for b in 0..4 {
+            for i in 0..GRU_DIM_V2 {
+                z[b][i] = sigmoid(wz_x[b][i] + uz_h[b][i]);
+                let r = sigmoid(wr_x[b][i] + ur_h[b][i]);
+                rh[b][i] = r * h_prevs[b][i];
+            }
+        }
+        self.u_n.forward_batch4(&rh, &mut un_rh);
+
+        let mut h = [[0.0_f32; GRU_DIM_V2]; 4];
+        for b in 0..4 {
+            for i in 0..GRU_DIM_V2 {
+                let n = fast_tanh(wn_x[b][i] + un_rh[b][i]);
+                h[b][i] = (1.0 - z[b][i]) * n + z[b][i] * h_prevs[b][i];
+            }
+        }
+        h
+    }
+    pub fn forward_batch4_cached(
+        &self,
+        xs: &[[f32; MLP_DIM_V2]; 4],
+        h_prevs: &[[f32; GRU_DIM_V2]; 4],
+    ) -> [GruCacheV2; 4] {
+        let mut wz_x = [[0.0_f32; GRU_DIM_V2]; 4];
+        let mut uz_h = [[0.0_f32; GRU_DIM_V2]; 4];
+        let mut wr_x = [[0.0_f32; GRU_DIM_V2]; 4];
+        let mut ur_h = [[0.0_f32; GRU_DIM_V2]; 4];
+        let mut wn_x = [[0.0_f32; GRU_DIM_V2]; 4];
+        let mut un_rh = [[0.0_f32; GRU_DIM_V2]; 4];
+
+        self.w_z.forward_batch4(xs, &mut wz_x);
+        self.u_z.forward_batch4(h_prevs, &mut uz_h);
+        self.w_r.forward_batch4(xs, &mut wr_x);
+        self.u_r.forward_batch4(h_prevs, &mut ur_h);
+        self.w_n.forward_batch4(xs, &mut wn_x);
+
+        let mut z = [[0.0_f32; GRU_DIM_V2]; 4];
+        let mut r = [[0.0_f32; GRU_DIM_V2]; 4];
+        let mut rh = [[0.0_f32; GRU_DIM_V2]; 4];
+        for b in 0..4 {
+            for i in 0..GRU_DIM_V2 {
+                z[b][i] = sigmoid(wz_x[b][i] + uz_h[b][i]);
+                r[b][i] = sigmoid(wr_x[b][i] + ur_h[b][i]);
+                rh[b][i] = r[b][i] * h_prevs[b][i];
+            }
+        }
+        self.u_n.forward_batch4(&rh, &mut un_rh);
+
+        let mut n = [[0.0_f32; GRU_DIM_V2]; 4];
+        let mut h = [[0.0_f32; GRU_DIM_V2]; 4];
+        for b in 0..4 {
+            for i in 0..GRU_DIM_V2 {
+                n[b][i] = fast_tanh(wn_x[b][i] + un_rh[b][i]);
+                h[b][i] = (1.0 - z[b][i]) * n[b][i] + z[b][i] * h_prevs[b][i];
+            }
+        }
+        std::array::from_fn(|b| GruCacheV2 {
+            z: z[b],
+            r: r[b],
+            n: n[b],
+            rh: rh[b],
+            h: h[b],
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -344,6 +428,113 @@ impl SpatialGRUActorCritic {
         (act, lp, out.value, out.gru_cache.h, out.spatial_pool)
     }
 
+    /// 4-way batched SIMD inference for 4 simultaneous mages sharing this policy.
+    /// Streams every weight matrix ONCE from cache across all 4 mages!
+    pub fn sample_action_batch4<R: Rng>(
+        &self,
+        obs: &[SpatialObservation; 4],
+        h_prevs: &[[f32; GRU_DIM_V2]; 4],
+        masks: &[LiveActionMask; 4],
+        rng: &mut R,
+    ) -> ([DualHandAction; 4], [f32; 4], [f32; 4], [[f32; GRU_DIM_V2]; 4]) {
+        let mut pools = [[0.0_f32; SPATIAL_POOL_DIM]; 4];
+        for b in 0..4 {
+            pool_spatial_features(&obs[b], &mut pools[b]);
+        }
+        let mut spatial_embs = [[0.0_f32; SPATIAL_EMBED_DIM]; 4];
+        self.spatial_fc.forward_batch4(&pools, &mut spatial_embs);
+        for b in 0..4 {
+            for v in &mut spatial_embs[b] {
+                *v = fast_tanh(*v);
+            }
+        }
+
+        let mut fused_ins = [[0.0_f32; FUSED_IN_DIM]; 4];
+        for b in 0..4 {
+            fused_ins[b][..SCALAR_OBS_DIM].copy_from_slice(&obs[b].scalar);
+            fused_ins[b][SCALAR_OBS_DIM..].copy_from_slice(&spatial_embs[b]);
+        }
+
+        let mut mlp_outs = [[0.0_f32; MLP_DIM_V2]; 4];
+        self.fc_fused.forward_batch4(&fused_ins, &mut mlp_outs);
+        for b in 0..4 {
+            for v in &mut mlp_outs[b] {
+                *v = fast_tanh(*v);
+            }
+        }
+
+        let hs = self.gru.forward_batch4(&mlp_outs, h_prevs);
+
+        let mut aim_raw = [[0.0_f32; 2]; 4];
+        let mut logits_move = [[0.0_f32; 3]; 4];
+        let mut logits_jump = [[0.0_f32; 2]; 4];
+        let mut logits_mode = [[0.0_f32; 2]; 4];
+        let mut logits_main_rune = [[0.0_f32; RUNE_ACTION_COUNT]; 4];
+        let mut logits_off_rune = [[0.0_f32; RUNE_ACTION_COUNT]; 4];
+        let mut vals = [[0.0_f32; 1]; 4];
+
+        self.head_aim.forward_batch4(&hs, &mut aim_raw);
+        self.head_move.forward_batch4(&hs, &mut logits_move);
+        self.head_jump.forward_batch4(&hs, &mut logits_jump);
+        self.head_mode.forward_batch4(&hs, &mut logits_mode);
+        self.head_main_rune.forward_batch4(&hs, &mut logits_main_rune);
+        self.head_off_rune.forward_batch4(&hs, &mut logits_off_rune);
+        self.head_value.forward_batch4(&hs, &mut vals);
+
+        let std0 = self.aim_log_std[0].clamp(-2.5, 0.5).exp();
+        let std1 = self.aim_log_std[1].clamp(-2.5, 0.5).exp();
+
+        let mut acts = [DualHandAction::default(); 4];
+        let mut lps = [0.0_f32; 4];
+        let mut vs = [0.0_f32; 4];
+
+        for b in 0..4 {
+            let m0 = fast_tanh(aim_raw[b][0]);
+            let m1 = fast_tanh(aim_raw[b][1]);
+            let (n0, n1) = box_muller(rng);
+            let aim_dx = (m0 + n0 * std0).clamp(-1.0, 1.0);
+            let aim_dy = (m1 + n1 * std1).clamp(-1.0, 1.0);
+
+            let p_move = softmax3(logits_move[b], &[true, true, true]);
+            let p_jump = softmax2(logits_jump[b]);
+            let p_mode = softmax2(logits_mode[b]);
+            let p_main = softmax_masked_43(&logits_main_rune[b], &masks[b].main_rune);
+            let p_off = softmax_masked_43(&logits_off_rune[b], &masks[b].off_rune);
+
+            let move_dir = sample_cat(&p_move, rng) as u8;
+            let jump = sample_cat(&p_jump, rng) as u8;
+            let mode_idx = sample_cat(&p_mode, rng);
+            let main_hand = sample_cat(&p_main, rng) as u8;
+            let off_hand = sample_cat(&p_off, rng) as u8;
+            let off_hand_mode = if mode_idx == 0 {
+                OffHandMode::Converge
+            } else {
+                OffHandMode::Guard
+            };
+
+            lps[b] = gaussian_log_prob(aim_dx, m0, std0)
+                + gaussian_log_prob(aim_dy, m1, std1)
+                + p_move[move_dir as usize].max(1e-8).ln()
+                + p_jump[jump as usize].max(1e-8).ln()
+                + p_mode[mode_idx].max(1e-8).ln()
+                + p_main[main_hand as usize].max(1e-8).ln()
+                + p_off[off_hand as usize].max(1e-8).ln();
+            vs[b] = vals[b][0];
+            acts[b] = DualHandAction {
+                aim_dx,
+                aim_dy,
+                move_dir,
+                jump,
+                main_hand,
+                off_hand,
+                is_live_rune_act: true,
+                off_hand_mode,
+            };
+        }
+
+        (acts, lps, vs, hs)
+    }
+
     pub fn ppo_update(&mut self, batch: &[TransitionV2], cfg: &RlConfig) -> PpoStats {
         let n = batch.len();
         if n == 0 {
@@ -399,27 +590,47 @@ impl SpatialGRUActorCritic {
                 let slice = &indices[start..end];
 
                 let (grads, mb_ploss, mb_vloss, mb_ent) = slice
-                    .par_chunks(32)
-                    .map(|chunk| {
-                        let mut local_grads = vec![0.0_f32; pc];
-                        let mut l_ploss = 0.0_f32;
-                        let mut l_vloss = 0.0_f32;
-                        let mut l_ent = 0.0_f32;
-                        for &idx in chunk {
-                            let (pl, vl, en) = self.accumulate_sample_grad(
-                                &batch[idx],
-                                advantages[idx],
-                                returns[idx],
-                                count,
-                                cfg,
-                                &mut local_grads,
-                            );
-                            l_ploss += pl;
-                            l_vloss += vl;
-                            l_ent += en;
-                        }
-                        (local_grads, l_ploss, l_vloss, l_ent)
-                    })
+                    .par_chunks(64)
+                    .fold(
+                        || (vec![0.0_f32; pc], 0.0_f32, 0.0_f32, 0.0_f32),
+                        |(mut local_grads, mut l_ploss, mut l_vloss, mut l_ent), chunk| {
+                            let mut ci = 0;
+                            while ci + 4 <= chunk.len() {
+                                let i0 = chunk[ci];
+                                let i1 = chunk[ci + 1];
+                                let i2 = chunk[ci + 2];
+                                let i3 = chunk[ci + 3];
+                                let (pl, vl, en) = self.accumulate_sample_grad_batch4(
+                                    [&batch[i0], &batch[i1], &batch[i2], &batch[i3]],
+                                    [advantages[i0], advantages[i1], advantages[i2], advantages[i3]],
+                                    [returns[i0], returns[i1], returns[i2], returns[i3]],
+                                    count,
+                                    cfg,
+                                    &mut local_grads,
+                                );
+                                l_ploss += pl;
+                                l_vloss += vl;
+                                l_ent += en;
+                                ci += 4;
+                            }
+                            while ci < chunk.len() {
+                                let idx = chunk[ci];
+                                let (pl, vl, en) = self.accumulate_sample_grad(
+                                    &batch[idx],
+                                    advantages[idx],
+                                    returns[idx],
+                                    count,
+                                    cfg,
+                                    &mut local_grads,
+                                );
+                                l_ploss += pl;
+                                l_vloss += vl;
+                                l_ent += en;
+                                ci += 1;
+                            }
+                            (local_grads, l_ploss, l_vloss, l_ent)
+                        },
+                    )
                     .reduce(
                         || (vec![0.0_f32; pc], 0.0_f32, 0.0_f32, 0.0_f32),
                         |(mut ga, pa, va, ea), (gb, pb, vb, eb)| {
@@ -454,6 +665,260 @@ impl SpatialGRUActorCritic {
             entropy: total_ent / u,
             grad_norm: total_gnorm / u,
         }
+    }
+
+
+    fn accumulate_sample_grad_batch4(
+        &self,
+        trs: [&TransitionV2; 4],
+        advs: [f32; 4],
+        rets: [f32; 4],
+        count: f32,
+        cfg: &RlConfig,
+        grads: &mut [f32],
+    ) -> (f32, f32, f32) {
+        let pools = [
+            trs[0].spatial_pool,
+            trs[1].spatial_pool,
+            trs[2].spatial_pool,
+            trs[3].spatial_pool,
+        ];
+        let mut spatial_embs = [[0.0_f32; SPATIAL_EMBED_DIM]; 4];
+        self.spatial_fc.forward_batch4(&pools, &mut spatial_embs);
+        for b in 0..4 {
+            for v in &mut spatial_embs[b] {
+                *v = fast_tanh(*v);
+            }
+        }
+
+        let mut fused_ins = [[0.0_f32; FUSED_IN_DIM]; 4];
+        for b in 0..4 {
+            fused_ins[b][..SCALAR_OBS_DIM].copy_from_slice(&trs[b].scalar);
+            fused_ins[b][SCALAR_OBS_DIM..].copy_from_slice(&spatial_embs[b]);
+        }
+
+        let mut mlp_outs = [[0.0_f32; MLP_DIM_V2]; 4];
+        self.fc_fused.forward_batch4(&fused_ins, &mut mlp_outs);
+        for b in 0..4 {
+            for v in &mut mlp_outs[b] {
+                *v = fast_tanh(*v);
+            }
+        }
+
+        let h_prevs = [trs[0].h_prev, trs[1].h_prev, trs[2].h_prev, trs[3].h_prev];
+        let gcs = self.gru.forward_batch4_cached(&mlp_outs, &h_prevs);
+        let hs = [gcs[0].h, gcs[1].h, gcs[2].h, gcs[3].h];
+
+        let mut aim_raw = [[0.0_f32; 2]; 4];
+        let mut logits_move = [[0.0_f32; 3]; 4];
+        let mut logits_jump = [[0.0_f32; 2]; 4];
+        let mut logits_mode = [[0.0_f32; 2]; 4];
+        let mut logits_main_rune = [[0.0_f32; RUNE_ACTION_COUNT]; 4];
+        let mut logits_off_rune = [[0.0_f32; RUNE_ACTION_COUNT]; 4];
+        let mut vals = [[0.0_f32; 1]; 4];
+
+        self.head_aim.forward_batch4(&hs, &mut aim_raw);
+        self.head_move.forward_batch4(&hs, &mut logits_move);
+        self.head_jump.forward_batch4(&hs, &mut logits_jump);
+        self.head_mode.forward_batch4(&hs, &mut logits_mode);
+        self.head_main_rune.forward_batch4(&hs, &mut logits_main_rune);
+        self.head_off_rune.forward_batch4(&hs, &mut logits_off_rune);
+        self.head_value.forward_batch4(&hs, &mut vals);
+
+        let std0 = self.aim_log_std[0].clamp(-2.5, 0.5).exp();
+        let std1 = self.aim_log_std[1].clamp(-2.5, 0.5).exp();
+        let ent_w = -cfg.entropy_coef / count;
+
+        let mut d_aim_raw = [[0.0_f32; 2]; 4];
+        let mut d_move = [[0.0_f32; 3]; 4];
+        let mut d_jump = [[0.0_f32; 2]; 4];
+        let mut d_mode = [[0.0_f32; 2]; 4];
+        let mut d_main = [[0.0_f32; RUNE_ACTION_COUNT]; 4];
+        let mut d_off = [[0.0_f32; RUNE_ACTION_COUNT]; 4];
+        let mut d_vals = [[0.0_f32; 1]; 4];
+        let mut d_log_std0 = 0.0_f32;
+        let mut d_log_std1 = 0.0_f32;
+        let mut sum_pl = 0.0_f32;
+        let mut sum_vl = 0.0_f32;
+        let mut sum_en = 0.0_f32;
+
+        for b in 0..4 {
+            let tr = trs[b];
+            let adv = advs[b];
+            let ret = rets[b];
+            let m0 = fast_tanh(aim_raw[b][0]);
+            let m1 = fast_tanh(aim_raw[b][1]);
+            let p_move = softmax3(logits_move[b], &[true, true, true]);
+            let p_jump = softmax2(logits_jump[b]);
+            let p_mode = softmax2(logits_mode[b]);
+            let p_main = softmax_masked_43(&logits_main_rune[b], &tr.mask.main_rune);
+            let p_off = softmax_masked_43(&logits_off_rune[b], &tr.mask.off_rune);
+            let mode_idx = usize::from(tr.action.off_hand_mode == OffHandMode::Guard);
+
+            let new_lp = gaussian_log_prob(tr.action.aim_dx, m0, std0)
+                + gaussian_log_prob(tr.action.aim_dy, m1, std1)
+                + p_move[tr.action.move_dir as usize].max(1e-8).ln()
+                + p_jump[tr.action.jump as usize].max(1e-8).ln()
+                + p_mode[mode_idx].max(1e-8).ln()
+                + p_main[tr.action.main_hand as usize].max(1e-8).ln()
+                + p_off[tr.action.off_hand as usize].max(1e-8).ln();
+
+            let ratio = (new_lp - tr.log_prob).clamp(-10.0, 10.0).exp();
+            let surr1 = ratio * adv;
+            let surr2 = ratio.clamp(1.0 - cfg.clip_eps, 1.0 + cfg.clip_eps) * adv;
+            let clipped = (adv >= 0.0 && ratio > 1.0 + cfg.clip_eps)
+                || (adv < 0.0 && ratio < 1.0 - cfg.clip_eps);
+            sum_pl += -surr1.min(surr2);
+            let d_lp = if clipped { 0.0 } else { -ratio * adv / count };
+
+            let val = vals[b][0];
+            let v_clipped =
+                tr.value + (val - tr.value).clamp(-cfg.value_clip_eps, cfg.value_clip_eps);
+            sum_vl += 0.5 * (val - ret).powi(2).max((v_clipped - ret).powi(2));
+            d_vals[b][0] = cfg.value_coef * (val - ret).clamp(-5.0, 5.0) / count;
+
+            sum_en += entropy_slice(&p_move)
+                + entropy_slice(&p_jump)
+                + entropy_slice(&p_mode)
+                + entropy_slice(&p_main)
+                + entropy_slice(&p_off);
+
+            let err0 = (tr.action.aim_dx - m0) / (std0 * std0);
+            let err1 = (tr.action.aim_dy - m1) / (std1 * std1);
+            d_aim_raw[b] = [
+                d_lp * err0 * (1.0 - m0 * m0),
+                d_lp * err1 * (1.0 - m1 * m1),
+            ];
+            d_log_std0 += d_lp * ((tr.action.aim_dx - m0).powi(2) / (std0 * std0) - 1.0);
+            d_log_std1 += d_lp * ((tr.action.aim_dy - m1).powi(2) / (std1 * std1) - 1.0);
+
+            cat_logit_grad_slice(&p_move, tr.action.move_dir as usize, d_lp, ent_w, &mut d_move[b]);
+            cat_logit_grad_slice(&p_jump, tr.action.jump as usize, d_lp, ent_w, &mut d_jump[b]);
+            cat_logit_grad_slice(&p_mode, mode_idx, d_lp, ent_w, &mut d_mode[b]);
+            cat_logit_grad_slice(&p_main, tr.action.main_hand as usize, d_lp, ent_w, &mut d_main[b]);
+            cat_logit_grad_slice(&p_off, tr.action.off_hand as usize, d_lp, ent_w, &mut d_off[b]);
+        }
+
+        let off_sp = 0;
+        let off_fc = off_sp + self.spatial_fc.w.len() + self.spatial_fc.b.len();
+        let off_wz = off_fc + self.fc_fused.w.len() + self.fc_fused.b.len();
+        let off_uz = off_wz + self.gru.w_z.w.len() + self.gru.w_z.b.len();
+        let off_wr = off_uz + self.gru.u_z.w.len() + self.gru.u_z.b.len();
+        let off_ur = off_wr + self.gru.w_r.w.len() + self.gru.w_r.b.len();
+        let off_wn = off_ur + self.gru.u_r.w.len() + self.gru.u_r.b.len();
+        let off_un = off_wn + self.gru.w_n.w.len() + self.gru.w_n.b.len();
+        let mut cursor = off_un + self.gru.u_n.w.len() + self.gru.u_n.b.len();
+
+        let mut d_hs = [[0.0_f32; GRU_DIM_V2]; 4];
+        macro_rules! bp_head4 {
+            ($layer:expr, $dy:expr) => {{
+                let wl = $layer.w.len();
+                let bl = $layer.b.len();
+                let (gw, gb) = grads[cursor..cursor + wl + bl].split_at_mut(wl);
+                $layer.backward_batch4(&hs, &$dy, &mut d_hs, gw, gb);
+                cursor += wl + bl;
+            }};
+        }
+
+        bp_head4!(self.head_aim, d_aim_raw);
+        grads[cursor] += d_log_std0;
+        grads[cursor + 1] += d_log_std1;
+        cursor += 2;
+        bp_head4!(self.head_move, d_move);
+        bp_head4!(self.head_jump, d_jump);
+        bp_head4!(self.head_mode, d_mode);
+        bp_head4!(self.head_main_rune, d_main);
+        bp_head4!(self.head_off_rune, d_off);
+        bp_head4!(self.head_value, d_vals);
+        let _ = cursor;
+
+        let mut d_n_pre = [[0.0_f32; GRU_DIM_V2]; 4];
+        let mut d_z_pre = [[0.0_f32; GRU_DIM_V2]; 4];
+        for b in 0..4 {
+            let gc = &gcs[b];
+            for i in 0..GRU_DIM_V2 {
+                let dh = d_hs[b][i];
+                d_n_pre[b][i] = dh * (1.0 - gc.z[i]) * (1.0 - gc.n[i] * gc.n[i]);
+                d_z_pre[b][i] = dh * (h_prevs[b][i] - gc.n[i]) * gc.z[i] * (1.0 - gc.z[i]);
+            }
+        }
+
+        let mut d_mlps = [[0.0_f32; MLP_DIM_V2]; 4];
+        let mut d_rhs = [[0.0_f32; GRU_DIM_V2]; 4];
+        let rhs = [gcs[0].rh, gcs[1].rh, gcs[2].rh, gcs[3].rh];
+
+        {
+            let wl = self.gru.w_n.w.len();
+            let bl = self.gru.w_n.b.len();
+            let (gw, gb) = grads[off_wn..off_wn + wl + bl].split_at_mut(wl);
+            self.gru.w_n.backward_batch4(&mlp_outs, &d_n_pre, &mut d_mlps, gw, gb);
+        }
+        {
+            let wl = self.gru.u_n.w.len();
+            let bl = self.gru.u_n.b.len();
+            let (gw, gb) = grads[off_un..off_un + wl + bl].split_at_mut(wl);
+            self.gru.u_n.backward_batch4(&rhs, &d_n_pre, &mut d_rhs, gw, gb);
+        }
+        let mut d_r_pre = [[0.0_f32; GRU_DIM_V2]; 4];
+        for b in 0..4 {
+            let gc = &gcs[b];
+            for i in 0..GRU_DIM_V2 {
+                d_r_pre[b][i] = d_rhs[b][i] * h_prevs[b][i] * gc.r[i] * (1.0 - gc.r[i]);
+            }
+        }
+        {
+            let wl = self.gru.w_r.w.len();
+            let bl = self.gru.w_r.b.len();
+            let (gw, gb) = grads[off_wr..off_wr + wl + bl].split_at_mut(wl);
+            self.gru.w_r.backward_batch4(&mlp_outs, &d_r_pre, &mut d_mlps, gw, gb);
+        }
+        {
+            let wl = self.gru.u_r.w.len();
+            let bl = self.gru.u_r.b.len();
+            let (gw, gb) = grads[off_ur..off_ur + wl + bl].split_at_mut(wl);
+            self.gru.u_r.backward_batch4_no_dx(&h_prevs, &d_r_pre, gw, gb);
+        }
+        {
+            let wl = self.gru.w_z.w.len();
+            let bl = self.gru.w_z.b.len();
+            let (gw, gb) = grads[off_wz..off_wz + wl + bl].split_at_mut(wl);
+            self.gru.w_z.backward_batch4(&mlp_outs, &d_z_pre, &mut d_mlps, gw, gb);
+        }
+        {
+            let wl = self.gru.u_z.w.len();
+            let bl = self.gru.u_z.b.len();
+            let (gw, gb) = grads[off_uz..off_uz + wl + bl].split_at_mut(wl);
+            self.gru.u_z.backward_batch4_no_dx(&h_prevs, &d_z_pre, gw, gb);
+        }
+
+        let mut d_mlp_pre = [[0.0_f32; MLP_DIM_V2]; 4];
+        for b in 0..4 {
+            for i in 0..MLP_DIM_V2 {
+                d_mlp_pre[b][i] = d_mlps[b][i] * (1.0 - mlp_outs[b][i] * mlp_outs[b][i]);
+            }
+        }
+        let mut d_fused = [[0.0_f32; FUSED_IN_DIM]; 4];
+        {
+            let wl = self.fc_fused.w.len();
+            let bl = self.fc_fused.b.len();
+            let (gw, gb) = grads[off_fc..off_fc + wl + bl].split_at_mut(wl);
+            self.fc_fused.backward_batch4(&fused_ins, &d_mlp_pre, &mut d_fused, gw, gb);
+        }
+        let mut d_sp_pre = [[0.0_f32; SPATIAL_EMBED_DIM]; 4];
+        for b in 0..4 {
+            for i in 0..SPATIAL_EMBED_DIM {
+                let e = spatial_embs[b][i];
+                d_sp_pre[b][i] = d_fused[b][SCALAR_OBS_DIM + i] * (1.0 - e * e);
+            }
+        }
+        {
+            let wl = self.spatial_fc.w.len();
+            let bl = self.spatial_fc.b.len();
+            let (gw, gb) = grads[off_sp..off_sp + wl + bl].split_at_mut(wl);
+            self.spatial_fc.backward_batch4_no_dx(&pools, &d_sp_pre, gw, gb);
+        }
+
+        (sum_pl, sum_vl, sum_en)
     }
 
     fn accumulate_sample_grad(

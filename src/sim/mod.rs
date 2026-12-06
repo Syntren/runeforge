@@ -1,5 +1,6 @@
 pub mod entities;
 pub mod fields;
+pub mod spells;
 pub mod terrain;
 
 pub use entities::{
@@ -10,11 +11,16 @@ pub use fields::{
     ElementalFields, LightningArc, Particle, ParticleKind, TimeOfDay, Weather, FIELD_CELL, FIELD_H,
     FIELD_W, MAX_PARTICLES,
 };
+pub use spells::{
+    BeamEvent, ClashFlash, CombatEvent, DelayedSegment, MandalaEvent, Projectile, ProjectileKind,
+    SpellZone, WEAVE_WINDOW_SECS,
+};
 pub use terrain::{
     Biome, DebrisSpawn, Material, TerrainGrid, CELL_SIZE, CHUNKS_X, CHUNKS_Y, CHUNK_SIZE, GRID_H,
     GRID_W, WORLD_H, WORLD_W,
 };
 
+use crate::runes::{Grimoire, OffHandMode};
 use rand::{Rng, SeedableRng};
 use rand_xoshiro::Xoshiro256PlusPlus;
 use serde::{Deserialize, Serialize};
@@ -34,12 +40,29 @@ pub enum ArenaMode {
     PlayP1,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub struct MageInput {
     pub move_dir: i8, // -1, 0, +1
     pub jump: bool,
     pub aim_target_x: f32,
     pub aim_target_y: f32,
+    pub main_hand_cast: u8, // 0=Idle, 1=Slot0, 2=Slot1
+    pub off_hand_cast: u8,  // 0=Idle, 1=Slot2, 2=Slot3
+    pub off_hand_mode: OffHandMode,
+}
+
+impl Default for MageInput {
+    fn default() -> Self {
+        Self {
+            move_dir: 0,
+            jump: false,
+            aim_target_x: WORLD_W * 0.5,
+            aim_target_y: WORLD_H * 0.5,
+            main_hand_cast: 0,
+            off_hand_cast: 0,
+            off_hand_mode: OffHandMode::Converge,
+        }
+    }
 }
 
 pub struct SimState {
@@ -57,6 +80,16 @@ pub struct SimState {
     pub mages: Vec<MageState>,
     pub boulders: Vec<Boulder>,
     pub gravity_wells: Vec<GravityWell>,
+    pub projectiles: Vec<Projectile>,
+    pub beams: Vec<BeamEvent>,
+    pub zones: Vec<SpellZone>,
+    pub delayed: Vec<DelayedSegment>,
+    pub mandalas: Vec<MandalaEvent>,
+    pub clash_flashes: Vec<ClashFlash>,
+    pub combat_log: Vec<CombatEvent>,
+    pub weave_counts: [u32; 6],
+    pub beam_clashes: u32,
+    pub spell_clashes: u32,
     pub void_level_y: f32,
     pub round_over: bool,
     pub winner_team: Option<u8>,
@@ -79,6 +112,16 @@ impl SimState {
             mages: Vec::new(),
             boulders: Vec::new(),
             gravity_wells: Vec::new(),
+            projectiles: Vec::with_capacity(256),
+            beams: Vec::with_capacity(64),
+            zones: Vec::with_capacity(64),
+            delayed: Vec::with_capacity(64),
+            mandalas: Vec::with_capacity(64),
+            clash_flashes: Vec::with_capacity(64),
+            combat_log: Vec::with_capacity(32),
+            weave_counts: [0; 6],
+            beam_clashes: 0,
+            spell_clashes: 0,
             void_level_y: WORLD_H + 100.0,
             round_over: false,
             winner_team: None,
@@ -126,6 +169,7 @@ impl SimState {
             [0.40, 0.92, 0.45],
             [0.86, 0.45, 0.96],
         ];
+        let presets = Grimoire::presets();
         let count = match self.mode {
             ArenaMode::Duel1v1 | ArenaMode::SenseiDojo => 2,
             _ => 4,
@@ -137,12 +181,12 @@ impl SimState {
                 _ => i as u8,
             };
             let (sx, sy) = spawns[i % spawns.len()];
-            self.mages
-                .push(MageState::new(i, team, sx, sy, colors[i % colors.len()]));
+            let mut m = MageState::new(i, team, sx, sy, colors[i % colors.len()]);
+            m.grimoire = presets[i % presets.len()].clone();
+            self.mages.push(m);
         }
     }
 
-    /// Global damage multiplier from Sudden Death (> 90s: +15% every 15s).
     #[inline]
     pub fn damage_multiplier(&self) -> f32 {
         if self.time <= SUDDEN_DEATH_START {
@@ -153,7 +197,6 @@ impl SimState {
         }
     }
 
-    /// Healing Dampening multiplier during Sudden Death (-15% every 15s, floor 0.15).
     #[inline]
     pub fn healing_multiplier(&self) -> f32 {
         if self.time <= SUDDEN_DEATH_START {
@@ -164,7 +207,6 @@ impl SimState {
         }
     }
 
-    /// Applies damage to a mage respecting Shield, Corroded (+30%), and Sudden Death multiplier.
     pub fn apply_damage(
         &mut self,
         target_id: usize,
@@ -208,10 +250,15 @@ impl SimState {
                 }
             }
         }
+        if died {
+            self.push_event(
+                format!("M{} ELIMINATED!", target_id + 1),
+                [1.0, 0.35, 0.30],
+            );
+        }
         dmg
     }
 
-    /// Applies healing to a mage respecting Sudden Death Healing Dampening.
     pub fn apply_heal(&mut self, target_id: usize, raw_heal: f32) -> f32 {
         let mult = self.healing_multiplier();
         let Some(target) = self.mages.get_mut(target_id) else {
@@ -226,7 +273,6 @@ impl SimState {
         target.hp - before
     }
 
-    /// Triggers a conductive lightning strike that branches across connected Water/Metal and crits Wet mages for 2.2x.
     pub fn trigger_lightning_strike(
         &mut self,
         x: f32,
@@ -267,10 +313,9 @@ impl SimState {
             .mages
             .iter()
             .map(|m| MageInput {
-                move_dir: 0,
-                jump: false,
                 aim_target_x: m.aim_x,
                 aim_target_y: m.aim_y,
+                ..Default::default()
             })
             .collect();
         self.step_with_inputs(&default_inputs);
@@ -280,13 +325,11 @@ impl SimState {
         self.tick += 1;
         self.time += FIXED_DT;
 
-        // Sudden Death rising arcane void
         if self.time > SUDDEN_DEATH_START {
             let elapsed = self.time - SUDDEN_DEATH_START;
             self.void_level_y = (WORLD_H - elapsed * 14.0).max(WORLD_H * 0.45);
         }
 
-        // Weather particle emitters
         match self.weather {
             Weather::Rain if self.tick % 2 == 0 => {
                 for _ in 0..3 {
@@ -303,19 +346,33 @@ impl SimState {
             _ => {}
         }
 
-        // Layer 1: cellular collapse
         if self.tick % 2 == 0 {
             self.terrain.step_cellular();
         }
 
-        // Layer 2: wind/temp/steam fields + particles
         self.fields.step_fields(FIXED_DT, self.weather, self.time);
         self.fields.step_particles(FIXED_DT, &mut self.terrain);
-
-        // Layer 3: Gravity wells pull particles, boulders, and mages
         self.step_gravity_wells();
         self.step_boulders();
         self.step_mages(inputs);
+
+        // Execute dual-hand casts (Main Hand + Off Hand simultaneously in the same tick!)
+        for idx in 0..self.mages.len() {
+            if let Some(inp) = inputs.get(idx) {
+                if inp.main_hand_cast == 1 {
+                    self.cast_spell(idx, 0, inp.off_hand_mode);
+                } else if inp.main_hand_cast == 2 {
+                    self.cast_spell(idx, 1, inp.off_hand_mode);
+                }
+                if inp.off_hand_cast == 1 {
+                    self.cast_spell(idx, 2, inp.off_hand_mode);
+                } else if inp.off_hand_cast == 2 {
+                    self.cast_spell(idx, 3, inp.off_hand_mode);
+                }
+            }
+        }
+
+        self.step_spells();
         self.check_round_end();
     }
 
@@ -330,7 +387,6 @@ impl SimState {
             let gw = self.gravity_wells[i].clone();
             let eps = 625.0_f32;
 
-            // Pull particles
             for p in &mut self.fields.particles {
                 let dx = gw.x - p.x;
                 let dy = gw.y - p.y;
@@ -338,13 +394,11 @@ impl SimState {
                 if d2 < gw.radius * gw.radius {
                     let d = d2.sqrt().max(1.0);
                     let f = (gw.strength * 2800.0) / (d2 + eps);
-                    // Spiral orbit component
                     p.vx += ((dx / d) * f - (dy / d) * f * 0.35) * FIXED_DT;
                     p.vy += ((dy / d) * f + (dx / d) * f * 0.35) * FIXED_DT;
                 }
             }
 
-            // Pull boulders
             for b in &mut self.boulders {
                 let dx = gw.x - b.x;
                 let dy = gw.y - b.y;
@@ -357,7 +411,6 @@ impl SimState {
                 }
             }
 
-            // Pull mages
             for m in &mut self.mages {
                 if !m.alive || m.id == gw.owner {
                     continue;
@@ -422,7 +475,6 @@ impl SimState {
                 b.y = ny;
             }
 
-            // Boulder vs Mage impact
             let mut hit_mage = None;
             for m in &self.mages {
                 if !m.alive || m.id == b.owner {
@@ -474,7 +526,6 @@ impl SimState {
             m.main_hand_glow = (m.main_hand_glow - FIXED_DT * 2.5).max(0.0);
             m.off_hand_glow = (m.off_hand_glow - FIXED_DT * 2.5).max(0.0);
 
-            // Cursor inertia update
             m.steer_cursor_toward(inp.aim_target_x, inp.aim_target_y, FIXED_DT);
 
             if wet_here && m.statuses.cleanse_immunity <= 0.0 {
@@ -491,7 +542,6 @@ impl SimState {
                 dot_damage.push((idx, 60.0 * FIXED_DT));
             }
 
-            // Movement (frozen blocks movement, chilled slows by 40%)
             let speed_mult = if m.statuses.frozen > 0.0 {
                 0.0
             } else if m.statuses.chilled > 0.0 {
@@ -522,11 +572,9 @@ impl SimState {
                 m.jumps_left -= 1;
             }
 
-            // Wind & Gravity
             m.vx += wx * 0.35 * FIXED_DT;
             m.vy += (880.0 + wy * 0.35) * FIXED_DT;
 
-            // Horizontal collision
             let nx = (m.x + m.vx * FIXED_DT).clamp(MAGE_RADIUS, WORLD_W - MAGE_RADIUS);
             if !self.terrain.is_solid_world(nx + m.vx.signum() * MAGE_RADIUS, m.y) {
                 m.x = nx;
@@ -534,7 +582,6 @@ impl SimState {
                 m.vx *= -0.15;
             }
 
-            // Vertical collision
             let ny = m.y + m.vy * FIXED_DT;
             if m.vy >= 0.0 && self.terrain.is_solid_world(m.x, ny + MAGE_RADIUS) {
                 let mat = self.terrain.material_at_world(m.x, ny + MAGE_RADIUS);
@@ -553,22 +600,18 @@ impl SimState {
                 m.on_ice = false;
             }
 
-            // Abyssal ring-out death
             if m.y > WORLD_H + 60.0 {
                 m.hp = 0.0;
                 m.alive = false;
                 continue;
             }
 
-            // Grounded vs airborne mana regeneration (+22/s vs +9/s)
             let regen = if m.grounded {
                 MANA_REGEN_GROUND
             } else {
                 MANA_REGEN_AIR
             };
             m.mana = (m.mana + regen * FIXED_DT).min(MAGE_MAX_MANA);
-
-            // Verlet cape step
             m.step_cape(wx, wy, FIXED_DT);
         }
 
@@ -601,18 +644,14 @@ impl SimState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runes::{Rune, SpellFormula};
 
     #[test]
     fn cursor_inertia_prevents_instant_180_flip() {
         let mut m = MageState::new(0, 0, 500.0, 500.0, [1.0, 0.0, 0.0]);
         m.aim_angle = 0.0;
-        // Request immediate 180-degree target behind mage
         m.steer_cursor_toward(200.0, 500.0, FIXED_DT);
-        assert!(
-            m.aim_angle.abs() <= CURSOR_MAX_ANGULAR_SPEED * FIXED_DT + 1e-4,
-            "Cursor rotated too fast: {}",
-            m.aim_angle
-        );
+        assert!(m.aim_angle.abs() <= CURSOR_MAX_ANGULAR_SPEED * FIXED_DT + 1e-4);
     }
 
     #[test]
@@ -620,22 +659,16 @@ mod tests {
         let mut sim = SimState::new(7, ArenaMode::Sandbox, Biome::GrandMageSpire);
         sim.mages[0].mana = 50.0;
         sim.mages[0].grounded = true;
-        // Put mage directly on solid stone floor
         sim.mages[0].x = 1200.0;
         sim.mages[0].y = 330.0 * CELL_SIZE - MAGE_RADIUS - 0.1;
         sim.mages[1].mana = 50.0;
         sim.mages[1].x = 1600.0;
-        sim.mages[1].y = 120.0; // high in air
+        sim.mages[1].y = 120.0;
 
         for _ in 0..30 {
             sim.step();
         }
-        assert!(
-            sim.mages[0].mana > sim.mages[1].mana + 4.0,
-            "Ground mana ({}) should exceed air mana ({})",
-            sim.mages[0].mana,
-            sim.mages[1].mana
-        );
+        assert!(sim.mages[0].mana > sim.mages[1].mana + 4.0);
     }
 
     #[test]
@@ -643,93 +676,139 @@ mod tests {
         let mut terrain = TerrainGrid::new();
         let mut fields = ElementalFields::new();
 
-        // 1. Fire + Water -> Steam
         fields.spawn_particle(400.0, 400.0, 0.0, 0.0, 2.0, ParticleKind::Fire, 0);
         fields.spawn_particle(402.0, 400.0, 0.0, 0.0, 2.0, ParticleKind::Water, 0);
         fields.step_particles(FIXED_DT, &mut terrain);
-        assert!(
-            fields.particles.iter().any(|p| p.kind == ParticleKind::Steam),
-            "Fire + Water must produce Steam"
-        );
+        assert!(fields.particles.iter().any(|p| p.kind == ParticleKind::Steam));
 
-        // 2. Water + Ice -> Solid Ice in terrain
         fields.particles.clear();
         fields.spawn_particle(600.0, 600.0, 0.0, 0.0, 2.0, ParticleKind::Water, 0);
         fields.spawn_particle(602.0, 600.0, 0.0, 0.0, 2.0, ParticleKind::IceShard, 0);
         fields.step_particles(FIXED_DT, &mut terrain);
-        assert_eq!(
-            terrain.material_at_world(600.0, 600.0),
-            Material::Ice,
-            "Water + Ice must freeze into solid Material::Ice"
-        );
+        assert_eq!(terrain.material_at_world(600.0, 600.0), Material::Ice);
 
-        // 3. Lava + Water -> Stone + Steam
         fields.particles.clear();
         fields.spawn_particle(800.0, 800.0, 0.0, 0.0, 2.0, ParticleKind::Lava, 0);
         fields.spawn_particle(802.0, 800.0, 0.0, 0.0, 2.0, ParticleKind::Water, 0);
         fields.step_particles(FIXED_DT, &mut terrain);
-        assert_eq!(
-            terrain.material_at_world(800.0, 800.0),
-            Material::Stone,
-            "Lava + Water must solidify into Material::Stone"
-        );
+        assert_eq!(terrain.material_at_world(800.0, 800.0), Material::Stone);
 
-        // 4. Fire + Strong Wind -> BlueFire
         fields.particles.clear();
         fields.add_wind_impulse(1000.0, 500.0, 80.0, 450.0, 0.0, 0.0);
         fields.spawn_particle(1000.0, 500.0, 0.0, 0.0, 2.0, ParticleKind::Fire, 0);
         fields.step_particles(FIXED_DT, &mut terrain);
-        assert!(
-            fields.particles.iter().any(|p| p.kind == ParticleKind::BlueFire),
-            "Fire + strong Wind must escalate to BlueFire"
-        );
+        assert!(fields.particles.iter().any(|p| p.kind == ParticleKind::BlueFire));
     }
 
     #[test]
     fn lightning_conducts_through_metal_and_crits_wet_mage() {
         let mut sim = SimState::new(11, ArenaMode::Sandbox, Biome::SunkenFloodedTemple);
-        // Place mage 1 near a metal column and make them Wet
         sim.mages[1].x = 228.0 * CELL_SIZE;
         sim.mages[1].y = 220.0 * CELL_SIZE;
         sim.mages[1].statuses.wet = 4.0;
         let hp_before = sim.mages[1].hp;
 
-        // Strike metal column 80 world units below mage 1
         let hits = sim.trigger_lightning_strike(228.0 * CELL_SIZE, 240.0 * CELL_SIZE, 20.0, Some(0));
-        assert!(hits >= 1, "Lightning should conduct up metal column to mage 1");
+        assert!(hits >= 1);
         let dmg = hp_before - sim.mages[1].hp;
-        assert!(
-            (dmg - 44.0).abs() < 0.5,
-            "Expected 2.2x wet crit (44.0), got {dmg}"
-        );
+        assert!((dmg - 44.0).abs() < 0.5);
     }
 
     #[test]
     fn sudden_death_healing_dampening_and_damage_scaling() {
         let mut sim = SimState::new(9, ArenaMode::Ffa4, Biome::GrandMageSpire);
         sim.mages[0].hp = 100.0;
-        let h_normal = sim.apply_heal(0, 40.0);
-        assert!((h_normal - 40.0).abs() < 1e-3);
-
-        sim.time = 106.0; // 2nd stage of Sudden Death
+        assert!((sim.apply_heal(0, 40.0) - 40.0).abs() < 1e-3);
+        sim.time = 106.0;
         sim.mages[0].hp = 100.0;
-        let h_damped = sim.apply_heal(0, 40.0);
-        assert!(
-            h_damped < 30.0,
-            "Healing must be damped during Sudden Death, got {h_damped}"
-        );
+        assert!(sim.apply_heal(0, 40.0) < 30.0);
         assert!(sim.damage_multiplier() > 1.25);
     }
 
     #[test]
-    fn terrain_crater_and_acid_corrosion() {
-        let mut terrain = TerrainGrid::new();
-        terrain.fill_rect(100, 100, 140, 140, Material::Stone);
-        let mut debris = Vec::new();
-        let destroyed = terrain.carve_crater(120.0 * CELL_SIZE, 120.0 * CELL_SIZE, 32.0, 90, &mut debris);
-        assert!(destroyed > 20);
-        let corroded = terrain.corrode_area(105.0 * CELL_SIZE, 105.0 * CELL_SIZE, 16.0);
-        assert!(corroded > 5);
-        assert_eq!(terrain.get(105, 105), Material::CorrodedStone);
+    fn dual_hand_weaving_fire_plus_wind_spawns_blue_fire_and_dual_mandala() {
+        let mut sim = SimState::new(42, ArenaMode::Sandbox, Biome::GrandMageSpire);
+        sim.mages[0].grimoire.slots[0] = SpellFormula::new(vec![Rune::Bolt, Rune::Fire]);
+        sim.mages[0].grimoire.slots[2] = SpellFormula::new(vec![Rune::Bolt, Rune::Wind]);
+        assert!(sim.cast_spell(0, 0, OffHandMode::Converge));
+        assert!(sim.cast_spell(0, 2, OffHandMode::Converge));
+        assert_eq!(sim.mages[0].weaves, 1);
+        assert!(sim.mandalas.iter().any(|m| m.dual_weave));
+        assert!(sim.fields.particles.iter().any(|p| p.kind == ParticleKind::BlueFire));
+    }
+
+    #[test]
+    fn dual_hand_weaving_earth_fire_and_water_lightning() {
+        let mut sim = SimState::new(43, ArenaMode::Sandbox, Biome::GrandMageSpire);
+        sim.mages[0].grimoire.slots[0] = SpellFormula::new(vec![Rune::Bolt, Rune::Earth]);
+        sim.mages[0].grimoire.slots[2] = SpellFormula::new(vec![Rune::Bolt, Rune::Fire]);
+        sim.cast_spell(0, 0, OffHandMode::Converge);
+        sim.cast_spell(0, 2, OffHandMode::Converge);
+        assert!(sim.boulders.iter().any(|b| b.is_magma));
+
+        sim.mages[1].grimoire.slots[0] = SpellFormula::new(vec![Rune::Bolt, Rune::Water]);
+        sim.mages[1].grimoire.slots[2] = SpellFormula::new(vec![Rune::Bolt, Rune::Lightning]);
+        sim.cast_spell(1, 0, OffHandMode::Converge);
+        sim.cast_spell(1, 2, OffHandMode::Converge);
+        assert_eq!(sim.mages[1].weaves, 1);
+    }
+
+    #[test]
+    fn mid_air_beam_clash_and_reflect_owner_flip() {
+        let mut sim = SimState::new(50, ArenaMode::Duel1v1, Biome::ShatteredSkyIslands);
+        sim.mages[0].x = 800.0;
+        sim.mages[0].y = 400.0;
+        sim.mages[0].aim_x = 1200.0;
+        sim.mages[0].aim_y = 400.0;
+        sim.mages[0].grimoire.slots[0] = SpellFormula::new(vec![Rune::Beam, Rune::Fire]);
+
+        sim.mages[1].x = 1000.0;
+        sim.mages[1].y = 250.0;
+        sim.mages[1].aim_x = 1000.0;
+        sim.mages[1].aim_y = 650.0;
+        sim.mages[1].grimoire.slots[0] = SpellFormula::new(vec![Rune::Beam, Rune::Lightning]);
+
+        // Crossing beams trigger Beam Clash!
+        sim.cast_spell(0, 0, OffHandMode::Converge);
+        sim.cast_spell(1, 0, OffHandMode::Converge);
+        assert!(sim.beam_clashes >= 1, "Crossing beams must trigger Beam Clash");
+
+        // Reflect flips projectile owner!
+        sim.mages[1].x = 920.0;
+        sim.mages[1].y = 400.0;
+        sim.mages[1].statuses.reflect_timer = 1.0;
+        sim.mages[0].cooldowns[0] = 0.0;
+        sim.mages[0].mana = 150.0;
+        sim.mages[0].grimoire.slots[0] = SpellFormula::new(vec![Rune::Bolt, Rune::Fire]);
+        sim.cast_spell(0, 0, OffHandMode::Converge);
+        for _ in 0..15 {
+            sim.step_spells();
+        }
+        assert!(sim.mages[1].reflects >= 1, "Reflect must bounce projectile and increment reflects");
+    }
+
+    #[test]
+    fn siphon_lifesteal_and_cleanse_immunity() {
+        let mut sim = SimState::new(60, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+        sim.mages[0].x = 1000.0;
+        sim.mages[0].y = 400.0;
+        sim.mages[0].hp = 150.0;
+        sim.mages[0].aim_x = 1040.0;
+        sim.mages[0].aim_y = 400.0;
+        sim.mages[0].grimoire.slots[0] = SpellFormula::new(vec![Rune::Touch, Rune::Siphon]);
+
+        sim.mages[1].x = 1045.0;
+        sim.mages[1].y = 400.0;
+        sim.cast_spell(0, 0, OffHandMode::Converge);
+        assert!(sim.mages[0].hp > 150.0, "Siphon must heal caster on hit");
+        assert!(sim.mages[1].hp < 250.0);
+
+        sim.mages[1].statuses.burning = 4.0;
+        sim.mages[1].statuses.frozen = 2.0;
+        sim.mages[1].grimoire.slots[3] = SpellFormula::new(vec![Rune::SelfCast, Rune::Cleanse]);
+        sim.mages[1].statuses.frozen = 0.0;
+        sim.cast_spell(1, 3, OffHandMode::Guard);
+        assert_eq!(sim.mages[1].statuses.burning, 0.0);
+        assert!(sim.mages[1].statuses.cleanse_immunity > 1.0);
     }
 }

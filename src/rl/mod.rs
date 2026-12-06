@@ -7,7 +7,7 @@ pub use obs::{
     build_observation, build_observation_into, compute_action_mask, compute_step_reward,
     ActionMask, DualHandAction, RewardSnapshot, OBS_DIM,
 };
-pub use ppo::{
+pub use ppo::{fast_tanh, 
     sigmoid, softmax2, softmax3, ForwardOut, GruCache, GruCell, LinearLayer, PolicyNet, PpoStats,
     RlConfig, Transition, CHECKPOINT_VERSION, HIDDEN_DIM,
 };
@@ -18,6 +18,17 @@ mod tests {
     use crate::sim::{ArenaMode, Biome, SimState};
     use rand::SeedableRng;
     use rand_xoshiro::Xoshiro256PlusPlus;
+
+    #[test]
+    fn fast_tanh_and_sigmoid_accuracy_under_1e4() {
+        for i in -600..=600 {
+            let x = (i as f32) * 0.01;
+            let err_t = (fast_tanh(x) - x.tanh()).abs();
+            let err_s = (sigmoid(x) - (1.0 / (1.0 + (-x).exp()))).abs();
+            assert!(err_t < 1e-4, "fast_tanh err {err_t} at x={x}");
+            assert!(err_s < 1e-4, "fast_sigmoid err {err_s} at x={x}");
+        }
+    }
 
     #[test]
     fn action_masking_gives_zero_probability_to_unavailable_slots() {

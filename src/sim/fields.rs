@@ -1,3 +1,4 @@
+use wide::f32x8;
 use crate::sim::terrain::{Material, TerrainGrid, CELL_SIZE, GRID_H, GRID_W, WORLD_H, WORLD_W};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -66,10 +67,19 @@ pub struct ElementalFields {
     pub temp: Vec<f32>,
     pub steam: Vec<f32>,
     pub water_density: Vec<u16>,
-    pub particles: Vec<Particle>,
+    pub px: Vec<f32>,
+    pub py: Vec<f32>,
+    pub pvx: Vec<f32>,
+    pub pvy: Vec<f32>,
+    pub plife: Vec<f32>,
+    pub pmax_life: Vec<f32>,
+    pub pkind: Vec<ParticleKind>,
+    pub powner: Vec<i8>,
     pub lightning_arcs: Vec<LightningArc>,
     pub visited_stamp: Vec<u32>,
     pub current_stamp: u32,
+    pub cell_flags: Vec<u8>,
+    pub spawn_scratch: Vec<Particle>,
 }
 
 impl ElementalFields {
@@ -82,17 +92,27 @@ impl ElementalFields {
             temp: vec![20.0; n],
             steam: vec![0.0; n],
             water_density: vec![0; n],
-            particles: Vec::with_capacity(MAX_PARTICLES),
+            px: Vec::with_capacity(MAX_PARTICLES),
+            py: Vec::with_capacity(MAX_PARTICLES),
+            pvx: Vec::with_capacity(MAX_PARTICLES),
+            pvy: Vec::with_capacity(MAX_PARTICLES),
+            plife: Vec::with_capacity(MAX_PARTICLES),
+            pmax_life: Vec::with_capacity(MAX_PARTICLES),
+            pkind: Vec::with_capacity(MAX_PARTICLES),
+            powner: Vec::with_capacity(MAX_PARTICLES),
             lightning_arcs: Vec::with_capacity(256),
             visited_stamp: vec![0; n],
             current_stamp: 1,
+            cell_flags: vec![0u8; n],
+            spawn_scratch: Vec::with_capacity(256),
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn field_coords(wx: f32, wy: f32) -> (usize, usize) {
-        let fx = ((wx / FIELD_CELL).floor() as isize).clamp(0, (FIELD_W - 1) as isize) as usize;
-        let fy = ((wy / FIELD_CELL).floor() as isize).clamp(0, (FIELD_H - 1) as isize) as usize;
+        const INV_FIELD_CELL: f32 = 1.0 / FIELD_CELL;
+        let fx = ((wx * INV_FIELD_CELL) as usize).min(FIELD_W - 1);
+        let fy = ((wy * INV_FIELD_CELL) as usize).min(FIELD_H - 1);
         (fx, fy)
     }
 
@@ -153,6 +173,35 @@ impl ElementalFields {
     }
 
     #[inline]
+    pub fn particle_count(&self) -> usize {
+        self.px.len()
+    }
+
+    #[inline]
+    pub fn clear_particles(&mut self) {
+        self.px.clear();
+        self.py.clear();
+        self.pvx.clear();
+        self.pvy.clear();
+        self.plife.clear();
+        self.pmax_life.clear();
+        self.pkind.clear();
+        self.powner.clear();
+    }
+
+    #[inline]
+    fn swap_remove_particle(&mut self, i: usize) {
+        self.px.swap_remove(i);
+        self.py.swap_remove(i);
+        self.pvx.swap_remove(i);
+        self.pvy.swap_remove(i);
+        self.plife.swap_remove(i);
+        self.pmax_life.swap_remove(i);
+        self.pkind.swap_remove(i);
+        self.powner.swap_remove(i);
+    }
+
+    #[inline]
     pub fn spawn_particle(
         &mut self,
         x: f32,
@@ -163,74 +212,100 @@ impl ElementalFields {
         kind: ParticleKind,
         owner: i8,
     ) {
-        if self.particles.len() >= MAX_PARTICLES {
-            // Recycle oldest non-liquid particle or overwrite slot 0
+        if self.px.len() >= MAX_PARTICLES {
             let slot = (x as usize ^ y as usize) % MAX_PARTICLES;
-            self.particles[slot] = Particle {
-                x,
-                y,
-                vx,
-                vy,
-                life,
-                max_life: life,
-                kind,
-                owner,
-            };
+            self.px[slot] = x;
+            self.py[slot] = y;
+            self.pvx[slot] = vx;
+            self.pvy[slot] = vy;
+            self.plife[slot] = life;
+            self.pmax_life[slot] = life;
+            self.pkind[slot] = kind;
+            self.powner[slot] = owner;
         } else {
-            self.particles.push(Particle {
-                x,
-                y,
-                vx,
-                vy,
-                life,
-                max_life: life,
-                kind,
-                owner,
-            });
+            self.px.push(x);
+            self.py.push(y);
+            self.pvx.push(vx);
+            self.pvy.push(vy);
+            self.plife.push(life);
+            self.pmax_life.push(life);
+            self.pkind.push(kind);
+            self.powner.push(owner);
         }
     }
 
     pub fn step_fields(&mut self, dt: f32, weather: Weather, time: f32) {
-        // Weather ambient forcing
         let weather_wind_x = match weather {
             Weather::Windstorm => 210.0 * (time * 0.7).sin().signum() * (0.6 + 0.4 * (time * 1.3).cos()),
             Weather::Rain => 35.0,
             _ => 0.0,
         };
 
-        // Decay & simple 4-neighbor diffusion of wind, pressure, temp, steam
-        let damp_w = (1.0 - 1.6 * dt).max(0.0);
-        let damp_p = (1.0 - 4.0 * dt).max(0.0);
-        let damp_s = (1.0 - 0.55 * dt).max(0.0);
+        let damp_w = f32x8::splat((1.0 - 1.6 * dt).max(0.0));
+        let damp_p = f32x8::splat((1.0 - 4.0 * dt).max(0.0));
+        let damp_s = f32x8::splat((1.0 - 0.55 * dt).max(0.0));
+        let w_add = f32x8::splat(weather_wind_x * dt * 1.5);
+        let t_amb = f32x8::splat(20.0);
+        let t_cool = f32x8::splat(0.45 * dt);
+        let t_thresh = f32x8::splat(120.0);
+        let t_lift = f32x8::splat(0.15 * dt);
+        let s_lift = f32x8::splat(28.0 * dt);
+        let zero = f32x8::splat(0.0);
 
-        for fy in 0..FIELD_H {
-            let row = fy * FIELD_W;
-            for fx in 0..FIELD_W {
-                let idx = row + fx;
-                self.wind_x[idx] = self.wind_x[idx] * damp_w + weather_wind_x * dt * 1.5;
-                self.wind_y[idx] *= damp_w;
-                // Thermal updraft from hot zones & rising steam
-                if self.temp[idx] > 120.0 {
-                    self.wind_y[idx] -= (self.temp[idx] - 120.0) * 0.15 * dt;
-                }
-                if self.steam[idx] > 0.05 {
-                    self.wind_y[idx] -= self.steam[idx] * 28.0 * dt;
-                }
-                self.pressure[idx] *= damp_p;
-                self.temp[idx] += (20.0 - self.temp[idx]) * (0.45 * dt);
-                self.steam[idx] *= damp_s;
-            }
+        let n = FIELD_W * FIELD_H;
+        let wx = &mut self.wind_x[..n];
+        let wy = &mut self.wind_y[..n];
+        let pr = &mut self.pressure[..n];
+        let tp = &mut self.temp[..n];
+        let st = &mut self.steam[..n];
+
+        let mut i = 0;
+        while i < n {
+            let v_wx = f32x8::new([wx[i], wx[i+1], wx[i+2], wx[i+3], wx[i+4], wx[i+5], wx[i+6], wx[i+7]]);
+            let v_wy = f32x8::new([wy[i], wy[i+1], wy[i+2], wy[i+3], wy[i+4], wy[i+5], wy[i+6], wy[i+7]]);
+            let v_pr = f32x8::new([pr[i], pr[i+1], pr[i+2], pr[i+3], pr[i+4], pr[i+5], pr[i+6], pr[i+7]]);
+            let v_tp = f32x8::new([tp[i], tp[i+1], tp[i+2], tp[i+3], tp[i+4], tp[i+5], tp[i+6], tp[i+7]]);
+            let v_st = f32x8::new([st[i], st[i+1], st[i+2], st[i+3], st[i+4], st[i+5], st[i+6], st[i+7]]);
+
+            let n_wx = v_wx * damp_w + w_add;
+            let excess_t = (v_tp - t_thresh).max(zero);
+            let n_wy = v_wy * damp_w - excess_t * t_lift - v_st * s_lift;
+            let n_pr = v_pr * damp_p;
+            let n_tp = v_tp + (t_amb - v_tp) * t_cool;
+            let n_st = v_st * damp_s;
+
+            wx[i..i+8].copy_from_slice(&n_wx.to_array());
+            wy[i..i+8].copy_from_slice(&n_wy.to_array());
+            pr[i..i+8].copy_from_slice(&n_pr.to_array());
+            tp[i..i+8].copy_from_slice(&n_tp.to_array());
+            st[i..i+8].copy_from_slice(&n_st.to_array());
+            i += 8;
         }
 
-        // Propagate pressure gradient into wind velocity (shockwaves)
+        // Vectorized pressure gradient -> wind shockwave propagation
+        let p_scale = f32x8::splat(1.4 * dt);
         for fy in 1..(FIELD_H - 1) {
             let row = fy * FIELD_W;
-            for fx in 1..(FIELD_W - 1) {
+            let mut fx = 1;
+            while fx + 8 < FIELD_W - 1 {
                 let idx = row + fx;
-                let gx = self.pressure[idx + 1] - self.pressure[idx - 1];
-                let gy = self.pressure[idx + FIELD_W] - self.pressure[idx - FIELD_W];
-                self.wind_x[idx] -= gx * 1.4 * dt;
-                self.wind_y[idx] -= gy * 1.4 * dt;
+                let pr_r = f32x8::new([pr[idx+1], pr[idx+2], pr[idx+3], pr[idx+4], pr[idx+5], pr[idx+6], pr[idx+7], pr[idx+8]]);
+                let pr_l = f32x8::new([pr[idx-1], pr[idx], pr[idx+1], pr[idx+2], pr[idx+3], pr[idx+4], pr[idx+5], pr[idx+6]]);
+                let d_b = idx + FIELD_W;
+                let d_t = idx - FIELD_W;
+                let pr_b = f32x8::new([pr[d_b], pr[d_b+1], pr[d_b+2], pr[d_b+3], pr[d_b+4], pr[d_b+5], pr[d_b+6], pr[d_b+7]]);
+                let pr_t = f32x8::new([pr[d_t], pr[d_t+1], pr[d_t+2], pr[d_t+3], pr[d_t+4], pr[d_t+5], pr[d_t+6], pr[d_t+7]]);
+                let v_wx = f32x8::new([wx[idx], wx[idx+1], wx[idx+2], wx[idx+3], wx[idx+4], wx[idx+5], wx[idx+6], wx[idx+7]]);
+                let v_wy = f32x8::new([wy[idx], wy[idx+1], wy[idx+2], wy[idx+3], wy[idx+4], wy[idx+5], wy[idx+6], wy[idx+7]]);
+                wx[idx..idx+8].copy_from_slice(&(v_wx - (pr_r - pr_l) * p_scale).to_array());
+                wy[idx..idx+8].copy_from_slice(&(v_wy - (pr_b - pr_t) * p_scale).to_array());
+                fx += 8;
+            }
+            while fx < FIELD_W - 1 {
+                let idx = row + fx;
+                wx[idx] -= (pr[idx + 1] - pr[idx - 1]) * 1.4 * dt;
+                wy[idx] -= (pr[idx + FIELD_W] - pr[idx - FIELD_W]) * 1.4 * dt;
+                fx += 1;
             }
         }
 
@@ -248,114 +323,114 @@ impl ElementalFields {
 
     /// Steps all elemental particles, liquid flow, and phase transitions (Fire+Water->Steam, Water+Ice->Ice, Lava+Water->Stone+Steam, Acid->Corrode).
     pub fn step_particles(&mut self, dt: f32, terrain: &mut TerrainGrid) {
-        self.water_density.fill(0);
-        // Track per-cell elemental presence for O(N) phase transitions
-        let mut cell_fire = vec![false; FIELD_W * FIELD_H];
-        let mut cell_blue_fire = vec![false; FIELD_W * FIELD_H];
-        let mut cell_water = vec![false; FIELD_W * FIELD_H];
-        let mut cell_ice = vec![false; FIELD_W * FIELD_H];
-        let mut cell_lava = vec![false; FIELD_W * FIELD_H];
+        const F_FIRE: u8 = 1;
+        const F_BLUE: u8 = 2;
+        const F_WATER: u8 = 4;
+        const F_ICE: u8 = 8;
+        const F_LAVA: u8 = 16;
 
-        for p in &self.particles {
-            let (fx, fy) = Self::field_coords(p.x, p.y);
+        // Branchless physics LUT indexed by ParticleKind as usize
+        const GRAV_LUT: [f32; 9] = [680.0, 650.0, 620.0, -130.0, -180.0, -160.0, 520.0, -40.0, 200.0];
+        const WIND_LUT: [f32; 9] = [0.35, 0.30, 0.15, 0.95, 1.05, 1.10, 0.45, 1.00, 0.60];
+        const DRAG_LUT: [f32; 9] = [0.985, 0.985, 0.97, 0.96, 0.97, 0.95, 0.99, 0.97, 0.95];
+
+        self.water_density.fill(0);
+        self.cell_flags.fill(0);
+        self.spawn_scratch.clear();
+
+        let n = self.px.len();
+        for idx in 0..n {
+            let (fx, fy) = Self::field_coords(self.px[idx], self.py[idx]);
             let fidx = fy * FIELD_W + fx;
-            match p.kind {
+            match self.pkind[idx] {
                 ParticleKind::Water => {
-                    cell_water[fidx] = true;
+                    self.cell_flags[fidx] |= F_WATER;
                     self.water_density[fidx] = self.water_density[fidx].saturating_add(1);
                 }
-                ParticleKind::Fire => cell_fire[fidx] = true,
-                ParticleKind::BlueFire => cell_blue_fire[fidx] = true,
-                ParticleKind::IceShard => cell_ice[fidx] = true,
-                ParticleKind::Lava => cell_lava[fidx] = true,
+                ParticleKind::Fire => self.cell_flags[fidx] |= F_FIRE,
+                ParticleKind::BlueFire => self.cell_flags[fidx] |= F_BLUE,
+                ParticleKind::IceShard => self.cell_flags[fidx] |= F_ICE,
+                ParticleKind::Lava => self.cell_flags[fidx] |= F_LAVA,
                 _ => {}
             }
         }
 
-        let mut new_spawns: Vec<Particle> = Vec::new();
         let mut i = 0;
-        while i < self.particles.len() {
-            let mut p = self.particles[i];
-            p.life -= dt;
-            if p.life <= 0.0 || p.x < 0.0 || p.x >= WORLD_W || p.y < 0.0 || p.y >= WORLD_H {
-                self.particles.swap_remove(i);
+        while i < self.px.len() {
+            let mut life = self.plife[i] - dt;
+            let mut x = self.px[i];
+            let mut y = self.py[i];
+            if life <= 0.0 || x < 0.0 || x >= WORLD_W || y < 0.0 || y >= WORLD_H {
+                self.swap_remove_particle(i);
                 continue;
             }
+            let mut vx = self.pvx[i];
+            let mut vy = self.pvy[i];
+            let mut kind = self.pkind[i];
+            let owner = self.powner[i];
 
-            let (fx, fy) = Self::field_coords(p.x, p.y);
+            let (fx, fy) = Self::field_coords(x, y);
             let fidx = fy * FIELD_W + fx;
             let wx_f = self.wind_x[fidx];
             let wy_f = self.wind_y[fidx];
+            let cflags = self.cell_flags[fidx];
 
-            // Phase transitions!
-            match p.kind {
+            match kind {
                 ParticleKind::Fire => {
-                    self.temp[fidx] = self.temp[fidx].max(420.0);
-                    // Fire + strong Wind -> BlueFire!
-                    if wx_f * wx_f + wy_f * wy_f > 220.0 * 220.0 {
-                        p.kind = ParticleKind::BlueFire;
-                        p.life = p.life.max(0.55);
+                    if self.temp[fidx] < 420.0 { self.temp[fidx] = 420.0; }
+                    if wx_f * wx_f + wy_f * wy_f > 48400.0 {
+                        kind = ParticleKind::BlueFire;
+                        life = life.max(0.55);
                     }
-                    // Fire + Water -> Steam
-                    if cell_water[fidx] {
-                        p.kind = ParticleKind::Steam;
-                        p.vy = -85.0;
-                        p.life = 1.6;
+                    if (cflags & F_WATER) != 0 {
+                        kind = ParticleKind::Steam;
+                        vy = -85.0;
+                        life = 1.6;
                         self.steam[fidx] = (self.steam[fidx] + 0.6).min(3.0);
                     }
                 }
                 ParticleKind::BlueFire => {
-                    self.temp[fidx] = self.temp[fidx].max(1100.0);
-                    if cell_water[fidx] {
+                    if self.temp[fidx] < 1100.0 { self.temp[fidx] = 1100.0; }
+                    if (cflags & F_WATER) != 0 {
                         self.steam[fidx] = (self.steam[fidx] + 1.2).min(3.0);
-                        new_spawns.push(Particle {
-                            x: p.x,
-                            y: p.y - 6.0,
-                            vx: p.vx * 0.2,
-                            vy: -130.0,
-                            life: 1.8,
-                            max_life: 1.8,
-                            kind: ParticleKind::Steam,
-                            owner: p.owner,
+                        self.spawn_scratch.push(Particle {
+                            x, y: y - 6.0, vx: vx * 0.2, vy: -130.0,
+                            life: 1.8, max_life: 1.8, kind: ParticleKind::Steam, owner,
                         });
                     }
                 }
                 ParticleKind::Water => {
-                    if cell_fire[fidx] || cell_blue_fire[fidx] {
-                        p.kind = ParticleKind::Steam;
-                        p.vy = -95.0;
-                        p.life = 1.8;
+                    if (cflags & (F_FIRE | F_BLUE)) != 0 {
+                        kind = ParticleKind::Steam;
+                        vy = -95.0;
+                        life = 1.8;
                         self.steam[fidx] = (self.steam[fidx] + 0.8).min(3.0);
-                    } else if cell_ice[fidx] || self.temp[fidx] < -5.0 {
-                        // Water + Ice -> Solid Ice block in terrain!
-                        let gx = (p.x / CELL_SIZE) as usize;
-                        let gy = (p.y / CELL_SIZE) as usize;
+                    } else if (cflags & F_ICE) != 0 || self.temp[fidx] < -5.0 {
+                        let gx = (x / CELL_SIZE) as usize;
+                        let gy = (y / CELL_SIZE) as usize;
                         if gx < GRID_W && gy < GRID_H && terrain.get(gx, gy) == Material::Empty {
                             terrain.set(gx, gy, Material::Ice);
-                            if gx + 1 < GRID_W {
-                                terrain.set(gx + 1, gy, Material::Ice);
-                            }
+                            if gx + 1 < GRID_W { terrain.set(gx + 1, gy, Material::Ice); }
                         }
-                        self.particles.swap_remove(i);
+                        self.swap_remove_particle(i);
                         continue;
-                    } else if cell_lava[fidx] {
-                        // Lava + Water -> Stone + Steam!
-                        let gx = (p.x / CELL_SIZE) as usize;
-                        let gy = (p.y / CELL_SIZE) as usize;
+                    } else if (cflags & F_LAVA) != 0 {
+                        let gx = (x / CELL_SIZE) as usize;
+                        let gy = (y / CELL_SIZE) as usize;
                         if gx < GRID_W && gy < GRID_H && terrain.get(gx, gy) == Material::Empty {
                             terrain.set(gx, gy, Material::Stone);
                         }
-                        p.kind = ParticleKind::Steam;
-                        p.vy = -110.0;
-                        p.life = 1.6;
+                        kind = ParticleKind::Steam;
+                        vy = -110.0;
+                        life = 1.6;
                         self.steam[fidx] = (self.steam[fidx] + 1.0).min(3.0);
                     }
                 }
                 ParticleKind::IceShard => {
-                    self.temp[fidx] = self.temp[fidx].min(-35.0);
+                    if self.temp[fidx] > -35.0 { self.temp[fidx] = -35.0; }
                 }
                 ParticleKind::Lava => {
-                    self.temp[fidx] = self.temp[fidx].max(900.0);
+                    if self.temp[fidx] < 900.0 { self.temp[fidx] = 900.0; }
                 }
                 ParticleKind::Steam => {
                     self.steam[fidx] = (self.steam[fidx] + 0.25 * dt).min(3.0);
@@ -363,78 +438,73 @@ impl ElementalFields {
                 _ => {}
             }
 
-            // Gravity & wind coupling per kind
-            let (grav, wind_k, drag) = match p.kind {
-                ParticleKind::Water => (680.0, 0.35, 0.985),
-                ParticleKind::Acid => (650.0, 0.30, 0.985),
-                ParticleKind::Lava => (620.0, 0.15, 0.97),
-                ParticleKind::Fire => (-130.0, 0.95, 0.96),
-                ParticleKind::BlueFire => (-180.0, 1.05, 0.97),
-                ParticleKind::Steam => (-160.0, 1.10, 0.95),
-                ParticleKind::IceShard => (520.0, 0.45, 0.99),
-                ParticleKind::Ember => (-40.0, 1.0, 0.97),
-                ParticleKind::Spark => (200.0, 0.6, 0.95),
-            };
+            let ki = kind as usize;
+            let grav = GRAV_LUT[ki];
+            let wind_k = WIND_LUT[ki];
+            let drag = DRAG_LUT[ki];
 
-            p.vx = (p.vx + wx_f * wind_k * dt) * drag;
-            p.vy = (p.vy + (grav + wy_f * wind_k) * dt) * drag;
+            vx = (vx + wx_f * wind_k * dt) * drag;
+            vy = (vy + (grav + wy_f * wind_k) * dt) * drag;
 
-            // Simple liquid lateral pressure spreading in crowded cells
-            if matches!(p.kind, ParticleKind::Water | ParticleKind::Acid | ParticleKind::Lava)
-                && self.water_density[fidx] > 3
-            {
+            if ki <= 2 && self.water_density[fidx] > 3 {
                 let left_d = if fx > 0 { self.water_density[fidx - 1] } else { 99 };
                 let right_d = if fx + 1 < FIELD_W { self.water_density[fidx + 1] } else { 99 };
                 if left_d < right_d {
-                    p.vx -= 140.0 * dt;
+                    vx -= 140.0 * dt;
                 } else if right_d < left_d {
-                    p.vx += 140.0 * dt;
+                    vx += 140.0 * dt;
                 }
             }
 
-            let nx = p.x + p.vx * dt;
-            let ny = p.y + p.vy * dt;
+            let nx = x + vx * dt;
+            let ny = y + vy * dt;
 
             if terrain.is_solid_world(nx, ny) {
-                match p.kind {
+                match kind {
                     ParticleKind::Acid => {
                         terrain.corrode_area(nx, ny, 8.0);
-                        p.vy = -p.vy * 0.15;
-                        p.vx *= 0.65;
+                        vy = -vy * 0.15;
+                        vx *= 0.65;
                     }
                     ParticleKind::Fire | ParticleKind::BlueFire => {
-                        terrain.apply_heat(nx, ny, 10.0, p.kind == ParticleKind::BlueFire);
-                        p.vx *= 0.5;
-                        p.vy = -p.vy.abs() * 0.3;
+                        terrain.apply_heat(nx, ny, 10.0, kind == ParticleKind::BlueFire);
+                        vx *= 0.5;
+                        vy = -vy.abs() * 0.3;
                     }
                     ParticleKind::Water | ParticleKind::Lava => {
-                        // Slide along slope
-                        if !terrain.is_solid_world(nx, p.y) {
-                            p.x = nx;
-                            p.vy = 0.0;
-                        } else if !terrain.is_solid_world(p.x, ny) {
-                            p.y = ny;
-                            p.vx = -p.vx * 0.35;
+                        if !terrain.is_solid_world(nx, y) {
+                            x = nx;
+                            vy = 0.0;
+                        } else if !terrain.is_solid_world(x, ny) {
+                            y = ny;
+                            vx = -vx * 0.35;
                         } else {
-                            p.vx = if (i & 1) == 0 { 45.0 } else { -45.0 };
-                            p.vy = 0.0;
+                            vx = if (i & 1) == 0 { 45.0 } else { -45.0 };
+                            vy = 0.0;
                         }
                     }
                     _ => {
-                        p.vx *= -0.35;
-                        p.vy *= -0.35;
+                        vx *= -0.35;
+                        vy *= -0.35;
                     }
                 }
             } else {
-                p.x = nx;
-                p.y = ny;
+                x = nx;
+                y = ny;
             }
 
-            self.particles[i] = p;
+            self.px[i] = x;
+            self.py[i] = y;
+            self.pvx[i] = vx;
+            self.pvy[i] = vy;
+            self.plife[i] = life;
+            self.pkind[i] = kind;
             i += 1;
         }
 
-        for sp in new_spawns {
+        let n_sp = self.spawn_scratch.len();
+        for k in 0..n_sp {
+            let sp = self.spawn_scratch[k];
             self.spawn_particle(sp.x, sp.y, sp.vx, sp.vy, sp.life, sp.kind, sp.owner);
         }
     }

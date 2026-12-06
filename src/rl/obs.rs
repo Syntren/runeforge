@@ -1,4 +1,4 @@
-use crate::runes::{detect_weave, OffHandMode, SPELL_EMBED_DIM};
+use crate::runes::{OffHandMode, SPELL_EMBED_DIM};
 use crate::sim::{
     ArenaMode, MageInput, SimState, MAGE_MAX_HP, MAGE_MAX_MANA, SUDDEN_DEATH_START, WORLD_H,
     WORLD_W,
@@ -73,14 +73,13 @@ pub fn compute_action_mask(sim: &SimState, mage_id: usize) -> ActionMask {
     if !m.alive || m.statuses.silenced > 0.0 || m.statuses.frozen > 0.0 {
         return mask;
     }
-    let compiled = m.grimoire.compile_all();
     for s in 0..2 {
-        if m.cooldowns[s] <= 0.0 && m.mana >= compiled[s].mana_cost {
+        if m.cooldowns[s] <= 0.0 && m.mana >= m.cached_mana_costs[s] {
             mask.main_hand[s + 1] = true;
         }
     }
     for s in 0..2 {
-        if m.cooldowns[s + 2] <= 0.0 && m.mana >= compiled[s + 2].mana_cost {
+        if m.cooldowns[s + 2] <= 0.0 && m.mana >= m.cached_mana_costs[s + 2] {
             mask.off_hand[s + 1] = true;
         }
     }
@@ -195,32 +194,19 @@ pub fn build_observation_into(sim: &SimState, mage_id: usize, out: &mut [f32; OB
     out[62] = (wx / 500.0).clamp(-2.0, 2.0);
     out[63] = (wy / 500.0).clamp(-2.0, 2.0);
 
-    // [64..128] 4 Grimoire spell embeddings (4 x 16 = 64 floats)
-    let compiled = me.grimoire.compile_all();
+    // [64..128] 4 Grimoire spell embeddings (zero-alloc cached!)
     for s in 0..4 {
         let base = 64 + s * SPELL_EMBED_DIM;
-        out[base..base + SPELL_EMBED_DIM].copy_from_slice(&compiled[s].embedding);
+        out[base..base + SPELL_EMBED_DIM].copy_from_slice(&me.cached_embeds[s]);
     }
 
-    // [128..148] Cooldowns, mana readiness, and Dual-Cast Weaving compatibility matrix!
+    // [128..148] Cooldowns, mana readiness, and cached Dual-Cast Weaving compatibility!
     for s in 0..4 {
         out[128 + s] = if me.cooldowns[s] <= 0.0 { 1.0 } else { 0.0 };
-        out[132 + s] = if me.mana >= compiled[s].mana_cost { 1.0 } else { 0.0 };
+        out[132 + s] = if me.mana >= me.cached_mana_costs[s] { 1.0 } else { 0.0 };
         out[136 + s] = (me.cooldowns[s] / 3.0).min(1.0);
     }
-    // 4 pairwise weave compatibility flags: (M0,O0), (M0,O1), (M1,O0), (M1,O1)
-    let mut widx = 0;
-    for m_slot in 0..2 {
-        for o_slot in 2..4 {
-            let compat = detect_weave(
-                compiled[m_slot].primary_effect,
-                compiled[o_slot].primary_effect,
-            )
-            .is_some();
-            out[140 + widx] = if compat { 1.0 } else { 0.0 };
-            widx += 1;
-        }
-    }
+    out[140..144].copy_from_slice(&me.cached_weave_compat);
     out[144] = me.main_hand_glow;
     out[145] = me.off_hand_glow;
     out[146] = if me.statuses.silenced > 0.0 { 1.0 } else { 0.0 };

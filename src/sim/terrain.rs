@@ -9,6 +9,7 @@ pub const CELL_SIZE: f32 = 4.0;
 pub const CHUNK_SIZE: usize = 16;
 pub const CHUNKS_X: usize = GRID_W / CHUNK_SIZE; // 50
 pub const CHUNKS_Y: usize = GRID_H / CHUNK_SIZE; // 25
+pub const DIRTY_WORDS: usize = (CHUNKS_X * CHUNKS_Y + 63) / 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
@@ -100,7 +101,7 @@ pub struct DebrisSpawn {
 pub struct TerrainGrid {
     pub cells: Vec<Material>,
     pub hp: Vec<u8>,
-    pub dirty_chunks: Vec<bool>,
+    pub dirty_mask: [u64; DIRTY_WORDS],
     pub visual_dirty: bool,
 }
 
@@ -109,7 +110,7 @@ impl TerrainGrid {
         Self {
             cells: vec![Material::Empty; GRID_W * GRID_H],
             hp: vec![0; GRID_W * GRID_H],
-            dirty_chunks: vec![true; CHUNKS_X * CHUNKS_Y],
+            dirty_mask: [u64::MAX; DIRTY_WORDS],
             visual_dirty: true,
         }
     }
@@ -133,14 +134,14 @@ impl TerrainGrid {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn is_solid_world(&self, wx: f32, wy: f32) -> bool {
-        let gx = (wx / CELL_SIZE).floor() as isize;
-        let gy = (wy / CELL_SIZE).floor() as isize;
-        if !Self::in_bounds(gx, gy) {
+        if wx < 0.0 || wy < 0.0 || wx >= WORLD_W || wy >= WORLD_H {
             return false;
         }
-        self.cells[gy as usize * GRID_W + gx as usize].is_solid()
+        let gx = (wx * 0.25) as usize;
+        let gy = (wy * 0.25) as usize;
+        self.cells[gy * GRID_W + gx] != Material::Empty
     }
 
     #[inline]
@@ -168,7 +169,8 @@ impl TerrainGrid {
         let cx = gx / CHUNK_SIZE;
         let cy = gy / CHUNK_SIZE;
         if cx < CHUNKS_X && cy < CHUNKS_Y {
-            self.dirty_chunks[cy * CHUNKS_X + cx] = true;
+            let cidx = cy * CHUNKS_X + cx;
+            self.dirty_mask[cidx >> 6] |= 1u64 << (cidx & 63);
             self.visual_dirty = true;
         }
     }
@@ -361,12 +363,22 @@ impl TerrainGrid {
 
     /// Simple cellular gravity for loose soil & unstable corroded fragments in dirty chunks.
     pub fn step_cellular(&mut self) {
-        for cy in (0..CHUNKS_Y).rev() {
-            for cx in 0..CHUNKS_X {
-                let cidx = cy * CHUNKS_X + cx;
-                if !self.dirty_chunks[cidx] {
+        let total_chunks = CHUNKS_X * CHUNKS_Y;
+        for w in (0..DIRTY_WORDS).rev() {
+            let mut bits = self.dirty_mask[w];
+            if bits == 0 {
+                continue;
+            }
+            while bits != 0 {
+                let bit = 63 - bits.leading_zeros() as usize;
+                bits &= !(1u64 << bit);
+                let cidx = (w << 6) + bit;
+                if cidx >= total_chunks {
+                    self.dirty_mask[w] &= !(1u64 << bit);
                     continue;
                 }
+                let cy = cidx / CHUNKS_X;
+                let cx = cidx % CHUNKS_X;
                 let mut moved_any = false;
                 let x0 = cx * CHUNK_SIZE;
                 let x1 = (x0 + CHUNK_SIZE).min(GRID_W);
@@ -374,11 +386,13 @@ impl TerrainGrid {
                 let y1 = (y0 + CHUNK_SIZE).min(GRID_H - 1);
 
                 for gy in (y0..y1).rev() {
+                    let row = gy * GRID_W;
+                    let row_below = (gy + 1) * GRID_W;
                     for gx in x0..x1 {
-                        let idx = gy * GRID_W + gx;
+                        let idx = row + gx;
                         let mat = self.cells[idx];
                         if mat == Material::Soil || mat == Material::CorrodedStone {
-                            let below = (gy + 1) * GRID_W + gx;
+                            let below = row_below + gx;
                             if self.cells[below] == Material::Empty {
                                 self.cells[below] = mat;
                                 self.hp[below] = self.hp[idx];
@@ -386,7 +400,8 @@ impl TerrainGrid {
                                 self.hp[idx] = 0;
                                 moved_any = true;
                                 if cy + 1 < CHUNKS_Y {
-                                    self.dirty_chunks[(cy + 1) * CHUNKS_X + cx] = true;
+                                    let nc = (cy + 1) * CHUNKS_X + cx;
+                                    self.dirty_mask[nc >> 6] |= 1u64 << (nc & 63);
                                 }
                             }
                         }
@@ -395,7 +410,7 @@ impl TerrainGrid {
                 if moved_any {
                     self.visual_dirty = true;
                 } else {
-                    self.dirty_chunks[cidx] = false;
+                    self.dirty_mask[w] &= !(1u64 << bit);
                 }
             }
         }
@@ -404,7 +419,7 @@ impl TerrainGrid {
     pub fn build_biome(&mut self, biome: Biome) -> Vec<(f32, f32)> {
         self.cells.fill(Material::Empty);
         self.hp.fill(0);
-        self.dirty_chunks.fill(true);
+        self.dirty_mask.fill(u64::MAX);
         self.visual_dirty = true;
 
         match biome {

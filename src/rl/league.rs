@@ -204,7 +204,7 @@ impl LeagueManager {
                 let mut sim = SimState::new(seed, ArenaMode::Ffa4, biome);
                 let mut local_rng = Xoshiro256PlusPlus::seed_from_u64(seed ^ 0x9E3779B9);
                 for slot in 0..4 {
-                    sim.mages[slot].grimoire = grimoires[ids[slot]].clone();
+                    sim.mages[slot].set_grimoire(grimoires[ids[slot]].clone());
                 }
                 let mut h = [[0.0_f32; HIDDEN_DIM]; 4];
                 let mut transitions = Vec::with_capacity(steps_per_arena * 4);

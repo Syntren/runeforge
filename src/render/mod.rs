@@ -880,11 +880,14 @@ impl GpuState {
         }
 
         // 3. Elemental Particles (Water, Acid, Lava, Fire, BlueFire, Steam, IceShard, Sparks)
-        for p in &sim.fields.particles {
+        for pi in 0..sim.fields.particle_count() {
             if self.instances.len() + 64 >= MAX_INSTANCES {
                 break;
             }
-            let (sz, ca, cb, glow) = match p.kind {
+            let pkind = sim.fields.pkind[pi];
+            let px = sim.fields.px[pi];
+            let py = sim.fields.py[pi];
+            let (sz, ca, cb, glow) = match pkind {
                 ParticleKind::Water => (11.0, [0.18, 0.62, 1.0, 0.78], [0.75, 0.94, 1.0, 1.0], 0.3),
                 ParticleKind::Acid => (10.0, [0.35, 0.96, 0.18, 0.85], [0.78, 1.0, 0.45, 1.0], 0.8),
                 ParticleKind::Lava => (12.0, [1.0, 0.28, 0.04, 0.95], [1.0, 0.85, 0.28, 1.0], 1.5),
@@ -896,7 +899,7 @@ impl GpuState {
                 ParticleKind::Spark => (8.0, [1.0, 0.96, 0.55, 0.95], [1.0, 1.0, 1.0, 1.0], 2.2),
             };
             self.instances.push(InstanceGpu {
-                pos: [p.x, p.y],
+                pos: [px, py],
                 size: [sz, sz],
                 color_a: ca,
                 color_b: cb,
@@ -905,8 +908,8 @@ impl GpuState {
                 aux: glow,
                 _pad: 0.0,
             });
-            if matches!(p.kind, ParticleKind::BlueFire | ParticleKind::Lava) {
-                push_light(p.x, p.y, 130.0, 0.7, [ca[0], ca[1], ca[2]]);
+            if matches!(pkind, ParticleKind::BlueFire | ParticleKind::Lava) {
+                push_light(px, py, 130.0, 0.7, [ca[0], ca[1], ca[2]]);
             }
         }
 
@@ -1225,7 +1228,7 @@ impl RuneForgeApp {
             self.ui_state.selected_mode = target_mode;
             self.sim = SimState::new(self.seed, target_mode, self.ui_state.selected_biome);
             if !self.sim.mages.is_empty() {
-                self.sim.mages[0].grimoire = self.ui_state.forge_grimoire.clone();
+                self.sim.mages[0].set_grimoire(self.ui_state.forge_grimoire.clone());
             }
         }
         if self.ui_state.run_training_gen || self.ui_state.speed == SimSpeed::TurboTrain {
@@ -1261,7 +1264,7 @@ impl RuneForgeApp {
                 self.ui_state.selected_biome,
             );
             if self.ui_state.selected_mode == ArenaMode::PlayP1 && !self.sim.mages.is_empty() {
-                self.sim.mages[0].grimoire = self.ui_state.forge_grimoire.clone();
+                self.sim.mages[0].set_grimoire(self.ui_state.forge_grimoire.clone());
             }
         }
 

@@ -1,4 +1,4 @@
-use crate::runes::{Grimoire, OffHandMode, Rune};
+use crate::runes::{detect_weave, Grimoire, OffHandMode, Rune, SPELL_EMBED_DIM};
 use serde::{Deserialize, Serialize};
 
 pub const MAGE_MAX_HP: f32 = 250.0;
@@ -70,6 +70,9 @@ pub struct MageState {
     pub statuses: StatusEffects,
     pub off_hand_mode: OffHandMode,
     pub grimoire: Grimoire,
+    pub cached_embeds: [[f32; SPELL_EMBED_DIM]; 4],
+    pub cached_mana_costs: [f32; 4],
+    pub cached_weave_compat: [f32; 4],
     pub cooldowns: [f32; 4],
     pub main_hand_glow: f32,
     pub off_hand_glow: f32,
@@ -96,7 +99,7 @@ impl MageState {
             node[0] = x - (i as f32) * 5.0;
             node[1] = y + (i as f32) * 5.0;
         }
-        Self {
+        let mut m = Self {
             id,
             team,
             alive: true,
@@ -116,6 +119,9 @@ impl MageState {
             statuses: StatusEffects::default(),
             off_hand_mode: OffHandMode::Converge,
             grimoire: Grimoire::default(),
+            cached_embeds: [[0.0; SPELL_EMBED_DIM]; 4],
+            cached_mana_costs: [15.0; 4],
+            cached_weave_compat: [0.0; 4],
             cooldowns: [0.0; 4],
             main_hand_glow: 0.0,
             off_hand_glow: 0.0,
@@ -132,6 +138,37 @@ impl MageState {
             reflects: 0,
             weaves: 0,
             last_hit_by: None,
+        };
+        m.refresh_grimoire_cache();
+        m
+    }
+
+    pub fn set_grimoire(&mut self, grimoire: Grimoire) {
+        self.grimoire = grimoire;
+        self.refresh_grimoire_cache();
+    }
+
+    pub fn refresh_grimoire_cache(&mut self) {
+        let compiled = self.grimoire.compile_all();
+        for s in 0..4 {
+            self.cached_embeds[s] = compiled[s].embedding;
+            self.cached_mana_costs[s] = compiled[s].mana_cost;
+        }
+        let mut widx = 0;
+        for m_slot in 0..2 {
+            for o_slot in 2..4 {
+                self.cached_weave_compat[widx] = if detect_weave(
+                    compiled[m_slot].primary_effect,
+                    compiled[o_slot].primary_effect,
+                )
+                .is_some()
+                {
+                    1.0
+                } else {
+                    0.0
+                };
+                widx += 1;
+            }
         }
     }
 

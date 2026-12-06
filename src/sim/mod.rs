@@ -182,7 +182,7 @@ impl SimState {
             };
             let (sx, sy) = spawns[i % spawns.len()];
             let mut m = MageState::new(i, team, sx, sy, colors[i % colors.len()]);
-            m.grimoire = presets[i % presets.len()].clone();
+            m.set_grimoire(presets[i % presets.len()].clone());
             self.mages.push(m);
         }
     }
@@ -387,15 +387,16 @@ impl SimState {
             let gw = self.gravity_wells[i].clone();
             let eps = 625.0_f32;
 
-            for p in &mut self.fields.particles {
-                let dx = gw.x - p.x;
-                let dy = gw.y - p.y;
+            let r2 = gw.radius * gw.radius;
+            for pi in 0..self.fields.px.len() {
+                let dx = gw.x - self.fields.px[pi];
+                let dy = gw.y - self.fields.py[pi];
                 let d2 = dx * dx + dy * dy;
-                if d2 < gw.radius * gw.radius {
+                if d2 < r2 {
                     let d = d2.sqrt().max(1.0);
                     let f = (gw.strength * 2800.0) / (d2 + eps);
-                    p.vx += ((dx / d) * f - (dy / d) * f * 0.35) * FIXED_DT;
-                    p.vy += ((dy / d) * f + (dx / d) * f * 0.35) * FIXED_DT;
+                    self.fields.pvx[pi] += ((dx / d) * f - (dy / d) * f * 0.35) * FIXED_DT;
+                    self.fields.pvy[pi] += ((dy / d) * f + (dx / d) * f * 0.35) * FIXED_DT;
                 }
             }
 
@@ -679,25 +680,25 @@ mod tests {
         fields.spawn_particle(400.0, 400.0, 0.0, 0.0, 2.0, ParticleKind::Fire, 0);
         fields.spawn_particle(402.0, 400.0, 0.0, 0.0, 2.0, ParticleKind::Water, 0);
         fields.step_particles(FIXED_DT, &mut terrain);
-        assert!(fields.particles.iter().any(|p| p.kind == ParticleKind::Steam));
+        assert!(fields.pkind.iter().any(|&k| k == ParticleKind::Steam));
 
-        fields.particles.clear();
+        fields.clear_particles();
         fields.spawn_particle(600.0, 600.0, 0.0, 0.0, 2.0, ParticleKind::Water, 0);
         fields.spawn_particle(602.0, 600.0, 0.0, 0.0, 2.0, ParticleKind::IceShard, 0);
         fields.step_particles(FIXED_DT, &mut terrain);
         assert_eq!(terrain.material_at_world(600.0, 600.0), Material::Ice);
 
-        fields.particles.clear();
+        fields.clear_particles();
         fields.spawn_particle(800.0, 800.0, 0.0, 0.0, 2.0, ParticleKind::Lava, 0);
         fields.spawn_particle(802.0, 800.0, 0.0, 0.0, 2.0, ParticleKind::Water, 0);
         fields.step_particles(FIXED_DT, &mut terrain);
         assert_eq!(terrain.material_at_world(800.0, 800.0), Material::Stone);
 
-        fields.particles.clear();
+        fields.clear_particles();
         fields.add_wind_impulse(1000.0, 500.0, 80.0, 450.0, 0.0, 0.0);
         fields.spawn_particle(1000.0, 500.0, 0.0, 0.0, 2.0, ParticleKind::Fire, 0);
         fields.step_particles(FIXED_DT, &mut terrain);
-        assert!(fields.particles.iter().any(|p| p.kind == ParticleKind::BlueFire));
+        assert!(fields.pkind.iter().any(|&k| k == ParticleKind::BlueFire));
     }
 
     #[test]
@@ -734,7 +735,7 @@ mod tests {
         assert!(sim.cast_spell(0, 2, OffHandMode::Converge));
         assert_eq!(sim.mages[0].weaves, 1);
         assert!(sim.mandalas.iter().any(|m| m.dual_weave));
-        assert!(sim.fields.particles.iter().any(|p| p.kind == ParticleKind::BlueFire));
+        assert!(sim.fields.pkind.iter().any(|&k| k == ParticleKind::BlueFire));
     }
 
     #[test]

@@ -1,3 +1,6 @@
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use clap::Parser;
 use runeforge::bench::{run_benchmarks, BenchConfig};
 use runeforge::render::run_app;

@@ -1,0 +1,521 @@
+use serde::{Deserialize, Serialize};
+
+pub const WORLD_W: f32 = 3200.0;
+pub const WORLD_H: f32 = 1600.0;
+pub const GRID_W: usize = 800;
+pub const GRID_H: usize = 400;
+pub const CELL_SIZE: f32 = 4.0;
+
+pub const CHUNK_SIZE: usize = 16;
+pub const CHUNKS_X: usize = GRID_W / CHUNK_SIZE; // 50
+pub const CHUNKS_Y: usize = GRID_H / CHUNK_SIZE; // 25
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum Material {
+    Empty = 0,
+    Soil = 1,
+    Stone = 2,
+    Bedrock = 3,
+    Ice = 4,
+    Metal = 5,
+    Wood = 6,
+    CorrodedStone = 7,
+}
+
+impl Material {
+    #[inline]
+    pub const fn is_solid(self) -> bool {
+        !matches!(self, Material::Empty)
+    }
+
+    #[inline]
+    pub const fn is_conductive(self) -> bool {
+        matches!(self, Material::Metal)
+    }
+
+    #[inline]
+    pub const fn base_hp(self) -> u8 {
+        match self {
+            Material::Empty => 0,
+            Material::Soil => 25,
+            Material::Stone => 65,
+            Material::Bedrock => 255,
+            Material::Ice => 30,
+            Material::Metal => 140,
+            Material::Wood => 28,
+            Material::CorrodedStone => 18,
+        }
+    }
+
+    #[inline]
+    pub const fn friction(self) -> f32 {
+        match self {
+            Material::Ice => 0.14,
+            Material::Metal => 0.72,
+            _ => 0.88,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Biome {
+    GrandMageSpire,
+    ObsidianMagmaRift,
+    SunkenFloodedTemple,
+    ShatteredSkyIslands,
+    AlchemicalVault,
+}
+
+impl Biome {
+    pub const ALL: [Biome; 5] = [
+        Biome::GrandMageSpire,
+        Biome::ObsidianMagmaRift,
+        Biome::SunkenFloodedTemple,
+        Biome::ShatteredSkyIslands,
+        Biome::AlchemicalVault,
+    ];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Biome::GrandMageSpire => "Grand Mage Spire",
+            Biome::ObsidianMagmaRift => "Obsidian Magma Rift",
+            Biome::SunkenFloodedTemple => "Sunken Flooded Temple",
+            Biome::ShatteredSkyIslands => "Shattered Sky Islands",
+            Biome::AlchemicalVault => "Alchemical Vault",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DebrisSpawn {
+    pub x: f32,
+    pub y: f32,
+    pub vx: f32,
+    pub vy: f32,
+    pub mat: Material,
+}
+
+#[derive(Debug, Clone)]
+pub struct TerrainGrid {
+    pub cells: Vec<Material>,
+    pub hp: Vec<u8>,
+    pub dirty_chunks: Vec<bool>,
+    pub visual_dirty: bool,
+}
+
+impl TerrainGrid {
+    pub fn new() -> Self {
+        Self {
+            cells: vec![Material::Empty; GRID_W * GRID_H],
+            hp: vec![0; GRID_W * GRID_H],
+            dirty_chunks: vec![true; CHUNKS_X * CHUNKS_Y],
+            visual_dirty: true,
+        }
+    }
+
+    #[inline]
+    pub fn idx(gx: usize, gy: usize) -> usize {
+        gy * GRID_W + gx
+    }
+
+    #[inline]
+    pub fn in_bounds(gx: isize, gy: isize) -> bool {
+        gx >= 0 && gy >= 0 && (gx as usize) < GRID_W && (gy as usize) < GRID_H
+    }
+
+    #[inline]
+    pub fn get(&self, gx: usize, gy: usize) -> Material {
+        if gx < GRID_W && gy < GRID_H {
+            self.cells[gy * GRID_W + gx]
+        } else {
+            Material::Empty
+        }
+    }
+
+    #[inline]
+    pub fn is_solid_world(&self, wx: f32, wy: f32) -> bool {
+        let gx = (wx / CELL_SIZE).floor() as isize;
+        let gy = (wy / CELL_SIZE).floor() as isize;
+        if !Self::in_bounds(gx, gy) {
+            return false;
+        }
+        self.cells[gy as usize * GRID_W + gx as usize].is_solid()
+    }
+
+    #[inline]
+    pub fn material_at_world(&self, wx: f32, wy: f32) -> Material {
+        let gx = (wx / CELL_SIZE).floor() as isize;
+        let gy = (wy / CELL_SIZE).floor() as isize;
+        if !Self::in_bounds(gx, gy) {
+            return Material::Empty;
+        }
+        self.cells[gy as usize * GRID_W + gx as usize]
+    }
+
+    #[inline]
+    pub fn set(&mut self, gx: usize, gy: usize, mat: Material) {
+        if gx < GRID_W && gy < GRID_H {
+            let i = gy * GRID_W + gx;
+            self.cells[i] = mat;
+            self.hp[i] = mat.base_hp();
+            self.mark_dirty(gx, gy);
+        }
+    }
+
+    #[inline]
+    pub fn mark_dirty(&mut self, gx: usize, gy: usize) {
+        let cx = gx / CHUNK_SIZE;
+        let cy = gy / CHUNK_SIZE;
+        if cx < CHUNKS_X && cy < CHUNKS_Y {
+            self.dirty_chunks[cy * CHUNKS_X + cx] = true;
+            self.visual_dirty = true;
+        }
+    }
+
+    pub fn fill_rect(&mut self, x0: usize, y0: usize, x1: usize, y1: usize, mat: Material) {
+        let x1 = x1.min(GRID_W);
+        let y1 = y1.min(GRID_H);
+        for gy in y0..y1 {
+            for gx in x0..x1 {
+                self.set(gx, gy, mat);
+            }
+        }
+    }
+
+    pub fn fill_circle(&mut self, cx: f32, cy: f32, radius_world: f32, mat: Material) {
+        let gcx = (cx / CELL_SIZE) as isize;
+        let gcy = (cy / CELL_SIZE) as isize;
+        let r = (radius_world / CELL_SIZE).ceil() as isize;
+        let r2 = (radius_world / CELL_SIZE) * (radius_world / CELL_SIZE);
+        for dy in -r..=r {
+            for dx in -r..=r {
+                if (dx * dx + dy * dy) as f32 <= r2 {
+                    let gx = gcx + dx;
+                    let gy = gcy + dy;
+                    if Self::in_bounds(gx, gy) {
+                        let cur = self.cells[gy as usize * GRID_W + gx as usize];
+                        if cur != Material::Bedrock {
+                            self.set(gx as usize, gy as usize, mat);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Carves a circular crater, returning destroyed cell count and optional debris spawns.
+    pub fn carve_crater(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        radius_world: f32,
+        damage: u8,
+        debris_out: &mut Vec<DebrisSpawn>,
+    ) -> usize {
+        let gcx = (cx / CELL_SIZE) as isize;
+        let gcy = (cy / CELL_SIZE) as isize;
+        let r = (radius_world / CELL_SIZE).ceil() as isize;
+        let r_f = (radius_world / CELL_SIZE).max(1.0);
+        let mut destroyed = 0usize;
+
+        for dy in -r..=r {
+            for dx in -r..=r {
+                let d2 = (dx * dx + dy * dy) as f32;
+                if d2 > r_f * r_f {
+                    continue;
+                }
+                let gx = gcx + dx;
+                let gy = gcy + dy;
+                if !Self::in_bounds(gx, gy) {
+                    continue;
+                }
+                let idx = gy as usize * GRID_W + gx as usize;
+                let mat = self.cells[idx];
+                if mat == Material::Empty || mat == Material::Bedrock {
+                    continue;
+                }
+                let falloff = 1.0 - (d2.sqrt() / r_f) * 0.5;
+                let dmg = ((damage as f32) * falloff).max(1.0) as u8;
+                if self.hp[idx] <= dmg {
+                    self.cells[idx] = Material::Empty;
+                    self.hp[idx] = 0;
+                    self.mark_dirty(gx as usize, gy as usize);
+                    destroyed += 1;
+                    if destroyed % 11 == 0 && debris_out.len() < 48 {
+                        let wx = gx as f32 * CELL_SIZE + 2.0;
+                        let wy = gy as f32 * CELL_SIZE + 2.0;
+                        let dist = d2.sqrt().max(1.0);
+                        debris_out.push(DebrisSpawn {
+                            x: wx,
+                            y: wy,
+                            vx: (dx as f32 / dist) * 180.0,
+                            vy: (dy as f32 / dist) * 180.0 - 90.0,
+                            mat,
+                        });
+                    }
+                } else {
+                    self.hp[idx] -= dmg;
+                }
+            }
+        }
+        destroyed
+    }
+
+    /// Corrodes Stone/Ice into CorrodedStone and eats through already-corroded stone, soil, or wood.
+    pub fn corrode_area(&mut self, cx: f32, cy: f32, radius_world: f32) -> usize {
+        let gcx = (cx / CELL_SIZE) as isize;
+        let gcy = (cy / CELL_SIZE) as isize;
+        let r = (radius_world / CELL_SIZE).ceil() as isize;
+        let r2 = (radius_world / CELL_SIZE) * (radius_world / CELL_SIZE);
+        let mut affected = 0;
+
+        for dy in -r..=r {
+            for dx in -r..=r {
+                if (dx * dx + dy * dy) as f32 > r2 {
+                    continue;
+                }
+                let gx = gcx + dx;
+                let gy = gcy + dy;
+                if !Self::in_bounds(gx, gy) {
+                    continue;
+                }
+                let idx = gy as usize * GRID_W + gx as usize;
+                match self.cells[idx] {
+                    Material::Stone | Material::Ice => {
+                        self.cells[idx] = Material::CorrodedStone;
+                        self.hp[idx] = Material::CorrodedStone.base_hp();
+                        self.mark_dirty(gx as usize, gy as usize);
+                        affected += 1;
+                    }
+                    Material::CorrodedStone | Material::Soil | Material::Wood => {
+                        if self.hp[idx] <= 10 {
+                            self.cells[idx] = Material::Empty;
+                            self.hp[idx] = 0;
+                        } else {
+                            self.hp[idx] -= 10;
+                        }
+                        self.mark_dirty(gx as usize, gy as usize);
+                        affected += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        affected
+    }
+
+    /// Melts ice cells and ignites/destroys wood cells within radius.
+    pub fn apply_heat(&mut self, cx: f32, cy: f32, radius_world: f32, intense_blue_fire: bool) -> (usize, usize) {
+        let gcx = (cx / CELL_SIZE) as isize;
+        let gcy = (cy / CELL_SIZE) as isize;
+        let r = (radius_world / CELL_SIZE).ceil() as isize;
+        let r2 = (radius_world / CELL_SIZE) * (radius_world / CELL_SIZE);
+        let mut melted_ice = 0;
+        let mut burned_wood = 0;
+
+        for dy in -r..=r {
+            for dx in -r..=r {
+                if (dx * dx + dy * dy) as f32 > r2 {
+                    continue;
+                }
+                let gx = gcx + dx;
+                let gy = gcy + dy;
+                if !Self::in_bounds(gx, gy) {
+                    continue;
+                }
+                let idx = gy as usize * GRID_W + gx as usize;
+                match self.cells[idx] {
+                    Material::Ice => {
+                        self.cells[idx] = Material::Empty;
+                        self.hp[idx] = 0;
+                        self.mark_dirty(gx as usize, gy as usize);
+                        melted_ice += 1;
+                    }
+                    Material::Wood => {
+                        let dmg = if intense_blue_fire { 28 } else { 10 };
+                        if self.hp[idx] <= dmg {
+                            self.cells[idx] = Material::Empty;
+                            self.hp[idx] = 0;
+                            burned_wood += 1;
+                        } else {
+                            self.hp[idx] -= dmg;
+                        }
+                        self.mark_dirty(gx as usize, gy as usize);
+                    }
+                    Material::Stone | Material::CorrodedStone if intense_blue_fire => {
+                        if self.hp[idx] <= 12 {
+                            self.cells[idx] = Material::Empty;
+                            self.hp[idx] = 0;
+                            self.mark_dirty(gx as usize, gy as usize);
+                        } else {
+                            self.hp[idx] -= 12;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        (melted_ice, burned_wood)
+    }
+
+    /// Simple cellular gravity for loose soil & unstable corroded fragments in dirty chunks.
+    pub fn step_cellular(&mut self) {
+        for cy in (0..CHUNKS_Y).rev() {
+            for cx in 0..CHUNKS_X {
+                let cidx = cy * CHUNKS_X + cx;
+                if !self.dirty_chunks[cidx] {
+                    continue;
+                }
+                let mut moved_any = false;
+                let x0 = cx * CHUNK_SIZE;
+                let x1 = (x0 + CHUNK_SIZE).min(GRID_W);
+                let y0 = cy * CHUNK_SIZE;
+                let y1 = (y0 + CHUNK_SIZE).min(GRID_H - 1);
+
+                for gy in (y0..y1).rev() {
+                    for gx in x0..x1 {
+                        let idx = gy * GRID_W + gx;
+                        let mat = self.cells[idx];
+                        if mat == Material::Soil || mat == Material::CorrodedStone {
+                            let below = (gy + 1) * GRID_W + gx;
+                            if self.cells[below] == Material::Empty {
+                                self.cells[below] = mat;
+                                self.hp[below] = self.hp[idx];
+                                self.cells[idx] = Material::Empty;
+                                self.hp[idx] = 0;
+                                moved_any = true;
+                                if cy + 1 < CHUNKS_Y {
+                                    self.dirty_chunks[(cy + 1) * CHUNKS_X + cx] = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if moved_any {
+                    self.visual_dirty = true;
+                } else {
+                    self.dirty_chunks[cidx] = false;
+                }
+            }
+        }
+    }
+
+    pub fn build_biome(&mut self, biome: Biome) -> Vec<(f32, f32)> {
+        self.cells.fill(Material::Empty);
+        self.hp.fill(0);
+        self.dirty_chunks.fill(true);
+        self.visual_dirty = true;
+
+        match biome {
+            Biome::GrandMageSpire => {
+                // Main stepped stone foundation with abyssal flanks
+                self.fill_rect(80, 340, 720, 360, Material::Stone);
+                self.fill_rect(100, 360, 700, 378, Material::Bedrock);
+                self.fill_rect(80, 330, 720, 340, Material::Soil);
+                // Side twin towers
+                self.fill_rect(130, 210, 170, 330, Material::Stone);
+                self.fill_rect(630, 210, 670, 330, Material::Stone);
+                // Multi-tier stone & wooden bridges
+                self.fill_rect(170, 250, 330, 264, Material::Stone);
+                self.fill_rect(470, 250, 630, 264, Material::Stone);
+                self.fill_rect(330, 252, 470, 260, Material::Wood);
+                // Central high spire
+                self.fill_rect(350, 155, 450, 172, Material::Stone);
+                self.fill_rect(390, 172, 410, 252, Material::Metal);
+                vec![
+                    (660.0, 940.0),
+                    (2540.0, 940.0),
+                    (1200.0, 1260.0),
+                    (2000.0, 1260.0),
+                ]
+            }
+            Biome::ObsidianMagmaRift => {
+                // Deep magma rift basin at bottom (lava particles spawned in SimState)
+                self.fill_rect(30, 365, 770, 385, Material::Bedrock);
+                // Left & right obsidian cliffs
+                self.fill_rect(40, 240, 210, 365, Material::Stone);
+                self.fill_rect(590, 240, 760, 365, Material::Stone);
+                // Destructible volcanic arches over magma
+                self.fill_rect(210, 275, 360, 294, Material::Stone);
+                self.fill_rect(440, 275, 590, 294, Material::Stone);
+                self.fill_rect(340, 195, 460, 214, Material::Stone);
+                // Small stepping pillars
+                self.fill_rect(385, 294, 415, 365, Material::Stone);
+                vec![
+                    (500.0, 900.0),
+                    (2700.0, 900.0),
+                    (1150.0, 1040.0),
+                    (2050.0, 1040.0),
+                ]
+            }
+            Biome::SunkenFloodedTemple => {
+                // Flooded basin walls & floor
+                self.fill_rect(40, 355, 760, 380, Material::Bedrock);
+                self.fill_rect(40, 260, 130, 355, Material::Stone);
+                self.fill_rect(670, 260, 760, 355, Material::Stone);
+                // Conductive metal columns rising out of the water
+                self.fill_rect(220, 195, 244, 355, Material::Metal);
+                self.fill_rect(388, 175, 412, 355, Material::Metal);
+                self.fill_rect(556, 195, 580, 355, Material::Metal);
+                // Temple decks
+                self.fill_rect(170, 245, 300, 260, Material::Stone);
+                self.fill_rect(500, 245, 630, 260, Material::Stone);
+                self.fill_rect(325, 165, 475, 180, Material::Stone);
+                vec![
+                    (360.0, 980.0),
+                    (2840.0, 980.0),
+                    (940.0, 920.0),
+                    (2260.0, 920.0),
+                ]
+            }
+            Biome::ShatteredSkyIslands => {
+                // Suspended islands at staggered heights over open abyss
+                self.fill_rect(90, 285, 240, 308, Material::Stone);
+                self.fill_rect(90, 278, 240, 285, Material::Soil);
+                self.fill_rect(560, 285, 710, 308, Material::Stone);
+                self.fill_rect(560, 278, 710, 285, Material::Soil);
+
+                self.fill_rect(300, 315, 500, 338, Material::Stone);
+                self.fill_rect(320, 338, 480, 348, Material::Bedrock);
+
+                self.fill_rect(190, 180, 330, 198, Material::Ice);
+                self.fill_rect(470, 180, 610, 198, Material::Ice);
+                self.fill_rect(345, 115, 455, 132, Material::Stone);
+                vec![
+                    (660.0, 1050.0),
+                    (2540.0, 1050.0),
+                    (1040.0, 660.0),
+                    (2160.0, 660.0),
+                ]
+            }
+            Biome::AlchemicalVault => {
+                // Enclosed vaulted chamber great for Bounce & Acid
+                self.fill_rect(45, 350, 755, 378, Material::Bedrock);
+                self.fill_rect(45, 90, 70, 350, Material::Stone);
+                self.fill_rect(730, 90, 755, 350, Material::Stone);
+                self.fill_rect(70, 90, 730, 110, Material::Stone);
+                // Internal decks & acid vat dividers
+                self.fill_rect(120, 265, 320, 280, Material::Stone);
+                self.fill_rect(480, 265, 680, 280, Material::Stone);
+                self.fill_rect(320, 268, 480, 277, Material::Wood);
+                self.fill_rect(250, 180, 550, 195, Material::Stone);
+                // Acid vat walls on floor
+                self.fill_rect(310, 315, 325, 350, Material::Metal);
+                self.fill_rect(475, 315, 490, 350, Material::Metal);
+                vec![
+                    (820.0, 1000.0),
+                    (2380.0, 1000.0),
+                    (1260.0, 660.0),
+                    (1940.0, 660.0),
+                ]
+            }
+        }
+    }
+}
+
+impl Default for TerrainGrid {
+    fn default() -> Self {
+        Self::new()
+    }
+}

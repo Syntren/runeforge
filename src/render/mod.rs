@@ -288,7 +288,7 @@ impl GpuState {
     }
 
     fn upload_terrain(&mut self, sim: &SimState) {
-        for (i, &mat) in sim.cells.iter().enumerate() {
+        for (i, &mat) in sim.terrain.cells.iter().enumerate() {
             let off = i * 4;
             let rgba: [u8; 4] = match mat {
                 Material::Empty => [0, 0, 0, 0],

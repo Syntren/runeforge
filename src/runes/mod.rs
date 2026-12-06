@@ -1003,11 +1003,248 @@ pub fn unique_mage_color(index: usize) -> [f32; 3] {
     [r + m, g + m, b + m]
 }
 
+
+pub const RUNE_ACTION_COUNT: usize = 43; // 0=Idle, 1=CAST, 2=CLEAR, 3..43 = 40 Runes
+pub const RUNE_CHANNEL_TICKS: u8 = 4;    // ~0.067s per rune at 60 Hz
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LiveRuneBuffer {
+    pub runes: Vec<Rune>,
+    pub channel_cd: u8,
+    pub global_cd: f32,
+    #[serde(skip)]
+    pub queued_recipe: Vec<Rune>,
+    #[serde(skip)]
+    pub queued_cast_when_done: bool,
+}
+
+impl LiveRuneBuffer {
+    pub fn clear(&mut self) {
+        self.runes.clear();
+        self.queued_recipe.clear();
+        self.queued_cast_when_done = false;
+    }
+
+    pub fn tick(&mut self, dt: f32) {
+        if self.channel_cd > 0 {
+            self.channel_cd -= 1;
+        }
+        self.global_cd = (self.global_cd - dt).max(0.0);
+    }
+
+    pub fn push_rune(&mut self, r: Rune, max_len: usize) -> bool {
+        if self.channel_cd > 0 || self.runes.len() >= max_len.min(MAX_SPELL_RUNES) {
+            return false;
+        }
+        self.runes.push(r);
+        self.channel_cd = RUNE_CHANNEL_TICKS;
+        true
+    }
+
+    pub fn display_live(&self) -> String {
+        if self.runes.is_empty() {
+            "(empty)".to_string()
+        } else {
+            self.runes
+                .iter()
+                .map(|r| format!("[{}]", r.name()))
+                .collect::<Vec<_>>()
+                .join(" -> ")
+        }
+    }
+
+    pub fn estimated_mana(&self) -> f32 {
+        estimate_partial_mana(&self.runes)
+    }
+
+    /// Compact 8-float live telegraph vector visible to enemies before CAST:
+    /// [len_norm, ready_to_cast, has_beam, has_proj, has_fire_elec, has_water_ice, has_earth_grav, has_def_sustain]
+    pub fn telegraph_vec(&self) -> [f32; 8] {
+        let mut t = [0.0_f32; 8];
+        if self.runes.is_empty() {
+            return t;
+        }
+        t[0] = (self.runes.len() as f32) / (MAX_SPELL_RUNES as f32);
+        t[1] = if compile_spell(&self.runes).is_ok() && self.global_cd <= 0.0 {
+            1.0
+        } else {
+            0.0
+        };
+        for &r in &self.runes {
+            match r {
+                Rune::Beam => t[2] = 1.0,
+                Rune::Bolt | Rune::Orb | Rune::Zone | Rune::RuneTrap => t[3] = 1.0,
+                Rune::Fire | Rune::Lightning => t[4] = 1.0,
+                Rune::Water | Rune::Ice => t[5] = 1.0,
+                Rune::Earth | Rune::Shatter | Rune::GravityWell | Rune::Wind | Rune::ForcePush => t[6] = 1.0,
+                Rune::Shield | Rune::Reflect | Rune::Heal | Rune::Siphon | Rune::Cleanse => t[7] = 1.0,
+                _ => {}
+            }
+        }
+        t
+    }
+}
+
+/// Fast partial mana estimator for step-wise grammar masking.
+#[inline]
+pub fn estimate_partial_mana(runes: &[Rune]) -> f32 {
+    let mut mana = 0.0_f32;
+    let mut amps = 0i32;
+    for &r in runes {
+        if r == Rune::Amplify {
+            amps += 1;
+        } else {
+            mana += r.base_mana();
+        }
+    }
+    (mana * 1.60_f32.powi(amps)).clamp(0.0, 250.0)
+}
+
+/// Exact step-wise grammar mask for Real-Time 40-Rune Weaving (`[bool; 43]`):
+/// `0 = Idle`, `1 = CAST`, `2 = CLEAR`, `3..43 = Rune::ALL[0..40]`.
+/// Guarantees that any sequence of masked actions compiles cleanly with zero invalid spells!
+pub fn valid_rune_mask(
+    buf: &LiveRuneBuffer,
+    current_mana: f32,
+    max_mana: f32,
+    silenced: bool,
+    max_len: usize,
+) -> [bool; RUNE_ACTION_COUNT] {
+    let mut mask = [false; RUNE_ACTION_COUNT];
+    mask[0] = true; // Idle always allowed
+    if !buf.runes.is_empty() {
+        mask[2] = true; // CLEAR allowed whenever buffer is non-empty
+    }
+    if silenced {
+        return mask;
+    }
+
+    let max_len = max_len.clamp(MIN_SPELL_RUNES, MAX_SPELL_RUNES);
+    let cur_len = buf.runes.len();
+
+    // Empty buffer: only Delivery runes (0..8) allowed when channel_cd == 0
+    if cur_len == 0 {
+        if buf.channel_cd == 0 {
+            for i in 0..8 {
+                if Rune::ALL[i].base_mana() <= max_mana {
+                    mask[3 + i] = true;
+                }
+            }
+        }
+        return mask;
+    }
+
+    // Analyze current segment state
+    let mut seg_has_delivery = true; // rune 0 is always Delivery
+    let mut seg_has_effect = false;
+    let mut trigger_count = 0usize;
+
+    for &r in &buf.runes[1..] {
+        match r.category() {
+            RuneCategory::Delivery => seg_has_delivery = true,
+            RuneCategory::Elemental | RuneCategory::Arcane => seg_has_effect = true,
+            RuneCategory::Trigger => {
+                trigger_count += 1;
+                seg_has_delivery = false;
+                seg_has_effect = false;
+            }
+            RuneCategory::Modifier => {}
+        }
+    }
+
+    // CAST (index 1): valid iff current segment has >= 1 Effect, cooldown == 0, and enough mana
+    if seg_has_effect && buf.global_cd <= 0.0 {
+        let cost = estimate_partial_mana(&buf.runes).clamp(6.0, 120.0);
+        if current_mana >= cost {
+            mask[1] = true;
+        }
+    }
+
+    // Appending next rune (indices 3..43)
+    if buf.channel_cd == 0 && cur_len < max_len {
+        let base_mana = {
+            let mut m = 0.0_f32;
+            let mut amps = 0i32;
+            for &r in &buf.runes {
+                if r == Rune::Amplify {
+                    amps += 1;
+                } else {
+                    m += r.base_mana();
+                }
+            }
+            (m, amps)
+        };
+        let remaining_after = max_len - cur_len - 1;
+
+        for (i, &r) in Rune::ALL.iter().enumerate() {
+            let allowed_cat = match r.category() {
+                // Delivery only right after a Trigger when at least 1 slot remains for an Effect
+                RuneCategory::Delivery => !seg_has_delivery && !seg_has_effect && remaining_after >= 1,
+                // Modifier only when at least 1 slot remains for an Effect (or segment already has an Effect)
+                RuneCategory::Modifier => seg_has_effect || remaining_after >= 1,
+                // Effect always valid to complete or enrich the current segment
+                RuneCategory::Elemental | RuneCategory::Arcane => true,
+                // Trigger only after an Effect, max 3 triggers, and at least 1 slot remains for next Effect
+                RuneCategory::Trigger => seg_has_effect && trigger_count < 3 && remaining_after >= 1,
+            };
+            if !allowed_cat {
+                continue;
+            }
+            let new_mana = if r == Rune::Amplify {
+                base_mana.0 * 1.60_f32.powi(base_mana.1 + 1)
+            } else {
+                (base_mana.0 + r.base_mana()) * 1.60_f32.powi(base_mana.1)
+            };
+            if new_mana <= max_mana {
+                mask[3 + i] = true;
+            }
+        }
+    }
+
+    mask
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use rand::SeedableRng;
     use rand_xoshiro::Xoshiro256PlusPlus;
+
+
+    #[test]
+    fn test_live_grammar_mask_always_compiles() {
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(2026);
+        let mut compiled_count = 0usize;
+        for _ in 0..1000 {
+            let mut buf = LiveRuneBuffer::default();
+            let max_len = rng.gen_range(2..=8);
+            for _step in 0..32 {
+                buf.channel_cd = 0;
+                buf.global_cd = 0.0;
+                let mask = valid_rune_mask(&buf, 150.0, 150.0, false, max_len);
+                let allowed: Vec<usize> = mask
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, &ok)| ok && i != 0 && i != 2)
+                    .map(|(i, _)| i)
+                    .collect();
+                if allowed.is_empty() {
+                    break;
+                }
+                let pick = allowed[rng.gen_range(0..allowed.len())];
+                if pick == 1 {
+                    let res = compile_spell(&buf.runes);
+                    assert!(res.is_ok(), "Masked CAST must ALWAYS compile: {:?}", buf.runes);
+                    assert!(res.unwrap().mana_cost <= 150.0);
+                    compiled_count += 1;
+                    break;
+                } else {
+                    buf.push_rune(Rune::ALL[pick - 3], max_len);
+                }
+            }
+        }
+        assert!(compiled_count >= 900, "Expected >=900 valid compiled spells, got {compiled_count}");
+    }
 
     #[test]
     fn all_40_runes_have_valid_categories() {

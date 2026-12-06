@@ -112,6 +112,228 @@ pub struct CombatEvent {
 }
 
 impl SimState {
+
+    /// Applies a real-time v2.0 rune action (`0=Idle, 1=CAST, 2=CLEAR, 3..43=Rune`) to Main or Off hand.
+    pub fn apply_live_rune_action(
+        &mut self,
+        mage_id: usize,
+        is_off_hand: bool,
+        action: u8,
+        off_mode: OffHandMode,
+        max_len: usize,
+    ) -> bool {
+        if mage_id >= self.mages.len() || action == 0 {
+            return false;
+        }
+        if !self.mages[mage_id].alive {
+            return false;
+        }
+        if action == 2 {
+            // CLEAR buffer
+            if is_off_hand {
+                self.mages[mage_id].off_buf.clear();
+            } else {
+                self.mages[mage_id].main_buf.clear();
+            }
+            return true;
+        }
+        if self.mages[mage_id].statuses.silenced > 0.0 || self.mages[mage_id].statuses.frozen > 0.0 {
+            return false;
+        }
+        if action >= 3 && (action as usize) < crate::runes::RUNE_ACTION_COUNT {
+            let rune = Rune::ALL[(action - 3) as usize];
+            let pushed = if is_off_hand {
+                self.mages[mage_id].off_buf.push_rune(rune, max_len)
+            } else {
+                self.mages[mage_id].main_buf.push_rune(rune, max_len)
+            };
+            if pushed {
+                if is_off_hand {
+                    self.mages[mage_id].off_hand_glow = 0.65;
+                } else {
+                    self.mages[mage_id].main_hand_glow = 0.65;
+                }
+            }
+            return pushed;
+        }
+        // action == 1 => CAST live buffer!
+        let (compiled, formula_str, origin_x, origin_y, aim_dx, aim_dy, aim_x, aim_y) = {
+            let m = &self.mages[mage_id];
+            let buf = if is_off_hand { &m.off_buf } else { &m.main_buf };
+            if buf.runes.is_empty() || buf.global_cd > 0.0 {
+                return false;
+            }
+            let Ok(comp) = crate::runes::compile_spell(&buf.runes) else {
+                return false;
+            };
+            if m.mana < comp.mana_cost {
+                return false;
+            }
+            let mut dx = m.aim_x - m.x;
+            let mut dy = m.aim_y - m.y;
+            let len = (dx * dx + dy * dy).sqrt().max(1.0);
+            dx /= len;
+            dy /= len;
+            let fstr = buf
+                .runes
+                .iter()
+                .map(|r| r.name())
+                .collect::<Vec<_>>()
+                .join(" -> ");
+            (comp, fstr, m.x, m.y, dx, dy, m.aim_x, m.aim_y)
+        };
+
+        // Track global rune telemetry for v2.0 analytics
+        for &r in &compiled.runes {
+            self.rune_usage_counts[r as usize] += 1;
+        }
+        self.total_live_spell_len += compiled.runes.len() as u64;
+        self.total_live_casts += 1;
+
+        // Guard mode local smart orientation for Off Hand
+        let (mut dir_x, mut dir_y, mut target_x, mut target_y) = (aim_dx, aim_dy, aim_x, aim_y);
+        if is_off_hand && off_mode == OffHandMode::Guard {
+            let ef = compiled.primary_effect;
+            if matches!(ef, Rune::Reflect | Rune::Shield | Rune::Earth) {
+                if let Some((px, py)) = self.nearest_threat_projectile(mage_id, 280.0) {
+                    let dx = px - origin_x;
+                    let dy = py - origin_y;
+                    let d = (dx * dx + dy * dy).sqrt().max(1.0);
+                    dir_x = dx / d;
+                    dir_y = dy / d;
+                    target_x = px;
+                    target_y = py;
+                }
+            } else if matches!(ef, Rune::Wind | Rune::ForcePush | Rune::Fire) {
+                let m = &self.mages[mage_id];
+                if m.vx.abs() > 20.0 || m.vy.abs() > 20.0 {
+                    let vlen = (m.vx * m.vx + m.vy * m.vy).sqrt().max(1.0);
+                    dir_x = -m.vx / vlen;
+                    dir_y = -m.vy / vlen;
+                } else {
+                    dir_x = 0.0;
+                    dir_y = 1.0;
+                }
+                target_x = origin_x + dir_x * 120.0;
+                target_y = origin_y + dir_y * 120.0;
+            } else if matches!(ef, Rune::Heal | Rune::Cleanse) {
+                target_x = origin_x;
+                target_y = origin_y;
+            }
+        }
+
+        // Deduct mana, clear buffer, record history & check Dual-Cast Weaving!
+        let weave_triggered = {
+            let m = &mut self.mages[mage_id];
+            m.mana -= compiled.mana_cost;
+            m.off_hand_mode = off_mode;
+            m.vx -= dir_x * compiled.recoil * 0.45;
+            m.vy -= dir_y * compiled.recoil * 0.45;
+
+            if is_off_hand {
+                m.off_buf.clear();
+                m.off_buf.global_cd = (compiled.cooldown * 0.65).clamp(0.18, 2.2);
+                m.off_hand_glow = 1.0;
+            } else {
+                m.main_buf.clear();
+                m.main_buf.global_cd = (compiled.cooldown * 0.65).clamp(0.18, 2.2);
+                m.main_hand_glow = 1.0;
+            }
+
+            // Record into cast history (last 4 spells) & live opponent behavioral profile!
+            if m.cast_history.len() >= 4 {
+                m.cast_history.remove(0);
+            }
+            m.cast_history.push(formula_str);
+            m.cast_history_embeds.rotate_left(1);
+            m.cast_history_embeds[3] = compiled.embedding;
+            m.style_counters.record_cast(&compiled);
+
+            let now = self.time;
+            let mut weave = None;
+            if is_off_hand {
+                if off_mode == OffHandMode::Converge
+                    && (now - m.last_main_cast_time) <= WEAVE_WINDOW_SECS
+                {
+                    if let Some(prev_elem) = m.last_main_elem {
+                        weave = detect_weave(prev_elem, compiled.primary_effect)
+                            .or_else(|| detect_weave(prev_elem, compiled.primary_delivery));
+                    }
+                }
+                m.last_off_cast_time = now;
+                m.last_off_elem = Some(compiled.primary_effect);
+            } else {
+                if m.off_hand_mode == OffHandMode::Converge
+                    && (now - m.last_off_cast_time) <= WEAVE_WINDOW_SECS
+                {
+                    if let Some(prev_elem) = m.last_off_elem {
+                        weave = detect_weave(prev_elem, compiled.primary_effect)
+                            .or_else(|| detect_weave(prev_elem, compiled.primary_delivery));
+                    }
+                }
+                m.last_main_cast_time = now;
+                m.last_main_elem = Some(compiled.primary_effect);
+            }
+            if weave.is_some() {
+                m.weaves += 1;
+            }
+            weave
+        };
+
+        let col_a = compiled.primary_effect.color();
+        if let Some(wt) = weave_triggered {
+            let col_b = match wt {
+                WeaveType::BlueFireJet => [0.20, 0.72, 1.0],
+                WeaveType::MagmaBoulder => [1.0, 0.35, 0.08],
+                WeaveType::CryoWall => [0.55, 0.96, 1.0],
+                WeaveType::StormArc => [0.95, 0.95, 0.35],
+                WeaveType::OrbitalSingularity => [0.68, 0.30, 1.0],
+                WeaveType::PrismaticDome => [0.92, 0.96, 1.0],
+            };
+            self.mandalas.push(MandalaEvent {
+                x: origin_x + dir_x * 22.0,
+                y: origin_y + dir_y * 22.0,
+                radius: 44.0,
+                color_a: col_a,
+                color_b: col_b,
+                dual_weave: true,
+                life: 0.45,
+                max_life: 0.45,
+            });
+            self.execute_weave(mage_id, wt, origin_x, origin_y, dir_x, dir_y, target_x, target_y);
+            self.push_event(
+                format!("{} DUAL-WEAVE: {}!", self.mages[mage_id].name, wt.name()),
+                col_b,
+            );
+            self.weave_counts[(wt as usize).min(5)] += 1;
+        } else {
+            self.mandalas.push(MandalaEvent {
+                x: origin_x + dir_x * 18.0,
+                y: origin_y + dir_y * 18.0,
+                radius: 26.0,
+                color_a: col_a,
+                color_b: col_a,
+                dual_weave: false,
+                life: 0.25,
+                max_life: 0.25,
+            });
+        }
+
+        let power_bonus = if weave_triggered.is_some() { 1.15 } else { 1.0 };
+        self.execute_compiled_spell(
+            mage_id,
+            &compiled,
+            origin_x,
+            origin_y,
+            dir_x,
+            dir_y,
+            target_x,
+            target_y,
+            power_bonus,
+        );
+        true
+    }
+
     /// Casts a spell from `slot_idx` (0..2 = Main Hand, 2..4 = Off Hand) with full Dual-Hand Casting & Weaving.
     pub fn cast_spell(&mut self, mage_id: usize, slot_idx: usize, off_mode: OffHandMode) -> bool {
         if slot_idx >= 4 || mage_id >= self.mages.len() {

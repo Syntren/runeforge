@@ -1584,6 +1584,8 @@ impl RuneForgeApp {
                             aim_target_y: p1_world_y.clamp(0.0, WORLD_H),
                             main_hand_cast,
                             off_hand_cast,
+                            main_rune_action: 0,
+                            off_rune_action: 0,
                             off_hand_mode: self.ui_state.p1_off_mode,
                         }
                     }

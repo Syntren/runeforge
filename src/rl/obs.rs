@@ -20,6 +20,7 @@ pub struct DualHandAction {
     pub jump: u8,              // 0=None, 1=Jump
     pub main_hand: u8,         // 0=Idle, 1=Slot0, 2=Slot1
     pub off_hand: u8,          // 0=Idle, 1=Slot2, 2=Slot3
+    pub is_live_rune_act: bool,
     pub off_hand_mode: OffHandMode,
 }
 
@@ -32,6 +33,7 @@ impl Default for DualHandAction {
             jump: 0,
             main_hand: 0,
             off_hand: 0,
+            is_live_rune_act: false,
             off_hand_mode: OffHandMode::Converge,
         }
     }
@@ -44,8 +46,10 @@ impl DualHandAction {
             jump: self.jump > 0,
             aim_target_x: (mage_x + self.aim_dx * 320.0).clamp(0.0, WORLD_W),
             aim_target_y: (mage_y + self.aim_dy * 320.0).clamp(0.0, WORLD_H),
-            main_hand_cast: self.main_hand,
-            off_hand_cast: self.off_hand,
+            main_hand_cast: if self.is_live_rune_act { 0 } else { self.main_hand },
+            off_hand_cast: if self.is_live_rune_act { 0 } else { self.off_hand },
+            main_rune_action: if self.is_live_rune_act { self.main_hand } else { 0 },
+            off_rune_action: if self.is_live_rune_act { self.off_hand } else { 0 },
             off_hand_mode: self.off_hand_mode,
         }
     }

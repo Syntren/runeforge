@@ -1,6 +1,6 @@
 [package]
 name = "runeforge"
-version = "1.1.0"
+version = "2.0.0"
 edition = "2021"
 authors = ["Syntren"]
 description = "High-performance 2D Deep RL mage combat arena with dual-hand 40-rune spellcrafting and 3-layer elemental physics in pure Rust."

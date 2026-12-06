@@ -4,7 +4,7 @@ pub mod spells;
 pub mod terrain;
 
 pub use entities::{
-    Boulder, GravityWell, MageState, StatusEffects, CURSOR_MAX_ANGULAR_SPEED, MAGE_MAX_HP,
+    Boulder, GravityWell, MageState, OpponentStyleCounters, StatusEffects, CURSOR_MAX_ANGULAR_SPEED, MAGE_MAX_HP,
     MAGE_MAX_MANA, MAGE_RADIUS, MANA_REGEN_AIR, MANA_REGEN_GROUND,
 };
 pub use fields::{
@@ -46,8 +46,10 @@ pub struct MageInput {
     pub jump: bool,
     pub aim_target_x: f32,
     pub aim_target_y: f32,
-    pub main_hand_cast: u8, // 0=Idle, 1=Slot0, 2=Slot1
-    pub off_hand_cast: u8,  // 0=Idle, 1=Slot2, 2=Slot3
+    pub main_hand_cast: u8,   // Legacy/macro slot trigger (0=Idle, 1=Slot0, 2=Slot1)
+    pub off_hand_cast: u8,    // Legacy/macro slot trigger (0=Idle, 1=Slot2, 2=Slot3)
+    pub main_rune_action: u8, // v2.0 live action: 0=Idle, 1=CAST, 2=CLEAR, 3..43=Rune
+    pub off_rune_action: u8,  // v2.0 live action: 0=Idle, 1=CAST, 2=CLEAR, 3..43=Rune
     pub off_hand_mode: OffHandMode,
 }
 
@@ -60,6 +62,8 @@ impl Default for MageInput {
             aim_target_y: WORLD_H * 0.5,
             main_hand_cast: 0,
             off_hand_cast: 0,
+            main_rune_action: 0,
+            off_rune_action: 0,
             off_hand_mode: OffHandMode::Converge,
         }
     }
@@ -88,6 +92,10 @@ pub struct SimState {
     pub clash_flashes: Vec<ClashFlash>,
     pub combat_log: Vec<CombatEvent>,
     pub weave_counts: [u32; 6],
+    pub rune_usage_counts: [u32; 40],
+    pub total_live_spell_len: u64,
+    pub total_live_casts: u64,
+    pub max_live_buffer_len: usize,
     pub beam_clashes: u32,
     pub spell_clashes: u32,
     pub void_level_y: f32,
@@ -120,6 +128,10 @@ impl SimState {
             clash_flashes: Vec::with_capacity(64),
             combat_log: Vec::with_capacity(32),
             weave_counts: [0; 6],
+            rune_usage_counts: [0; 40],
+            total_live_spell_len: 0,
+            total_live_casts: 0,
+            max_live_buffer_len: 8,
             beam_clashes: 0,
             spell_clashes: 0,
             void_level_y: WORLD_H + 100.0,
@@ -354,18 +366,62 @@ impl SimState {
         self.step_boulders();
         self.step_mages(inputs);
 
-        // Execute dual-hand casts (Main Hand + Off Hand simultaneously in the same tick!)
+        // Execute v2.0 live 40-rune weaving actions + fair Play P1 recipe macros (4 ticks/rune!)
+        let max_len = self.max_live_buffer_len;
         for idx in 0..self.mages.len() {
             if let Some(inp) = inputs.get(idx) {
-                if inp.main_hand_cast == 1 {
-                    self.cast_spell(idx, 0, inp.off_hand_mode);
-                } else if inp.main_hand_cast == 2 {
-                    self.cast_spell(idx, 1, inp.off_hand_mode);
+                // Fair macro queue for Play P1: pressing LMB/Q/RMB/E feeds the recipe into the live buffer at 4 ticks/rune
+                if inp.main_hand_cast == 1 || inp.main_hand_cast == 2 {
+                    let slot = (inp.main_hand_cast - 1) as usize;
+                    if self.mages[idx].main_buf.queued_recipe.is_empty() && self.mages[idx].main_buf.runes.is_empty() {
+                        let r = self.mages[idx].grimoire.slots[slot].runes.clone();
+                        self.mages[idx].main_buf.queued_recipe = r;
+                        self.mages[idx].main_buf.queued_cast_when_done = true;
+                    }
                 }
-                if inp.off_hand_cast == 1 {
-                    self.cast_spell(idx, 2, inp.off_hand_mode);
-                } else if inp.off_hand_cast == 2 {
-                    self.cast_spell(idx, 3, inp.off_hand_mode);
+                if inp.off_hand_cast == 1 || inp.off_hand_cast == 2 {
+                    let slot = (inp.off_hand_cast + 1) as usize;
+                    if self.mages[idx].off_buf.queued_recipe.is_empty() && self.mages[idx].off_buf.runes.is_empty() {
+                        let r = self.mages[idx].grimoire.slots[slot].runes.clone();
+                        self.mages[idx].off_buf.queued_recipe = r;
+                        self.mages[idx].off_buf.queued_cast_when_done = true;
+                    }
+                }
+
+                // Step queued Play P1 recipe at exact same RUNE_CHANNEL_TICKS = 4 speed as AI!
+                let mut main_act = inp.main_rune_action;
+                if main_act == 0 && !self.mages[idx].main_buf.queued_recipe.is_empty() {
+                    if self.mages[idx].main_buf.channel_cd == 0 {
+                        let next_r = self.mages[idx].main_buf.queued_recipe.remove(0);
+                        main_act = (next_r as u8) + 3;
+                    }
+                } else if main_act == 0
+                    && self.mages[idx].main_buf.queued_cast_when_done
+                    && self.mages[idx].main_buf.queued_recipe.is_empty()
+                    && !self.mages[idx].main_buf.runes.is_empty()
+                {
+                    main_act = 1; // CAST!
+                }
+
+                let mut off_act = inp.off_rune_action;
+                if off_act == 0 && !self.mages[idx].off_buf.queued_recipe.is_empty() {
+                    if self.mages[idx].off_buf.channel_cd == 0 {
+                        let next_r = self.mages[idx].off_buf.queued_recipe.remove(0);
+                        off_act = (next_r as u8) + 3;
+                    }
+                } else if off_act == 0
+                    && self.mages[idx].off_buf.queued_cast_when_done
+                    && self.mages[idx].off_buf.queued_recipe.is_empty()
+                    && !self.mages[idx].off_buf.runes.is_empty()
+                {
+                    off_act = 1; // CAST!
+                }
+
+                if main_act != 0 {
+                    self.apply_live_rune_action(idx, false, main_act, inp.off_hand_mode, max_len);
+                }
+                if off_act != 0 {
+                    self.apply_live_rune_action(idx, true, off_act, inp.off_hand_mode, max_len);
                 }
             }
         }
@@ -522,6 +578,12 @@ impl SimState {
             for cd in &mut m.cooldowns {
                 *cd = (*cd - FIXED_DT).max(0.0);
             }
+            m.main_buf.tick(FIXED_DT);
+            m.off_buf.tick(FIXED_DT);
+            m.style_counters.total_ticks += 1;
+            if !m.grounded {
+                m.style_counters.airborne_ticks += 1;
+            }
             m.main_hand_glow = (m.main_hand_glow - FIXED_DT * 2.5).max(0.0);
             m.off_hand_glow = (m.off_hand_glow - FIXED_DT * 2.5).max(0.0);
 
@@ -651,6 +713,50 @@ mod tests {
     use super::*;
     use crate::runes::{Rune, SpellFormula};
 
+
+
+    #[test]
+    fn test_live_dual_weaving_and_timing() {
+        let mut sim = SimState::new(99, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+        // Mage 0 weaves a 2-rune spell (Bolt -> Fire) on Main and (Bolt -> Wind) on Off
+        // Mage 1 weaves a 6-rune spell (Bolt -> Amplify -> Split -> Fire -> OnHit -> Shatter)
+        let seq0_main = [Rune::Bolt, Rune::Fire];
+        let seq0_off = [Rune::Bolt, Rune::Wind];
+        let seq1_main = [Rune::Bolt, Rune::Amplify, Rune::Split, Rune::Fire, Rune::OnHit, Rune::Shatter];
+        let (mut i0m, mut i0o, mut i1m) = (0usize, 0usize, 0usize);
+        let (mut t0_cast, mut t1_cast) = (0u64, 0u64);
+
+        for tick in 1..=60u64 {
+            let mut inps = [MageInput::default(); 2];
+            if i0m < seq0_main.len() && sim.mages[0].main_buf.channel_cd == 0 {
+                inps[0].main_rune_action = (seq0_main[i0m] as u8) + 3;
+                i0m += 1;
+            } else if i0m == seq0_main.len() && t0_cast == 0 {
+                inps[0].main_rune_action = 1; // CAST
+                t0_cast = tick;
+            }
+            if i0o < seq0_off.len() && sim.mages[0].off_buf.channel_cd == 0 {
+                inps[0].off_rune_action = (seq0_off[i0o] as u8) + 3;
+                i0o += 1;
+            } else if i0o == seq0_off.len() && i0m == seq0_main.len() && sim.mages[0].weaves == 0 {
+                inps[0].off_rune_action = 1; // CAST simultaneously for Dual-Cast Weaving!
+                inps[0].off_hand_mode = OffHandMode::Converge;
+            }
+
+            if i1m < seq1_main.len() && sim.mages[1].main_buf.channel_cd == 0 {
+                inps[1].main_rune_action = (seq1_main[i1m] as u8) + 3;
+                i1m += 1;
+            } else if i1m == seq1_main.len() && t1_cast == 0 {
+                inps[1].main_rune_action = 1;
+                t1_cast = tick;
+            }
+            sim.step_with_inputs(&inps);
+        }
+
+        assert!(t0_cast > 0 && t1_cast > 0, "Both spells must cast");
+        assert!(t0_cast < t1_cast, "2-rune spell (tick {t0_cast}) must cast faster than 6-rune spell (tick {t1_cast})");
+        assert!(sim.mages[0].weaves >= 1, "Synchronous live CAST of Fire+Wind must trigger Dual-Cast Weaving!");
+    }
 
     #[test]
     fn test_all_maps_safe_spawns() {

@@ -46,8 +46,37 @@ impl FighterController {
     }
 }
 
-/// LOS-aware tactical Sensei bot: raycasts terrain before shooting, avoids wasting mana into walls,
-/// uses breach/arc/blink spells if blocked, navigates around obstacles, and detects wall-stuck states.
+/// Helper: steps a live rune buffer along a target rune recipe, returning the next valid 0..43 action.
+fn step_live_recipe(
+    buf: &crate::runes::LiveRuneBuffer,
+    recipe: &[Rune],
+    mana: f32,
+    silenced: bool,
+    max_len: usize,
+) -> u8 {
+    let mask = crate::runes::valid_rune_mask(buf, mana, crate::sim::MAGE_MAX_MANA, silenced, max_len);
+    // If current buffer matches a prefix of recipe, append next rune or CAST when complete!
+    let cur = &buf.runes;
+    if cur.len() <= recipe.len() && cur.iter().zip(recipe.iter()).all(|(a, b)| a == b) {
+        if cur.len() == recipe.len() {
+            return if mask[1] { 1 } else { 0 };
+        }
+        let act = (recipe[cur.len()] as usize) + 3;
+        return if mask[act] { act as u8 } else { 0 };
+    }
+    // Buffer holds a different recipe: CAST if already valid, else CLEAR to switch counter-spell!
+    if mask[1] {
+        1
+    } else if mask[2] {
+        2
+    } else {
+        0
+    }
+}
+
+/// Sighted Dynamic Sensei v2 (Live 40-Rune Weaver):
+/// Dynamically weaves counter-spells on the fly using all 40 runes based on real-time LOS,
+/// enemy Wet/telegraphs, incoming projectiles, self statuses, and Dual-Cast Weaving!
 pub fn sensei_action(sim: &SimState, mage_id: usize) -> DualHandAction {
     let Some(me) = sim.mages.get(mage_id) else {
         return DualHandAction::default();
@@ -57,7 +86,7 @@ pub fn sensei_action(sim: &SimState, mage_id: usize) -> DualHandAction {
     }
 
     let mut best_d2 = f32::MAX;
-    let mut target = None;
+    let mut target_id = None;
     for m in &sim.mages {
         if !m.alive || m.id == mage_id || (sim.mode == ArenaMode::Team2v2 && m.team == me.team) {
             continue;
@@ -65,16 +94,24 @@ pub fn sensei_action(sim: &SimState, mage_id: usize) -> DualHandAction {
         let d2 = (m.x - me.x).powi(2) + (m.y - me.y).powi(2);
         if d2 < best_d2 {
             best_d2 = d2;
-            target = Some((m.x, m.y));
+            target_id = Some(m.id);
         }
     }
 
-    let (tx, ty) = target.unwrap_or((WORLD_W * 0.5, 800.0));
+    let (tx, ty, enemy_wet, enemy_telegraph_beam) = if let Some(tid) = target_id {
+        let e = &sim.mages[tid];
+        let beam_tel = e.main_buf.runes.contains(&Rune::Beam) || e.off_buf.runes.contains(&Rune::Beam);
+        (e.x, e.y, e.statuses.wet > 0.0, beam_tel)
+    } else {
+        (WORLD_W * 0.5, 800.0, false, false)
+    };
+
     let dx = tx - me.x;
     let dy = ty - me.y;
     let dist = (dx * dx + dy * dy).sqrt().max(1.0);
     let has_los = sim.terrain.has_line_of_sight(me.x, me.y, tx, ty);
 
+    // Anti-stuck + obstacle navigation
     let mut move_dir = 1u8;
     if me.x < 360.0 {
         move_dir = 2;
@@ -100,57 +137,51 @@ pub fn sensei_action(sim: &SimState, mage_id: usize) -> DualHandAction {
             && me.jumps_left > 0,
     );
 
-    let mask = compute_action_mask(sim, mage_id);
     let threatened = sim.projectiles.iter().any(|p| {
-        p.owner != mage_id && (p.x - me.x).powi(2) + (p.y - me.y).powi(2) < 220.0 * 220.0
-    });
+        p.owner != mage_id && (p.x - me.x).powi(2) + (p.y - me.y).powi(2) < 250.0 * 250.0
+    }) || enemy_telegraph_beam;
 
-    let slot_can_breach = |slot: usize| -> bool {
-        me.grimoire.slots[slot].runes.iter().any(|r| {
-            matches!(
-                r,
-                Rune::Shatter | Rune::Acid | Rune::HeavyArc | Rune::Bounce | Rune::Blink
-            )
-        })
-    };
-    let slot_is_mobility = |slot: usize| -> bool {
-        me.grimoire.slots[slot]
-            .runes
-            .iter()
-            .any(|r| matches!(r, Rune::Wind | Rune::ForcePush | Rune::Blink))
-    };
-
-    let mut main_hand = 0u8;
-    let mut off_hand = 0u8;
-    let mut off_hand_mode = OffHandMode::Converge;
+    let silenced = me.statuses.silenced > 0.0;
+    let max_len = sim.max_live_buffer_len;
     let aim_dx = (dx / dist).clamp(-1.0, 1.0);
     let mut aim_dy = (dy / dist).clamp(-1.0, 1.0);
 
-    if (threatened || me.hp < MAGE_MAX_HP * 0.55) && mask.off_hand[2] {
-        off_hand = 2;
-        off_hand_mode = OffHandMode::Guard;
-    } else if has_los {
-        if mask.main_hand[1] && mask.off_hand[1] {
-            main_hand = 1;
-            off_hand = 1;
-            off_hand_mode = OffHandMode::Converge;
-        } else if mask.main_hand[1] {
-            main_hand = 1;
-        } else if mask.main_hand[2] {
-            main_hand = 2;
-        } else if mask.off_hand[1] {
-            off_hand = 1;
+    // 1. Choose dynamic Off-Hand recipe (Guard defense/cleanse/heal OR Converge Dual-Cast Weaving!)
+    let (off_recipe, off_hand_mode): (&[Rune], OffHandMode) =
+        if me.statuses.burning > 0.0 || me.statuses.corroded > 0.0 {
+            (&[Rune::SelfCast, Rune::Cleanse], OffHandMode::Guard)
+        } else if threatened {
+            (&[Rune::SelfCast, Rune::Reflect], OffHandMode::Guard)
+        } else if me.hp < MAGE_MAX_HP * 0.48 && !has_los {
+            (&[Rune::SelfCast, Rune::Heal], OffHandMode::Guard)
+        } else if has_los && (sim.tick / 120) % 2 == 0 {
+            // Coordinate Fire + Wind Dual-Cast Weaving in Converge mode!
+            (&[Rune::Bolt, Rune::Wind], OffHandMode::Converge)
+        } else {
+            (&[Rune::SelfCast, Rune::Shield], OffHandMode::Guard)
+        };
+
+    // 2. Choose dynamic Main-Hand recipe based on LOS, enemy Wet, and HP
+    let main_recipe: Option<&[Rune]> = if !has_los {
+        if dist < 420.0 && me.mana > 50.0 {
+            aim_dy = (aim_dy - 0.30).clamp(-1.0, 1.0);
+            Some(&[Rune::Bolt, Rune::Shatter])
+        } else {
+            None // Hold mana while navigating around wall!
         }
-    } else if mask.main_hand[1] && slot_can_breach(0) {
-        main_hand = 1;
-        aim_dy = (aim_dy - 0.35).clamp(-1.0, 1.0);
-    } else if mask.main_hand[2] && slot_can_breach(1) {
-        main_hand = 2;
-        aim_dy = (aim_dy - 0.35).clamp(-1.0, 1.0);
-    } else if mask.off_hand[1] && slot_is_mobility(2) && me.stuck_timer > 0.25 {
-        off_hand = 1;
-        off_hand_mode = OffHandMode::Guard;
-    }
+    } else if enemy_wet {
+        Some(&[Rune::Bolt, Rune::Lightning])
+    } else if me.hp < MAGE_MAX_HP * 0.55 {
+        Some(&[Rune::Bolt, Rune::Siphon])
+    } else {
+        Some(&[Rune::Bolt, Rune::Fire])
+    };
+
+    let main_hand = match main_recipe {
+        Some(rec) => step_live_recipe(&me.main_buf, rec, me.mana, silenced, max_len),
+        None => 0,
+    };
+    let off_hand = step_live_recipe(&me.off_buf, off_recipe, me.mana, silenced, max_len);
 
     DualHandAction {
         aim_dx,
@@ -159,6 +190,7 @@ pub fn sensei_action(sim: &SimState, mage_id: usize) -> DualHandAction {
         jump,
         main_hand,
         off_hand,
+        is_live_rune_act: true,
         off_hand_mode,
     }
 }

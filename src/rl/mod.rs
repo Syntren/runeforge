@@ -34,6 +34,39 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn test_sensei_v2_los_and_counter_weaving() {
+        let mut sim = SimState::new(33, ArenaMode::Duel1v1, Biome::ShatteredSkyIslands);
+        sim.terrain.cells.fill(crate::sim::Material::Empty);
+        sim.mages[0].x = 800.0;
+        sim.mages[0].y = 600.0;
+        sim.mages[1].x = 1100.0;
+        sim.mages[1].y = 600.0;
+
+        // 1. Enemy is Wet -> Sensei weaves Lightning on Main Hand!
+        sim.mages[1].statuses.wet = 4.0;
+        sim.mages[0].main_buf.push_rune(crate::runes::Rune::Bolt, 8);
+        sim.mages[0].main_buf.channel_cd = 0;
+        let act_wet = sensei_action(&sim, 0);
+        assert!(act_wet.is_live_rune_act);
+        assert_eq!(act_wet.main_hand, (crate::runes::Rune::Lightning as u8) + 3);
+
+        // 2. Self is Burning -> Sensei weaves Self -> Cleanse on Off Hand!
+        sim.mages[0].statuses.burning = 3.0;
+        sim.mages[0].off_buf.push_rune(crate::runes::Rune::SelfCast, 8);
+        sim.mages[0].off_buf.channel_cd = 0;
+        let act_burn = sensei_action(&sim, 0);
+        assert_eq!(act_burn.off_hand, (crate::runes::Rune::Cleanse as u8) + 3);
+
+        // 3. Blocked by wall at long distance -> Sensei holds mana (main_hand == 0) while navigating!
+        sim.mages[0].main_buf.clear();
+        sim.mages[1].x = 1600.0;
+        sim.terrain.fill_rect(260, 100, 275, 220, crate::sim::Material::Stone);
+        let act_wall = sensei_action(&sim, 0);
+        assert_eq!(act_wall.main_hand, 0, "Sensei should not blindly spam mana into a distant wall");
+    }
+
     #[test]
     fn test_obs_detects_wall_and_los() {
         let mut sim = SimState::new(77, ArenaMode::Duel1v1, Biome::ShatteredSkyIslands);

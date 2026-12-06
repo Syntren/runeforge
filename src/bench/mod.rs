@@ -185,6 +185,7 @@ fn bench_ppo_update(seed: u64) -> f64 {
         jump: 0,
         main_hand: 1,
         off_hand: 1,
+        is_live_rune_act: false,
         off_hand_mode: OffHandMode::Converge,
     };
     for i in 0..8192 {

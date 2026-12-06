@@ -1,4 +1,4 @@
-use crate::runes::{detect_weave, Grimoire, OffHandMode, Rune, SPELL_EMBED_DIM};
+use crate::runes::{detect_weave, CompiledSpell, Grimoire, LiveRuneBuffer, OffHandMode, Rune, SPELL_EMBED_DIM};
 use serde::{Deserialize, Serialize};
 
 pub const MAGE_MAX_HP: f32 = 250.0;
@@ -49,6 +49,82 @@ impl StatusEffects {
     }
 }
 
+
+/// Live behavioral profile of a mage observed during the current match/series (ZERO hardcoded classes!).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OpponentStyleCounters {
+    pub total_casts: u32,
+    pub offensive_casts: u32,
+    pub defensive_casts: u32,
+    pub mobility_casts: u32,
+    pub heal_casts: u32,
+    pub reflect_shield_casts: u32,
+    pub elem_counts: [u32; 5], // [Fire/Elec, Water/Ice, Earth/Shatter, Wind/Grav/Force, Acid/Arcane]
+    pub airborne_ticks: u32,
+    pub total_ticks: u32,
+    pub avg_combat_dist: f32,
+}
+
+impl OpponentStyleCounters {
+    pub fn record_cast(&mut self, comp: &CompiledSpell) {
+        self.total_casts += 1;
+        for seg in &comp.segments {
+            for &ef in &seg.effects {
+                match ef {
+                    Rune::Fire | Rune::Lightning => {
+                        self.offensive_casts += 1;
+                        self.elem_counts[0] += 1;
+                    }
+                    Rune::Water | Rune::Ice => {
+                        self.offensive_casts += 1;
+                        self.elem_counts[1] += 1;
+                    }
+                    Rune::Earth | Rune::Shatter => {
+                        self.offensive_casts += 1;
+                        self.elem_counts[2] += 1;
+                    }
+                    Rune::Wind | Rune::GravityWell | Rune::ForcePush => {
+                        self.mobility_casts += 1;
+                        self.elem_counts[3] += 1;
+                    }
+                    Rune::Acid | Rune::ManaDrain => {
+                        self.offensive_casts += 1;
+                        self.elem_counts[4] += 1;
+                    }
+                    Rune::Heal | Rune::Siphon | Rune::Cleanse => {
+                        self.heal_casts += 1;
+                    }
+                    Rune::Shield | Rune::Reflect => {
+                        self.defensive_casts += 1;
+                        self.reflect_shield_casts += 1;
+                    }
+                    Rune::Blink | Rune::Swap => {
+                        self.mobility_casts += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    pub fn to_feature_vec(&self) -> [f32; 10] {
+        let tc = (self.total_casts.max(1)) as f32;
+        let tt = (self.total_ticks.max(1)) as f32;
+        [
+            self.offensive_casts as f32 / tc,
+            self.defensive_casts as f32 / tc,
+            self.mobility_casts as f32 / tc,
+            self.heal_casts as f32 / tc,
+            self.elem_counts[0] as f32 / tc,
+            self.elem_counts[1] as f32 / tc,
+            self.elem_counts[2] as f32 / tc,
+            self.elem_counts[3] as f32 / tc,
+            self.airborne_ticks as f32 / tt,
+            (self.avg_combat_dist / 1000.0).clamp(0.0, 2.0),
+        ]
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct MageState {
     pub id: usize,
@@ -76,6 +152,11 @@ pub struct MageState {
     pub cached_mana_costs: [f32; 4],
     pub cached_weave_compat: [f32; 4],
     pub cooldowns: [f32; 4],
+    pub main_buf: LiveRuneBuffer,
+    pub off_buf: LiveRuneBuffer,
+    pub cast_history: Vec<String>,
+    pub cast_history_embeds: [[f32; SPELL_EMBED_DIM]; 4],
+    pub style_counters: OpponentStyleCounters,
     pub main_hand_glow: f32,
     pub off_hand_glow: f32,
     pub last_main_cast_time: f32,
@@ -130,6 +211,11 @@ impl MageState {
             cached_mana_costs: [15.0; 4],
             cached_weave_compat: [0.0; 4],
             cooldowns: [0.0; 4],
+            main_buf: LiveRuneBuffer::default(),
+            off_buf: LiveRuneBuffer::default(),
+            cast_history: Vec::with_capacity(4),
+            cast_history_embeds: [[0.0; SPELL_EMBED_DIM]; 4],
+            style_counters: OpponentStyleCounters::default(),
             main_hand_glow: 0.0,
             off_hand_glow: 0.0,
             last_main_cast_time: -10.0,

@@ -422,6 +422,7 @@ impl PolicyNet {
             jump,
             main_hand,
             off_hand,
+            is_live_rune_act: false,
             off_hand_mode,
         };
         (act, lp, out.value, out.gru_cache.h)
@@ -534,6 +535,7 @@ impl PolicyNet {
                 jump,
                 main_hand,
                 off_hand,
+                is_live_rune_act: false,
                 off_hand_mode,
             };
         }

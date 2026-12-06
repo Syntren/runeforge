@@ -65,12 +65,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let r = length(in.uv);
     let ang = atan2(in.uv.y, in.uv.x);
 
-    // kind 0: Soft glowing elemental particle / orb / projectile
+    // kind 0: Cohesive fluid metaball droplet / glowing elemental orb / projectile
     if (in.kind == 0u) {
         if (r > 1.0) { discard; }
-        let core = pow(1.0 - r, 1.8);
-        let col = mix(in.color_a.rgb, in.color_b.rgb, core);
-        return vec4<f32>(col * (1.0 + core * in.aux), core * in.color_a.a);
+        let core = pow(1.0 - r, 1.35);
+        let col = mix(in.color_a.rgb, in.color_b.rgb, smoothstep(0.35, 0.95, core));
+        let alpha = smoothstep(1.0, 0.25, r) * in.color_a.a;
+        return vec4<f32>(col * (1.0 + core * in.aux), alpha);
     }
 
     // kind 1: Single-Hand Procedural Runic Mandala
@@ -101,25 +102,63 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(col * 2.4, m * in.color_a.a);
     }
 
-    // kind 3: Beam / Lightning / Cape Line Segment
+    // kind 3: Beam / Lightning / Staff / Cape Segment
     if (in.kind == 3u) {
         let edge = 1.0 - abs(in.uv.y);
         if (edge <= 0.0) { discard; }
-        let core = pow(edge, 2.2);
-        let col = mix(in.color_a.rgb, vec3<f32>(1.0, 1.0, 1.0), core * 0.65);
-        return vec4<f32>(col * (1.2 + in.aux), core * in.color_a.a);
+        let core = pow(edge, 1.8);
+        let col = mix(in.color_a.rgb, in.color_b.rgb, core * 0.55);
+        return vec4<f32>(col * (1.0 + in.aux), core * in.color_a.a);
     }
 
-    // kind 4: Ring / Shield Dome / Zone / GravityWell / Reticle
+    // kind 4: Subtle Semi-Transparent Ring / Shield Dome / Zone / GravityWell / Reticle
     if (in.kind == 4u) {
         if (r > 1.0) { discard; }
-        let thickness = max(0.06, in.aux);
+        let thickness = max(0.05, in.aux);
         let ring = smoothstep(thickness, 0.0, abs(r - 0.88));
-        let fill = (1.0 - r) * 0.18;
-        let a = clamp(ring + fill, 0.0, 1.0) * in.color_a.a;
-        return vec4<f32>(in.color_a.rgb * (1.0 + ring * 1.1), a);
+        let fill = (1.0 - r) * 0.08;
+        let a = clamp(ring * 0.85 + fill, 0.0, 1.0) * in.color_a.a;
+        return vec4<f32>(in.color_a.rgb * (1.0 + ring * 0.9), a);
     }
 
-    // kind 5: Solid rect (HP / Mana bar)
-    return in.color_a;
+    // kind 5: Solid rect (HP / Mana / Shield bar)
+    if (in.kind == 5u) {
+        return in.color_a;
+    }
+
+    // kind 6: Detailed Hooded Mage Silhouette with crisp dark outline & glowing eyes!
+    // in.uv.y: -1 = top of hood, +1 = bottom of robe; in.aux = facing (+1 right, -1 left)
+    let x = in.uv.x;
+    let y = in.uv.y;
+    let head_d = length(vec2<f32>(x * 1.15, (y + 0.48) * 1.15));
+    let robe_half_w = mix(0.28, 0.68, clamp((y + 0.25) / 1.25, 0.0, 1.0));
+    let in_robe = y > -0.25 && y < 0.95 && abs(x) < robe_half_w;
+    let in_hood = head_d < 0.44;
+    let in_body = in_robe || in_hood;
+    if (!in_body) {
+        // Soft outer silhouette outline for crystal-clear readability on any background
+        let outline_robe = y > -0.32 && y < 1.0 && abs(x) < robe_half_w + 0.11;
+        let outline_hood = head_d < 0.54;
+        if (outline_robe || outline_hood) {
+            return vec4<f32>(0.05, 0.06, 0.10, 0.92);
+        }
+        discard;
+    }
+
+    var col = in.color_a.rgb * (0.78 + 0.28 * (1.0 - abs(x)));
+    // Dark shadowy face inside hood + glowing arcane eyes
+    let face_d = length(vec2<f32>((x - in.aux * 0.08) * 1.5, (y + 0.44) * 1.6));
+    if (face_d < 0.34) {
+        col = vec3<f32>(0.05, 0.05, 0.09);
+        let eye1 = length(vec2<f32>(x - in.aux * 0.14, y + 0.46));
+        let eye2 = length(vec2<f32>(x - in.aux * 0.02, y + 0.46));
+        if (eye1 < 0.075 || eye2 < 0.075) {
+            return vec4<f32>(in.color_b.rgb * 2.2, 1.0);
+        }
+    }
+    // Golden robe trim sash
+    if (abs(y - 0.18) < 0.07 && abs(x) < robe_half_w - 0.05) {
+        col = mix(col, vec3<f32>(0.98, 0.85, 0.45), 0.7);
+    }
+    return vec4<f32>(col, 1.0);
 }

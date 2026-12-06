@@ -6,6 +6,11 @@ use crate::sim::{
 use serde::{Deserialize, Serialize};
 
 pub const OBS_DIM: usize = 148;
+pub const OBS_MAGE_BASE: usize = 18;
+pub const OBS_MAGE_STRIDE: usize = 10;
+pub const OBS_MAGE_LOS_OFFSET: usize = 9;
+pub const OBS_RAYS_BASE: usize = 48;
+pub const OBS_RAY_MAX_DIST: f32 = 336.0;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct DualHandAction {
@@ -143,26 +148,19 @@ pub fn build_observation_into(sim: &SimState, mage_id: usize, out: &mut [f32; OB
         };
         out[base + 7] = if o.statuses.wet > 0.0 { 1.0 } else { 0.0 };
         out[base + 8] = if o.statuses.shield_hp > 0.0 { 1.0 } else { 0.0 };
-        out[base + 9] = if o.statuses.reflect_timer > 0.0 { 1.0 } else { 0.0 };
+        out[base + 9] = if sim.terrain.has_line_of_sight(me.x, me.y, o.x, o.y) { 1.0 } else { 0.0 };
     }
 
-    // [48..64] Tactical arena vision: 8 radial terrain rays + nearest enemy projectile + gravity well + local wind
+    // [48..64] Tactical arena vision: 8 exact DDA radial terrain rays + nearest projectile + gravity well + wind
     for r in 0..8 {
         let ang = (r as f32) * std::f32::consts::FRAC_PI_4;
-        let dx = ang.cos();
-        let dy = ang.sin();
-        let mut dist = 1.0_f32;
-        for step in 1..=12 {
-            let d = (step as f32) * 28.0;
-            let px = me.x + dx * d;
-            let py = me.y + dy * d;
-            if px <= 4.0 || px >= WORLD_W - 4.0 || py >= WORLD_H - 4.0 || sim.terrain.is_solid_world(px, py)
-            {
-                dist = (step as f32) / 12.0;
-                break;
-            }
-        }
-        out[48 + r] = dist;
+        let ex = me.x + ang.cos() * OBS_RAY_MAX_DIST;
+        let ey = me.y + ang.sin() * OBS_RAY_MAX_DIST;
+        let dist_norm = match sim.terrain.raycast_dda(me.x, me.y, ex, ey) {
+            Some(hit_d) => (hit_d / OBS_RAY_MAX_DIST).clamp(0.0, 1.0),
+            None => 1.0,
+        };
+        out[OBS_RAYS_BASE + r] = dist_norm;
     }
 
     // Nearest enemy projectile

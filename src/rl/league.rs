@@ -2,14 +2,52 @@ use crate::rl::obs::{
     build_observation, compute_action_mask, compute_step_reward, DualHandAction, RewardSnapshot,
 };
 use crate::rl::ppo::{PolicyNet, PpoStats, RlConfig, Transition, HIDDEN_DIM};
-use crate::runes::{Grimoire, OffHandMode};
+use crate::runes::{unique_mage_color, Grimoire, OffHandMode, Rune, UniqueNameGen};
 use crate::sim::{ArenaMode, Biome, MageInput, SimState, MAGE_MAX_HP, WORLD_W};
 use rand::{Rng, SeedableRng};
 use rand_xoshiro::Xoshiro256PlusPlus;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
 
-/// Tactical Sensei bot for Phase 0 (Sensei Dojo): avoids abysses, aims smoothly, uses Guard defense & Converge weaving.
+/// Explicit brain controller for each arena fighter (ZERO hidden fallback!).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FighterController {
+    NeuralNet(usize),
+    LoadedModel(usize),
+    SenseiScript,
+    HumanP1,
+}
+
+impl FighterController {
+    pub fn badge(&self, league: &LeagueManager, loaded: &[ModelSnapshot]) -> String {
+        match self {
+            FighterController::NeuralNet(idx) => {
+                if let Some(a) = league.agents.get(*idx) {
+                    if league.generation == 0 && !league.sensei_pretrained {
+                        "[NN · Untrained]".to_string()
+                    } else {
+                        format!("[NN · Gen {}]", a.generation.max(league.generation))
+                    }
+                } else {
+                    "[NN]".to_string()
+                }
+            }
+            FighterController::LoadedModel(idx) => {
+                if let Some(m) = loaded.get(*idx) {
+                    format!("[NN · {} Gen {}]", m.name, m.generation)
+                } else {
+                    "[NN · Model]".to_string()
+                }
+            }
+            FighterController::SenseiScript => "[Sensei Script]".to_string(),
+            FighterController::HumanP1 => "[Human P1]".to_string(),
+        }
+    }
+}
+
+/// LOS-aware tactical Sensei bot: raycasts terrain before shooting, avoids wasting mana into walls,
+/// uses breach/arc/blink spells if blocked, navigates around obstacles, and detects wall-stuck states.
 pub fn sensei_action(sim: &SimState, mage_id: usize) -> DualHandAction {
     let Some(me) = sim.mages.get(mage_id) else {
         return DualHandAction::default();
@@ -18,7 +56,6 @@ pub fn sensei_action(sim: &SimState, mage_id: usize) -> DualHandAction {
         return DualHandAction::default();
     }
 
-    // Find nearest living enemy
     let mut best_d2 = f32::MAX;
     let mut target = None;
     for m in &sim.mages {
@@ -36,52 +73,88 @@ pub fn sensei_action(sim: &SimState, mage_id: usize) -> DualHandAction {
     let dx = tx - me.x;
     let dy = ty - me.y;
     let dist = (dx * dx + dy * dy).sqrt().max(1.0);
+    let has_los = sim.terrain.has_line_of_sight(me.x, me.y, tx, ty);
 
-    // Stay away from side abysses, keep mid-range combat spacing
     let mut move_dir = 1u8;
-    if me.x < 420.0 {
+    if me.x < 360.0 {
         move_dir = 2;
-    } else if me.x > WORLD_W - 420.0 {
+    } else if me.x > WORLD_W - 360.0 {
         move_dir = 0;
+    } else if !has_los {
+        if me.stuck_timer > 0.40 {
+            move_dir = if dx > 0.0 { 0 } else { 2 };
+        } else {
+            move_dir = if dx > 0.0 { 2 } else { 0 };
+        }
     } else if dist > 460.0 {
         move_dir = if dx > 0.0 { 2 } else { 0 };
     } else if dist < 170.0 {
         move_dir = if dx > 0.0 { 0 } else { 2 };
     }
 
-    let floor_ahead = sim
-        .terrain
-        .is_solid_world(me.x + (move_dir as f32 - 1.0) * 55.0, me.y + 42.0);
-    let jump = u8::from(!floor_ahead && me.grounded || dy < -180.0 && me.grounded);
+    let dir_sign = (move_dir as f32) - 1.0;
+    let wall_ahead = dir_sign != 0.0 && sim.terrain.is_solid_world(me.x + dir_sign * 34.0, me.y);
+    let floor_ahead = sim.terrain.is_solid_world(me.x + dir_sign * 52.0, me.y + 42.0);
+    let jump = u8::from(
+        (me.stuck_timer > 0.35 || wall_ahead || !floor_ahead || (!has_los && dy < -40.0) || dy < -160.0)
+            && me.jumps_left > 0,
+    );
 
     let mask = compute_action_mask(sim, mage_id);
     let threatened = sim.projectiles.iter().any(|p| {
         p.owner != mage_id && (p.x - me.x).powi(2) + (p.y - me.y).powi(2) < 220.0 * 220.0
     });
 
+    let slot_can_breach = |slot: usize| -> bool {
+        me.grimoire.slots[slot].runes.iter().any(|r| {
+            matches!(
+                r,
+                Rune::Shatter | Rune::Acid | Rune::HeavyArc | Rune::Bounce | Rune::Blink
+            )
+        })
+    };
+    let slot_is_mobility = |slot: usize| -> bool {
+        me.grimoire.slots[slot]
+            .runes
+            .iter()
+            .any(|r| matches!(r, Rune::Wind | Rune::ForcePush | Rune::Blink))
+    };
+
     let mut main_hand = 0u8;
     let mut off_hand = 0u8;
     let mut off_hand_mode = OffHandMode::Converge;
+    let aim_dx = (dx / dist).clamp(-1.0, 1.0);
+    let mut aim_dy = (dy / dist).clamp(-1.0, 1.0);
 
     if (threatened || me.hp < MAGE_MAX_HP * 0.55) && mask.off_hand[2] {
         off_hand = 2;
         off_hand_mode = OffHandMode::Guard;
-    } else if mask.main_hand[1] && mask.off_hand[1] {
-        // Simultaneous dual-cast weaving!
+    } else if has_los {
+        if mask.main_hand[1] && mask.off_hand[1] {
+            main_hand = 1;
+            off_hand = 1;
+            off_hand_mode = OffHandMode::Converge;
+        } else if mask.main_hand[1] {
+            main_hand = 1;
+        } else if mask.main_hand[2] {
+            main_hand = 2;
+        } else if mask.off_hand[1] {
+            off_hand = 1;
+        }
+    } else if mask.main_hand[1] && slot_can_breach(0) {
         main_hand = 1;
-        off_hand = 1;
-        off_hand_mode = OffHandMode::Converge;
-    } else if mask.main_hand[1] {
-        main_hand = 1;
-    } else if mask.main_hand[2] {
+        aim_dy = (aim_dy - 0.35).clamp(-1.0, 1.0);
+    } else if mask.main_hand[2] && slot_can_breach(1) {
         main_hand = 2;
-    } else if mask.off_hand[1] {
+        aim_dy = (aim_dy - 0.35).clamp(-1.0, 1.0);
+    } else if mask.off_hand[1] && slot_is_mobility(2) && me.stuck_timer > 0.25 {
         off_hand = 1;
+        off_hand_mode = OffHandMode::Guard;
     }
 
     DualHandAction {
-        aim_dx: (dx / dist).clamp(-1.0, 1.0),
-        aim_dy: (dy / dist).clamp(-1.0, 1.0),
+        aim_dx,
+        aim_dy,
         move_dir,
         jump,
         main_hand,
@@ -94,6 +167,8 @@ pub fn sensei_action(sim: &SimState, mage_id: usize) -> DualHandAction {
 pub struct LeagueAgent {
     pub id: usize,
     pub name: String,
+    pub color: [f32; 3],
+    pub generation: u32,
     pub elo: f32,
     pub wins: u32,
     pub matches: u32,
@@ -101,6 +176,62 @@ pub struct LeagueAgent {
     pub grimoire: Grimoire,
     pub rl_cfg: RlConfig,
     pub policy: PolicyNet,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelSnapshot {
+    pub name: String,
+    pub saved_at: String,
+    pub generation: u32,
+    pub elo: f32,
+    pub total_steps: u64,
+    pub sensei_pretrained: bool,
+    pub grimoire: Grimoire,
+    pub policy: PolicyNet,
+    #[serde(skip)]
+    pub file_path: Option<PathBuf>,
+}
+
+impl ModelSnapshot {
+    pub fn save_to_path<P: AsRef<Path>>(&self, path: P) -> Result<(), String> {
+        if let Some(parent) = path.as_ref().parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        let json = serde_json::to_string_pretty(self).map_err(|e| format!("serialize: {e}"))?;
+        std::fs::write(path, json).map_err(|e| format!("write: {e}"))
+    }
+
+    pub fn load_from_path<P: AsRef<Path>>(path: P) -> Result<Self, String> {
+        let data = std::fs::read_to_string(&path).map_err(|e| format!("read: {e}"))?;
+        let mut snap: Self = serde_json::from_str(&data).map_err(|e| format!("parse: {e}"))?;
+        let pc = snap.policy.param_count();
+        snap.policy.adam_m = vec![0.0; pc];
+        snap.policy.adam_v = vec![0.0; pc];
+        snap.file_path = Some(path.as_ref().to_path_buf());
+        Ok(snap)
+    }
+}
+
+pub fn scan_models_dir<P: AsRef<Path>>(dir: P) -> Vec<ModelSnapshot> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() {
+            let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if name.ends_with(".rfmodel") || name.ends_with(".rfmodel.json") || name.ends_with(".json") {
+                if let Ok(snap) = ModelSnapshot::load_from_path(&path) {
+                    out.push(snap);
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| b.elo.total_cmp(&a.elo));
+    out
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -112,31 +243,214 @@ pub struct HallOfFameEntry {
 }
 
 #[derive(Debug, Clone)]
+pub struct TournamentMatch {
+    pub round_name: String,
+    pub a_id: usize,
+    pub b_id: usize,
+    pub winner_id: Option<usize>,
+    pub loser_id: Option<usize>,
+    pub damage_a: f32,
+    pub damage_b: f32,
+    pub weaves_a: u32,
+    pub weaves_b: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct LiveTournament {
+    pub active: bool,
+    pub matches: Vec<TournamentMatch>,
+    pub current_match: usize,
+    pub pause_timer: f32,
+    pub champion_id: Option<usize>,
+    pub runner_up_id: Option<usize>,
+    pub third_place_id: Option<usize>,
+}
+
+impl LiveTournament {
+    pub fn start_from_league(league: &LeagueManager) -> Self {
+        let mut order: Vec<usize> = (0..league.agents.len()).collect();
+        order.sort_by(|&a, &b| league.agents[b].elo.total_cmp(&league.agents[a].elo));
+        while order.len() < 8 {
+            order.push(order.len() % league.agents.len());
+        }
+        let matches = vec![
+            TournamentMatch {
+                round_name: "QF Match 1/4".into(),
+                a_id: order[0],
+                b_id: order[7],
+                winner_id: None,
+                loser_id: None,
+                damage_a: 0.0,
+                damage_b: 0.0,
+                weaves_a: 0,
+                weaves_b: 0,
+            },
+            TournamentMatch {
+                round_name: "QF Match 2/4".into(),
+                a_id: order[3],
+                b_id: order[4],
+                winner_id: None,
+                loser_id: None,
+                damage_a: 0.0,
+                damage_b: 0.0,
+                weaves_a: 0,
+                weaves_b: 0,
+            },
+            TournamentMatch {
+                round_name: "QF Match 3/4".into(),
+                a_id: order[1],
+                b_id: order[6],
+                winner_id: None,
+                loser_id: None,
+                damage_a: 0.0,
+                damage_b: 0.0,
+                weaves_a: 0,
+                weaves_b: 0,
+            },
+            TournamentMatch {
+                round_name: "QF Match 4/4".into(),
+                a_id: order[2],
+                b_id: order[5],
+                winner_id: None,
+                loser_id: None,
+                damage_a: 0.0,
+                damage_b: 0.0,
+                weaves_a: 0,
+                weaves_b: 0,
+            },
+        ];
+        Self {
+            active: true,
+            matches,
+            current_match: 0,
+            pause_timer: 0.0,
+            champion_id: None,
+            runner_up_id: None,
+            third_place_id: None,
+        }
+    }
+
+    pub fn record_match_result(
+        &mut self,
+        winner_is_a: bool,
+        damage_a: f32,
+        damage_b: f32,
+        weaves_a: u32,
+        weaves_b: u32,
+    ) {
+        if self.current_match >= self.matches.len() {
+            return;
+        }
+        let m = &mut self.matches[self.current_match];
+        let (win, lose) = if winner_is_a {
+            (m.a_id, m.b_id)
+        } else {
+            (m.b_id, m.a_id)
+        };
+        m.winner_id = Some(win);
+        m.loser_id = Some(lose);
+        m.damage_a = damage_a;
+        m.damage_b = damage_b;
+        m.weaves_a = weaves_a;
+        m.weaves_b = weaves_b;
+
+        if self.current_match == 3 && self.matches.len() == 4 {
+            let w0 = self.matches[0].winner_id.unwrap();
+            let w1 = self.matches[1].winner_id.unwrap();
+            let w2 = self.matches[2].winner_id.unwrap();
+            let w3 = self.matches[3].winner_id.unwrap();
+            self.matches.push(TournamentMatch {
+                round_name: "Semifinal 1/2".into(),
+                a_id: w0,
+                b_id: w1,
+                winner_id: None,
+                loser_id: None,
+                damage_a: 0.0,
+                damage_b: 0.0,
+                weaves_a: 0,
+                weaves_b: 0,
+            });
+            self.matches.push(TournamentMatch {
+                round_name: "Semifinal 2/2".into(),
+                a_id: w2,
+                b_id: w3,
+                winner_id: None,
+                loser_id: None,
+                damage_a: 0.0,
+                damage_b: 0.0,
+                weaves_a: 0,
+                weaves_b: 0,
+            });
+        } else if self.current_match == 5 && self.matches.len() == 6 {
+            let s0 = self.matches[4].winner_id.unwrap();
+            let s1 = self.matches[5].winner_id.unwrap();
+            self.matches.push(TournamentMatch {
+                round_name: "GRAND FINAL".into(),
+                a_id: s0,
+                b_id: s1,
+                winner_id: None,
+                loser_id: None,
+                damage_a: 0.0,
+                damage_b: 0.0,
+                weaves_a: 0,
+                weaves_b: 0,
+            });
+        } else if self.current_match == 6 {
+            self.champion_id = Some(win);
+            self.runner_up_id = Some(lose);
+            let sf1_l = self.matches[4].loser_id;
+            let sf2_l = self.matches[5].loser_id;
+            self.third_place_id = if self.matches[4].damage_a.max(self.matches[4].damage_b)
+                >= self.matches[5].damage_a.max(self.matches[5].damage_b)
+            {
+                sf1_l
+            } else {
+                sf2_l
+            };
+            self.active = false;
+        }
+        self.pause_timer = 2.5;
+    }
+
+    pub fn advance_to_next_match(&mut self) -> bool {
+        if self.current_match + 1 < self.matches.len() {
+            self.current_match += 1;
+            self.pause_timer = 0.0;
+            true
+        } else {
+            self.active = false;
+            false
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct LeagueManager {
     pub agents: Vec<LeagueAgent>,
     pub hall_of_fame: Vec<HallOfFameEntry>,
     pub generation: u32,
     pub total_env_steps: u64,
-    pub elo_history: Vec<(u32, f32, f32)>, // (gen, top_elo, avg_elo)
+    pub sensei_pretrained: bool,
+    pub elo_history: Vec<(u32, f32, f32)>,
     pub weave_totals: [u32; 6],
     pub last_ppo_stats: PpoStats,
+    pub name_gen: UniqueNameGen,
     pub rng: Xoshiro256PlusPlus,
 }
 
 impl LeagueManager {
     pub fn new(pop_size: usize, seed: u64) -> Self {
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
-        let presets = Grimoire::presets();
-        let mut agents = Vec::with_capacity(pop_size);
-        for i in 0..pop_size.max(4) {
-            let mut g = presets[i % presets.len()].clone();
-            if i >= presets.len() {
-                g = g.mutate(&mut rng, 4);
-                g.name = format!("Adept-{:02}", i + 1);
-            }
+        let mut name_gen = UniqueNameGen::default();
+        let mut agents = Vec::with_capacity(pop_size.max(8));
+        for i in 0..pop_size.max(8) {
+            let g = Grimoire::random_free(&mut rng, 3);
+            let name = name_gen.next_unique();
             agents.push(LeagueAgent {
                 id: i,
-                name: format!("Mage-{:02} ({})", i + 1, g.name),
+                name,
+                color: unique_mage_color(i),
+                generation: 1,
                 elo: 1000.0,
                 wins: 0,
                 matches: 0,
@@ -151,14 +465,29 @@ impl LeagueManager {
             hall_of_fame: Vec::new(),
             generation: 0,
             total_env_steps: 0,
+            sensei_pretrained: false,
             elo_history: vec![(0, 1000.0, 1000.0)],
             weave_totals: [0; 6],
             last_ppo_stats: PpoStats::default(),
+            name_gen,
             rng,
         }
     }
 
-    /// Arcane Curriculum: auto-expands allowed Grimoire spell length with Elo!
+    pub fn status_label(&self) -> String {
+        if self.generation == 0 && !self.sensei_pretrained {
+            "Untrained (Gen 1)".to_string()
+        } else if self.sensei_pretrained && self.generation <= 1 {
+            format!("Sensei Pretrained ({:.1}k steps)", self.total_env_steps as f64 / 1000.0)
+        } else {
+            format!(
+                "Trained (Gen {}, {:.1}k steps)",
+                self.generation,
+                self.total_env_steps as f64 / 1000.0
+            )
+        }
+    }
+
     pub fn curriculum_max_runes(&self) -> usize {
         let top_elo = self
             .agents
@@ -176,7 +505,97 @@ impl LeagueManager {
         }
     }
 
-    /// Runs `num_arenas` parallel 4-Mage FFA arenas via Rayon, collects transitions, updates Elo & PPO!
+    pub fn run_sensei_warmup(&mut self, episodes: usize, steps_per_ep: usize) {
+        let pop = self.agents.len();
+        let mut all_trs: Vec<Transition> = Vec::with_capacity(episodes * steps_per_ep * 2);
+        for ep in 0..episodes {
+            let seed = self.rng.gen();
+            let biome = Biome::ALL[ep % Biome::ALL.len()];
+            let mut sim = SimState::new(seed, ArenaMode::Duel1v1, biome);
+            let a0 = ep % pop;
+            sim.mages[0].set_grimoire(self.agents[a0].grimoire.clone());
+            let mut h = [0.0_f32; HIDDEN_DIM];
+            let mut inputs = [MageInput::default(); 2];
+            for _ in 0..steps_per_ep {
+                if sim.round_over {
+                    break;
+                }
+                let snap = RewardSnapshot::from_sim(&sim, 0);
+                let obs = build_observation(&sim, 0);
+                let mask = compute_action_mask(&sim, 0);
+                let act0 = sensei_action(&sim, 0);
+                let act1 = sensei_action(&sim, 1);
+                let fwd = self.agents[a0].policy.forward(&obs, &h);
+                inputs[0] = act0.to_mage_input(sim.mages[0].x, sim.mages[0].y);
+                inputs[1] = act1.to_mage_input(sim.mages[1].x, sim.mages[1].y);
+                sim.step_with_inputs(&inputs);
+                let cur = RewardSnapshot::from_sim(&sim, 0);
+                let won = sim.winner_team == Some(sim.mages[0].team);
+                let draw = sim.round_over && sim.winner_team.is_none();
+                let r = compute_step_reward(&snap, &cur, sim.round_over, won, draw) + 0.05;
+                all_trs.push(Transition {
+                    obs,
+                    h_prev: h,
+                    mask,
+                    action: act0,
+                    log_prob: -2.0,
+                    value: fwd.value,
+                    reward: r,
+                    done: sim.round_over || !cur.alive,
+                });
+                h = fwd.gru_cache.h;
+            }
+        }
+        self.total_env_steps += all_trs.len() as u64;
+        if all_trs.len() >= 16 {
+            let cfg = RlConfig {
+                epochs: 2,
+                minibatch_size: 128,
+                ..Default::default()
+            };
+            for a in &mut self.agents {
+                self.last_ppo_stats = a.policy.ppo_update(&all_trs, &cfg);
+            }
+        }
+        self.sensei_pretrained = true;
+    }
+
+    pub fn fast_sim_1v1(&mut self, a_id: usize, b_id: usize, biome: Biome) -> (bool, f32, f32, u32, u32) {
+        let seed = self.rng.gen();
+        let mut sim = SimState::new(seed, ArenaMode::Duel1v1, biome);
+        sim.mages[0].set_grimoire(self.agents[a_id].grimoire.clone());
+        sim.mages[1].set_grimoire(self.agents[b_id].grimoire.clone());
+        let mut h = [[0.0_f32; HIDDEN_DIM]; 2];
+        let mut inputs = [MageInput::default(); 2];
+        for _ in 0..3600 {
+            if sim.round_over {
+                break;
+            }
+            for slot in 0..2 {
+                let aid = if slot == 0 { a_id } else { b_id };
+                let obs = build_observation(&sim, slot);
+                let mask = compute_action_mask(&sim, slot);
+                let (act, _, _, hn) =
+                    self.agents[aid].policy.sample_action(&obs, &h[slot], &mask, &mut self.rng);
+                h[slot] = hn;
+                inputs[slot] = act.to_mage_input(sim.mages[slot].x, sim.mages[slot].y);
+            }
+            sim.step_with_inputs(&inputs);
+        }
+        let a_won = if let Some(wt) = sim.winner_team {
+            wt == sim.mages[0].team
+        } else {
+            sim.mages[0].hp >= sim.mages[1].hp
+        };
+        (
+            a_won,
+            sim.mages[0].damage_dealt,
+            sim.mages[1].damage_dealt,
+            sim.mages[0].weaves,
+            sim.mages[1].weaves,
+        )
+    }
+
     pub fn run_parallel_training_round(&mut self, num_arenas: usize, steps_per_arena: usize) {
         let pop = self.agents.len();
         let mut matchups: Vec<([usize; 4], u64, Biome)> = Vec::with_capacity(num_arenas);
@@ -273,7 +692,6 @@ impl LeagueManager {
             })
             .collect();
 
-        // Aggregate transitions per agent & update multi-agent Elo
         let mut per_agent: Vec<Vec<Transition>> = vec![Vec::new(); pop];
         for (ids, trs, winner_slot, wc, mweaves) in results {
             self.total_env_steps += (trs.len() / 4) as u64;
@@ -296,7 +714,6 @@ impl LeagueManager {
             }
         }
 
-        // Run PPO updates for agents that collected trajectories
         for (aid, batch) in per_agent.into_iter().enumerate() {
             if batch.len() >= 16 {
                 let cfg = self.agents[aid].rl_cfg.clone();
@@ -306,6 +723,9 @@ impl LeagueManager {
         }
 
         self.generation += 1;
+        for a in &mut self.agents {
+            a.generation = self.generation;
+        }
         if self.generation % 3 == 0 {
             self.pbt_evolve_step();
         }
@@ -333,12 +753,10 @@ impl LeagueManager {
         self.agents[win_id].elo += delta_win * 0.5;
     }
 
-    /// Population-Based Training (PBT): bottom 25% copy & mutate from top 25% + archive Hall of Fame.
     pub fn pbt_evolve_step(&mut self) {
         let mut order: Vec<usize> = (0..self.agents.len()).collect();
         order.sort_by(|&a, &b| self.agents[b].elo.total_cmp(&self.agents[a].elo));
 
-        // Record top champion in Hall of Fame
         let best_id = order[0];
         let best = &self.agents[best_id];
         self.hall_of_fame.push(HallOfFameEntry {
@@ -358,6 +776,7 @@ impl LeagueManager {
             let parent_a = order[k % replace_count];
             let parent_b = order[(k + 1) % replace_count.max(2).min(self.agents.len())];
 
+            let parent_name = self.agents[parent_a].name.clone();
             let mut child_grimoire = if self.rng.gen_bool(0.5) {
                 Grimoire::crossover(
                     &self.agents[parent_a].grimoire,
@@ -379,8 +798,8 @@ impl LeagueManager {
             self.agents[weak_id].grimoire = child_grimoire;
             self.agents[weak_id].rl_cfg = child_cfg;
             self.agents[weak_id].elo = (self.agents[parent_a].elo + 1000.0) * 0.5;
-            self.agents[weak_id].name =
-                format!("Gen{}-M{:02}", self.generation, weak_id + 1);
+            self.agents[weak_id].name = self.name_gen.next_descendant(&parent_name);
+            self.agents[weak_id].generation = self.generation;
         }
     }
 }

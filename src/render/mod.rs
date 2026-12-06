@@ -1,19 +1,24 @@
-use crate::rl::{sensei_action, LeagueManager, PolicyNet};
-use crate::runes::OffHandMode;
-use crate::sim::MageInput;
-use winit::keyboard::{KeyCode, PhysicalKey};
-use crate::sim::{
-    ArenaMode, Biome, Material, ParticleKind, SimState, TimeOfDay, GRID_H, GRID_W,
-    MAGE_MAX_HP, MAGE_MAX_MANA, WORLD_H, WORLD_W,
+use crate::rl::{
+    build_observation, compute_action_mask, scan_models_dir, sensei_action, FighterController,
+    LeagueManager, LiveTournament, ModelSnapshot, HIDDEN_DIM,
 };
-use crate::ui::{draw_ui, SimSpeed, UiState};
+use crate::runes::OffHandMode;
+use crate::sim::{
+    ArenaMode, MageInput, Material, ParticleKind, SimState, TimeOfDay, GRID_H, GRID_W, MAGE_MAX_HP,
+    MAGE_MAX_MANA, WORLD_H, WORLD_W,
+};
+use crate::ui::{draw_ui, SimSpeed, UiState, UiTab};
 use bytemuck::{Pod, Zeroable};
+use rand::SeedableRng;
+use rand_xoshiro::Xoshiro256PlusPlus;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 const MAX_LIGHTS: usize = 48;
@@ -84,8 +89,8 @@ impl Default for Camera2D {
     fn default() -> Self {
         Self {
             x: WORLD_W * 0.5,
-            y: WORLD_H * 0.55,
-            zoom: 1.0,
+            y: WORLD_H * 0.5,
+            zoom: 1.05,
             dragging: false,
             last_cursor: [0.0, 0.0],
             shake: 0.0,
@@ -95,12 +100,23 @@ impl Default for Camera2D {
 
 impl Camera2D {
     pub fn view_size(&self, aspect: f32) -> [f32; 2] {
-        let view_w = (WORLD_W / self.zoom).clamp(420.0, WORLD_W * 1.35);
-        let view_h = view_w / aspect.max(0.2);
+        let aspect = aspect.max(0.25);
+        let max_view_h = WORLD_H;
+        let max_view_w = (max_view_h * aspect).min(WORLD_W);
+        let view_w = (max_view_w / self.zoom.clamp(1.0, 3.0)).clamp(520.0, WORLD_W);
+        let view_h = (view_w / aspect).min(WORLD_H);
         [view_w, view_h]
     }
 
-    pub fn update_auto(&mut self, sim: &SimState, dt: f32) {
+    pub fn clamp_to_world(&mut self, aspect: f32) {
+        let [vw, vh] = self.view_size(aspect);
+        let hw = (vw * 0.5).min(WORLD_W * 0.5);
+        let hh = (vh * 0.5).min(WORLD_H * 0.5);
+        self.x = self.x.clamp(hw, (WORLD_W - hw).max(hw));
+        self.y = self.y.clamp(hh, (WORLD_H - hh).max(hh));
+    }
+
+    pub fn update_auto(&mut self, sim: &SimState, aspect: f32, dt: f32) {
         let mut min_x = WORLD_W;
         let mut max_x = 0.0_f32;
         let mut min_y = WORLD_H;
@@ -118,14 +134,15 @@ impl Camera2D {
         if alive_count == 0 {
             return;
         }
-        let target_x = ((min_x + max_x) * 0.5).clamp(400.0, WORLD_W - 400.0);
-        let target_y = ((min_y + max_y) * 0.5).clamp(250.0, WORLD_H - 250.0);
-        let span = (max_x - min_x + 760.0).max((max_y - min_y + 460.0) * 1.8);
-        let target_zoom = (WORLD_W / span).clamp(0.95, 2.2);
+        let target_x = (min_x + max_x) * 0.5;
+        let target_y = (min_y + max_y) * 0.5;
+        let span = (max_x - min_x + 760.0).max((max_y - min_y + 460.0) * aspect);
+        let target_zoom = (WORLD_W / span).clamp(1.0, 2.2);
         let alpha = (dt * 4.5).clamp(0.01, 1.0);
         self.x += (target_x - self.x) * alpha;
         self.y += (target_y - self.y) * alpha;
         self.zoom += (target_zoom - self.zoom) * alpha;
+        self.clamp_to_world(aspect);
     }
 }
 
@@ -139,11 +156,10 @@ struct PostTargets {
 }
 
 struct GpuState {
-    window: Arc<Window>,
-    surface: wgpu::Surface<'static>,
-    device: wgpu::Device,
-    queue: wgpu::Queue,
-    config: wgpu::SurfaceConfiguration,
+    egui_winit: egui_winit::State,
+    egui_renderer: egui_wgpu::Renderer,
+    egui_ctx: egui::Context,
+    targets: PostTargets,
     arena_pipeline: wgpu::RenderPipeline,
     effects_pipeline: wgpu::RenderPipeline,
     bloom_down_pipeline: wgpu::RenderPipeline,
@@ -161,16 +177,18 @@ struct GpuState {
     bloom_bgl: wgpu::BindGroupLayout,
     composite_bgl: wgpu::BindGroupLayout,
     lin_sampler: wgpu::Sampler,
-    targets: PostTargets,
+    surface: wgpu::Surface<'static>,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    config: wgpu::SurfaceConfiguration,
     terrain_rgba: Vec<u8>,
     instances: Vec<InstanceGpu>,
     lights: Vec<LightGpu>,
-    egui_ctx: egui::Context,
-    egui_winit: egui_winit::State,
-    egui_renderer: egui_wgpu::Renderer,
+    window: Arc<Window>,
 }
 
 impl GpuState {
+    #[allow(clippy::too_many_arguments)]
     fn create_targets(
         device: &wgpu::Device,
         width: u32,
@@ -332,7 +350,7 @@ impl GpuState {
         });
 
         let lights_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("lights_storage"),
+            label: Some("lights_uniform"),
             size: (std::mem::size_of::<LightGpu>() * MAX_LIGHTS) as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
@@ -394,7 +412,6 @@ impl GpuState {
             ..Default::default()
         });
 
-        // 1. Arena pipeline
         let arena_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("arena_wgsl"),
             source: wgpu::ShaderSource::Wgsl(include_str!("arena.wgsl").into()),
@@ -493,7 +510,6 @@ impl GpuState {
             cache: None,
         });
 
-        // 2. Effects instanced pipeline
         let effects_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("effects_wgsl"),
             source: wgpu::ShaderSource::Wgsl(include_str!("effects.wgsl").into()),
@@ -591,7 +607,6 @@ impl GpuState {
             cache: None,
         });
 
-        // 3. Dual-Kawase Bloom pipelines
         let bloom_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("bloom_wgsl"),
             source: wgpu::ShaderSource::Wgsl(include_str!("bloom_kawase.wgsl").into()),
@@ -662,7 +677,6 @@ impl GpuState {
         let bloom_down_pipeline = mk_bloom_pipe("fs_downsample");
         let bloom_up_pipeline = mk_bloom_pipe("fs_upsample");
 
-        // 4. Composite + Gravitational Lensing + ACES pipeline
         let comp_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("composite_wgsl"),
             source: wgpu::ShaderSource::Wgsl(include_str!("composite.wgsl").into()),
@@ -763,11 +777,10 @@ impl GpuState {
         let egui_renderer = egui_wgpu::Renderer::new(&device, format, None, 1, false);
 
         Ok(Self {
-            window,
-            surface,
-            device,
-            queue,
-            config,
+            egui_winit,
+            egui_renderer,
+            egui_ctx,
+            targets,
             arena_pipeline,
             effects_pipeline,
             bloom_down_pipeline,
@@ -785,13 +798,14 @@ impl GpuState {
             bloom_bgl,
             composite_bgl,
             lin_sampler,
-            targets,
+            surface,
+            device,
+            queue,
+            config,
             terrain_rgba: vec![0u8; GRID_W * GRID_H * 4],
             instances: Vec::with_capacity(MAX_INSTANCES),
             lights: Vec::with_capacity(MAX_LIGHTS),
-            egui_ctx,
-            egui_winit,
-            egui_renderer,
+            window,
         })
     }
 
@@ -848,54 +862,51 @@ impl GpuState {
             }
         };
 
-        // 1. Zones
         for z in &sim.zones {
             self.instances.push(InstanceGpu {
                 pos: [z.x, z.y],
                 size: [z.radius * 2.0, z.radius * 2.0],
-                color_a: [z.color[0], z.color[1], z.color[2], 0.55],
+                color_a: [z.color[0], z.color[1], z.color[2], 0.42],
                 color_b: [1.0; 4],
                 rot: sim.time,
                 kind: 4,
-                aux: 0.08,
+                aux: 0.06,
                 _pad: 0.0,
             });
-            push_light(z.x, z.y, z.radius * 2.2, 0.9, z.color);
+            push_light(z.x, z.y, z.radius * 2.0, 0.75, z.color);
         }
 
-        // 2. Gravity Wells
         for g in &sim.gravity_wells {
             self.instances.push(InstanceGpu {
                 pos: [g.x, g.y],
-                size: [g.radius * 1.4, g.radius * 1.4],
-                color_a: [0.58, 0.22, 1.0, 0.75],
-                color_b: [0.1, 0.0, 0.25, 1.0],
+                size: [g.radius * 1.15, g.radius * 1.15],
+                color_a: [0.62, 0.28, 1.0, 0.30],
+                color_b: [0.1, 0.0, 0.25, 0.4],
                 rot: sim.time * 2.5,
                 kind: 4,
-                aux: 0.14,
+                aux: 0.06,
                 _pad: 0.0,
             });
-            push_light(g.x, g.y, g.radius * 1.6, 1.3, [0.55, 0.22, 1.0]);
+            push_light(g.x, g.y, g.radius * 1.5, 0.9, [0.55, 0.22, 1.0]);
         }
 
-        // 3. Elemental Particles (Water, Acid, Lava, Fire, BlueFire, Steam, IceShard, Sparks)
         for pi in 0..sim.fields.particle_count() {
-            if self.instances.len() + 64 >= MAX_INSTANCES {
+            if self.instances.len() + 96 >= MAX_INSTANCES {
                 break;
             }
             let pkind = sim.fields.pkind[pi];
             let px = sim.fields.px[pi];
             let py = sim.fields.py[pi];
             let (sz, ca, cb, glow) = match pkind {
-                ParticleKind::Water => (11.0, [0.18, 0.62, 1.0, 0.78], [0.75, 0.94, 1.0, 1.0], 0.3),
-                ParticleKind::Acid => (10.0, [0.35, 0.96, 0.18, 0.85], [0.78, 1.0, 0.45, 1.0], 0.8),
-                ParticleKind::Lava => (12.0, [1.0, 0.28, 0.04, 0.95], [1.0, 0.85, 0.28, 1.0], 1.5),
-                ParticleKind::Fire => (15.0, [1.0, 0.42, 0.08, 0.85], [1.0, 0.92, 0.45, 1.0], 1.4),
-                ParticleKind::BlueFire => (18.0, [0.10, 0.55, 1.0, 0.92], [0.65, 0.96, 1.0, 1.0], 2.4),
-                ParticleKind::Steam => (22.0, [0.80, 0.86, 0.92, 0.30], [0.95, 0.98, 1.0, 0.4], 0.0),
-                ParticleKind::IceShard => (10.0, [0.52, 0.92, 1.0, 0.92], [0.95, 1.0, 1.0, 1.0], 0.6),
-                ParticleKind::Ember => (7.0, [1.0, 0.52, 0.15, 0.85], [1.0, 0.90, 0.50, 1.0], 1.0),
-                ParticleKind::Spark => (8.0, [1.0, 0.96, 0.55, 0.95], [1.0, 1.0, 1.0, 1.0], 2.2),
+                ParticleKind::Water => (22.0, [0.16, 0.62, 1.0, 0.72], [0.78, 0.96, 1.0, 0.95], 0.25),
+                ParticleKind::Acid => (20.0, [0.35, 0.96, 0.18, 0.78], [0.80, 1.0, 0.45, 0.95], 0.75),
+                ParticleKind::Lava => (22.0, [1.0, 0.26, 0.04, 0.88], [1.0, 0.86, 0.28, 1.0], 1.4),
+                ParticleKind::Fire => (18.0, [1.0, 0.42, 0.08, 0.82], [1.0, 0.92, 0.45, 1.0], 1.3),
+                ParticleKind::BlueFire => (22.0, [0.10, 0.55, 1.0, 0.90], [0.65, 0.96, 1.0, 1.0], 2.2),
+                ParticleKind::Steam => (28.0, [0.82, 0.88, 0.94, 0.26], [0.95, 0.98, 1.0, 0.35], 0.0),
+                ParticleKind::IceShard => (13.0, [0.52, 0.92, 1.0, 0.92], [0.95, 1.0, 1.0, 1.0], 0.6),
+                ParticleKind::Ember => (8.0, [1.0, 0.52, 0.15, 0.85], [1.0, 0.90, 0.50, 1.0], 1.0),
+                ParticleKind::Spark => (9.0, [1.0, 0.96, 0.55, 0.95], [1.0, 1.0, 1.0, 1.0], 2.0),
             };
             self.instances.push(InstanceGpu {
                 pos: [px, py],
@@ -908,11 +919,10 @@ impl GpuState {
                 _pad: 0.0,
             });
             if matches!(pkind, ParticleKind::BlueFire | ParticleKind::Lava) {
-                push_light(px, py, 130.0, 0.7, [ca[0], ca[1], ca[2]]);
+                push_light(px, py, 140.0, 0.55, [ca[0], ca[1], ca[2]]);
             }
         }
 
-        // 4. Boulders
         for b in &sim.boulders {
             let col = if b.is_magma {
                 [1.0, 0.35, 0.08, 1.0]
@@ -923,32 +933,30 @@ impl GpuState {
             };
             self.instances.push(InstanceGpu {
                 pos: [b.x, b.y],
-                size: [b.radius * 2.1, b.radius * 2.1],
+                size: [b.radius * 2.2, b.radius * 2.2],
                 color_a: col,
                 color_b: [1.0, 0.85, 0.5, 1.0],
                 rot: b.angle,
                 kind: 0,
-                aux: if b.is_magma { 1.6 } else { 0.15 },
+                aux: if b.is_magma { 1.5 } else { 0.15 },
                 _pad: 0.0,
             });
         }
 
-        // 5. Projectiles
         for p in &sim.projectiles {
             self.instances.push(InstanceGpu {
                 pos: [p.x, p.y],
-                size: [p.radius * 2.8, p.radius * 2.8],
+                size: [p.radius * 3.0, p.radius * 3.0],
                 color_a: [p.color[0], p.color[1], p.color[2], 0.96],
                 color_b: [1.0, 1.0, 1.0, 1.0],
                 rot: p.vy.atan2(p.vx),
                 kind: 0,
-                aux: 1.9,
+                aux: 1.8,
                 _pad: 0.0,
             });
-            push_light(p.x, p.y, 180.0, 1.15, p.color);
+            push_light(p.x, p.y, 190.0, 1.0, p.color);
         }
 
-        // 6. Beams & Branched Lightning Arcs
         for b in &sim.beams {
             let dx = b.x1 - b.x0;
             let dy = b.y1 - b.y0;
@@ -964,7 +972,7 @@ impl GpuState {
                 aux: 1.8,
                 _pad: 0.0,
             });
-            push_light((b.x0 + b.x1) * 0.5, (b.y0 + b.y1) * 0.5, 260.0, 1.4 * alpha, b.color);
+            push_light((b.x0 + b.x1) * 0.5, (b.y0 + b.y1) * 0.5, 260.0, 1.2 * alpha, b.color);
         }
         for arc in &sim.fields.lightning_arcs {
             let dx = arc.x1 - arc.x0;
@@ -978,13 +986,12 @@ impl GpuState {
                 color_b: [1.0; 4],
                 rot: dy.atan2(dx),
                 kind: 3,
-                aux: 2.5,
+                aux: 2.4,
                 _pad: 0.0,
             });
-            push_light(arc.x1, arc.y1, 200.0, 1.3 * alpha, [0.8, 0.92, 1.0]);
+            push_light(arc.x1, arc.y1, 200.0, 1.1 * alpha, [0.8, 0.92, 1.0]);
         }
 
-        // 7. Mandalas (Single-Hand & Dual-Cast Weaving Counter-Rotating!)
         for man in &sim.mandalas {
             let alpha = (man.life / man.max_life).clamp(0.0, 1.0);
             self.instances.push(InstanceGpu {
@@ -997,10 +1004,9 @@ impl GpuState {
                 aux: 1.0,
                 _pad: 0.0,
             });
-            push_light(man.x, man.y, 240.0, 1.5 * alpha, man.color_b);
+            push_light(man.x, man.y, 240.0, 1.3 * alpha, man.color_b);
         }
 
-        // 8. Clash Flashes
         for fl in &sim.clash_flashes {
             let a = (fl.life / 0.35).clamp(0.0, 1.0);
             self.instances.push(InstanceGpu {
@@ -1010,18 +1016,16 @@ impl GpuState {
                 color_b: [1.0; 4],
                 rot: 0.0,
                 kind: 0,
-                aux: 2.8,
+                aux: 2.6,
                 _pad: 0.0,
             });
-            push_light(fl.x, fl.y, 320.0, 2.0 * a, fl.color);
+            push_light(fl.x, fl.y, 300.0, 1.6 * a, fl.color);
         }
 
-        // 9. Mages: Verlet Cape, Body, Dual Hands (Right Staff + Left Runic Orb), Status Auras, Inertial Cursor, HP/Mana Bars
         for m in &sim.mages {
             if !m.alive {
                 continue;
             }
-            // Verlet cape segments
             for k in 1..m.cape.len() {
                 let p0 = m.cape[k - 1];
                 let p1 = m.cape[k];
@@ -1030,8 +1034,8 @@ impl GpuState {
                 let len = (dx * dx + dy * dy).sqrt().max(1.0);
                 self.instances.push(InstanceGpu {
                     pos: [(p0[0] + p1[0]) * 0.5, (p0[1] + p1[1]) * 0.5],
-                    size: [len + 3.0, 11.0 - (k as f32) * 1.1],
-                    color_a: [m.color[0] * 0.72, m.color[1] * 0.72, m.color[2] * 0.72, 0.92],
+                    size: [len + 5.0, 17.0 - (k as f32) * 1.4],
+                    color_a: [m.color[0] * 0.72, m.color[1] * 0.72, m.color[2] * 0.72, 0.96],
                     color_b: [m.color[0], m.color[1], m.color[2], 1.0],
                     rot: dy.atan2(dx),
                     kind: 3,
@@ -1040,53 +1044,75 @@ impl GpuState {
                 });
             }
 
-            // Mage core silhouette
+            let facing = if m.aim_angle.cos() >= 0.0 { 1.0 } else { -1.0 };
             self.instances.push(InstanceGpu {
-                pos: [m.x, m.y],
-                size: [36.0, 42.0],
+                pos: [m.x, m.y - 4.0],
+                size: [48.0, 58.0],
                 color_a: [m.color[0], m.color[1], m.color[2], 1.0],
-                color_b: [1.0, 0.95, 0.9, 1.0],
+                color_b: [1.0, 0.96, 0.65, 1.0],
                 rot: 0.0,
-                kind: 0,
-                aux: 0.35,
+                kind: 6,
+                aux: facing,
                 _pad: 0.0,
             });
 
-            // Right Hand (Main Hand Staff) & Left Hand (Off Hand Runic Seal)
             let ca = m.aim_angle.cos();
             let sa = m.aim_angle.sin();
-            let main_hx = m.x + ca * 20.0 - sa * 9.0;
-            let main_hy = m.y + sa * 20.0 + ca * 9.0;
-            let off_hx = m.x + ca * 17.0 + sa * 12.0;
-            let off_hy = m.y + sa * 17.0 - ca * 12.0;
-
+            let staff_cx = m.x + ca * 24.0 - sa * 8.0;
+            let staff_cy = m.y + sa * 24.0 + ca * 8.0;
             self.instances.push(InstanceGpu {
-                pos: [main_hx, main_hy],
-                size: [14.0 + m.main_hand_glow * 12.0; 2],
-                color_a: [1.0, 0.72, 0.30, 0.95],
+                pos: [staff_cx, staff_cy],
+                size: [36.0, 5.0],
+                color_a: [0.58, 0.40, 0.22, 1.0],
+                color_b: [0.85, 0.72, 0.45, 1.0],
+                rot: m.aim_angle,
+                kind: 3,
+                aux: 0.1,
+                _pad: 0.0,
+            });
+            let staff_tip_x = m.x + ca * 40.0 - sa * 8.0;
+            let staff_tip_y = m.y + sa * 40.0 + ca * 8.0;
+            self.instances.push(InstanceGpu {
+                pos: [staff_tip_x, staff_tip_y],
+                size: [15.0 + m.main_hand_glow * 14.0; 2],
+                color_a: [1.0, 0.74, 0.28, 0.98],
                 color_b: [1.0; 4],
                 rot: 0.0,
                 kind: 0,
-                aux: 1.0 + m.main_hand_glow * 2.0,
+                aux: 1.2 + m.main_hand_glow * 2.2,
                 _pad: 0.0,
             });
+
+            let off_hx = m.x + ca * 20.0 + sa * 15.0;
+            let off_hy = m.y + sa * 20.0 - ca * 15.0;
             self.instances.push(InstanceGpu {
                 pos: [off_hx, off_hy],
-                size: [12.0 + m.off_hand_glow * 12.0; 2],
-                color_a: [0.35, 0.85, 1.0, 0.95],
+                size: [14.0 + m.off_hand_glow * 14.0; 2],
+                color_a: [0.35, 0.88, 1.0, 0.98],
                 color_b: [1.0; 4],
                 rot: 0.0,
                 kind: 0,
-                aux: 1.0 + m.off_hand_glow * 2.0,
+                aux: 1.2 + m.off_hand_glow * 2.2,
                 _pad: 0.0,
             });
 
-            // Shield dome / Reflect mirror ring
             if m.statuses.shield_hp > 0.0 {
                 self.instances.push(InstanceGpu {
                     pos: [m.x, m.y],
-                    size: [62.0, 62.0],
-                    color_a: [0.32, 0.80, 1.0, 0.75],
+                    size: [74.0, 74.0],
+                    color_a: [0.95, 0.88, 0.45, 0.65],
+                    color_b: [1.0; 4],
+                    rot: 0.0,
+                    kind: 4,
+                    aux: 0.10,
+                    _pad: 0.0,
+                });
+            }
+            if m.statuses.reflect_timer > 0.0 {
+                self.instances.push(InstanceGpu {
+                    pos: [m.x, m.y],
+                    size: [82.0, 82.0],
+                    color_a: [0.96, 0.98, 1.0, 0.88],
                     color_b: [1.0; 4],
                     rot: 0.0,
                     kind: 4,
@@ -1094,39 +1120,32 @@ impl GpuState {
                     _pad: 0.0,
                 });
             }
-            if m.statuses.reflect_timer > 0.0 {
-                self.instances.push(InstanceGpu {
-                    pos: [m.x, m.y],
-                    size: [72.0, 72.0],
-                    color_a: [0.96, 0.98, 1.0, 0.92],
-                    color_b: [1.0; 4],
-                    rot: 0.0,
-                    kind: 4,
-                    aux: 0.16,
-                    _pad: 0.0,
-                });
-            }
 
-            // Inertial aim reticle
             self.instances.push(InstanceGpu {
                 pos: [m.aim_x, m.aim_y],
-                size: [18.0, 18.0],
-                color_a: [m.color[0], m.color[1], m.color[2], 0.72],
+                size: [20.0, 20.0],
+                color_a: [m.color[0], m.color[1], m.color[2], 0.80],
                 color_b: [1.0; 4],
                 rot: 0.0,
                 kind: 4,
-                aux: 0.22,
+                aux: 0.20,
                 _pad: 0.0,
             });
 
-            // World-space HP & Mana bars above mage
             let hp_frac = (m.hp / MAGE_MAX_HP).clamp(0.0, 1.0);
             let mana_frac = (m.mana / MAGE_MAX_MANA).clamp(0.0, 1.0);
-            let bar_w = 46.0;
+            let hp_col = if hp_frac > 0.6 {
+                [0.22, 0.92, 0.36, 0.96]
+            } else if hp_frac > 0.3 {
+                [0.95, 0.82, 0.22, 0.96]
+            } else {
+                [0.95, 0.25, 0.22, 0.96]
+            };
+            let bar_w = 54.0;
             self.instances.push(InstanceGpu {
-                pos: [m.x, m.y - 34.0],
-                size: [bar_w + 2.0, 7.0],
-                color_a: [0.08, 0.08, 0.12, 0.85],
+                pos: [m.x, m.y - 44.0],
+                size: [bar_w + 3.0, 13.0],
+                color_a: [0.06, 0.07, 0.10, 0.88],
                 color_b: [0.0; 4],
                 rot: 0.0,
                 kind: 5,
@@ -1134,9 +1153,9 @@ impl GpuState {
                 _pad: 0.0,
             });
             self.instances.push(InstanceGpu {
-                pos: [m.x - bar_w * 0.5 * (1.0 - hp_frac), m.y - 34.0],
-                size: [bar_w * hp_frac, 5.0],
-                color_a: [0.22, 0.92, 0.36, 0.95],
+                pos: [m.x - bar_w * 0.5 * (1.0 - hp_frac), m.y - 46.5],
+                size: [bar_w * hp_frac, 5.5],
+                color_a: hp_col,
                 color_b: [0.0; 4],
                 rot: 0.0,
                 kind: 5,
@@ -1144,15 +1163,28 @@ impl GpuState {
                 _pad: 0.0,
             });
             self.instances.push(InstanceGpu {
-                pos: [m.x - bar_w * 0.5 * (1.0 - mana_frac), m.y - 27.0],
-                size: [bar_w * mana_frac, 3.5],
-                color_a: [0.25, 0.65, 1.0, 0.95],
+                pos: [m.x - bar_w * 0.5 * (1.0 - mana_frac), m.y - 40.5],
+                size: [bar_w * mana_frac, 4.0],
+                color_a: [0.22, 0.65, 1.0, 0.96],
                 color_b: [0.0; 4],
                 rot: 0.0,
                 kind: 5,
                 aux: 0.0,
                 _pad: 0.0,
             });
+            if m.statuses.shield_hp > 0.5 {
+                let sh_f = (m.statuses.shield_hp / 130.0).clamp(0.0, 1.0);
+                self.instances.push(InstanceGpu {
+                    pos: [m.x - bar_w * 0.5 * (1.0 - sh_f), m.y - 51.0],
+                    size: [bar_w * sh_f, 3.0],
+                    color_a: [0.98, 0.90, 0.45, 0.96],
+                    color_b: [0.0; 4],
+                    rot: 0.0,
+                    kind: 5,
+                    aux: 0.0,
+                    _pad: 0.0,
+                });
+            }
         }
     }
 
@@ -1177,9 +1209,11 @@ impl GpuState {
 }
 
 #[derive(Default)]
-struct PlayerInputState {
+struct InputState {
     left: bool,
     right: bool,
+    up: bool,
+    down: bool,
     jump: bool,
     lmb: bool,
     rmb: bool,
@@ -1192,9 +1226,11 @@ struct RuneForgeApp {
     seed: u64,
     sim: SimState,
     league: LeagueManager,
+    gru_h: [[f32; HIDDEN_DIM]; 4],
+    nn_rng: Xoshiro256PlusPlus,
     cam: Camera2D,
     ui_state: UiState,
-    p1: PlayerInputState,
+    input: InputState,
     gpu: Option<GpuState>,
     last_frame: Instant,
     fps_smooth: f32,
@@ -1203,17 +1239,253 @@ struct RuneForgeApp {
 
 impl RuneForgeApp {
     fn new(seed: u64) -> Self {
-        Self {
+        let league = LeagueManager::new(8, seed);
+        let ui_state = UiState::default();
+        let sim = SimState::new(seed, ui_state.selected_mode, ui_state.selected_biome);
+        let mut app = Self {
             seed,
-            sim: SimState::new(seed, ArenaMode::Ffa4, Biome::GrandMageSpire),
-            league: LeagueManager::new(8, seed),
+            sim,
+            league,
+            gru_h: [[0.0; HIDDEN_DIM]; 4],
+            nn_rng: Xoshiro256PlusPlus::seed_from_u64(seed ^ 0xA5A5_5A5A),
             cam: Camera2D::default(),
-            ui_state: UiState::default(),
-            p1: PlayerInputState::default(),
+            ui_state,
+            input: InputState::default(),
             gpu: None,
             last_frame: Instant::now(),
             fps_smooth: 60.0,
             accum: 0.0,
+        };
+        app.sync_sim_fighters();
+        app
+    }
+
+    fn sync_sim_fighters(&mut self) {
+        self.gru_h = [[0.0; HIDDEN_DIM]; 4];
+        for i in 0..self.sim.mages.len() {
+            let ctrl = self.ui_state.fighter_controllers[i % 4].clone();
+            let badge = ctrl.badge(&self.league, &self.ui_state.loaded_models);
+            self.sim.mages[i].controller_label = badge;
+            match ctrl {
+                FighterController::NeuralNet(aid) => {
+                    if let Some(a) = self.league.agents.get(aid) {
+                        self.sim.mages[i].name = a.name.clone();
+                        self.sim.mages[i].color = a.color;
+                        self.sim.mages[i].set_grimoire(a.grimoire.clone());
+                    }
+                }
+                FighterController::LoadedModel(mid) => {
+                    if let Some(md) = self.ui_state.loaded_models.get(mid) {
+                        self.sim.mages[i].name = md.name.clone();
+                        self.sim.mages[i].set_grimoire(md.grimoire.clone());
+                    }
+                }
+                FighterController::HumanP1 => {
+                    self.sim.mages[i].name = "Player 1".to_string();
+                    self.sim.mages[i].set_grimoire(self.ui_state.forge_grimoire.clone());
+                }
+                FighterController::SenseiScript => {}
+            }
+        }
+    }
+
+    fn spawn_current_tournament_match(&mut self) {
+        let Some(tourney) = &self.ui_state.tournament else {
+            return;
+        };
+        let Some(tm) = tourney.matches.get(tourney.current_match) else {
+            return;
+        };
+        self.seed = self.seed.wrapping_add(1);
+        self.ui_state.selected_mode = ArenaMode::Tournament;
+        self.ui_state.fighter_controllers[0] = FighterController::NeuralNet(tm.a_id);
+        self.ui_state.fighter_controllers[1] = FighterController::NeuralNet(tm.b_id);
+        self.sim = SimState::new(self.seed, ArenaMode::Tournament, self.ui_state.selected_biome);
+        self.sync_sim_fighters();
+        self.ui_state.auto_camera = true;
+    }
+
+    fn handle_ui_requests(&mut self, dt: f32) {
+        if self.ui_state.refresh_models_req {
+            self.ui_state.refresh_models_req = false;
+            self.ui_state.loaded_models = scan_models_dir("models");
+        }
+        if self.ui_state.save_snapshot_req {
+            self.ui_state.save_snapshot_req = false;
+            let idx = self.ui_state.save_agent_idx.min(self.league.agents.len().saturating_sub(1));
+            let ag = &self.league.agents[idx];
+            let safe_name = self.ui_state.save_model_name.trim().replace(['/', '\\', ' '], "_");
+            let file_name = if safe_name.is_empty() { "snapshot".to_string() } else { safe_name };
+            let path = PathBuf::from("models").join(format!("{file_name}.rfmodel.json"));
+            let snap = ModelSnapshot {
+                name: format!("{} ({})", ag.name, file_name),
+                saved_at: format!("Gen {}", self.league.generation),
+                generation: self.league.generation,
+                elo: ag.elo,
+                total_steps: self.league.total_env_steps,
+                sensei_pretrained: self.league.sensei_pretrained,
+                grimoire: ag.grimoire.clone(),
+                policy: ag.policy.clone(),
+                file_path: Some(path.clone()),
+            };
+            match snap.save_to_path(&path) {
+                Ok(_) => {
+                    self.ui_state.status_msg = format!("Saved {}", path.display());
+                    self.ui_state.loaded_models = scan_models_dir("models");
+                }
+                Err(e) => self.ui_state.status_msg = format!("Save error: {e}"),
+            }
+        }
+        if self.ui_state.load_dialog_req {
+            self.ui_state.load_dialog_req = false;
+            if let Some(path) = rfd::FileDialog::new()
+                .add_filter("RuneForge Model", &["json", "rfmodel"])
+                .pick_file()
+            {
+                match ModelSnapshot::load_from_path(&path) {
+                    Ok(snap) => {
+                        self.ui_state.status_msg = format!("Loaded {}", snap.name);
+                        self.ui_state.loaded_models.push(snap);
+                    }
+                    Err(e) => self.ui_state.status_msg = format!("Load error: {e}"),
+                }
+            }
+        }
+        if self.ui_state.load_manual_req {
+            self.ui_state.load_manual_req = false;
+            let p = self.ui_state.manual_load_path.trim().to_string();
+            if !p.is_empty() {
+                match ModelSnapshot::load_from_path(&p) {
+                    Ok(snap) => {
+                        self.ui_state.status_msg = format!("Loaded {}", snap.name);
+                        self.ui_state.loaded_models.push(snap);
+                    }
+                    Err(e) => self.ui_state.status_msg = format!("Load error: {e}"),
+                }
+            }
+        }
+
+        if self.ui_state.run_sensei_warmup {
+            self.ui_state.run_sensei_warmup = false;
+            self.league.run_sensei_warmup(4, 150);
+            self.ui_state.status_msg = "Sensei Warmup complete!".to_string();
+            self.sync_sim_fighters();
+        }
+        if self.ui_state.run_training_gen || self.ui_state.speed == SimSpeed::TurboTrain {
+            self.ui_state.run_training_gen = false;
+            let t0 = Instant::now();
+            self.league.run_parallel_training_round(4, 60);
+            let el = t0.elapsed().as_secs_f64().max(1e-4);
+            self.ui_state.turbo_steps_per_sec = (4.0 * 60.0) / el;
+        }
+        if let Some(target_mode) = self.ui_state.apply_p1_grimoire.take() {
+            self.ui_state.selected_mode = target_mode;
+            self.ui_state.fighter_controllers[0] = FighterController::HumanP1;
+            self.sim = SimState::new(self.seed, target_mode, self.ui_state.selected_biome);
+            self.sync_sim_fighters();
+        }
+
+        if self.ui_state.start_live_tournament_req {
+            self.ui_state.start_live_tournament_req = false;
+            self.ui_state.tournament = Some(LiveTournament::start_from_league(&self.league));
+            self.ui_state.tab = UiTab::Arena;
+            self.spawn_current_tournament_match();
+        }
+        if self.ui_state.skip_tournament_match_req {
+            self.ui_state.skip_tournament_match_req = false;
+            if let Some(tourney) = self.ui_state.tournament.as_mut() {
+                if tourney.active {
+                    let tm = tourney.matches[tourney.current_match].clone();
+                    let (a_won, da, db, wa, wb) =
+                        self.league.fast_sim_1v1(tm.a_id, tm.b_id, self.ui_state.selected_biome);
+                    tourney.record_match_result(a_won, da, db, wa, wb);
+                    if tourney.active && tourney.advance_to_next_match() {
+                        self.spawn_current_tournament_match();
+                    }
+                }
+            }
+        }
+        if self.ui_state.sim_rest_tournament_req {
+            self.ui_state.sim_rest_tournament_req = false;
+            if let Some(tourney) = self.ui_state.tournament.as_mut() {
+                while tourney.active {
+                    let tm = tourney.matches[tourney.current_match].clone();
+                    let (a_won, da, db, wa, wb) =
+                        self.league.fast_sim_1v1(tm.a_id, tm.b_id, self.ui_state.selected_biome);
+                    tourney.record_match_result(a_won, da, db, wa, wb);
+                    if tourney.active {
+                        tourney.advance_to_next_match();
+                    }
+                }
+            }
+        }
+        if self.ui_state.next_tournament_match_req {
+            self.ui_state.next_tournament_match_req = false;
+            if let Some(tourney) = self.ui_state.tournament.as_mut() {
+                if tourney.active && tourney.advance_to_next_match() {
+                    self.spawn_current_tournament_match();
+                }
+            }
+        }
+
+        let mut spawn_next = false;
+        if let Some(tourney) = self.ui_state.tournament.as_mut() {
+            if tourney.active {
+                let cur_done = tourney
+                    .matches
+                    .get(tourney.current_match)
+                    .and_then(|m| m.winner_id)
+                    .is_some();
+                if cur_done {
+                    tourney.pause_timer -= dt;
+                    if tourney.pause_timer <= 0.0 && tourney.advance_to_next_match() {
+                        spawn_next = true;
+                    }
+                } else if self.sim.round_over && self.sim.mages.len() >= 2 {
+                    let a_won = self.sim.winner_team == Some(self.sim.mages[0].team)
+                        || (self.sim.winner_team.is_none()
+                            && self.sim.mages[0].hp >= self.sim.mages[1].hp);
+                    tourney.record_match_result(
+                        a_won,
+                        self.sim.mages[0].damage_dealt,
+                        self.sim.mages[1].damage_dealt,
+                        self.sim.mages[0].weaves,
+                        self.sim.mages[1].weaves,
+                    );
+                }
+            }
+        }
+        if spawn_next {
+            self.spawn_current_tournament_match();
+        }
+
+        if self.ui_state.reset_cam_req {
+            self.ui_state.reset_cam_req = false;
+            self.ui_state.auto_camera = true;
+            self.ui_state.follow_mage = None;
+            self.cam = Camera2D::default();
+        }
+        if let Some((jx, jy)) = self.ui_state.minimap_jump.take() {
+            self.cam.x = jx;
+            self.cam.y = jy;
+        }
+        if self.ui_state.reset_requested
+            || (self.sim.round_over
+                && !self
+                    .ui_state
+                    .tournament
+                    .as_ref()
+                    .map(|t| t.active)
+                    .unwrap_or(false))
+        {
+            self.ui_state.reset_requested = false;
+            self.seed = self.seed.wrapping_add(1);
+            self.sim = SimState::new(
+                self.seed,
+                self.ui_state.selected_mode,
+                self.ui_state.selected_biome,
+            );
+            self.sync_sim_fighters();
         }
     }
 
@@ -1223,47 +1495,39 @@ impl RuneForgeApp {
         self.last_frame = now;
         self.fps_smooth = self.fps_smooth * 0.9 + (1.0 / dt) * 0.1;
 
-        if let Some(target_mode) = self.ui_state.apply_p1_grimoire.take() {
-            self.ui_state.selected_mode = target_mode;
-            self.sim = SimState::new(self.seed, target_mode, self.ui_state.selected_biome);
-            if !self.sim.mages.is_empty() {
-                self.sim.mages[0].set_grimoire(self.ui_state.forge_grimoire.clone());
+        self.handle_ui_requests(dt);
+
+        let (win_w, win_h) = self
+            .gpu
+            .as_ref()
+            .map(|g| (g.config.width.max(1) as f32, g.config.height.max(1) as f32))
+            .unwrap_or((1440.0, 860.0));
+        let aspect = win_w / win_h;
+
+        let is_p1 = self.ui_state.selected_mode == ArenaMode::PlayP1
+            || self.ui_state.fighter_controllers[0] == FighterController::HumanP1;
+        if !is_p1 && self.ui_state.tab == UiTab::Arena {
+            let pan_speed = 920.0 / self.cam.zoom;
+            let mut moved = false;
+            if self.input.left {
+                self.cam.x -= pan_speed * dt;
+                moved = true;
             }
-        }
-        if self.ui_state.run_training_gen || self.ui_state.speed == SimSpeed::TurboTrain {
-            self.ui_state.run_training_gen = false;
-            let t0 = Instant::now();
-            self.league.run_parallel_training_round(4, 60);
-            let el = t0.elapsed().as_secs_f64().max(1e-4);
-            self.ui_state.turbo_steps_per_sec = (4.0 * 60.0) / el;
-        }
-        if self.ui_state.save_ckpt_req {
-            self.ui_state.save_ckpt_req = false;
-            match self.league.agents[0].policy.save_checkpoint("runeforge_champion.ckpt.json") {
-                Ok(_) => self.ui_state.status_msg = "Saved runeforge_champion.ckpt.json".to_string(),
-                Err(e) => self.ui_state.status_msg = format!("Save err: {e}"),
+            if self.input.right {
+                self.cam.x += pan_speed * dt;
+                moved = true;
             }
-        }
-        if self.ui_state.load_ckpt_req {
-            self.ui_state.load_ckpt_req = false;
-            match PolicyNet::load_checkpoint("runeforge_champion.ckpt.json") {
-                Ok(net) => {
-                    self.league.agents[0].policy = net;
-                    self.ui_state.status_msg = "Loaded runeforge_champion.ckpt.json".to_string();
-                }
-                Err(e) => self.ui_state.status_msg = format!("Load err: {e}"),
+            if self.input.up {
+                self.cam.y -= pan_speed * dt;
+                moved = true;
             }
-        }
-        if self.ui_state.reset_requested || self.sim.round_over {
-            self.ui_state.reset_requested = false;
-            self.seed = self.seed.wrapping_add(1);
-            self.sim = SimState::new(
-                self.seed,
-                self.ui_state.selected_mode,
-                self.ui_state.selected_biome,
-            );
-            if self.ui_state.selected_mode == ArenaMode::PlayP1 && !self.sim.mages.is_empty() {
-                self.sim.mages[0].set_grimoire(self.ui_state.forge_grimoire.clone());
+            if self.input.down {
+                self.cam.y += pan_speed * dt;
+                moved = true;
+            }
+            if moved {
+                self.ui_state.auto_camera = false;
+                self.ui_state.follow_mage = None;
             }
         }
 
@@ -1274,60 +1538,115 @@ impl RuneForgeApp {
             SimSpeed::Normal => 1.0,
             SimSpeed::Double => 2.0,
             SimSpeed::FiveX => 5.0,
-            SimSpeed::TurboTrain => 16.0,
+            SimSpeed::TurboTrain => 4.0,
         };
-        self.accum += dt * speed_mul;
-        let max_steps = if self.ui_state.speed == SimSpeed::TurboTrain {
-            32
-        } else {
-            8
-        };
-        let mut steps = 0;
-        let prev_clashes = self.sim.beam_clashes + self.sim.spell_clashes;
-        let (win_w, win_h) = self
-            .gpu
+        let tourney_paused = self
+            .ui_state
+            .tournament
             .as_ref()
-            .map(|g| (g.config.width.max(1) as f32, g.config.height.max(1) as f32))
-            .unwrap_or((1440.0, 860.0));
-        let cam_sz_now = self.cam.view_size(win_w / win_h);
-        let p1_world_x = self.cam.x + ((self.p1.cursor_px[0] / win_w) - 0.5) * cam_sz_now[0];
-        let p1_world_y = self.cam.y + ((self.p1.cursor_px[1] / win_h) - 0.5) * cam_sz_now[1];
+            .map(|t| t.active && t.pause_timer > 0.0)
+            .unwrap_or(false);
+        if !tourney_paused {
+            self.accum += dt * speed_mul;
+        }
+        let max_steps = 8;
+        let mut steps = 0;
+        let cam_sz_now = self.cam.view_size(aspect);
+        let p1_world_x = self.cam.x + ((self.input.cursor_px[0] / win_w) - 0.5) * cam_sz_now[0];
+        let p1_world_y = self.cam.y + ((self.input.cursor_px[1] / win_h) - 0.5) * cam_sz_now[1];
+        let prev_clashes = self.sim.beam_clashes + self.sim.spell_clashes;
 
-        while self.accum >= crate::sim::FIXED_DT && steps < max_steps {
+        while self.accum >= crate::sim::FIXED_DT && steps < max_steps && !self.sim.round_over {
             let mut inputs = Vec::with_capacity(self.sim.mages.len());
             for i in 0..self.sim.mages.len() {
-                if i == 0 && (self.ui_state.selected_mode == ArenaMode::PlayP1 || self.ui_state.selected_mode == ArenaMode::Sandbox) {
-                    let move_dir = (self.p1.right as i8) - (self.p1.left as i8);
-                    let main_hand_cast = if self.p1.lmb { 1 } else if self.p1.q_key { 2 } else { 0 };
-                    let off_hand_cast = if self.p1.rmb { 1 } else if self.p1.e_key { 2 } else { 0 };
-                    inputs.push(MageInput {
-                        move_dir,
-                        jump: self.p1.jump,
-                        aim_target_x: p1_world_x.clamp(0.0, WORLD_W),
-                        aim_target_y: p1_world_y.clamp(0.0, WORLD_H),
-                        main_hand_cast,
-                        off_hand_cast,
-                        off_hand_mode: self.ui_state.p1_off_mode,
-                    });
-                } else {
-                    let act = sensei_action(&self.sim, i);
-                    inputs.push(act.to_mage_input(self.sim.mages[i].x, self.sim.mages[i].y));
-                }
+                let ctrl = self.ui_state.fighter_controllers[i % 4].clone();
+                let inp = match ctrl {
+                    FighterController::HumanP1 => {
+                        let move_dir = (self.input.right as i8) - (self.input.left as i8);
+                        let main_hand_cast = if self.input.lmb {
+                            1
+                        } else if self.input.q_key {
+                            2
+                        } else {
+                            0
+                        };
+                        let off_hand_cast = if self.input.rmb {
+                            1
+                        } else if self.input.e_key {
+                            2
+                        } else {
+                            0
+                        };
+                        MageInput {
+                            move_dir,
+                            jump: self.input.jump,
+                            aim_target_x: p1_world_x.clamp(0.0, WORLD_W),
+                            aim_target_y: p1_world_y.clamp(0.0, WORLD_H),
+                            main_hand_cast,
+                            off_hand_cast,
+                            off_hand_mode: self.ui_state.p1_off_mode,
+                        }
+                    }
+                    FighterController::SenseiScript => {
+                        let act = sensei_action(&self.sim, i);
+                        act.to_mage_input(self.sim.mages[i].x, self.sim.mages[i].y)
+                    }
+                    FighterController::NeuralNet(aid) => {
+                        let obs = build_observation(&self.sim, i);
+                        let mask = compute_action_mask(&self.sim, i);
+                        let agent = &self.league.agents[aid % self.league.agents.len()];
+                        let (act, _, _, h_next) = agent.policy.sample_action(
+                            &obs,
+                            &self.gru_h[i % 4],
+                            &mask,
+                            &mut self.nn_rng,
+                        );
+                        self.gru_h[i % 4] = h_next;
+                        act.to_mage_input(self.sim.mages[i].x, self.sim.mages[i].y)
+                    }
+                    FighterController::LoadedModel(mid) => {
+                        let obs = build_observation(&self.sim, i);
+                        let mask = compute_action_mask(&self.sim, i);
+                        if let Some(md) = self.ui_state.loaded_models.get(mid) {
+                            let (act, _, _, h_next) = md.policy.sample_action(
+                                &obs,
+                                &self.gru_h[i % 4],
+                                &mask,
+                                &mut self.nn_rng,
+                            );
+                            self.gru_h[i % 4] = h_next;
+                            act.to_mage_input(self.sim.mages[i].x, self.sim.mages[i].y)
+                        } else {
+                            MageInput::default()
+                        }
+                    }
+                };
+                inputs.push(inp);
             }
             self.sim.step_with_inputs(&inputs);
             self.accum -= crate::sim::FIXED_DT;
             steps += 1;
         }
+
         if self.sim.beam_clashes + self.sim.spell_clashes > prev_clashes
             && self.ui_state.speed == SimSpeed::Normal
         {
-            self.cam.shake = (self.cam.shake + 9.0).min(18.0);
+            self.cam.shake = (self.cam.shake + 8.0).min(15.0);
         }
         self.cam.shake = (self.cam.shake - dt * 32.0).max(0.0);
 
-        if self.ui_state.auto_camera {
-            self.cam.update_auto(&self.sim, dt);
+        if let Some(fid) = self.ui_state.follow_mage {
+            if let Some(m) = self.sim.mages.get(fid) {
+                if m.alive {
+                    let a = (dt * 7.0).clamp(0.01, 1.0);
+                    self.cam.x += (m.x - self.cam.x) * a;
+                    self.cam.y += (m.y - self.cam.y) * a;
+                }
+            }
+        } else if self.ui_state.auto_camera {
+            self.cam.update_auto(&self.sim, aspect, dt);
         }
+        self.cam.clamp_to_world(aspect);
 
         let Some(gpu) = self.gpu.as_mut() else {
             return;
@@ -1336,8 +1655,13 @@ impl RuneForgeApp {
         gpu.upload_terrain(&mut self.sim);
         gpu.build_scene_instances_and_lights(&self.sim);
 
-        let aspect = gpu.config.width as f32 / gpu.config.height.max(1) as f32;
         let cam_size = self.cam.view_size(aspect);
+        let cam_rect_world = [
+            self.cam.x - cam_size[0] * 0.5,
+            self.cam.y - cam_size[1] * 0.5,
+            cam_size[0],
+            cam_size[1],
+        ];
         let tod = match self.sim.time_of_day {
             TimeOfDay::Day => 0.0,
             TimeOfDay::Dusk => 1.0,
@@ -1369,8 +1693,11 @@ impl RuneForgeApp {
         }
 
         let bloom_down_u = BloomUniform {
-            texel_size: [1.0 / gpu.config.width.max(1) as f32, 1.0 / gpu.config.height.max(1) as f32],
-            threshold: 0.78,
+            texel_size: [
+                1.0 / gpu.config.width.max(1) as f32,
+                1.0 / gpu.config.height.max(1) as f32,
+            ],
+            threshold: 0.80,
             offset: 2.0,
         };
         let bloom_up_u = BloomUniform {
@@ -1386,19 +1713,18 @@ impl RuneForgeApp {
         gpu.queue
             .write_buffer(&gpu.bloom_up_buf, 0, bytemuck::bytes_of(&bloom_up_u));
 
-        // Project GravityWells into screen UV for lensing distortion
         let mut comp_u = CompositeUniform {
             wells: [[0.0; 4]; 8],
             well_count: 0,
-            bloom_intensity: 0.75,
+            bloom_intensity: 0.65,
             time: self.sim.time,
             _pad: 0.0,
         };
         for g in self.sim.gravity_wells.iter().take(8) {
             let ux = (g.x - self.cam.x) / cam_size[0] + 0.5;
             let uy = (g.y - self.cam.y) / cam_size[1] + 0.5;
-            let ur = (g.radius / cam_size[0]).clamp(0.02, 0.35);
-            comp_u.wells[comp_u.well_count as usize] = [ux, uy, ur, 1.0];
+            let ur = (g.radius / cam_size[0]).clamp(0.02, 0.30);
+            comp_u.wells[comp_u.well_count as usize] = [ux, uy, ur, 0.85];
             comp_u.well_count += 1;
         }
         gpu.queue
@@ -1418,7 +1744,14 @@ impl RuneForgeApp {
 
         let raw_input = gpu.egui_winit.take_egui_input(&gpu.window);
         let full_output = gpu.egui_ctx.run(raw_input, |ctx| {
-            draw_ui(ctx, &mut self.sim, &mut self.league, &mut self.ui_state, self.fps_smooth);
+            draw_ui(
+                ctx,
+                &mut self.sim,
+                &mut self.league,
+                &mut self.ui_state,
+                cam_rect_world,
+                self.fps_smooth,
+            );
         });
         gpu.egui_winit
             .handle_platform_output(&gpu.window, full_output.platform_output);
@@ -1447,7 +1780,6 @@ impl RuneForgeApp {
             &screen_desc,
         );
 
-        // Pass 1 & 2: HDR Scene (Arena + Shadowed Lighting + Instanced Effects)
         {
             let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("hdr_scene_pass"),
@@ -1475,7 +1807,6 @@ impl RuneForgeApp {
             }
         }
 
-        // Pass 3a: Dual-Kawase Bloom Downsample (scene -> bloom_b)
         {
             let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("bloom_down_pass"),
@@ -1496,7 +1827,6 @@ impl RuneForgeApp {
             rpass.draw(0..3, 0..1);
         }
 
-        // Pass 3b: Dual-Kawase Bloom Upsample (bloom_b -> bloom_a)
         {
             let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("bloom_up_pass"),
@@ -1517,7 +1847,6 @@ impl RuneForgeApp {
             rpass.draw(0..3, 0..1);
         }
 
-        // Pass 4: Composite (GravityWell Distortion + Bloom + ACES Tone Mapping -> Swapchain)
         {
             let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("composite_pass"),
@@ -1538,7 +1867,6 @@ impl RuneForgeApp {
             rpass.draw(0..3, 0..1);
         }
 
-        // Pass 5: egui HUD overlay
         {
             let rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("egui_pass"),
@@ -1572,7 +1900,7 @@ impl ApplicationHandler for RuneForgeApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gpu.is_none() {
             let attrs = Window::default_attributes()
-                .with_title("RuneForge — 2D Deep RL Mage Arena")
+                .with_title("RuneForge v1.1 — 2D Deep RL Mage Arena")
                 .with_inner_size(LogicalSize::new(1440.0, 860.0));
             let window = Arc::new(
                 event_loop
@@ -1592,35 +1920,47 @@ impl ApplicationHandler for RuneForgeApp {
         event: WindowEvent,
     ) {
         let mut consumed = false;
+        let mut egui_wants_ptr = false;
+        let mut egui_wants_kbd = false;
         if let Some(gpu) = self.gpu.as_mut() {
             let resp = gpu.egui_winit.on_window_event(&gpu.window, &event);
             consumed = resp.consumed;
+            egui_wants_ptr = gpu.egui_ctx.wants_pointer_input();
+            egui_wants_kbd = gpu.egui_ctx.wants_keyboard_input();
         }
 
+        let is_p1 = self.ui_state.selected_mode == ArenaMode::PlayP1
+            || self.ui_state.fighter_controllers[0] == FighterController::HumanP1;
+
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                self.gpu = None;
+                event_loop.exit();
+            }
             WindowEvent::Resized(new_size) => {
                 if let Some(gpu) = self.gpu.as_mut() {
                     gpu.resize(new_size.width, new_size.height);
                 }
             }
-            WindowEvent::MouseWheel { delta, .. } if !consumed => {
-                let scroll = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => y,
-                    MouseScrollDelta::PixelDelta(pos) => (pos.y as f32) * 0.02,
-                };
-                self.ui_state.auto_camera = false;
-                self.cam.zoom = (self.cam.zoom * (1.0 + scroll * 0.12)).clamp(0.75, 4.0);
-            }
-            WindowEvent::KeyboardInput { event: kev, .. } if !consumed => {
+            WindowEvent::KeyboardInput { event: kev, .. } if !egui_wants_kbd => {
                 let pressed = kev.state == ElementState::Pressed;
                 if let PhysicalKey::Code(code) = kev.physical_key {
                     match code {
-                        KeyCode::KeyA => self.p1.left = pressed,
-                        KeyCode::KeyD => self.p1.right = pressed,
-                        KeyCode::KeyW | KeyCode::Space => self.p1.jump = pressed,
-                        KeyCode::KeyQ => self.p1.q_key = pressed,
-                        KeyCode::KeyE => self.p1.e_key = pressed,
+                        KeyCode::KeyA | KeyCode::ArrowLeft => self.input.left = pressed,
+                        KeyCode::KeyD | KeyCode::ArrowRight => self.input.right = pressed,
+                        KeyCode::KeyW | KeyCode::ArrowUp => {
+                            self.input.up = pressed;
+                            if is_p1 {
+                                self.input.jump = pressed;
+                            }
+                        }
+                        KeyCode::KeyS | KeyCode::ArrowDown => self.input.down = pressed,
+                        KeyCode::Space => self.input.jump = pressed,
+                        KeyCode::KeyQ => self.input.q_key = pressed,
+                        KeyCode::KeyE => self.input.e_key = pressed,
+                        KeyCode::KeyC if pressed && !kev.repeat => {
+                            self.ui_state.reset_cam_req = true;
+                        }
                         KeyCode::ShiftLeft | KeyCode::ShiftRight if pressed && !kev.repeat => {
                             self.ui_state.p1_off_mode = match self.ui_state.p1_off_mode {
                                 OffHandMode::Converge => OffHandMode::Guard,
@@ -1631,29 +1971,82 @@ impl ApplicationHandler for RuneForgeApp {
                     }
                 }
             }
-            WindowEvent::MouseInput { state, button, .. } if !consumed => {
+            WindowEvent::MouseWheel { delta, .. } if !consumed && !egui_wants_ptr => {
+                let scroll = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y,
+                    MouseScrollDelta::PixelDelta(pos) => (pos.y as f32) * 0.02,
+                };
+                self.ui_state.auto_camera = false;
+                self.ui_state.follow_mage = None;
+                let (w, h) = self
+                    .gpu
+                    .as_ref()
+                    .map(|g| (g.config.width.max(1) as f32, g.config.height.max(1) as f32))
+                    .unwrap_or((1440.0, 860.0));
+                let aspect = w / h;
+                let old_sz = self.cam.view_size(aspect);
+                let norm_x = (self.input.cursor_px[0] / w) - 0.5;
+                let norm_y = (self.input.cursor_px[1] / h) - 0.5;
+                let world_under_x = self.cam.x + norm_x * old_sz[0];
+                let world_under_y = self.cam.y + norm_y * old_sz[1];
+
+                self.cam.zoom = (self.cam.zoom * (1.0 + scroll * 0.14)).clamp(1.0, 2.8);
+                let new_sz = self.cam.view_size(aspect);
+                self.cam.x = world_under_x - norm_x * new_sz[0];
+                self.cam.y = world_under_y - norm_y * new_sz[1];
+                self.cam.clamp_to_world(aspect);
+            }
+            WindowEvent::MouseInput { state, button, .. } if !consumed && !egui_wants_ptr => {
                 let pressed = state == ElementState::Pressed;
                 match button {
                     MouseButton::Middle => {
                         self.cam.dragging = pressed;
-                        if self.cam.dragging {
+                        if pressed {
                             self.ui_state.auto_camera = false;
+                            self.ui_state.follow_mage = None;
                         }
                     }
-                    MouseButton::Left => self.p1.lmb = pressed,
-                    MouseButton::Right => self.p1.rmb = pressed,
+                    MouseButton::Right => {
+                        if is_p1 {
+                            self.input.rmb = pressed;
+                        } else {
+                            self.cam.dragging = pressed;
+                            if pressed {
+                                self.ui_state.auto_camera = false;
+                                self.ui_state.follow_mage = None;
+                            }
+                        }
+                    }
+                    MouseButton::Left => {
+                        if is_p1 {
+                            self.input.lmb = pressed;
+                        } else {
+                            self.cam.dragging = pressed;
+                            if pressed {
+                                self.ui_state.auto_camera = false;
+                                self.ui_state.follow_mage = None;
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let cur = [position.x as f32, position.y as f32];
-                self.p1.cursor_px = cur;
+                self.input.cursor_px = cur;
                 if self.cam.dragging {
+                    let (w, h) = self
+                        .gpu
+                        .as_ref()
+                        .map(|g| (g.config.width.max(1) as f32, g.config.height.max(1) as f32))
+                        .unwrap_or((1440.0, 860.0));
+                    let aspect = w / h;
+                    let vsz = self.cam.view_size(aspect);
                     let dx = cur[0] - self.cam.last_cursor[0];
                     let dy = cur[1] - self.cam.last_cursor[1];
-                    let scale = 2.0 / self.cam.zoom;
-                    self.cam.x = (self.cam.x - dx * scale).clamp(0.0, WORLD_W);
-                    self.cam.y = (self.cam.y - dy * scale).clamp(0.0, WORLD_H);
+                    self.cam.x -= (dx / w) * vsz[0];
+                    self.cam.y -= (dy / h) * vsz[1];
+                    self.cam.clamp_to_world(aspect);
                 }
                 self.cam.last_cursor = cur;
             }
@@ -1687,7 +2080,7 @@ mod tests {
             compatible_surface: None,
             force_fallback_adapter: false,
         })) else {
-            return; // skip cleanly on headless CI without GPU
+            return;
         };
         let (device, _queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
@@ -1700,7 +2093,6 @@ mod tests {
         ))
         .expect("request_device failed");
 
-        // Compile all 4 WGSL shaders via naga/wgpu validation
         for (label, src) in [
             ("arena.wgsl", include_str!("arena.wgsl")),
             ("effects.wgsl", include_str!("effects.wgsl")),
@@ -1713,7 +2105,6 @@ mod tests {
             });
         }
 
-        // Validate arena_bgl with uniform lights binding
         let _bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("arena_bgl_test"),
             entries: &[

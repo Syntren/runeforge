@@ -20,7 +20,7 @@ pub use terrain::{
     GRID_W, WORLD_H, WORLD_W,
 };
 
-use crate::runes::{Grimoire, OffHandMode};
+use crate::runes::{unique_mage_color, Grimoire, OffHandMode, UniqueNameGen};
 use rand::{Rng, SeedableRng};
 use rand_xoshiro::Xoshiro256PlusPlus;
 use serde::{Deserialize, Serialize};
@@ -163,26 +163,24 @@ impl SimState {
     }
 
     fn spawn_mages(&mut self, spawns: &[(f32, f32)]) {
-        let colors = [
-            [0.95, 0.35, 0.25],
-            [0.25, 0.72, 0.98],
-            [0.40, 0.92, 0.45],
-            [0.86, 0.45, 0.96],
-        ];
-        let presets = Grimoire::presets();
         let count = match self.mode {
-            ArenaMode::Duel1v1 | ArenaMode::SenseiDojo => 2,
+            ArenaMode::Duel1v1 | ArenaMode::SenseiDojo | ArenaMode::Tournament => 2,
             _ => 4,
         };
+        let mut name_gen = UniqueNameGen::default();
         self.mages.clear();
         for i in 0..count {
             let team = match self.mode {
                 ArenaMode::Team2v2 => (i / 2) as u8,
                 _ => i as u8,
             };
-            let (sx, sy) = spawns[i % spawns.len()];
-            let mut m = MageState::new(i, team, sx, sy, colors[i % colors.len()]);
-            m.set_grimoire(presets[i % presets.len()].clone());
+            let (pref_x, pref_y) = spawns[i % spawns.len()];
+            let (sx, sy) = self.terrain.find_safe_spawn(pref_x, pref_y, MAGE_RADIUS);
+            let mut m = MageState::new(i, team, sx, sy, unique_mage_color(i));
+            m.name = name_gen.next_unique();
+            // Completely free random valid Grimoire from all 40 runes (no hardcoded classes!)
+            let g = Grimoire::random_free(&mut self.rng, 3);
+            m.set_grimoire(g);
             self.mages.push(m);
         }
     }
@@ -576,6 +574,12 @@ impl SimState {
             m.vx += wx * 0.35 * FIXED_DT;
             m.vy += (880.0 + wy * 0.35) * FIXED_DT;
 
+            if inp.move_dir != 0 && (m.x - m.last_x).abs() < 0.8 {
+                m.stuck_timer += FIXED_DT;
+            } else {
+                m.stuck_timer = (m.stuck_timer - FIXED_DT * 2.0).max(0.0);
+            }
+            m.last_x = m.x;
             let nx = (m.x + m.vx * FIXED_DT).clamp(MAGE_RADIUS, WORLD_W - MAGE_RADIUS);
             if !self.terrain.is_solid_world(nx + m.vx.signum() * MAGE_RADIUS, m.y) {
                 m.x = nx;
@@ -646,6 +650,29 @@ impl SimState {
 mod tests {
     use super::*;
     use crate::runes::{Rune, SpellFormula};
+
+
+    #[test]
+    fn test_all_maps_safe_spawns() {
+        for biome in Biome::ALL {
+            for mode in [ArenaMode::Duel1v1, ArenaMode::Team2v2, ArenaMode::Ffa4] {
+                let sim = SimState::new(42, mode, biome);
+                assert!(!sim.mages.is_empty());
+                for m in &sim.mages {
+                    assert!(
+                        sim.terrain.is_aabb_clear(m.x, m.y, MAGE_RADIUS, MAGE_RADIUS),
+                        "Mage {} spawned inside solid terrain on {:?} ({:?}) at ({}, {})",
+                        m.id, biome, mode, m.x, m.y
+                    );
+                    assert!(
+                        sim.terrain.is_aabb_clear(m.x, m.y - MAGE_RADIUS * 1.2, MAGE_RADIUS * 0.8, MAGE_RADIUS * 0.6),
+                        "Mage {} has no jump headroom on {:?} ({:?})",
+                        m.id, biome, mode
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn cursor_inertia_prevents_instant_180_flip() {

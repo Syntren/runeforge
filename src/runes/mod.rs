@@ -745,6 +745,68 @@ impl Grimoire {
     }
 
     /// Generates a guaranteed-valid random spell respecting the curriculum max_len (2..=8).
+    /// Completely free random valid Grimoire from all 40 runes (no hardcoded classes or archetypes!).
+    pub fn random_free<R: Rng>(rng: &mut R, max_len: usize) -> Self {
+        let slots = [
+            Self::random_free_spell(rng, max_len),
+            Self::random_free_spell(rng, max_len),
+            Self::random_free_spell(rng, max_len),
+            Self::random_free_spell(rng, max_len),
+        ];
+        let mut g = Self {
+            name: String::new(),
+            slots,
+        };
+        g.name = g.dynamic_style_tag();
+        g
+    }
+
+    /// Generates a completely free valid spell from all 40 runes respecting curriculum `max_len` (2..=8).
+    pub fn random_free_spell<R: Rng>(rng: &mut R, max_len: usize) -> SpellFormula {
+        let max_len = max_len.clamp(MIN_SPELL_RUNES, MAX_SPELL_RUNES);
+        let mut runes = Vec::with_capacity(max_len);
+        // Any of the 8 Delivery runes with equal probability
+        runes.push(Rune::DELIVERIES[rng.gen_range(0..Rune::DELIVERIES.len())]);
+        // Optional modifier(s) if length allows
+        if max_len >= 3 && rng.gen_bool(0.42) {
+            runes.push(Rune::MODIFIERS[rng.gen_range(0..Rune::MODIFIERS.len())]);
+        }
+        // Any of the 18 Effect runes (Elemental + Arcane/Sustain/Utility) with equal opportunity
+        runes.push(Rune::EFFECTS[rng.gen_range(0..Rune::EFFECTS.len())]);
+        // Optional second effect in same segment
+        if runes.len() < max_len && rng.gen_bool(0.22) {
+            runes.push(Rune::EFFECTS[rng.gen_range(0..Rune::EFFECTS.len())]);
+        }
+        // Optional trigger chain if curriculum permits
+        if max_len >= 5 && runes.len() + 2 <= max_len && rng.gen_bool(0.38) {
+            runes.push(Rune::TRIGGERS[rng.gen_range(0..Rune::TRIGGERS.len())]);
+            if runes.len() + 2 <= max_len && rng.gen_bool(0.30) {
+                runes.push(Rune::MODIFIERS[rng.gen_range(0..Rune::MODIFIERS.len())]);
+            }
+            runes.push(Rune::EFFECTS[rng.gen_range(0..Rune::EFFECTS.len())]);
+        }
+        SpellFormula::new(runes)
+    }
+
+    /// Computes a post-hoc descriptive style tag purely from the actual runes present in the Grimoire.
+    pub fn dynamic_style_tag(&self) -> String {
+        let mut counts: std::collections::HashMap<&'static str, usize> = std::collections::HashMap::new();
+        for slot in &self.slots {
+            for &r in &slot.runes {
+                if r.is_effect() {
+                    *counts.entry(r.name()).or_insert(0) += 1;
+                }
+            }
+        }
+        let mut pairs: Vec<(&'static str, usize)> = counts.into_iter().collect();
+        pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        match pairs.len() {
+            0 => "Runic".to_string(),
+            1 => pairs[0].0.to_string(),
+            _ => format!("{}/{}", pairs[0].0, pairs[1].0),
+        }
+    }
+
     pub fn random_valid_spell<R: Rng>(rng: &mut R, max_len: usize, defensive: bool) -> SpellFormula {
         let max_len = max_len.clamp(MIN_SPELL_RUNES, MAX_SPELL_RUNES);
         let mut runes = Vec::with_capacity(max_len);
@@ -795,43 +857,66 @@ impl Grimoire {
         SpellFormula::new(runes)
     }
 
-    /// Semantic Grimoire mutator: preserves grammar validity and Main/Off hand role balance.
+    /// Free Grimoire mutator across all 40 runes: replace, insert, delete, swap hands, or synthesize new spell.
     pub fn mutate<R: Rng>(&self, rng: &mut R, max_len: usize) -> Self {
+        let max_len = max_len.clamp(MIN_SPELL_RUNES, MAX_SPELL_RUNES);
         let mut child = self.clone();
+        let op = rng.gen_range(0..5);
         let slot = rng.gen_range(0..4);
-        let defensive = slot == 3 && rng.gen_bool(0.75);
 
-        if rng.gen_bool(0.45) {
-            // Mutate a single rune inside the slot while keeping grammar valid
-            let mut candidate = child.slots[slot].runes.clone();
-            if !candidate.is_empty() {
-                let idx = rng.gen_range(0..candidate.len());
-                let replacement = match candidate[idx].category() {
-                    RuneCategory::Delivery => {
-                        if defensive {
-                            Rune::SelfCast
-                        } else {
-                            Rune::DELIVERIES[rng.gen_range(1..Rune::DELIVERIES.len())]
+        match op {
+            0 => {
+                // Swap a Main Hand slot with an Off Hand slot to explore new Dual-Cast Weaving pairs
+                let a = rng.gen_range(0..2);
+                let b = rng.gen_range(2..4);
+                child.slots.swap(a, b);
+            }
+            1 => {
+                // Replace any single rune with another valid rune in its category (or any delivery)
+                let mut cand = child.slots[slot].runes.clone();
+                if !cand.is_empty() {
+                    let idx = rng.gen_range(0..cand.len());
+                    cand[idx] = match cand[idx].category() {
+                        RuneCategory::Delivery => Rune::DELIVERIES[rng.gen_range(0..Rune::DELIVERIES.len())],
+                        RuneCategory::Modifier => Rune::MODIFIERS[rng.gen_range(0..Rune::MODIFIERS.len())],
+                        RuneCategory::Trigger => Rune::TRIGGERS[rng.gen_range(0..Rune::TRIGGERS.len())],
+                        RuneCategory::Elemental | RuneCategory::Arcane => {
+                            Rune::EFFECTS[rng.gen_range(0..Rune::EFFECTS.len())]
                         }
+                    };
+                    if compile_spell(&cand).is_ok() {
+                        child.slots[slot] = SpellFormula::new(cand);
                     }
-                    RuneCategory::Modifier => {
-                        Rune::MODIFIERS[rng.gen_range(0..Rune::MODIFIERS.len())]
-                    }
-                    RuneCategory::Trigger => {
-                        Rune::TRIGGERS[rng.gen_range(0..Rune::TRIGGERS.len())]
-                    }
-                    RuneCategory::Elemental | RuneCategory::Arcane => {
-                        Rune::EFFECTS[rng.gen_range(0..Rune::EFFECTS.len())]
-                    }
-                };
-                candidate[idx] = replacement;
-                if compile_spell(&candidate).is_ok() {
-                    child.slots[slot] = SpellFormula::new(candidate);
-                    return child;
                 }
             }
+            2 if child.slots[slot].runes.len() < max_len => {
+                // Insert a modifier or effect rune at a valid position
+                let mut cand = child.slots[slot].runes.clone();
+                let insert_pos = rng.gen_range(1..=cand.len());
+                let new_r = if rng.gen_bool(0.5) {
+                    Rune::MODIFIERS[rng.gen_range(0..Rune::MODIFIERS.len())]
+                } else {
+                    Rune::EFFECTS[rng.gen_range(0..Rune::EFFECTS.len())]
+                };
+                cand.insert(insert_pos, new_r);
+                if compile_spell(&cand).is_ok() {
+                    child.slots[slot] = SpellFormula::new(cand);
+                }
+            }
+            3 if child.slots[slot].runes.len() > MIN_SPELL_RUNES => {
+                // Delete a non-delivery rune if grammar remains valid
+                let mut cand = child.slots[slot].runes.clone();
+                let rem_pos = rng.gen_range(1..cand.len());
+                cand.remove(rem_pos);
+                if compile_spell(&cand).is_ok() {
+                    child.slots[slot] = SpellFormula::new(cand);
+                }
+            }
+            _ => {
+                child.slots[slot] = Self::random_free_spell(rng, max_len);
+            }
         }
-        child.slots[slot] = Self::random_valid_spell(rng, max_len, defensive);
+        child.name = child.dynamic_style_tag();
         child
     }
 
@@ -846,6 +931,76 @@ impl Grimoire {
         child.name = format!("Evolved-{:04}", rng.gen_range(1000..9999));
         child
     }
+}
+
+
+pub const MAGE_NAME_POOL: &[&str] = &[
+    "Vaelor", "Nyxis", "Kaelen", "Sorin", "Thalira", "Zephros", "Mordai", "Aurelia",
+    "Cinderis", "Lyra", "Orin", "Sylvara", "Draven", "Isolde", "Fenris", "Elara",
+    "Malakor", "Vespera", "Torin", "Seraphine", "Riven", "Calista", "Alaric", "Morrigan",
+    "Zephyra", "Cassian", "Nyra", "Garrick", "Elowen", "Valen", "Thalia", "Korin",
+    "Ignatius", "Sable", "Rowan", "Astrid", "Balthazar", "Freya", "Lucian", "Sylas",
+];
+
+#[derive(Debug, Clone, Default)]
+pub struct UniqueNameGen {
+    next_idx: usize,
+    lineage_counts: std::collections::HashMap<String, u32>,
+}
+
+impl UniqueNameGen {
+    pub fn next_unique(&mut self) -> String {
+        let base = MAGE_NAME_POOL[self.next_idx % MAGE_NAME_POOL.len()];
+        let cycle = self.next_idx / MAGE_NAME_POOL.len();
+        self.next_idx += 1;
+        if cycle == 0 {
+            base.to_string()
+        } else {
+            format!("{base} {}", roman_numeral((cycle + 1) as u32))
+        }
+    }
+
+    pub fn next_descendant(&mut self, parent_name: &str) -> String {
+        let base = parent_name.split_whitespace().next().unwrap_or("Adept");
+        let entry = self.lineage_counts.entry(base.to_string()).or_insert(1);
+        *entry += 1;
+        format!("{base} {}", roman_numeral(*entry))
+    }
+}
+
+fn roman_numeral(n: u32) -> String {
+    match n {
+        1 => "I".into(),
+        2 => "II".into(),
+        3 => "III".into(),
+        4 => "IV".into(),
+        5 => "V".into(),
+        6 => "VI".into(),
+        7 => "VII".into(),
+        8 => "VIII".into(),
+        9 => "IX".into(),
+        10 => "X".into(),
+        _ => format!("{n}"),
+    }
+}
+
+pub fn unique_mage_color(index: usize) -> [f32; 3] {
+    // Golden-angle hue spacing for vibrant, distinct robe/aura colors
+    let hue = ((index as f32) * 137.508) % 360.0;
+    let s = 0.78_f32;
+    let l = 0.58_f32;
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let x = c * (1.0 - ((hue / 60.0) % 2.0 - 1.0).abs());
+    let m = l - c * 0.5;
+    let (r, g, b) = match (hue as u32) / 60 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    [r + m, g + m, b + m]
 }
 
 #[cfg(test)]

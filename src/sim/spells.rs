@@ -1496,7 +1496,7 @@ impl SimState {
     }
 
     pub fn push_event(&mut self, text: String, color: [f32; 3]) {
-        if self.combat_log.len() >= 32 {
+        if self.combat_log.len() >= 50 {
             self.combat_log.remove(0);
         }
         self.combat_log.push(CombatEvent {

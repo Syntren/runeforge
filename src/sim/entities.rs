@@ -52,6 +52,8 @@ impl StatusEffects {
 #[derive(Debug, Clone)]
 pub struct MageState {
     pub id: usize,
+    pub name: String,
+    pub controller_label: String,
     pub team: u8,
     pub alive: bool,
     pub x: f32,
@@ -90,6 +92,9 @@ pub struct MageState {
     pub reflects: u32,
     pub weaves: u32,
     pub last_hit_by: Option<usize>,
+    pub stuck_timer: f32,
+    pub last_x: f32,
+    pub unstuck_dir: i8,
 }
 
 impl MageState {
@@ -101,6 +106,8 @@ impl MageState {
         }
         let mut m = Self {
             id,
+            name: format!("Mage-{}", id + 1),
+            controller_label: "[NN · Untrained]".to_string(),
             team,
             alive: true,
             x,
@@ -138,6 +145,9 @@ impl MageState {
             reflects: 0,
             weaves: 0,
             last_hit_by: None,
+            stuck_timer: 0.0,
+            last_x: x,
+            unstuck_dir: 0,
         };
         m.refresh_grimoire_cache();
         m

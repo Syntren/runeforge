@@ -175,6 +175,138 @@ impl TerrainGrid {
         }
     }
 
+
+    /// Checks that no solid terrain cell overlaps the world-space rectangle [cx-hw..cx+hw, cy-hh..cy+hh].
+    pub fn is_aabb_clear(&self, cx: f32, cy: f32, half_w: f32, half_h: f32) -> bool {
+        if cx - half_w < CELL_SIZE || cx + half_w >= WORLD_W - CELL_SIZE
+            || cy - half_h < CELL_SIZE || cy + half_h >= WORLD_H - CELL_SIZE
+        {
+            return false;
+        }
+        let gx0 = ((cx - half_w) * 0.25).floor() as usize;
+        let gx1 = (((cx + half_w) * 0.25).floor() as usize).min(GRID_W - 1);
+        let gy0 = ((cy - half_h) * 0.25).floor() as usize;
+        let gy1 = (((cy + half_h) * 0.25).floor() as usize).min(GRID_H - 1);
+        for gy in gy0..=gy1 {
+            let row = gy * GRID_W;
+            for gx in gx0..=gx1 {
+                if self.cells[row + gx] != Material::Empty {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Finds a guaranteed safe spawn position strictly above solid ground with >= 2x mage clearance.
+    pub fn find_safe_spawn(&self, preferred_x: f32, preferred_y: f32, radius: f32) -> (f32, f32) {
+        let pref_gx = ((preferred_x * 0.25) as isize).clamp(16, (GRID_W - 16) as isize);
+        let pref_gy = ((preferred_y * 0.25) as isize).clamp(16, (GRID_H - 16) as isize);
+        let clear_hw = radius * 1.45; // >= 2.9x radius horizontal room to move left/right
+        let clear_hh = radius - 1.0;
+
+        // Search outward in X from preferred column
+        for dx_step in 0..220isize {
+            for sign in [0isize, -1, 1] {
+                if dx_step == 0 && sign != 0 {
+                    continue;
+                }
+                if dx_step > 0 && sign == 0 {
+                    continue;
+                }
+                let gx = pref_gx + sign * dx_step * 2;
+                if gx < 14 || gx >= (GRID_W - 14) as isize {
+                    continue;
+                }
+                let wx = gx as f32 * CELL_SIZE + 2.0;
+
+                // Scan for a solid floor cell closest to preferred_y
+                let mut best_y: Option<(f32, f32)> = None;
+                for gy in 24..(GRID_H - 10) {
+                    if self.cells[gy * GRID_W + gx as usize] != Material::Empty
+                        && self.cells[(gy - 1) * GRID_W + gx as usize] == Material::Empty
+                    {
+                        let floor_y = gy as f32 * CELL_SIZE;
+                        let cy = floor_y - radius - 0.5;
+                        // Require clear AABB for mage + headroom above for jumping
+                        if self.is_aabb_clear(wx, cy - 1.0, clear_hw, clear_hh)
+                            && self.is_aabb_clear(wx, cy - radius * 1.4, radius, radius * 0.8)
+                        {
+                            let dist = (gy as f32 - pref_gy as f32).abs();
+                            if best_y.map(|(bd, _)| dist < bd).unwrap_or(true) {
+                                best_y = Some((dist, cy));
+                            }
+                        }
+                    }
+                }
+                if let Some((_, cy)) = best_y {
+                    return (wx, cy);
+                }
+            }
+        }
+        (preferred_x.clamp(200.0, WORLD_W - 200.0), 400.0)
+    }
+
+    /// Exact Amanatides-Woo DDA grid raycast from (x0, y0) to (x1, y1).
+    /// Returns `Some(hit_distance)` if solid terrain is hit before (x1, y1), or `None` if clear.
+    pub fn raycast_dda(&self, x0: f32, y0: f32, x1: f32, y1: f32) -> Option<f32> {
+        let dx = x1 - x0;
+        let dy = y1 - y0;
+        let total_dist = (dx * dx + dy * dy).sqrt();
+        if total_dist < 1e-4 {
+            return None;
+        }
+        let dir_x = dx / total_dist;
+        let dir_y = dy / total_dist;
+
+        let mut gx = (x0 * 0.25).floor() as isize;
+        let mut gy = (y0 * 0.25).floor() as isize;
+        let end_gx = (x1 * 0.25).floor() as isize;
+        let end_gy = (y1 * 0.25).floor() as isize;
+
+        let step_x: isize = if dir_x >= 0.0 { 1 } else { -1 };
+        let step_y: isize = if dir_y >= 0.0 { 1 } else { -1 };
+
+        let t_delta_x = if dir_x.abs() > 1e-6 { CELL_SIZE / dir_x.abs() } else { f32::INFINITY };
+        let t_delta_y = if dir_y.abs() > 1e-6 { CELL_SIZE / dir_y.abs() } else { f32::INFINITY };
+
+        let next_bx = if step_x > 0 { (gx + 1) as f32 * CELL_SIZE } else { gx as f32 * CELL_SIZE };
+        let next_by = if step_y > 0 { (gy + 1) as f32 * CELL_SIZE } else { gy as f32 * CELL_SIZE };
+        let mut t_max_x = if dir_x.abs() > 1e-6 { (next_bx - x0) / dir_x } else { f32::INFINITY };
+        let mut t_max_y = if dir_y.abs() > 1e-6 { (next_by - y0) / dir_y } else { f32::INFINITY };
+
+        let mut t: f32;
+        for _ in 0..1200 {
+            if gx == end_gx && gy == end_gy {
+                return None;
+            }
+            if t_max_x < t_max_y {
+                t = t_max_x;
+                t_max_x += t_delta_x;
+                gx += step_x;
+            } else {
+                t = t_max_y;
+                t_max_y += t_delta_y;
+                gy += step_y;
+            }
+            if t >= total_dist {
+                return None;
+            }
+            if gx < 0 || gy < 0 || gx >= GRID_W as isize || gy >= GRID_H as isize {
+                return Some(t);
+            }
+            if self.cells[gy as usize * GRID_W + gx as usize] != Material::Empty {
+                return Some(t);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub fn has_line_of_sight(&self, x0: f32, y0: f32, x1: f32, y1: f32) -> bool {
+        self.raycast_dda(x0, y0, x1, y1).is_none()
+    }
+
     pub fn fill_rect(&mut self, x0: usize, y0: usize, x1: usize, y1: usize, mat: Material) {
         let x1 = x1.min(GRID_W);
         let y1 = y1.min(GRID_H);
@@ -439,10 +571,10 @@ impl TerrainGrid {
                 self.fill_rect(350, 155, 450, 172, Material::Stone);
                 self.fill_rect(390, 172, 410, 252, Material::Metal);
                 vec![
-                    (660.0, 940.0),
-                    (2540.0, 940.0),
-                    (1200.0, 1260.0),
-                    (2000.0, 1260.0),
+                    (980.0, 960.0),
+                    (2220.0, 960.0),
+                    (1200.0, 1280.0),
+                    (2000.0, 1280.0),
                 ]
             }
             Biome::ObsidianMagmaRift => {

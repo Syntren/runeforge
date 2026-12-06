@@ -2,14 +2,18 @@ pub mod league;
 pub mod obs;
 pub mod ppo;
 
-pub use league::{sensei_action, HallOfFameEntry, LeagueAgent, LeagueManager};
+pub use league::{
+    scan_models_dir, sensei_action, FighterController, HallOfFameEntry, LeagueAgent, LeagueManager,
+    LiveTournament, ModelSnapshot, TournamentMatch,
+};
 pub use obs::{
     build_observation, build_observation_into, compute_action_mask, compute_step_reward,
-    ActionMask, DualHandAction, RewardSnapshot, OBS_DIM,
+    ActionMask, DualHandAction, RewardSnapshot, OBS_DIM, OBS_MAGE_BASE, OBS_MAGE_LOS_OFFSET,
+    OBS_RAYS_BASE, OBS_RAY_MAX_DIST,
 };
-pub use ppo::{fast_tanh, 
-    sigmoid, softmax2, softmax3, ForwardOut, GruCache, GruCell, LinearLayer, PolicyNet, PpoStats,
-    RlConfig, Transition, CHECKPOINT_VERSION, HIDDEN_DIM,
+pub use ppo::{
+    fast_tanh, sigmoid, softmax2, softmax3, ForwardOut, GruCache, GruCell, LinearLayer, PolicyNet,
+    PpoStats, RlConfig, Transition, CHECKPOINT_VERSION, HIDDEN_DIM,
 };
 
 #[cfg(test)]
@@ -28,6 +32,86 @@ mod tests {
             assert!(err_t < 1e-4, "fast_tanh err {err_t} at x={x}");
             assert!(err_s < 1e-4, "fast_sigmoid err {err_s} at x={x}");
         }
+    }
+
+    #[test]
+    fn test_obs_detects_wall_and_los() {
+        let mut sim = SimState::new(77, ArenaMode::Duel1v1, Biome::ShatteredSkyIslands);
+        sim.terrain.cells.fill(crate::sim::Material::Empty);
+        sim.mages[0].x = 800.0;
+        sim.mages[0].y = 600.0;
+        sim.mages[1].x = 1000.0;
+        sim.mages[1].y = 600.0;
+
+        // Place a solid stone wall directly between mage 0 and mage 1 at x=880..920
+        sim.terrain
+            .fill_rect(220, 120, 230, 180, crate::sim::Material::Stone);
+        let obs_blocked = build_observation(&sim, 0);
+        assert_eq!(
+            obs_blocked[OBS_MAGE_BASE + OBS_MAGE_LOS_OFFSET],
+            0.0,
+            "Enemy LOS must be 0.0 when blocked by stone wall"
+        );
+        let ray_east = obs_blocked[OBS_RAYS_BASE];
+        assert!(
+            ray_east < 0.35 && ray_east > 0.15,
+            "East terrain ray should accurately detect wall at ~0.24, got {ray_east}"
+        );
+
+        // Remove wall -> LOS must become 1.0 and East ray must be 1.0!
+        sim.terrain
+            .fill_rect(220, 120, 230, 180, crate::sim::Material::Empty);
+        let obs_clear = build_observation(&sim, 0);
+        assert_eq!(
+            obs_clear[OBS_MAGE_BASE + OBS_MAGE_LOS_OFFSET],
+            1.0,
+            "Enemy LOS must be 1.0 when wall is removed"
+        );
+        assert_eq!(obs_clear[OBS_RAYS_BASE], 1.0);
+    }
+
+    #[test]
+    fn test_free_grimoire_unique_names_model_snapshot_and_tournament() {
+        let league = LeagueManager::new(8, 2026);
+        let names: std::collections::HashSet<&str> =
+            league.agents.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names.len(), 8, "All 8 league agents must have unique names");
+        for a in &league.agents {
+            for s in &a.grimoire.slots {
+                assert!(s.compile().is_ok(), "Free random spell must compile");
+            }
+        }
+
+        let snap = ModelSnapshot {
+            name: league.agents[0].name.clone(),
+            saved_at: "2026-12-06".into(),
+            generation: 3,
+            elo: 1240.0,
+            total_steps: 5000,
+            sensei_pretrained: true,
+            grimoire: league.agents[0].grimoire.clone(),
+            policy: league.agents[0].policy.clone(),
+            file_path: None,
+        };
+        let tmp = std::env::temp_dir().join("runeforge_v11_test.rfmodel.json");
+        snap.save_to_path(&tmp).expect("save snapshot");
+        let loaded = ModelSnapshot::load_from_path(&tmp).expect("load snapshot");
+        assert_eq!(loaded.name, snap.name);
+        assert_eq!(loaded.elo, snap.elo);
+        let _ = std::fs::remove_file(&tmp);
+
+        let mut tourney = LiveTournament::start_from_league(&league);
+        assert_eq!(tourney.matches.len(), 4);
+        for _ in 0..7 {
+            tourney.record_match_result(true, 120.0, 80.0, 2, 1);
+            if tourney.active {
+                tourney.advance_to_next_match();
+            }
+        }
+        assert!(!tourney.active);
+        assert!(tourney.champion_id.is_some());
+        assert!(tourney.runner_up_id.is_some());
+        assert!(tourney.third_place_id.is_some());
     }
 
     #[test]

@@ -50,25 +50,26 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
     return out;
 }
 
-// 2D raymarched shadow factor through terrain_tex (12 steps for crisp shadows on Iris Xe)
+fn hash21(p: vec2<f32>) -> f32 {
+    return fract(sin(dot(p, vec2<f32>(127.1, 311.7))) * 43758.5453);
+}
+
+// Smooth soft-penumbra 2D raymarched shadow (starts at t=0.08 to eliminate hard wall cutoffs)
 fn shadow_factor(from_w: vec2<f32>, to_w: vec2<f32>) -> f32 {
-    let steps = 12;
+    let steps = 10;
     var vis = 1.0;
     for (var s = 1; s < steps; s = s + 1) {
-        let t = f32(s) / f32(steps);
+        let t = 0.08 + (f32(s) / f32(steps)) * 0.84;
         let p = mix(from_w, to_w, t);
         let uv = p / cam.world_size;
-        if (uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0) {
+        if (uv.x >= 0.001 && uv.x <= 0.999 && uv.y >= 0.001 && uv.y <= 0.999) {
             let samp = textureSampleLevel(terrain_tex, terrain_sampler, uv, 0.0);
             if (samp.a > 0.5) {
-                vis = vis * 0.25;
-                if (vis < 0.08) {
-                    return 0.08;
-                }
+                vis = vis * 0.62;
             }
         }
     }
-    return vis;
+    return max(vis, 0.22);
 }
 
 @fragment
@@ -77,36 +78,79 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let world_xy = cam_p + (in.uv - vec2<f32>(0.5, 0.5)) * cam.cam_size;
     let w_uv = world_xy / cam.world_size;
 
+    // 1. Multi-layer parallax sky, stars, clouds & distant mountain/spire silhouettes
     let y_t = clamp(w_uv.y, 0.0, 1.0);
-    var sky_top = vec3<f32>(0.08, 0.11, 0.22);
-    var sky_bot = vec3<f32>(0.22, 0.13, 0.20);
-    var ambient = 0.65;
+    var sky_top = vec3<f32>(0.07, 0.10, 0.22);
+    var sky_bot = vec3<f32>(0.24, 0.14, 0.24);
+    var mtn_far = vec3<f32>(0.11, 0.11, 0.21);
+    var mtn_near = vec3<f32>(0.08, 0.08, 0.16);
+    var ambient = 0.72;
     if (cam.tod < 0.5) {
-        sky_top = vec3<f32>(0.15, 0.34, 0.58);
-        sky_bot = vec3<f32>(0.48, 0.62, 0.78);
-        ambient = 0.92;
+        sky_top = vec3<f32>(0.16, 0.38, 0.68);
+        sky_bot = vec3<f32>(0.55, 0.72, 0.88);
+        mtn_far = vec3<f32>(0.32, 0.44, 0.58);
+        mtn_near = vec3<f32>(0.22, 0.30, 0.42);
+        ambient = 0.95;
     } else if (cam.tod > 1.5) {
-        sky_top = vec3<f32>(0.015, 0.02, 0.055);
-        sky_bot = vec3<f32>(0.04, 0.05, 0.11);
-        ambient = 0.35;
+        sky_top = vec3<f32>(0.015, 0.022, 0.06);
+        sky_bot = vec3<f32>(0.045, 0.055, 0.12);
+        mtn_far = vec3<f32>(0.03, 0.04, 0.09);
+        mtn_near = vec3<f32>(0.02, 0.025, 0.06);
+        ambient = 0.42;
     }
 
-    // Subtle parallax arcane stars/grid in background
     var base_col = mix(sky_top, sky_bot, y_t);
-    var is_solid = false;
 
+    // Subtle twinkling stars in Dusk/Night
+    if (cam.tod > 0.5 && y_t < 0.65) {
+        let star_cell = floor(world_xy * 0.055);
+        let h = hash21(star_cell);
+        if (h > 0.992) {
+            let tw = 0.5 + 0.5 * sin(cam.time * 3.0 + h * 90.0);
+            base_col = base_col + vec3<f32>(0.75, 0.82, 1.0) * (tw * (1.0 - y_t));
+        }
+    }
+
+    // Distant parallax mountain & arcane spire silhouettes
+    let px_far = world_xy.x * 0.0022;
+    let ridge_far = 0.56 + 0.09 * sin(px_far) + 0.05 * cos(px_far * 2.7 + 1.1);
+    if (y_t > ridge_far) {
+        base_col = mix(base_col, mtn_far, 0.72);
+    }
+    let px_near = world_xy.x * 0.0045 + 2.0;
+    let ridge_near = 0.68 + 0.06 * sin(px_near) + 0.03 * sin(px_near * 3.3);
+    if (y_t > ridge_near) {
+        base_col = mix(base_col, mtn_near, 0.80);
+    }
+
+    // 2. Destructible terrain with procedural brick masonry & top surface crust
+    var is_solid = false;
     if (w_uv.x >= 0.0 && w_uv.x <= 1.0 && w_uv.y >= 0.0 && w_uv.y <= 1.0) {
         let samp = textureSample(terrain_tex, terrain_sampler, w_uv);
         if (samp.a > 0.1) {
             is_solid = true;
-            let grain = fract(sin(dot(floor(world_xy * 0.25), vec2<f32>(12.9898, 78.233))) * 43758.5453);
-            base_col = samp.rgb * (0.86 + 0.22 * grain);
+            let brick_y = floor(world_xy.y / 12.0);
+            let brick_x = floor((world_xy.x + (brick_y % 2.0) * 14.0) / 28.0);
+            let edge_y = fract(world_xy.y / 12.0);
+            let edge_x = fract((world_xy.x + (brick_y % 2.0) * 14.0) / 28.0);
+            let mortar = select(1.0, 0.80, edge_y < 0.10 || edge_x < 0.06);
+            let grain = hash21(vec2<f32>(brick_x, brick_y)) * 0.16 + hash21(floor(world_xy * 0.25)) * 0.10;
+            base_col = samp.rgb * (0.84 + grain) * mortar;
+
+            // Top surface crust highlight (grass/frost/stone bevel when air is directly above)
+            let above_uv = w_uv - vec2<f32>(0.0, 4.0 / cam.world_size.y);
+            if (above_uv.y >= 0.0) {
+                let samp_above = textureSampleLevel(terrain_tex, terrain_sampler, above_uv, 0.0);
+                if (samp_above.a < 0.1) {
+                    base_col = mix(base_col, base_col * 1.38 + vec3<f32>(0.06, 0.10, 0.08), 0.72);
+                }
+            }
         }
     } else {
-        base_col = base_col * 0.3;
+        base_col = vec3<f32>(0.03, 0.035, 0.06);
     }
 
-    // Dynamic 2D shadowed lighting
+    // 3. Smooth 2D dynamic shadowed lighting
     var light_accum = vec3<f32>(ambient, ambient, ambient);
     let max_l = min(cam.light_count, 48u);
     for (var i = 0u; i < max_l; i = i + 1u) {
@@ -115,9 +159,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let dist = length(diff);
         let rad = l.pos_rad.z;
         if (dist < rad) {
-            let att = pow(1.0 - dist / rad, 1.8) * l.pos_rad.w;
+            let falloff = smoothstep(rad, 0.0, dist);
+            let att = falloff * falloff * l.pos_rad.w;
             let sh = shadow_factor(l.pos_rad.xy, world_xy);
-            let boost = select(0.55, 1.35, is_solid);
+            let boost = select(0.50, 1.15, is_solid);
             light_accum = light_accum + l.color_pad.rgb * (att * sh * boost);
         }
     }

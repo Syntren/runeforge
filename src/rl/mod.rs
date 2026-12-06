@@ -1,3 +1,5 @@
+pub mod ppo_v2;
+pub mod spatial;
 pub mod league;
 pub mod obs;
 pub mod ppo;
@@ -11,6 +13,16 @@ pub use obs::{
     ActionMask, DualHandAction, RewardSnapshot, OBS_DIM, OBS_MAGE_BASE, OBS_MAGE_LOS_OFFSET,
     OBS_RAYS_BASE, OBS_RAY_MAX_DIST,
 };
+pub use ppo_v2::{
+    softmax_masked_43, Bo3SeriesState, SpatialGRUActorCritic, TransitionV2, CHECKPOINT_VERSION_V2,
+    GRU_DIM_V2,
+};
+pub use spatial::{
+    build_spatial_observation_into, compute_live_action_mask, global_idx, local_idx,
+    pool_spatial_features, LiveActionMask, SpatialObservation, GLOBAL_CH, GLOBAL_H, GLOBAL_W,
+    LOCAL_CELL_WORLD, LOCAL_CH, LOCAL_H, LOCAL_W, OPP_BASE, OPP_STRIDE, SCALAR_OBS_DIM,
+    SPATIAL_POOL_DIM,
+};
 pub use ppo::{
     fast_tanh, sigmoid, softmax2, softmax3, ForwardOut, GruCache, GruCell, LinearLayer, PolicyNet,
     PpoStats, RlConfig, Transition, CHECKPOINT_VERSION, HIDDEN_DIM,
@@ -22,6 +34,133 @@ mod tests {
     use crate::sim::{ArenaMode, Biome, SimState};
     use rand::SeedableRng;
     use rand_xoshiro::Xoshiro256PlusPlus;
+
+
+    #[test]
+    fn test_spatial_grid_alignment_no_y_flip() {
+        let mut sim = SimState::new(101, ArenaMode::Duel1v1, Biome::ShatteredSkyIslands);
+        sim.terrain.cells.fill(crate::sim::Material::Empty);
+        sim.fields.clear_particles();
+
+        // Mage 0 at (1000, 800)
+        sim.mages[0].x = 1000.0;
+        sim.mages[0].y = 800.0;
+        // Put enemy mage 1 directly ABOVE mage 0 by 2 local cells (-128px in Y -> ly = 5 - 2 = 3, lx = 7)
+        sim.mages[1].x = 1000.0;
+        sim.mages[1].y = 800.0 - 128.0;
+        // Put solid stone wall directly BELOW mage 0 by 2 local cells (+128px in Y -> ly = 5 + 2 = 7, lx = 7)
+        sim.terrain.fill_circle(1000.0, 800.0 + 128.0, 36.0, crate::sim::Material::Stone);
+        // Put Water pool to the RIGHT by 2 local cells (+128px in X -> ly = 5, lx = 9)
+        for _ in 0..4 {
+            sim.fields.spawn_particle(1000.0 + 128.0, 800.0, 0.0, 0.0, 5.0, crate::sim::ParticleKind::Water, -1);
+        }
+        // Put Lava hazard to the LEFT by 2 local cells (-128px in X -> ly = 5, lx = 5)
+        for _ in 0..4 {
+            sim.fields.spawn_particle(1000.0 - 128.0, 800.0, 0.0, 0.0, 5.0, crate::sim::ParticleKind::Lava, -1);
+        }
+
+        let mut obs = SpatialObservation::default();
+        build_spatial_observation_into(&sim, 0, false, 0, 0, &mut obs);
+
+        // Verify exact LocalGrid alignment with ZERO Y-flip!
+        assert_eq!(obs.local_grid[local_idx(5, 3, 7)], -1.0, "Enemy above mage must appear at ly=3, lx=7");
+        assert!(obs.local_grid[local_idx(0, 7, 7)] > 0.5, "Stone below mage must appear at ly=7, lx=7");
+        assert!(obs.local_grid[local_idx(1, 5, 9)] > 0.5, "Water right of mage must appear at ly=5, lx=9");
+        assert!(obs.local_grid[local_idx(2, 5, 5)] > 0.5, "Lava left of mage must appear at ly=5, lx=5");
+        // Verify GlobalGrid alignment (x=1000 -> gx=5, y=672 -> gy=3)
+        assert_eq!(obs.global_grid[global_idx(3, 3, 5)], -1.0, "Enemy must appear in GlobalGrid at (gy=3, gx=5)");
+    }
+
+    #[test]
+    fn test_opponent_telegraph_and_history_in_obs() {
+        let mut sim = SimState::new(102, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+        // Opponent (mage 1) starts weaving Beam -> Lightning
+        sim.mages[1].main_buf.push_rune(crate::runes::Rune::Beam, 8);
+        sim.mages[1].main_buf.channel_cd = 0;
+        sim.mages[1].main_buf.push_rune(crate::runes::Rune::Lightning, 8);
+
+        let mut obs = SpatialObservation::default();
+        build_spatial_observation_into(&sim, 0, false, 0, 0, &mut obs);
+        // Opponent live telegraph in mage 0's obs: base + 16..24 (Main Hand telegraph)
+        // [0]=len_norm, [1]=ready, [2]=has_beam, [4]=has_fire_elec
+        assert!(obs.scalar[OPP_BASE + 16] > 0.2, "Opponent live buffer len must be visible before CAST");
+        assert_eq!(obs.scalar[OPP_BASE + 18], 1.0, "Opponent Beam telegraph must be visible before CAST");
+        assert_eq!(obs.scalar[OPP_BASE + 20], 1.0, "Opponent Lightning telegraph must be visible before CAST");
+
+        // Now opponent CASTs -> enters cast_history and style_counters!
+        assert!(sim.apply_live_rune_action(1, false, 1, crate::runes::OffHandMode::Converge, 8));
+        build_spatial_observation_into(&sim, 0, false, 0, 0, &mut obs);
+        assert!(obs.scalar[OPP_BASE + 35] > 0.0, "Cast spell must appear in opponent last-4 history");
+        assert!(obs.scalar[OPP_BASE + 36] > 0.0, "Offensive cast must update opponent behavioral style profile");
+    }
+
+    #[test]
+    fn test_bo3_gru_hidden_persistence() {
+        let mut ser = Bo3SeriesState::new(7);
+        ser.h_state[0] = 0.77;
+        ser.h_state[15] = -0.42;
+        ser.on_round_end(true);
+        assert_eq!(ser.my_wins, 1);
+        assert!(ser.round_boundary_flag);
+        assert_eq!(ser.h_state[0], 0.77, "GRU hidden state MUST persist between Round 1 and Round 2 of Bo3");
+        assert_eq!(ser.h_state[15], -0.42);
+
+        ser.reset_for_new_opponent(9);
+        assert_eq!(ser.opponent_id, 9);
+        assert_eq!(ser.my_wins, 0);
+        assert_eq!(ser.h_state[0], 0.0, "GRU hidden state MUST reset for a new opponent");
+    }
+
+    #[test]
+    fn test_ppo_v2_masked_forward_backward_no_nan() {
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(2026);
+        let mut net = SpatialGRUActorCritic::new(&mut rng);
+        let w_before = net.spatial_fc.w[0];
+        let mut sim = SimState::new(55, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+        let mut obs = SpatialObservation::default();
+        let mut h = [0.0_f32; GRU_DIM_V2];
+        let mut batch = Vec::new();
+
+        for step in 0..32 {
+            build_spatial_observation_into(&sim, 0, step == 0, 0, 0, &mut obs);
+            let mask = compute_live_action_mask(&sim, 0);
+            let fwd = net.forward(&obs, &h);
+            let probs = softmax_masked_43(&fwd.logits_main_rune, &mask.main_rune);
+            for (i, &allowed) in mask.main_rune.iter().enumerate() {
+                if !allowed {
+                    assert_eq!(probs[i], 0.0, "Masked rune action {i} must have exact 0.0 prob");
+                }
+            }
+            let (act, lp, val, h_next, pool) = net.sample_action(&obs, &h, &mask, &mut rng);
+            assert!(mask.main_rune[act.main_hand as usize], "Sampled main action must obey grammar mask");
+            assert!(mask.off_rune[act.off_hand as usize], "Sampled off action must obey grammar mask");
+            let inp0 = act.to_mage_input(sim.mages[0].x, sim.mages[0].y);
+            sim.step_with_inputs(&[inp0, crate::sim::MageInput::default()]);
+            batch.push(TransitionV2 {
+                spatial_pool: pool,
+                scalar: obs.scalar,
+                h_prev: h,
+                mask,
+                action: act,
+                log_prob: lp,
+                value: val,
+                reward: if step % 4 == 0 { 0.4 } else { -0.02 },
+                done: step == 31,
+            });
+            h = h_next;
+        }
+        let cfg = RlConfig {
+            epochs: 2,
+            minibatch_size: 16,
+            ..Default::default()
+        };
+        let stats = net.ppo_update(&batch, &cfg);
+        assert!(stats.policy_loss.is_finite());
+        assert!(stats.value_loss.is_finite());
+        assert!(stats.entropy.is_finite());
+        assert!(stats.grad_norm.is_finite());
+        assert_ne!(net.spatial_fc.w[0], w_before, "SpatialEncoder weights must update via backprop");
+    }
 
     #[test]
     fn fast_tanh_and_sigmoid_accuracy_under_1e4() {
@@ -116,6 +255,7 @@ mod tests {
         }
 
         let snap = ModelSnapshot {
+            format_version: CHECKPOINT_VERSION_V2,
             name: league.agents[0].name.clone(),
             saved_at: "2026-12-06".into(),
             generation: 3,
@@ -217,9 +357,9 @@ mod tests {
         assert!(!league.hall_of_fame.is_empty());
 
         let tmp = std::env::temp_dir().join("runeforge_test_ckpt.json");
-        league.agents[0].policy.save_checkpoint(&tmp).expect("save ckpt");
-        let loaded = PolicyNet::load_checkpoint(&tmp).expect("load ckpt");
-        assert_eq!(loaded.fc_in.w.len(), league.agents[0].policy.fc_in.w.len());
+        league.agents[0].policy.save_v2(&tmp).expect("save ckpt v2");
+        let loaded = SpatialGRUActorCritic::load_v2(&tmp).expect("load ckpt v2");
+        assert_eq!(loaded.fc_fused.w.len(), league.agents[0].policy.fc_fused.w.len());
         let _ = std::fs::remove_file(&tmp);
     }
 }

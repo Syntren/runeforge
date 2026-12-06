@@ -1,6 +1,7 @@
 use crate::rl::{
-    build_observation, compute_action_mask, scan_models_dir, sensei_action, FighterController,
-    LeagueManager, LiveTournament, ModelSnapshot, HIDDEN_DIM,
+    build_spatial_observation_into, compute_live_action_mask, scan_models_dir, sensei_action,
+    FighterController, LeagueManager, LiveTournament, ModelSnapshot, SpatialObservation,
+    CHECKPOINT_VERSION_V2, GRU_DIM_V2,
 };
 use crate::runes::OffHandMode;
 use crate::sim::{
@@ -1226,7 +1227,8 @@ struct RuneForgeApp {
     seed: u64,
     sim: SimState,
     league: LeagueManager,
-    gru_h: [[f32; HIDDEN_DIM]; 4],
+    gru_h: [[f32; GRU_DIM_V2]; 4],
+    obs_scratch: SpatialObservation,
     nn_rng: Xoshiro256PlusPlus,
     cam: Camera2D,
     ui_state: UiState,
@@ -1246,7 +1248,8 @@ impl RuneForgeApp {
             seed,
             sim,
             league,
-            gru_h: [[0.0; HIDDEN_DIM]; 4],
+            gru_h: [[0.0; GRU_DIM_V2]; 4],
+            obs_scratch: SpatialObservation::default(),
             nn_rng: Xoshiro256PlusPlus::seed_from_u64(seed ^ 0xA5A5_5A5A),
             cam: Camera2D::default(),
             ui_state,
@@ -1261,7 +1264,7 @@ impl RuneForgeApp {
     }
 
     fn sync_sim_fighters(&mut self) {
-        self.gru_h = [[0.0; HIDDEN_DIM]; 4];
+        self.gru_h = [[0.0; GRU_DIM_V2]; 4];
         for i in 0..self.sim.mages.len() {
             let ctrl = self.ui_state.fighter_controllers[i % 4].clone();
             let badge = ctrl.badge(&self.league, &self.ui_state.loaded_models);
@@ -1318,6 +1321,7 @@ impl RuneForgeApp {
             let file_name = if safe_name.is_empty() { "snapshot".to_string() } else { safe_name };
             let path = PathBuf::from("models").join(format!("{file_name}.rfmodel.json"));
             let snap = ModelSnapshot {
+                format_version: CHECKPOINT_VERSION_V2,
                 name: format!("{} ({})", ag.name, file_name),
                 saved_at: format!("Gen {}", self.league.generation),
                 generation: self.league.generation,
@@ -1594,11 +1598,11 @@ impl RuneForgeApp {
                         act.to_mage_input(self.sim.mages[i].x, self.sim.mages[i].y)
                     }
                     FighterController::NeuralNet(aid) => {
-                        let obs = build_observation(&self.sim, i);
-                        let mask = compute_action_mask(&self.sim, i);
+                        build_spatial_observation_into(&self.sim, i, false, 0, 0, &mut self.obs_scratch);
+                        let mask = compute_live_action_mask(&self.sim, i);
                         let agent = &self.league.agents[aid % self.league.agents.len()];
-                        let (act, _, _, h_next) = agent.policy.sample_action(
-                            &obs,
+                        let (act, _, _, h_next, _) = agent.policy.sample_action(
+                            &self.obs_scratch,
                             &self.gru_h[i % 4],
                             &mask,
                             &mut self.nn_rng,
@@ -1607,11 +1611,11 @@ impl RuneForgeApp {
                         act.to_mage_input(self.sim.mages[i].x, self.sim.mages[i].y)
                     }
                     FighterController::LoadedModel(mid) => {
-                        let obs = build_observation(&self.sim, i);
-                        let mask = compute_action_mask(&self.sim, i);
+                        build_spatial_observation_into(&self.sim, i, false, 0, 0, &mut self.obs_scratch);
+                        let mask = compute_live_action_mask(&self.sim, i);
                         if let Some(md) = self.ui_state.loaded_models.get(mid) {
-                            let (act, _, _, h_next) = md.policy.sample_action(
-                                &obs,
+                            let (act, _, _, h_next, _) = md.policy.sample_action(
+                                &self.obs_scratch,
                                 &self.gru_h[i % 4],
                                 &mask,
                                 &mut self.nn_rng,

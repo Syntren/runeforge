@@ -1,7 +1,11 @@
-use crate::rl::obs::{
-    build_observation, compute_action_mask, compute_step_reward, DualHandAction, RewardSnapshot,
+use crate::rl::obs::{compute_step_reward, DualHandAction, RewardSnapshot};
+use crate::rl::ppo::{PpoStats, RlConfig};
+use crate::rl::ppo_v2::{
+    Bo3SeriesState, SpatialGRUActorCritic, TransitionV2, CHECKPOINT_VERSION_V2, GRU_DIM_V2,
 };
-use crate::rl::ppo::{PolicyNet, PpoStats, RlConfig, Transition, HIDDEN_DIM};
+use crate::rl::spatial::{
+    build_spatial_observation_into, compute_live_action_mask, LiveActionMask, SpatialObservation,
+};
 use crate::runes::{unique_mage_color, Grimoire, OffHandMode, Rune, UniqueNameGen};
 use crate::sim::{ArenaMode, Biome, MageInput, SimState, MAGE_MAX_HP, WORLD_W};
 use rand::{Rng, SeedableRng};
@@ -207,11 +211,12 @@ pub struct LeagueAgent {
     pub total_weaves: u32,
     pub grimoire: Grimoire,
     pub rl_cfg: RlConfig,
-    pub policy: PolicyNet,
+    pub policy: SpatialGRUActorCritic,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelSnapshot {
+    pub format_version: u32,
     pub name: String,
     pub saved_at: String,
     pub generation: u32,
@@ -219,7 +224,7 @@ pub struct ModelSnapshot {
     pub total_steps: u64,
     pub sensei_pretrained: bool,
     pub grimoire: Grimoire,
-    pub policy: PolicyNet,
+    pub policy: SpatialGRUActorCritic,
     #[serde(skip)]
     pub file_path: Option<PathBuf>,
 }
@@ -238,6 +243,9 @@ impl ModelSnapshot {
     pub fn load_from_path<P: AsRef<Path>>(path: P) -> Result<Self, String> {
         let data = std::fs::read_to_string(&path).map_err(|e| format!("read: {e}"))?;
         let mut snap: Self = serde_json::from_str(&data).map_err(|e| format!("parse: {e}"))?;
+        if snap.format_version != CHECKPOINT_VERSION_V2 {
+            return Err(format!("Unsupported model version {} (RuneForge v2.0 requires v2)", snap.format_version));
+        }
         let pc = snap.policy.param_count();
         snap.policy.adam_m = vec![0.0; pc];
         snap.policy.adam_v = vec![0.0; pc];
@@ -465,6 +473,13 @@ pub struct LeagueManager {
     pub sensei_pretrained: bool,
     pub elo_history: Vec<(u32, f32, f32)>,
     pub weave_totals: [u32; 6],
+    pub rune_usage_totals: [u32; 40],
+    pub total_live_spell_len: u64,
+    pub total_live_casts: u64,
+    pub bo3_r1_wins: u32,
+    pub bo3_r1_games: u32,
+    pub bo3_adapt_wins: u32,
+    pub bo3_adapt_games: u32,
     pub last_ppo_stats: PpoStats,
     pub name_gen: UniqueNameGen,
     pub rng: Xoshiro256PlusPlus,
@@ -489,7 +504,7 @@ impl LeagueManager {
                 total_weaves: 0,
                 grimoire: g,
                 rl_cfg: RlConfig::default(),
-                policy: PolicyNet::new(&mut rng),
+                policy: SpatialGRUActorCritic::new(&mut rng),
             });
         }
         Self {
@@ -500,6 +515,13 @@ impl LeagueManager {
             sensei_pretrained: false,
             elo_history: vec![(0, 1000.0, 1000.0)],
             weave_totals: [0; 6],
+            rune_usage_totals: [0; 40],
+            total_live_spell_len: 0,
+            total_live_casts: 0,
+            bo3_r1_wins: 0,
+            bo3_r1_games: 0,
+            bo3_adapt_wins: 0,
+            bo3_adapt_games: 0,
             last_ppo_stats: PpoStats::default(),
             name_gen,
             rng,
@@ -528,10 +550,8 @@ impl LeagueManager {
             .fold(1000.0_f32, f32::max);
         if top_elo < 1100.0 {
             3
-        } else if top_elo < 1250.0 {
-            4
-        } else if top_elo < 1400.0 {
-            6
+        } else if top_elo < 1280.0 {
+            5
         } else {
             8
         }
@@ -539,22 +559,24 @@ impl LeagueManager {
 
     pub fn run_sensei_warmup(&mut self, episodes: usize, steps_per_ep: usize) {
         let pop = self.agents.len();
-        let mut all_trs: Vec<Transition> = Vec::with_capacity(episodes * steps_per_ep * 2);
+        let max_len = self.curriculum_max_runes();
+        let mut all_trs: Vec<TransitionV2> = Vec::with_capacity(episodes * steps_per_ep);
+        let mut obs = SpatialObservation::default();
         for ep in 0..episodes {
             let seed = self.rng.gen();
             let biome = Biome::ALL[ep % Biome::ALL.len()];
             let mut sim = SimState::new(seed, ArenaMode::Duel1v1, biome);
+            sim.max_live_buffer_len = max_len;
             let a0 = ep % pop;
-            sim.mages[0].set_grimoire(self.agents[a0].grimoire.clone());
-            let mut h = [0.0_f32; HIDDEN_DIM];
+            let mut h = [0.0_f32; GRU_DIM_V2];
             let mut inputs = [MageInput::default(); 2];
             for _ in 0..steps_per_ep {
                 if sim.round_over {
                     break;
                 }
                 let snap = RewardSnapshot::from_sim(&sim, 0);
-                let obs = build_observation(&sim, 0);
-                let mask = compute_action_mask(&sim, 0);
+                build_spatial_observation_into(&sim, 0, false, 0, 0, &mut obs);
+                let mask = compute_live_action_mask(&sim, 0);
                 let act0 = sensei_action(&sim, 0);
                 let act1 = sensei_action(&sim, 1);
                 let fwd = self.agents[a0].policy.forward(&obs, &h);
@@ -564,13 +586,14 @@ impl LeagueManager {
                 let cur = RewardSnapshot::from_sim(&sim, 0);
                 let won = sim.winner_team == Some(sim.mages[0].team);
                 let draw = sim.round_over && sim.winner_team.is_none();
-                let r = compute_step_reward(&snap, &cur, sim.round_over, won, draw) + 0.05;
-                all_trs.push(Transition {
-                    obs,
+                let r = compute_step_reward(&snap, &cur, sim.round_over, won, draw);
+                all_trs.push(TransitionV2 {
+                    spatial_pool: fwd.spatial_pool,
+                    scalar: obs.scalar,
                     h_prev: h,
                     mask,
                     action: act0,
-                    log_prob: -2.0,
+                    log_prob: -3.5,
                     value: fwd.value,
                     reward: r,
                     done: sim.round_over || !cur.alive,
@@ -593,43 +616,77 @@ impl LeagueManager {
     }
 
     pub fn fast_sim_1v1(&mut self, a_id: usize, b_id: usize, biome: Biome) -> (bool, f32, f32, u32, u32) {
-        let seed = self.rng.gen();
-        let mut sim = SimState::new(seed, ArenaMode::Duel1v1, biome);
-        sim.mages[0].set_grimoire(self.agents[a_id].grimoire.clone());
-        sim.mages[1].set_grimoire(self.agents[b_id].grimoire.clone());
-        let mut h = [[0.0_f32; HIDDEN_DIM]; 2];
-        let mut inputs = [MageInput::default(); 2];
-        for _ in 0..3600 {
-            if sim.round_over {
-                break;
+        let max_len = self.curriculum_max_runes();
+        let mut ser_a = Bo3SeriesState::new(b_id);
+        let mut ser_b = Bo3SeriesState::new(a_id);
+        let (mut tot_da, mut tot_db, mut tot_wa, mut tot_wb) = (0.0_f32, 0.0_f32, 0u32, 0u32);
+        let mut obs = SpatialObservation::default();
+
+        while !ser_a.is_series_over() {
+            let seed = self.rng.gen();
+            let mut sim = SimState::new(seed, ArenaMode::Duel1v1, biome);
+            sim.max_live_buffer_len = max_len;
+            let mut inputs = [MageInput::default(); 2];
+            for _ in 0..1800 {
+                if sim.round_over {
+                    break;
+                }
+                for slot in 0..2 {
+                    let (aid, ser) = if slot == 0 {
+                        (a_id, &mut ser_a)
+                    } else {
+                        (b_id, &mut ser_b)
+                    };
+                    build_spatial_observation_into(
+                        &sim,
+                        slot,
+                        ser.round_boundary_flag,
+                        ser.my_wins,
+                        ser.opp_wins,
+                        &mut obs,
+                    );
+                    ser.round_boundary_flag = false;
+                    let mask = compute_live_action_mask(&sim, slot);
+                    let (act, _, _, hn, _) = self.agents[aid].policy.sample_action(
+                        &obs,
+                        &ser.h_state,
+                        &mask,
+                        &mut self.rng,
+                    );
+                    ser.h_state = hn;
+                    inputs[slot] = act.to_mage_input(sim.mages[slot].x, sim.mages[slot].y);
+                }
+                sim.step_with_inputs(&inputs);
             }
-            for slot in 0..2 {
-                let aid = if slot == 0 { a_id } else { b_id };
-                let obs = build_observation(&sim, slot);
-                let mask = compute_action_mask(&sim, slot);
-                let (act, _, _, hn) =
-                    self.agents[aid].policy.sample_action(&obs, &h[slot], &mask, &mut self.rng);
-                h[slot] = hn;
-                inputs[slot] = act.to_mage_input(sim.mages[slot].x, sim.mages[slot].y);
+            let a_won_round = if let Some(wt) = sim.winner_team {
+                wt == sim.mages[0].team
+            } else {
+                sim.mages[0].hp >= sim.mages[1].hp
+            };
+            if ser_a.round_num == 1 {
+                self.bo3_r1_games += 1;
+                if a_won_round {
+                    self.bo3_r1_wins += 1;
+                }
+            } else {
+                self.bo3_adapt_games += 1;
+                if a_won_round {
+                    self.bo3_adapt_wins += 1;
+                }
             }
-            sim.step_with_inputs(&inputs);
+            ser_a.on_round_end(a_won_round);
+            ser_b.on_round_end(!a_won_round);
+            tot_da += sim.mages[0].damage_dealt;
+            tot_db += sim.mages[1].damage_dealt;
+            tot_wa += sim.mages[0].weaves;
+            tot_wb += sim.mages[1].weaves;
         }
-        let a_won = if let Some(wt) = sim.winner_team {
-            wt == sim.mages[0].team
-        } else {
-            sim.mages[0].hp >= sim.mages[1].hp
-        };
-        (
-            a_won,
-            sim.mages[0].damage_dealt,
-            sim.mages[1].damage_dealt,
-            sim.mages[0].weaves,
-            sim.mages[1].weaves,
-        )
+        (ser_a.my_wins >= ser_b.my_wins, tot_da, tot_db, tot_wa, tot_wb)
     }
 
     pub fn run_parallel_training_round(&mut self, num_arenas: usize, steps_per_arena: usize) {
         let pop = self.agents.len();
+        let max_len = self.curriculum_max_runes();
         let mut matchups: Vec<([usize; 4], u64, Biome)> = Vec::with_capacity(num_arenas);
         for a in 0..num_arenas {
             let mut ids = [0usize; 4];
@@ -640,34 +697,37 @@ impl LeagueManager {
             matchups.push((ids, self.rng.gen(), biome));
         }
 
-        let policies: Vec<PolicyNet> = self.agents.iter().map(|a| a.policy.clone()).collect();
-        let grimoires: Vec<Grimoire> = self.agents.iter().map(|a| a.grimoire.clone()).collect();
+        let policies: Vec<SpatialGRUActorCritic> =
+            self.agents.iter().map(|a| a.policy.clone()).collect();
 
         let results: Vec<(
             [usize; 4],
-            Vec<(usize, Transition)>,
+            Vec<(usize, TransitionV2)>,
             Option<usize>,
             [u32; 6],
+            [u32; 40],
+            u64,
+            u64,
             [u32; 4],
         )> = matchups
             .par_iter()
             .map(|&(ids, seed, biome)| {
                 let mut sim = SimState::new(seed, ArenaMode::Ffa4, biome);
+                sim.max_live_buffer_len = max_len;
                 let mut local_rng = Xoshiro256PlusPlus::seed_from_u64(seed ^ 0x9E3779B9);
-                for slot in 0..4 {
-                    sim.mages[slot].set_grimoire(grimoires[ids[slot]].clone());
-                }
-                let mut h = [[0.0_f32; HIDDEN_DIM]; 4];
+                let mut h = [[0.0_f32; GRU_DIM_V2]; 4];
                 let mut transitions = Vec::with_capacity(steps_per_arena * 4);
                 let mut inputs = [MageInput::default(); 4];
                 let mut snaps = [RewardSnapshot::default(); 4];
+                let mut obs = SpatialObservation::default();
 
                 for _ in 0..steps_per_arena {
                     if sim.round_over {
                         break;
                     }
-                    let mut obs_step = [[0.0_f32; crate::rl::OBS_DIM]; 4];
-                    let mut masks = [crate::rl::ActionMask::default(); 4];
+                    let mut pools = [[0.0_f32; crate::rl::spatial::SPATIAL_POOL_DIM]; 4];
+                    let mut scalars = [[0.0_f32; crate::rl::spatial::SCALAR_OBS_DIM]; 4];
+                    let mut masks = [LiveActionMask::default(); 4];
                     let mut acts = [DualHandAction::default(); 4];
                     let mut lps = [0.0_f32; 4];
                     let mut vals = [0.0_f32; 4];
@@ -675,14 +735,16 @@ impl LeagueManager {
 
                     for slot in 0..4 {
                         snaps[slot] = RewardSnapshot::from_sim(&sim, slot);
-                        obs_step[slot] = build_observation(&sim, slot);
-                        masks[slot] = compute_action_mask(&sim, slot);
-                        let (act, lp, val, h_new) = policies[ids[slot]].sample_action(
-                            &obs_step[slot],
+                        build_spatial_observation_into(&sim, slot, false, 0, 0, &mut obs);
+                        masks[slot] = compute_live_action_mask(&sim, slot);
+                        let (act, lp, val, h_new, pool) = policies[ids[slot]].sample_action(
+                            &obs,
                             &h_prev[slot],
                             &masks[slot],
                             &mut local_rng,
                         );
+                        pools[slot] = pool;
+                        scalars[slot] = obs.scalar;
                         acts[slot] = act;
                         lps[slot] = lp;
                         vals[slot] = val;
@@ -699,8 +761,9 @@ impl LeagueManager {
                         let reward = compute_step_reward(&snaps[slot], &cur, sim.round_over, won, draw);
                         transitions.push((
                             ids[slot],
-                            Transition {
-                                obs: obs_step[slot],
+                            TransitionV2 {
+                                spatial_pool: pools[slot],
+                                scalar: scalars[slot],
                                 h_prev: h_prev[slot],
                                 mask: masks[slot],
                                 action: acts[slot],
@@ -720,16 +783,30 @@ impl LeagueManager {
                     sim.mages[2].weaves,
                     sim.mages[3].weaves,
                 ];
-                (ids, transitions, winner_slot, sim.weave_counts, mage_weaves)
+                (
+                    ids,
+                    transitions,
+                    winner_slot,
+                    sim.weave_counts,
+                    sim.rune_usage_counts,
+                    sim.total_live_spell_len,
+                    sim.total_live_casts,
+                    mage_weaves,
+                )
             })
             .collect();
 
-        let mut per_agent: Vec<Vec<Transition>> = vec![Vec::new(); pop];
-        for (ids, trs, winner_slot, wc, mweaves) in results {
+        let mut per_agent: Vec<Vec<TransitionV2>> = vec![Vec::new(); pop];
+        for (ids, trs, winner_slot, wc, rusage, slen, scasts, mweaves) in results {
             self.total_env_steps += (trs.len() / 4) as u64;
             for k in 0..6 {
                 self.weave_totals[k] += wc[k];
             }
+            for k in 0..40 {
+                self.rune_usage_totals[k] += rusage[k];
+            }
+            self.total_live_spell_len += slen;
+            self.total_live_casts += scasts;
             for s in 0..4 {
                 self.agents[ids[s]].matches += 1;
                 self.agents[ids[s]].total_weaves += mweaves[s];

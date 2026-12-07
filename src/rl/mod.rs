@@ -23,7 +23,7 @@ pub use obs::{
     OBS_RAYS_BASE, OBS_RAY_MAX_DIST,
 };
 pub use ppo_v2::{
-    softmax_masked_43, Bo3SeriesState, SpatialGRUActorCritic, TransitionV2, CHECKPOINT_VERSION_V2,
+    softmax_masked_43, BcSampleV2, Bo3SeriesState, SpatialGRUActorCritic, TransitionV2, CHECKPOINT_VERSION_V2,
     GRU_DIM_V2,
 };
 pub use spatial::{

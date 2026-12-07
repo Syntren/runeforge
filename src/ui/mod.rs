@@ -189,7 +189,7 @@ pub fn draw_ui(
     egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
         // ROW 1: Navigation tabs + always-visible Save/Load buttons + Active Trainer Badge
         ui.horizontal_wrapped(|ui| {
-            ui.strong("RuneForge v2.0.1");
+            ui.strong("RuneForge v2.1.0");
             ui.separator();
 
             for (tab, label) in [
@@ -1098,7 +1098,7 @@ fn draw_models_tab(ctx: &egui::Context, league: &mut LeagueManager, ui_state: &m
                         ui.strong("2. Training & Fine-Tuning Controls");
                         ui.horizontal_wrapped(|ui| {
                             ui.label("Mode:");
-                            for tm in [TrainMode::Bo3_1v1, TrainMode::Ffa4, TrainMode::VsSensei] {
+                            for tm in [TrainMode::All, TrainMode::Bo3_1v1, TrainMode::Ffa4, TrainMode::VsSensei] {
                                 ui.selectable_value(&mut league.train_mode, tm, tm.label());
                             }
                         });

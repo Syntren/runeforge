@@ -254,6 +254,17 @@ pub struct ForwardOutV2 {
     pub value: f32,
 }
 
+
+#[derive(Debug, Clone)]
+pub struct BcSampleV2 {
+    pub spatial_pool: [f32; SPATIAL_POOL_DIM],
+    pub scalar: [f32; SCALAR_OBS_DIM],
+    pub h_prev: [f32; GRU_DIM_V2],
+    pub mask: LiveActionMask,
+    pub target_action: DualHandAction,
+    pub target_return: f32,
+}
+
 #[derive(Debug, Clone)]
 pub struct TransitionV2 {
     pub spatial_pool: [f32; SPATIAL_POOL_DIM],
@@ -533,6 +544,279 @@ impl SpatialGRUActorCritic {
         }
 
         (acts, lps, vs, hs)
+    }
+
+
+    /// Supervised Behavioral Cloning (Imitation Learning) from Sighted Sensei v2:
+    /// Cross-Entropy across all 5 discrete heads (including grammar-masked 43-way rune heads)
+    /// + MSE for continuous 2D aim + MSE for discounted return value bootstrapping!
+    /// Returns `(mean_loss, main_rune_accuracy)`.
+    pub fn bc_supervised_update<R: Rng>(
+        &mut self,
+        samples: &[BcSampleV2],
+        lr: f32,
+        epochs: usize,
+        batch_size: usize,
+        rng: &mut R,
+    ) -> (f32, f32) {
+        let n = samples.len();
+        if n < 8 {
+            return (0.0, 0.0);
+        }
+        let pc = self.param_count();
+        if self.adam_m.len() != pc {
+            self.adam_m = vec![0.0; pc];
+            self.adam_v = vec![0.0; pc];
+        }
+
+        use rand::seq::SliceRandom;
+        let mut indices: Vec<usize> = (0..n).collect();
+        let bs = batch_size.max(32).min(n);
+        let mut last_loss = 0.0_f32;
+        let mut last_acc = 0.0_f32;
+
+        for _ in 0..epochs.max(1) {
+            indices.shuffle(rng);
+            let mut ep_loss = 0.0_f32;
+            let mut ep_correct = 0usize;
+            let mut ep_count = 0usize;
+
+            let mut start = 0;
+            while start < n {
+                let end = (start + bs).min(n);
+                let count = (end - start) as f32;
+                let slice = &indices[start..end];
+
+                let (grads, mb_loss, mb_correct) = slice
+                    .par_chunks(32)
+                    .fold(
+                        || (vec![0.0_f32; pc], 0.0_f32, 0usize),
+                        |(mut local_grads, mut l_loss, mut l_corr), chunk| {
+                            for &idx in chunk {
+                                let (sl, corr) = self.accumulate_bc_grad(
+                                    &samples[idx],
+                                    count,
+                                    &mut local_grads,
+                                );
+                                l_loss += sl;
+                                l_corr += corr;
+                            }
+                            (local_grads, l_loss, l_corr)
+                        },
+                    )
+                    .reduce(
+                        || (vec![0.0_f32; pc], 0.0_f32, 0usize),
+                        |(mut ga, la, ca), (gb, lb, cb)| {
+                            for (a, b) in ga.iter_mut().zip(gb.iter()) {
+                                *a += *b;
+                            }
+                            (ga, la + lb, ca + cb)
+                        },
+                    );
+
+                let gnorm = grads.iter().map(|g| g * g).sum::<f32>().sqrt();
+                let clip_scale = if gnorm > 1.5 && gnorm > 0.0 {
+                    1.5 / gnorm
+                } else {
+                    1.0
+                };
+                self.adamw_step(&grads, clip_scale, lr, 1e-4);
+
+                ep_loss += mb_loss;
+                ep_correct += mb_correct;
+                ep_count += end - start;
+                start = end;
+            }
+            last_loss = ep_loss / ep_count.max(1) as f32;
+            last_acc = ep_correct as f32 / ep_count.max(1) as f32;
+        }
+        (last_loss, last_acc)
+    }
+
+    fn accumulate_bc_grad(
+        &self,
+        s: &BcSampleV2,
+        count: f32,
+        grads: &mut [f32],
+    ) -> (f32, usize) {
+        let out = self.forward_from_pooled(&s.spatial_pool, &s.scalar, &s.h_prev);
+
+        let p_move = softmax3(out.logits_move, &[true, true, true]);
+        let p_jump = softmax2(out.logits_jump);
+        let p_mode = softmax2(out.logits_mode);
+        let p_main = softmax_masked_43(&out.logits_main_rune, &s.mask.main_rune);
+        let p_off = softmax_masked_43(&out.logits_off_rune, &s.mask.off_rune);
+
+        let t_move = (s.target_action.move_dir as usize).min(2);
+        let t_jump = (s.target_action.jump as usize).min(1);
+        let t_mode = usize::from(s.target_action.off_hand_mode == OffHandMode::Guard);
+        let t_main = (s.target_action.main_hand as usize).min(RUNE_ACTION_COUNT - 1);
+        let t_off = (s.target_action.off_hand as usize).min(RUNE_ACTION_COUNT - 1);
+
+        // Cross-entropy losses
+        let ce_loss = -p_move[t_move].max(1e-8).ln()
+            - p_jump[t_jump].max(1e-8).ln()
+            - p_mode[t_mode].max(1e-8).ln()
+            - 1.5 * p_main[t_main].max(1e-8).ln()
+            - 1.5 * p_off[t_off].max(1e-8).ln();
+        // Aim MSE loss
+        let aim_e0 = out.aim_mean[0] - s.target_action.aim_dx.clamp(-1.0, 1.0);
+        let aim_e1 = out.aim_mean[1] - s.target_action.aim_dy.clamp(-1.0, 1.0);
+        let aim_loss = 2.0 * (aim_e0 * aim_e0 + aim_e1 * aim_e1);
+        // Value bootstrap MSE loss
+        let val_err = (out.value - s.target_return).clamp(-5.0, 5.0);
+        let val_loss = 0.25 * val_err * val_err;
+
+        let inv_c = 1.0 / count;
+        let d_aim_raw = [
+            4.0 * aim_e0 * (1.0 - out.aim_mean[0] * out.aim_mean[0]) * inv_c,
+            4.0 * aim_e1 * (1.0 - out.aim_mean[1] * out.aim_mean[1]) * inv_c,
+        ];
+        let mut d_move = [0.0_f32; 3];
+        for i in 0..3 {
+            d_move[i] = (p_move[i] - if i == t_move { 1.0 } else { 0.0 }) * inv_c;
+        }
+        let mut d_jump = [0.0_f32; 2];
+        for i in 0..2 {
+            d_jump[i] = (p_jump[i] - if i == t_jump { 1.0 } else { 0.0 }) * inv_c;
+        }
+        let mut d_mode = [0.0_f32; 2];
+        for i in 0..2 {
+            d_mode[i] = (p_mode[i] - if i == t_mode { 1.0 } else { 0.0 }) * inv_c;
+        }
+        let mut d_main = [0.0_f32; RUNE_ACTION_COUNT];
+        for i in 0..RUNE_ACTION_COUNT {
+            if s.mask.main_rune[i] {
+                d_main[i] = 1.5 * (p_main[i] - if i == t_main { 1.0 } else { 0.0 }) * inv_c;
+            }
+        }
+        let mut d_off = [0.0_f32; RUNE_ACTION_COUNT];
+        for i in 0..RUNE_ACTION_COUNT {
+            if s.mask.off_rune[i] {
+                d_off[i] = 1.5 * (p_off[i] - if i == t_off { 1.0 } else { 0.0 }) * inv_c;
+            }
+        }
+        let d_val = 0.5 * val_err * inv_c;
+
+        let off_sp = 0;
+        let off_fc = off_sp + self.spatial_fc.w.len() + self.spatial_fc.b.len();
+        let off_wz = off_fc + self.fc_fused.w.len() + self.fc_fused.b.len();
+        let off_uz = off_wz + self.gru.w_z.w.len() + self.gru.w_z.b.len();
+        let off_wr = off_uz + self.gru.u_z.w.len() + self.gru.u_z.b.len();
+        let off_ur = off_wr + self.gru.w_r.w.len() + self.gru.w_r.b.len();
+        let off_wn = off_ur + self.gru.u_r.w.len() + self.gru.u_r.b.len();
+        let off_un = off_wn + self.gru.w_n.w.len() + self.gru.w_n.b.len();
+        let mut cursor = off_un + self.gru.u_n.w.len() + self.gru.u_n.b.len();
+
+        let mut d_h = [0.0_f32; GRU_DIM_V2];
+        macro_rules! bp_head_bc {
+            ($layer:expr, $dy:expr) => {{
+                let wl = $layer.w.len();
+                let bl = $layer.b.len();
+                let (gw, gb) = grads[cursor..cursor + wl + bl].split_at_mut(wl);
+                $layer.backward(&out.gru_cache.h, &$dy, &mut d_h, gw, gb);
+                cursor += wl + bl;
+            }};
+        }
+
+        bp_head_bc!(self.head_aim, d_aim_raw);
+        cursor += 2; // aim_log_std untouched during BC
+        bp_head_bc!(self.head_move, d_move);
+        bp_head_bc!(self.head_jump, d_jump);
+        bp_head_bc!(self.head_mode, d_mode);
+        bp_head_bc!(self.head_main_rune, d_main);
+        bp_head_bc!(self.head_off_rune, d_off);
+        bp_head_bc!(self.head_value, [d_val]);
+        let _ = cursor;
+
+        let gc = &out.gru_cache;
+        let mut d_n_pre = [0.0_f32; GRU_DIM_V2];
+        let mut d_z_pre = [0.0_f32; GRU_DIM_V2];
+        for i in 0..GRU_DIM_V2 {
+            let dh = d_h[i];
+            d_n_pre[i] = dh * (1.0 - gc.z[i]) * (1.0 - gc.n[i] * gc.n[i]);
+            d_z_pre[i] = dh * (s.h_prev[i] - gc.n[i]) * gc.z[i] * (1.0 - gc.z[i]);
+        }
+
+        let mut d_mlp = [0.0_f32; MLP_DIM_V2];
+        let mut d_rh = [0.0_f32; GRU_DIM_V2];
+        let mut d_h_dummy = [0.0_f32; GRU_DIM_V2];
+
+        {
+            let wl = self.gru.w_n.w.len();
+            let bl = self.gru.w_n.b.len();
+            let (gw, gb) = grads[off_wn..off_wn + wl + bl].split_at_mut(wl);
+            self.gru.w_n.backward(&out.mlp_out, &d_n_pre, &mut d_mlp, gw, gb);
+        }
+        {
+            let wl = self.gru.u_n.w.len();
+            let bl = self.gru.u_n.b.len();
+            let (gw, gb) = grads[off_un..off_un + wl + bl].split_at_mut(wl);
+            self.gru.u_n.backward(&gc.rh, &d_n_pre, &mut d_rh, gw, gb);
+        }
+        let mut d_r_pre = [0.0_f32; GRU_DIM_V2];
+        for i in 0..GRU_DIM_V2 {
+            d_r_pre[i] = d_rh[i] * s.h_prev[i] * gc.r[i] * (1.0 - gc.r[i]);
+        }
+        {
+            let wl = self.gru.w_r.w.len();
+            let bl = self.gru.w_r.b.len();
+            let (gw, gb) = grads[off_wr..off_wr + wl + bl].split_at_mut(wl);
+            self.gru.w_r.backward(&out.mlp_out, &d_r_pre, &mut d_mlp, gw, gb);
+        }
+        {
+            let wl = self.gru.u_r.w.len();
+            let bl = self.gru.u_r.b.len();
+            let (gw, gb) = grads[off_ur..off_ur + wl + bl].split_at_mut(wl);
+            self.gru.u_r.backward(&s.h_prev, &d_r_pre, &mut d_h_dummy, gw, gb);
+        }
+        {
+            let wl = self.gru.w_z.w.len();
+            let bl = self.gru.w_z.b.len();
+            let (gw, gb) = grads[off_wz..off_wz + wl + bl].split_at_mut(wl);
+            self.gru.w_z.backward(&out.mlp_out, &d_z_pre, &mut d_mlp, gw, gb);
+        }
+        {
+            let wl = self.gru.u_z.w.len();
+            let bl = self.gru.u_z.b.len();
+            let (gw, gb) = grads[off_uz..off_uz + wl + bl].split_at_mut(wl);
+            self.gru.u_z.backward(&s.h_prev, &d_z_pre, &mut d_h_dummy, gw, gb);
+        }
+
+        let mut d_mlp_pre = [0.0_f32; MLP_DIM_V2];
+        for i in 0..MLP_DIM_V2 {
+            d_mlp_pre[i] = d_mlp[i] * (1.0 - out.mlp_out[i] * out.mlp_out[i]);
+        }
+        let mut d_fused = [0.0_f32; FUSED_IN_DIM];
+        {
+            let wl = self.fc_fused.w.len();
+            let bl = self.fc_fused.b.len();
+            let (gw, gb) = grads[off_fc..off_fc + wl + bl].split_at_mut(wl);
+            self.fc_fused.backward(&out.fused_in, &d_mlp_pre, &mut d_fused, gw, gb);
+        }
+        let mut d_sp_pre = [0.0_f32; SPATIAL_EMBED_DIM];
+        for i in 0..SPATIAL_EMBED_DIM {
+            let e = out.spatial_emb[i];
+            d_sp_pre[i] = d_fused[SCALAR_OBS_DIM + i] * (1.0 - e * e);
+        }
+        let mut d_sp_in_dummy = [0.0_f32; SPATIAL_POOL_DIM];
+        {
+            let wl = self.spatial_fc.w.len();
+            let bl = self.spatial_fc.b.len();
+            let (gw, gb) = grads[off_sp..off_sp + wl + bl].split_at_mut(wl);
+            self.spatial_fc
+                .backward(&out.spatial_pool, &d_sp_pre, &mut d_sp_in_dummy, gw, gb);
+        }
+
+        // Top-1 accuracy on main hand rune head
+        let pred_main = p_main
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        let correct = usize::from(pred_main == t_main);
+        (ce_loss + aim_loss + val_loss, correct)
     }
 
     pub fn ppo_update(&mut self, batch: &[TransitionV2], cfg: &RlConfig) -> PpoStats {

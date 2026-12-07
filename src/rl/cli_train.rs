@@ -10,7 +10,8 @@ pub struct CliTrainConfig {
     pub save_path: PathBuf,
     pub resume_path: Option<PathBuf>,
     pub reset_optimizer: bool,
-    pub sensei_warmup_steps: usize,
+    pub bc_steps: usize,
+    pub bc_epochs: usize,
     pub mode: TrainMode,
     pub envs: usize,
     pub autosave_every: usize,
@@ -36,26 +37,34 @@ pub fn run_cli_training(cfg: CliTrainConfig) -> Result<(), String> {
         );
     } else {
         println!(
-            "[CLI] Starting fresh RuneForge v2.0.1 training | mode={:?} | envs={} | updates={} | save={}",
+            "[CLI] Starting fresh RuneForge v2.1.0 training | mode={:?} | envs={} | updates={} | bc_steps={} | save={}",
             cfg.mode,
             cfg.envs,
             cfg.updates,
+            cfg.bc_steps,
             cfg.save_path.display()
         );
     }
 
-    if cfg.sensei_warmup_steps > 0 {
-        let steps_per_ep = 150usize;
-        let episodes = (cfg.sensei_warmup_steps / steps_per_ep).max(1);
+    if cfg.bc_steps > 0 {
         println!(
-            "[CLI] Running Sensei Warmup ({} episodes x {} steps)...",
-            episodes, steps_per_ep
+            "[CLI] Running Supervised Behavioral Cloning (BC) from Sighted Sensei v2 ({} samples, {} epochs, Left+Right symmetric)...",
+            cfg.bc_steps, cfg.bc_epochs
         );
-        league.run_sensei_warmup(episodes, steps_per_ep);
+        let t_bc = Instant::now();
+        let (bc_loss, bc_acc, wr_tot, wr_l, wr_r) =
+            league.run_sensei_bc_pretrain(cfg.bc_steps, cfg.bc_epochs);
         println!(
-            "[CLI] Sensei Warmup done | total_steps={} | policy_loss={:.4}",
-            league.total_env_steps, league.last_ppo_stats.policy_loss
+            "[CLI] BC Pretrain done in {:.2}s | BC_Loss={:.4} | MainRune_Acc={:.1}% | WR vs Sensei={:.1}% (Left {:.1}% / Right {:.1}%)",
+            t_bc.elapsed().as_secs_f64(),
+            bc_loss,
+            bc_acc * 100.0,
+            wr_tot * 100.0,
+            wr_l * 100.0,
+            wr_r * 100.0
         );
+        // Save post-BC checkpoint as best_elo guard right away
+        let _ = league.autosave_default();
     }
 
     // Install graceful Ctrl+C handler
@@ -68,7 +77,7 @@ pub fn run_cli_training(cfg: CliTrainConfig) -> Result<(), String> {
 
     let t_start = Instant::now();
     let envs = cfg.envs.max(1);
-    let steps_per_arena = 80usize;
+    let steps_per_arena = 360usize; // 6.0s of real combat per rollout with auto-reset on round_over!
 
     for u in 1..=cfg.updates {
         let t0 = Instant::now();
@@ -86,7 +95,7 @@ pub fn run_cli_training(cfg: CliTrainConfig) -> Result<(), String> {
 
         if u == 1 || u % 5 == 0 || u == cfg.updates || interrupted.load(Ordering::SeqCst) {
             println!(
-                "[Update {:>4}/{}] Gen {:>3} | Steps {:>8} | {:>6.0} steps/s | TopElo {:>6.1} | PLoss {:>7.4} | VLoss {:>7.4} | MaxRunes {} | AvgSpell {:.2}",
+                "[Update {:>4}/{}] Gen {:>3} | Steps {:>8} | {:>6.0} st/s | TopElo {:>6.1} | PLoss {:>7.4} | VLoss {:>7.4} | SenseiWR {:>5.1}% | MaxRunes {} | AvgSpell {:.2}",
                 u,
                 cfg.updates,
                 league.generation,
@@ -95,6 +104,7 @@ pub fn run_cli_training(cfg: CliTrainConfig) -> Result<(), String> {
                 top_elo,
                 league.last_ppo_stats.policy_loss,
                 league.last_ppo_stats.value_loss,
+                league.last_sensei_winrate * 100.0,
                 league.curriculum_max_runes(),
                 mean_len
             );
@@ -111,9 +121,8 @@ pub fn run_cli_training(cfg: CliTrainConfig) -> Result<(), String> {
         }
     }
 
-    // Evaluate final winrate vs Sensei v2
-    let wr_sensei = league.evaluate_vs_sensei(4);
-    league.last_sensei_winrate = wr_sensei;
+    // Evaluate final symmetric Left & Right winrate vs Sensei v2 (12 matches: 6 Left + 6 Right)
+    let (wr_tot, wr_l, wr_r) = league.evaluate_vs_sensei_split(12);
 
     // Save requested checkpoint
     let save_name = cfg
@@ -124,7 +133,12 @@ pub fn run_cli_training(cfg: CliTrainConfig) -> Result<(), String> {
         .to_string();
     league.save_full_league_rfv2(
         &save_name,
-        &format!("CLI trained ({:?}, {} updates)", cfg.mode, league.ppo_updates),
+        &format!(
+            "CLI v2.1 ({:?}, {} upd, WR {:.0}%)",
+            cfg.mode,
+            league.ppo_updates,
+            wr_tot * 100.0
+        ),
         &cfg.save_path,
     )?;
     let _ = league.autosave_default();
@@ -136,14 +150,19 @@ pub fn run_cli_training(cfg: CliTrainConfig) -> Result<(), String> {
         .collect();
     let top_elo = league.agents[league.top_agent_index()].elo;
 
-    println!("\n=== RuneForge v2.0.1 CLI Training Summary ===");
+    println!("\n=== RuneForge v2.1.0 CLI Training Summary ===");
     println!("  Saved checkpoint : {}", cfg.save_path.display());
     println!("  Elapsed          : {:.2} s", t_start.elapsed().as_secs_f64());
     println!("  Generation       : {}", league.generation);
     println!("  PPO Updates      : {}", league.ppo_updates);
     println!("  Total Env Steps  : {}", league.total_env_steps);
     println!("  Top Elo          : {:.1}", top_elo);
-    println!("  Winrate vs Sensei: {:.1}%", wr_sensei * 100.0);
+    println!(
+        "  Winrate vs Sensei: {:.1}%  (Left: {:.1}% | Right: {:.1}%)",
+        wr_tot * 100.0,
+        wr_l * 100.0,
+        wr_r * 100.0
+    );
     println!(
         "  Top-5 Runes      : {}",
         if top_runes_str.is_empty() {

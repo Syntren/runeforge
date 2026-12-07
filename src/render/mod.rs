@@ -1505,20 +1505,19 @@ impl RuneForgeApp {
 
         if self.ui_state.run_sensei_warmup {
             self.ui_state.run_sensei_warmup = false;
-            self.league.run_sensei_warmup(4, 150);
+            let (bc_loss, bc_acc, wr_tot, wr_l, wr_r) = self.league.run_sensei_bc_pretrain(2400, 6);
             self.sync_sim_fighters();
             self.show_toast(format!(
-                "Sensei Warmup complete! ({:.1}k steps, PLoss {:.4})",
-                self.league.total_env_steps as f64 / 1000.0,
-                self.league.last_ppo_stats.policy_loss
+                "Sensei BC Warmup done! Loss {:.3} | Acc {:.0}% | WR vs Sensei {:.0}% (L {:.0}% / R {:.0}%)",
+                bc_loss, bc_acc * 100.0, wr_tot * 100.0, wr_l * 100.0, wr_r * 100.0
             ));
         }
         if self.ui_state.run_training_gen || self.ui_state.speed == SimSpeed::TurboTrain {
             self.ui_state.run_training_gen = false;
             let t0 = Instant::now();
-            self.league.run_parallel_training_round(4, 60);
+            self.league.run_parallel_training_round(4, 180);
             let el = t0.elapsed().as_secs_f64().max(1e-4);
-            self.ui_state.turbo_steps_per_sec = (4.0 * 60.0) / el;
+            self.ui_state.turbo_steps_per_sec = (4.0 * 180.0) / el;
 
             if self.ui_state.auto_save_enabled
                 && self.ui_state.auto_save_every > 0
@@ -2069,7 +2068,7 @@ impl ApplicationHandler for RuneForgeApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gpu.is_none() {
             let attrs = Window::default_attributes()
-                .with_title("RuneForge v2.0.1 — 40-Rune Live Weaving, Spatial Deep RL & Model Trainer")
+                .with_title("RuneForge v2.1.0 — 40-Rune Live Weaving, BC+PPO League & Spatial Deep RL")
                 .with_inner_size(LogicalSize::new(1440.0, 860.0));
             let window = Arc::new(
                 event_loop

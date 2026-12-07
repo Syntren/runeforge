@@ -231,11 +231,36 @@ pub struct RewardSnapshot {
     pub weaves: u32,
     pub hp: f32,
     pub alive: bool,
+    pub nearest_enemy_dist: f32,
+    pub aim_alignment: f32,
+    pub has_los: bool,
 }
 
 impl RewardSnapshot {
     pub fn from_sim(sim: &SimState, mage_id: usize) -> Self {
         let m = &sim.mages[mage_id];
+        let mut best_d2 = f32::MAX;
+        let mut target: Option<(f32, f32)> = None;
+        for o in &sim.mages {
+            if !o.alive || o.id == mage_id || (sim.mode == ArenaMode::Team2v2 && o.team == m.team) {
+                continue;
+            }
+            let d2 = (o.x - m.x).powi(2) + (o.y - m.y).powi(2);
+            if d2 < best_d2 {
+                best_d2 = d2;
+                target = Some((o.x, o.y));
+            }
+        }
+        let (nearest_enemy_dist, aim_alignment, has_los) = if let Some((tx, ty)) = target {
+            let d = best_d2.sqrt().max(1.0);
+            let ux = (tx - m.x) / d;
+            let uy = (ty - m.y) / d;
+            let align = ux * m.aim_angle.cos() + uy * m.aim_angle.sin();
+            let los = sim.terrain.has_line_of_sight(m.x, m.y, tx, ty);
+            (d, align, los)
+        } else {
+            (1000.0, 0.0, false)
+        };
         Self {
             damage_dealt: m.damage_dealt,
             damage_taken: m.damage_taken,
@@ -244,11 +269,15 @@ impl RewardSnapshot {
             weaves: m.weaves,
             hp: m.hp,
             alive: m.alive,
+            nearest_enemy_dist,
+            aim_alignment,
+            has_los,
         }
     }
 }
 
-/// Honest combat-outcome reward (NO passive cast-spam or spell-length shaping).
+/// Honest, well-scaled combat reward (NO cast-spam or spell-length hacking,
+/// strong damage/kill/victory gradients from update 1).
 pub fn compute_step_reward(
     prev: &RewardSnapshot,
     curr: &RewardSnapshot,
@@ -261,27 +290,43 @@ pub fn compute_step_reward(
     let d_taken = (curr.damage_taken - prev.damage_taken).max(0.0);
     let d_kills = curr.kills.saturating_sub(prev.kills);
     let d_reflects = curr.reflects.saturating_sub(prev.reflects);
+    let d_weaves = curr.weaves.saturating_sub(prev.weaves);
 
-    r += d_dealt * 0.015;
-    r -= d_taken * 0.012;
-    r += (d_kills as f32) * 2.0;
-    r += (d_reflects as f32) * 0.45;
+    // Primary combat outcomes (normalized so 25 dmg ~= +1.0, kill = +3.0, win = +4.0)
+    r += d_dealt * 0.040;
+    r -= d_taken * 0.032;
+    r += (d_kills as f32) * 3.0;
+    r += (d_reflects as f32) * 0.60;
+    r += (d_weaves as f32) * 0.25;
 
     // Effective clutch heal only when genuinely low HP (no self-damage farming)
     if prev.alive && curr.alive && prev.hp < MAGE_MAX_HP * 0.45 && curr.hp > prev.hp + 1.0 && d_taken == 0.0 {
-        r += (curr.hp - prev.hp) * 0.006;
+        r += (curr.hp - prev.hp) * 0.015;
+    }
+
+    // Mild engagement & aiming signal so early updates have non-zero gradients before first kill
+    if prev.alive && curr.alive {
+        // Gentle time pressure to discourage passive stalling
+        r -= 0.0012;
+        if curr.has_los && curr.aim_alignment > 0.85 {
+            r += 0.0025;
+        }
+        // Closing huge distance (> 550px) toward enemy
+        if prev.nearest_enemy_dist > 550.0 && curr.nearest_enemy_dist < prev.nearest_enemy_dist {
+            r += ((prev.nearest_enemy_dist - curr.nearest_enemy_dist) * 0.0005).min(0.004);
+        }
     }
 
     if prev.alive && !curr.alive {
-        r -= 1.8;
+        r -= 2.5;
     }
     if round_over {
         if won {
-            r += 3.0;
+            r += 4.0;
         } else if draw {
             r -= 0.8;
         } else {
-            r -= 1.5;
+            r -= 2.0;
         }
     }
     r

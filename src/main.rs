@@ -11,7 +11,7 @@ use std::path::PathBuf;
 #[command(
     name = "runeforge",
     version,
-    about = "RuneForge v2.0.1: 2D Deep RL Mage Arena with Live 40-Rune Weaving, 2D Spatial Vision & CLI/GUI Training"
+    about = "RuneForge v2.1.0: 2D Deep RL Mage Arena with Live 40-Rune Weaving, 2D Spatial Vision & Multi-Mode BC+PPO League"
 )]
 struct Cli {
     /// Run reproducible headless benchmarks instead of launching the GUI
@@ -42,12 +42,16 @@ struct Cli {
     #[arg(long)]
     reset_optimizer: bool,
 
-    /// Optional Sensei warmup steps before PPO self-play
-    #[arg(long, default_value_t = 0)]
-    sensei_warmup: usize,
+    /// Supervised Behavioral Cloning (BC) samples from Sighted Sensei v2 before PPO
+    #[arg(long, alias = "sensei-warmup", default_value_t = 0)]
+    bc_steps: usize,
 
-    /// Training arena mode: 1v1, ffa4, or sensei
-    #[arg(long, default_value = "1v1")]
+    /// Supervised BC training epochs
+    #[arg(long, default_value_t = 6)]
+    bc_epochs: usize,
+
+    /// Training arena mode: all (default mix of 1v1/2v2/FFA4 + HoF + Sensei), 1v1, ffa4, or sensei
+    #[arg(long, default_value = "all")]
     mode: String,
 
     /// Number of parallel arenas during CLI rollouts
@@ -72,16 +76,18 @@ fn main() {
         });
     } else if cli.train {
         let mode = match cli.mode.to_lowercase().as_str() {
+            "1v1" | "duel" | "bo3" => TrainMode::Bo3_1v1,
             "ffa4" | "ffa" | "4m" => TrainMode::Ffa4,
             "sensei" | "vs-sensei" | "vssensei" => TrainMode::VsSensei,
-            _ => TrainMode::Bo3_1v1,
+            _ => TrainMode::All,
         };
         let cfg = CliTrainConfig {
             updates: cli.updates.max(1),
             save_path: cli.save,
             resume_path: cli.resume,
             reset_optimizer: cli.reset_optimizer,
-            sensei_warmup_steps: cli.sensei_warmup,
+            bc_steps: cli.bc_steps,
+            bc_epochs: cli.bc_epochs.max(1),
             mode,
             envs: cli.envs.max(1),
             autosave_every: cli.autosave_every,

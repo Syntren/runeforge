@@ -1,10 +1,10 @@
-# RuneForge (v2.0.1)
+# RuneForge (v2.1.0)
 
 **RuneForge** is a high-performance 2D Deep RL elemental mage combat arena built from scratch in **100% stable Rust**. Inspired by the physical dual-hand combat of *ElementaRL* and the sequential spellcrafting of *Noita / Ars Nouveau / Magicka*, mages weave custom spells **live during combat from all 40 runes**, perceive the entire arena through **2D Spatial Vision**, read their opponent's live hand telegraphs & cast history, and adapt across **Best-of-3** rounds using a persistent **GRU** hidden state.
 
 ---
 
-## Highlights (v2.0.0 – v2.0.1)
+## Highlights (v2.0.0 – v2.1.0)
 
 - **Real-Time 40-Rune Live Weaving**: No fixed 4-slot loadout lock-in. Both Main Hand and Off Hand maintain independent `LiveRuneBuffer` states (`4 ticks/rune`, `43` discrete actions: `Wait`, `Cast`, `Clear`, + all `40` runes) enforced by strict step-wise `-1e9` grammar & mana masking so every cast is 100% valid.
 - **Full 2D Spatial Vision (`SpatialObservation`)**:
@@ -86,7 +86,7 @@ cargo run --release
 cargo test --release
 
 # Headless CLI training on 100% CPU (saves .rfv2 checkpoint with full AdamW state; Ctrl+C saves cleanly)
-cargo run --release -- --train --updates 200 --mode 1v1 --envs 16 --sensei-warmup 600 --save models/pro_v1.rfv2
+cargo run --release -- --train --bc-steps 6000 --updates 200 --mode all --envs 16 --save models/pro_v1.rfv2
 
 # Resume & continue training from any saved .rfv2 checkpoint (add --reset-optimizer to fine-tune)
 cargo run --release -- --train --resume models/pro_v1.rfv2 --updates 300 --autosave-every 25 --save models/pro_v2.rfv2

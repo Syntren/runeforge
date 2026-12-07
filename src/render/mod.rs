@@ -1278,9 +1278,9 @@ struct RuneForgeApp {
 
 impl RuneForgeApp {
     fn new(seed: u64) -> Self {
-        let league = LeagueManager::new(8, seed);
+        let league = LeagueManager::new(crate::rl::LEAGUE_SIZE, seed);
         let mut ui_state = UiState::default();
-        let autosave_path = PathBuf::from("models/autosave_league.rfv2");
+        let autosave_path = if PathBuf::from("models/autosave_latest.rfv2").is_file() { PathBuf::from("models/autosave_latest.rfv2") } else { PathBuf::from("models/autosave_league.rfv2") };
         if autosave_path.is_file() {
             if let Ok(meta) = read_checkpoint_meta(&autosave_path) {
                 ui_state.resume_banner_meta = Some(meta);
@@ -1488,6 +1488,28 @@ impl RuneForgeApp {
                     self.show_toast(format!("Deleted {}", del_path.display()));
                 }
                 Err(e) => self.show_toast(format!("Delete error: {e}")),
+            }
+        }
+        if let Some(eval_path) = self.ui_state.eval_checkpoint_req.take() {
+            let mut tmp_league = LeagueManager::new(crate::rl::LEAGUE_SIZE, 42);
+            match tmp_league.load_and_resume_from_path(&eval_path, false) {
+                Ok(meta) => {
+                    let rep = tmp_league.evaluate_top_30_matches();
+                    let summary = format!(
+                        "Eval30 [{}]: SenseiWR {:.1}% (L {:.1}% / R {:.1}%) | AvgSpell {:.2} | ActiveRunes {}/40 | Dmg {:.1}/{:.1}",
+                        meta.name,
+                        rep.sensei_wr_30 * 100.0,
+                        rep.left_wr * 100.0,
+                        rep.right_wr * 100.0,
+                        rep.avg_spell_len,
+                        rep.active_runes_count,
+                        rep.mean_damage_dealt,
+                        rep.mean_damage_taken
+                    );
+                    self.ui_state.last_eval_summary = summary.clone();
+                    self.show_toast(summary);
+                }
+                Err(e) => self.show_toast(format!("Eval error: {e}")),
             }
         }
         if let Some((old_path, new_stem)) = self.ui_state.rename_confirm_req.take() {
@@ -2068,7 +2090,7 @@ impl ApplicationHandler for RuneForgeApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gpu.is_none() {
             let attrs = Window::default_attributes()
-                .with_title("RuneForge v2.1.0 — 40-Rune Live Weaving, BC+PPO League & Spatial Deep RL")
+                .with_title("RuneForge v2.2.0 — 40-Rune Live Weaving, BC+PPO League & Spatial Deep RL")
                 .with_inner_size(LogicalSize::new(1440.0, 860.0));
             let window = Arc::new(
                 event_loop

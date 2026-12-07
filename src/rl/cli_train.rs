@@ -1,5 +1,5 @@
-use crate::rl::{LeagueManager, TrainMode};
-use std::path::PathBuf;
+use crate::rl::{LeagueManager, TrainMode, TrainStepProfile, LEAGUE_SIZE};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
@@ -7,6 +7,8 @@ use std::time::Instant;
 #[derive(Debug, Clone)]
 pub struct CliTrainConfig {
     pub updates: usize,
+    pub time_budget_secs: u64,
+    pub profile_train: bool,
     pub save_path: PathBuf,
     pub resume_path: Option<PathBuf>,
     pub reset_optimizer: bool,
@@ -18,8 +20,23 @@ pub struct CliTrainConfig {
     pub seed: u64,
 }
 
+pub fn run_cli_eval(path: &Path) -> Result<(), String> {
+    let mut league = LeagueManager::new(LEAGUE_SIZE, 42);
+    let meta = league.load_and_resume_from_path(path, false)?;
+    let t0 = Instant::now();
+    let report = league.evaluate_top_30_matches();
+    report.print_report(&format!(
+        "{} | Gen {} | {} steps | {:.2}s",
+        meta.name,
+        meta.generation,
+        meta.total_env_steps,
+        t0.elapsed().as_secs_f64()
+    ));
+    Ok(())
+}
+
 pub fn run_cli_training(cfg: CliTrainConfig) -> Result<(), String> {
-    let mut league = LeagueManager::new(8, cfg.seed);
+    let mut league = LeagueManager::new(LEAGUE_SIZE, cfg.seed);
     league.train_mode = cfg.mode;
 
     if let Some(ref resume_p) = cfg.resume_path {
@@ -37,10 +54,12 @@ pub fn run_cli_training(cfg: CliTrainConfig) -> Result<(), String> {
         );
     } else {
         println!(
-            "[CLI] Starting fresh RuneForge v2.1.0 training | mode={:?} | envs={} | updates={} | bc_steps={} | save={}",
+            "[CLI] Starting fresh RuneForge v2.2.0 training | pop={} | mode={:?} | envs={} | updates={} | budget={}s | bc_steps={} | save={}",
+            LEAGUE_SIZE,
             cfg.mode,
             cfg.envs,
             cfg.updates,
+            cfg.time_budget_secs,
             cfg.bc_steps,
             cfg.save_path.display()
         );
@@ -63,11 +82,8 @@ pub fn run_cli_training(cfg: CliTrainConfig) -> Result<(), String> {
             wr_l * 100.0,
             wr_r * 100.0
         );
-        // Save post-BC checkpoint as best_elo guard right away
-        let _ = league.autosave_default();
     }
 
-    // Install graceful Ctrl+C handler
     let interrupted = Arc::new(AtomicBool::new(false));
     let flag_clone = interrupted.clone();
     let _ = ctrlc::set_handler(move || {
@@ -77,14 +93,43 @@ pub fn run_cli_training(cfg: CliTrainConfig) -> Result<(), String> {
 
     let t_start = Instant::now();
     let envs = cfg.envs.max(1);
-    let steps_per_arena = 360usize; // 6.0s of real combat per rollout with auto-reset on round_over!
+    let steps_per_arena = 360usize;
+    let mut agg_prof = TrainStepProfile::default();
+    let max_updates = if cfg.time_budget_secs > 0 {
+        usize::MAX
+    } else {
+        cfg.updates
+    };
+    let mut done_updates = 0usize;
 
-    for u in 1..=cfg.updates {
+    for u in 1..=max_updates {
+        if cfg.time_budget_secs > 0 && t_start.elapsed().as_secs() >= cfg.time_budget_secs {
+            break;
+        }
         let t0 = Instant::now();
         league.run_parallel_training_round(envs, steps_per_arena);
+        let mut io_ms = 0.0_f64;
+        if cfg.autosave_every > 0 && u % cfg.autosave_every == 0 {
+            let tio = Instant::now();
+            if let Err(e) = league.autosave_default() {
+                eprintln!("[CLI] Autosave warning: {e}");
+            }
+            io_ms = tio.elapsed().as_secs_f64() * 1000.0;
+        }
         let dt = t0.elapsed().as_secs_f64().max(1e-4);
-        let sps = (envs * steps_per_arena) as f64 / dt;
+        let p = &league.last_profile;
+        agg_prof.sim_step_ms += p.sim_step_ms;
+        agg_prof.obs_spatial_ms += p.obs_spatial_ms;
+        agg_prof.policy_fwd_ms += p.policy_fwd_ms;
+        agg_prof.ppo_backward_ms += p.ppo_backward_ms;
+        agg_prof.sensei_eval_ms += p.sensei_eval_ms;
+        agg_prof.checkpoint_io_ms += io_ms;
+        agg_prof.arena_steps += p.arena_steps;
+        agg_prof.agent_steps += p.agent_steps;
+        done_updates = u;
 
+        let arena_sps = p.arena_steps as f64 / dt;
+        let agent_sps = p.agent_steps as f64 / dt;
         let top_idx = league.top_agent_index();
         let top_elo = league.agents[top_idx].elo;
         let mean_len = if league.total_live_casts > 0 {
@@ -93,27 +138,24 @@ pub fn run_cli_training(cfg: CliTrainConfig) -> Result<(), String> {
             0.0
         };
 
-        if u == 1 || u % 5 == 0 || u == cfg.updates || interrupted.load(Ordering::SeqCst) {
+        if u == 1
+            || u % 5 == 0
+            || u == max_updates
+            || interrupted.load(Ordering::SeqCst)
+            || (cfg.time_budget_secs > 0 && t_start.elapsed().as_secs() >= cfg.time_budget_secs)
+        {
             println!(
-                "[Update {:>4}/{}] Gen {:>3} | Steps {:>8} | {:>6.0} st/s | TopElo {:>6.1} | PLoss {:>7.4} | VLoss {:>7.4} | SenseiWR {:>5.1}% | MaxRunes {} | AvgSpell {:.2}",
+                "[Upd {:>4}] Gen {:>3} | {:>6.0} arena_st/s ({:>6.0} agent_st/s) | TopElo {:>6.1} | PLoss {:>7.4} | VLoss {:>7.4} | MaxRunes {} | AvgSpell {:.2}",
                 u,
-                cfg.updates,
                 league.generation,
-                league.total_env_steps,
-                sps,
+                arena_sps,
+                agent_sps,
                 top_elo,
                 league.last_ppo_stats.policy_loss,
                 league.last_ppo_stats.value_loss,
-                league.last_sensei_winrate * 100.0,
                 league.curriculum_max_runes(),
                 mean_len
             );
-        }
-
-        if cfg.autosave_every > 0 && u % cfg.autosave_every == 0 {
-            if let Err(e) = league.autosave_default() {
-                eprintln!("[CLI] Autosave warning: {e}");
-            }
         }
 
         if interrupted.load(Ordering::SeqCst) {
@@ -121,10 +163,20 @@ pub fn run_cli_training(cfg: CliTrainConfig) -> Result<(), String> {
         }
     }
 
-    // Evaluate final symmetric Left & Right winrate vs Sensei v2 (12 matches: 6 Left + 6 Right)
-    let (wr_tot, wr_l, wr_r) = league.evaluate_vs_sensei_split(12);
+    let train_elapsed = t_start.elapsed().as_secs_f64().max(1e-4);
+    let e2e_arena_sps = agg_prof.arena_steps as f64 / train_elapsed;
+    let e2e_agent_sps = agg_prof.agent_steps as f64 / train_elapsed;
 
-    // Save requested checkpoint
+    if cfg.profile_train {
+        agg_prof.print_summary(&format!("{done_updates} updates, envs={envs}"));
+    }
+
+    // Run deterministic 30-Match Eval Suite (15 Left + 15 Right across all 5 biomes)
+    let report = league.evaluate_top_30_matches();
+    league.last_sensei_winrate = report.sensei_wr_30;
+    league.last_sensei_wr_left = report.left_wr;
+    league.last_sensei_wr_right = report.right_wr;
+
     let save_name = cfg
         .save_path
         .file_stem()
@@ -134,43 +186,27 @@ pub fn run_cli_training(cfg: CliTrainConfig) -> Result<(), String> {
     league.save_full_league_rfv2(
         &save_name,
         &format!(
-            "CLI v2.1 ({:?}, {} upd, WR {:.0}%)",
+            "CLI v2.2 ({:?}, {} upd, WR30 {:.0}%)",
             cfg.mode,
             league.ppo_updates,
-            wr_tot * 100.0
+            report.sensei_wr_30 * 100.0
         ),
         &cfg.save_path,
     )?;
     let _ = league.autosave_default();
+    if report.sensei_wr_30 >= league.best_sensei_winrate && report.sensei_wr_30 > 0.0 {
+        let _ = league.save_best_champion(report.sensei_wr_30);
+    }
 
-    let top_runes = league.top_used_runes(5);
-    let top_runes_str: Vec<String> = top_runes
-        .iter()
-        .map(|(r, c)| format!("{}({})", r.name(), c))
-        .collect();
-    let top_elo = league.agents[league.top_agent_index()].elo;
-
-    println!("\n=== RuneForge v2.1.0 CLI Training Summary ===");
+    println!("\n=== RuneForge v2.2.0 CLI Training Summary ===");
     println!("  Saved checkpoint : {}", cfg.save_path.display());
-    println!("  Elapsed          : {:.2} s", t_start.elapsed().as_secs_f64());
-    println!("  Generation       : {}", league.generation);
-    println!("  PPO Updates      : {}", league.ppo_updates);
-    println!("  Total Env Steps  : {}", league.total_env_steps);
-    println!("  Top Elo          : {:.1}", top_elo);
+    println!("  Train Elapsed    : {:.2} s ({} updates)", train_elapsed, done_updates);
     println!(
-        "  Winrate vs Sensei: {:.1}%  (Left: {:.1}% | Right: {:.1}%)",
-        wr_tot * 100.0,
-        wr_l * 100.0,
-        wr_r * 100.0
+        "  End-to-End Speed : {:.0} arena_steps/s | {:.0} agent_steps/s",
+        e2e_arena_sps, e2e_agent_sps
     );
-    println!(
-        "  Top-5 Runes      : {}",
-        if top_runes_str.is_empty() {
-            "none yet".to_string()
-        } else {
-            top_runes_str.join(", ")
-        }
-    );
+    println!("  Generation / Stp : Gen {} | {} env steps", league.generation, league.total_env_steps);
+    report.print_report("Post-Train Top Agent");
 
     Ok(())
 }

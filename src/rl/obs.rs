@@ -292,12 +292,12 @@ pub fn compute_step_reward(
     let d_reflects = curr.reflects.saturating_sub(prev.reflects);
     let d_weaves = curr.weaves.saturating_sub(prev.weaves);
 
-    // Primary combat outcomes (normalized so 25 dmg ~= +1.0, kill = +3.0, win = +4.0)
-    r += d_dealt * 0.040;
-    r -= d_taken * 0.032;
-    r += (d_kills as f32) * 3.0;
+    // Primary combat outcomes (strong offensive incentive: 25 dmg = +2.0, kill = +4.0, win = +5.0)
+    r += d_dealt * 0.080;
+    r -= d_taken * 0.040;
+    r += (d_kills as f32) * 4.0;
     r += (d_reflects as f32) * 0.60;
-    r += (d_weaves as f32) * 0.25;
+    r += (d_weaves as f32) * 0.45;
 
     // Effective clutch heal only when genuinely low HP (no self-damage farming)
     if prev.alive && curr.alive && prev.hp < MAGE_MAX_HP * 0.45 && curr.hp > prev.hp + 1.0 && d_taken == 0.0 {

@@ -2,15 +2,14 @@ use crate::rl::league::{
     CurriculumOverride, HallOfFameEntry, LeagueAgent, ModelSnapshot, TrainMetricPoint, TrainMode,
 };
 use flate2::read::ZlibDecoder;
-use flate2::write::ZlibEncoder;
-use flate2::Compression;
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const RFV2_MAGIC: &[u8; 4] = b"RFV2";
-pub const CHECKPOINT_VERSION_V21: u32 = 21;
+pub const RFV3_LZ4_MAGIC: &[u8; 4] = b"RFV3";
+pub const CHECKPOINT_VERSION_V21: u32 = 22;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CheckpointKind {
@@ -148,13 +147,10 @@ pub fn save_checkpoint_rfv2<P: AsRef<Path>>(
     let meta_bytes = serde_json::to_vec(meta).map_err(|e| format!("meta json: {e}"))?;
     let raw_payload = bincode::serialize(payload).map_err(|e| format!("bincode encode: {e}"))?;
 
-    let mut enc = ZlibEncoder::new(Vec::with_capacity(raw_payload.len() / 2), Compression::fast());
-    enc.write_all(&raw_payload)
-        .map_err(|e| format!("zlib write: {e}"))?;
-    let comp_payload = enc.finish().map_err(|e| format!("zlib finish: {e}"))?;
+    let comp_payload = lz4_flex::compress_prepend_size(&raw_payload);
 
     let mut buf = Vec::with_capacity(8 + meta_bytes.len() + comp_payload.len());
-    buf.extend_from_slice(RFV2_MAGIC);
+    buf.extend_from_slice(RFV3_LZ4_MAGIC);
     buf.extend_from_slice(&(meta_bytes.len() as u32).to_le_bytes());
     buf.extend_from_slice(&meta_bytes);
     buf.extend_from_slice(&comp_payload);
@@ -168,7 +164,7 @@ pub fn read_checkpoint_meta<P: AsRef<Path>>(path: P) -> Result<CheckpointMeta, S
     let file_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let mut f = std::fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
     let mut header = [0u8; 8];
-    if f.read_exact(&mut header).is_ok() && &header[0..4] == RFV2_MAGIC {
+    if f.read_exact(&mut header).is_ok() && (&header[0..4] == RFV3_LZ4_MAGIC || &header[0..4] == RFV2_MAGIC) {
         let meta_len = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
         if meta_len > 2 * 1024 * 1024 {
             return Err("Corrupted .rfv2 header (meta_len too large)".to_string());
@@ -208,15 +204,22 @@ pub fn read_checkpoint_meta<P: AsRef<Path>>(path: P) -> Result<CheckpointMeta, S
 pub fn load_checkpoint_any<P: AsRef<Path>>(path: P) -> Result<CheckpointPayload, String> {
     let path = path.as_ref();
     let data = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    if data.len() >= 8 && &data[0..4] == RFV2_MAGIC {
+    if data.len() >= 8 && (&data[0..4] == RFV3_LZ4_MAGIC || &data[0..4] == RFV2_MAGIC) {
+        let is_lz4 = &data[0..4] == RFV3_LZ4_MAGIC;
         let meta_len = u32::from_le_bytes([data[4], data[5], data[6], data[7]]) as usize;
         if 8 + meta_len > data.len() {
             return Err("Truncated .rfv2 file".to_string());
         }
-        let mut dec = ZlibDecoder::new(&data[8 + meta_len..]);
-        let mut raw = Vec::new();
-        dec.read_to_end(&mut raw)
-            .map_err(|e| format!("zlib decompress {}: {e}", path.display()))?;
+        let raw = if is_lz4 {
+            lz4_flex::decompress_size_prepended(&data[8 + meta_len..])
+                .map_err(|e| format!("lz4 decompress {}: {e}", path.display()))?
+        } else {
+            let mut dec = ZlibDecoder::new(&data[8 + meta_len..]);
+            let mut tmp = Vec::new();
+            dec.read_to_end(&mut tmp)
+                .map_err(|e| format!("zlib decompress {}: {e}", path.display()))?;
+            tmp
+        };
         let mut payload: CheckpointPayload =
             bincode::deserialize(&raw).map_err(|e| format!("bincode decode {}: {e}", path.display()))?;
         match &mut payload {

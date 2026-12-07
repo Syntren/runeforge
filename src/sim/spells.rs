@@ -679,7 +679,7 @@ impl SimState {
                     };
                     let bdx = dx * ang_off.cos() - dy * ang_off.sin();
                     let bdy = dx * ang_off.sin() + dy * ang_off.cos();
-                    self.fire_beam(owner, &seg, &tail, ox, oy, bdx, bdy, fan_power, color);
+                    self.fire_beam(owner, &seg, &tail, ox, oy, bdx, bdy, fan_power, color, 3);
                 }
             }
             Rune::Bolt | Rune::Orb | Rune::RuneTrap => {
@@ -803,6 +803,7 @@ impl SimState {
         dy: f32,
         power_bonus: f32,
         color: [f32; 3],
+        reflects_left: u8,
     ) {
         let max_len = 860.0_f32;
         let step_sz = 6.0_f32;
@@ -912,8 +913,10 @@ impl SimState {
                 format!("M{} REFLECTED BEAM!", ref_id + 1),
                 [0.9, 0.96, 1.0],
             );
-            // Mirror beam back toward original caster!
-            self.fire_beam(ref_id, seg, &[], ex, ey, -dx, -dy, power_bonus * 1.1, color);
+            // Mirror beam back toward original caster (bounded to prevent Reflect<->Reflect infinite ping-pong!)
+            if reflects_left > 0 {
+                self.fire_beam(ref_id, seg, &[], ex, ey, -dx, -dy, power_bonus * 1.1, color, reflects_left - 1);
+            }
             return;
         }
 

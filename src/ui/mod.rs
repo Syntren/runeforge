@@ -88,6 +88,8 @@ pub struct UiState {
     pub rename_target_path: Option<PathBuf>,
     pub rename_input: String,
     pub rename_confirm_req: Option<(PathBuf, String)>,
+    pub eval_checkpoint_req: Option<PathBuf>,
+    pub last_eval_summary: String,
     // Live Sequential Tournament
     pub tournament: Option<LiveTournament>,
     pub start_live_tournament_req: bool,
@@ -151,6 +153,8 @@ impl Default for UiState {
             rename_target_path: None,
             rename_input: String::new(),
             rename_confirm_req: None,
+            eval_checkpoint_req: None,
+            last_eval_summary: String::new(),
             tournament: None,
             start_live_tournament_req: false,
             skip_tournament_match_req: false,
@@ -189,7 +193,7 @@ pub fn draw_ui(
     egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
         // ROW 1: Navigation tabs + always-visible Save/Load buttons + Active Trainer Badge
         ui.horizontal_wrapped(|ui| {
-            ui.strong("RuneForge v2.1.0");
+            ui.strong("RuneForge v2.2.0");
             ui.separator();
 
             for (tab, label) in [
@@ -907,7 +911,7 @@ fn draw_league_tab(ctx: &egui::Context, league: &mut LeagueManager, ui_state: &m
             }
             ui.separator();
             ui.checkbox(&mut ui_state.tournament_bo3, "Bo3 Format");
-            if ui.button("Start Live Tournament (8 Mages)").clicked() {
+            if ui.button("Start Live Tournament (4 Mages)").clicked() {
                 ui_state.start_live_tournament_req = true;
             }
             if ui_state.tournament.as_ref().map(|t| t.active).unwrap_or(false) {
@@ -955,7 +959,7 @@ fn draw_league_tab(ctx: &egui::Context, league: &mut LeagueManager, ui_state: &m
                 });
             });
 
-            cols[1].strong("Live Tournament Bracket (QF -> SF -> Grand Final)");
+            cols[1].strong("Live Tournament Bracket (4-Mage SF -> Grand Final)");
             if let Some(tourney) = &ui_state.tournament {
                 egui::ScrollArea::vertical().show(&mut cols[1], |ui| {
                     for (idx, tm) in tourney.matches.iter().enumerate() {
@@ -1087,7 +1091,7 @@ fn draw_models_tab(ctx: &egui::Context, league: &mut LeagueManager, ui_state: &m
                                     .range(1..=200)
                                     .suffix(" updates"),
                             );
-                            ui.small("(also on clean exit -> autosave_league.rfv2 & best_elo.rfv2)");
+                            ui.small("(also on clean exit -> models/autosave_latest.rfv2)");
                         });
                     });
 
@@ -1333,6 +1337,9 @@ fn draw_models_tab(ctx: &egui::Context, league: &mut LeagueManager, ui_state: &m
                     ui_state.load_manual_req = true;
                 }
             });
+            if !ui_state.last_eval_summary.is_empty() {
+                cols[1].colored_label(egui::Color32::GOLD, &ui_state.last_eval_summary);
+            }
             cols[1].separator();
 
             egui::ScrollArea::vertical()
@@ -1353,6 +1360,10 @@ fn draw_models_tab(ctx: &egui::Context, league: &mut LeagueManager, ui_state: &m
                             .to_string();
                         ui.group(|ui| {
                             ui.horizontal_wrapped(|ui| {
+                                let is_auto = fname.starts_with("autosave_") || fname.starts_with("best_champion");
+                                let origin_tag = if is_auto { "[AUTO]" } else { "[MANUAL]" };
+                                let origin_col = if is_auto { egui::Color32::from_rgb(180, 180, 200) } else { egui::Color32::from_rgb(120, 240, 170) };
+                                ui.colored_label(origin_col, origin_tag);
                                 let kind_col = match meta.kind {
                                     CheckpointKind::FullLeague => egui::Color32::from_rgb(130, 210, 255),
                                     CheckpointKind::SingleModel => egui::Color32::from_rgb(255, 200, 110),
@@ -1402,6 +1413,14 @@ fn draw_models_tab(ctx: &egui::Context, league: &mut LeagueManager, ui_state: &m
                                         .and_then(|s| s.to_str())
                                         .unwrap_or("model")
                                         .to_string();
+                                }
+                                if ui
+                                    .small_button(
+                                        egui::RichText::new("Run 30-Match Eval").color(egui::Color32::GOLD),
+                                    )
+                                    .clicked()
+                                {
+                                    ui_state.eval_checkpoint_req = Some(path.clone());
                                 }
                                 if ui
                                     .small_button(

@@ -132,3 +132,18 @@ RuneForge **v2.0.0** introduced a significantly richer neural and perceptual pip
 | **v2-Exp 5** | Incremental dirty-chunk `global_solid` / `global_metal` (`16×8`) cache on `TerrainGrid` + direct integer `LocalGrid` indexing + zero-wind `sqrt` skip + precomputed 8-ray directions | `spatial_grid_build`: `0.0490 → 0.0412 ms/step` (**-15.9%**); `Parallel_Rollout_Bo3`: `66.33 → 63.44 ms` (**-4.4%**, p95 `72.35 → 69.34 ms`) | **Accepted** | Replaced 512 random terrain reads per mage per tick with O(1) `copy_from_slice` from the terrain's dirty-tracked global cache and removed redundant `floor()`/`cos()`/`sin()`/`sqrt()` calls. |
 | **v2-Exp 6** | 2-Row Output Tiling (`o, o+1`) + zero-bounds-check `chunks_exact(8)` in `LinearLayer::forward_batch4` | `Parallel_Rollout_Bo3`: `63.44 → 59.87 ms` (**-5.6%**, p95 `69.34 → 65.57 ms`); `PPO_Update_v2`: `983.67 → 962.33 ms` (**-2.2%**, p95 `1,000.84 → 969.94 ms`) | **Accepted** | Halved input vector reloads (`vx0..vx3`) per output pair and removed per-lane slice indexing overhead via `chunks_exact(8)` + `try_from`. |
 | **v2-Exp 7** | Compact `u64` bitmask (`mask43_to_u64` + `trailing_zeros()`) inside `softmax_masked_43` | `Parallel_Rollout_Bo3`: `59.87 → 61.71 ms` (`-3.1%`); `PPO_Update_v2`: `962.33 → 1,028.17 ms` (`-6.8%`) | **Rejected & Reverted** | Packing 43 bools + data-dependent `while m != 0` loops introduced branch mispredictions compared to the fixed `0..43` unrolled `cmov` loop. |
+
+---
+
+## 7. RuneForge v2.2.0 Real `--train` End-to-End Throughput (4-Agent League + `faer` + `minGRU(128)` + `ACTION_REPEAT=4`)
+
+See **[RESEARCH_EXPERIMENTS.md](RESEARCH_EXPERIMENTS.md)** for the full 16-experiment R&D log (8 Speed + 8 Architecture/RL experiments).
+
+| Metric (`--train --mode all --envs 16`, 4 active agents) | v2.1.0 Baseline | v2.2.0 Final | Speedup |
+| :--- | ---: | ---: | ---: |
+| **End-to-End `arena_steps/s`** | 2,408 arena_st/s | **32,242 arena_st/s** (`33,717` profiled) | **13.4×** |
+| **End-to-End `agent_steps/s`** | 7,225 agent_st/s | **96,733 agent_st/s** (`101,160` profiled) | **13.4×** |
+| `ppo_backward_and_optim` (per 15 updates) | 20,161.58 ms | **730.53 ms** | **27.6×** |
+| `policy_forward_rollout` (per 15 updates) | 13,165.12 ms | **1,137.65 ms** | **11.6×** |
+| `checkpoint_compress_io` (`lz4_flex`) | 204.91 ms | **5.59 ms** | **36.7×** |
+| Supervised BC Pretrain (`10k` mirrored samples) | 7.65 s | **1.55 s** | **4.9×** |

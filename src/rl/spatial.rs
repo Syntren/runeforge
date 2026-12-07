@@ -365,11 +365,15 @@ pub fn build_spatial_observation_into(
         s[base + 16..base + 24].copy_from_slice(&om_tel);
         s[base + 24..base + 32].copy_from_slice(&oo_tel);
 
-        // Opponent Last-4 Cast History summary [32..36] (compressed energy/offense/sustain/mana)
-        for k in 0..4 {
-            let emb = &o.cast_history_embeds[k];
-            // Weighted element/delivery signature of each of the last 4 spells
-            s[base + 32 + k] = (emb[4] + emb[5] * 2.0 + emb[6] * 3.0 + emb[7] * 4.0 + emb[10] * 5.0 + emb[11] * 6.0) * 0.1;
+        // Exact unit direction vector to opponent [32..34] + recent cast history [34..36]
+        let odx = o.x - me.x;
+        let ody = o.y - me.y;
+        let odist = (odx * odx + ody * ody).sqrt().max(1.0);
+        s[base + 32] = odx / odist;
+        s[base + 33] = ody / odist;
+        for k in 0..2 {
+            let emb = &o.cast_history_embeds[2 + k];
+            s[base + 34 + k] = (emb[4] + emb[5] * 2.0 + emb[6] * 3.0 + emb[7] * 4.0 + emb[10] * 5.0 + emb[11] * 6.0) * 0.1;
         }
 
         // Opponent Behavioral Style Profile [36..46]
@@ -437,4 +441,58 @@ pub fn pool_spatial_features(obs: &SpatialObservation, out: &mut [f32; SPATIAL_P
             }
         }
     }
+}
+
+/// Exact horizontal (Left <-> Right) mirror of a SpatialObservation (LocalGrid, GlobalGrid, scalar velocities,
+/// aim cos, 8 DDA rays, and all 3 opponent relative vectors) for symmetry data augmentation!
+pub fn mirror_spatial_obs(obs: &SpatialObservation) -> SpatialObservation {
+    let mut out = SpatialObservation::default();
+    // Mirror LocalGrid (6 x 11 x 15) along X
+    for ch in 0..LOCAL_CH {
+        for y in 0..LOCAL_H {
+            let row = (ch * LOCAL_H + y) * LOCAL_W;
+            for x in 0..LOCAL_W {
+                out.local_grid[row + (LOCAL_W - 1 - x)] = obs.local_grid[row + x];
+            }
+        }
+    }
+    // Mirror GlobalGrid (4 x 8 x 16) along X
+    for ch in 0..GLOBAL_CH {
+        for y in 0..GLOBAL_H {
+            let row = (ch * GLOBAL_H + y) * GLOBAL_W;
+            for x in 0..GLOBAL_W {
+                out.global_grid[row + (GLOBAL_W - 1 - x)] = obs.global_grid[row + x];
+            }
+        }
+    }
+    out.scalar = obs.scalar;
+    let s = &mut out.scalar;
+    s[0] = -s[0]; // x_norm
+    s[2] = -s[2]; // vx
+    s[4] = -s[4]; // cos(aim_angle)
+    // Mirror 8 DDA rays [46..54]: 0(E)<->4(W), 1(SE)<->3(SW), 5(NW)<->7(NE)
+    s.swap(46 + 0, 46 + 4);
+    s.swap(46 + 1, 46 + 3);
+    s.swap(46 + 5, 46 + 7);
+    // Mirror 3 opponent relative X, vx, cos(aim)
+    for slot in 0..3 {
+        let base = OPP_BASE + slot * OPP_STRIDE;
+        s[base] = -s[base];         // rel_x
+        s[base + 2] = -s[base + 2]; // opp_vx
+        s[base + 4] = -s[base + 4];   // cos(opp_aim)
+        s[base + 32] = -s[base + 32]; // unit_dx to opponent
+    }
+    out
+}
+
+/// Exact horizontal (Left <-> Right) mirror of a DualHandAction.
+#[inline]
+pub fn mirror_action(mut act: crate::rl::obs::DualHandAction) -> crate::rl::obs::DualHandAction {
+    act.aim_dx = -act.aim_dx;
+    act.move_dir = match act.move_dir {
+        0 => 2,
+        2 => 0,
+        other => other,
+    };
+    act
 }

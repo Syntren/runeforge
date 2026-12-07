@@ -1134,10 +1134,17 @@ pub fn valid_rune_mask(
         return mask;
     }
 
-    // Analyze current segment state
+    // Analyze current segment state (strict anti-spam & no dangling tail)
     let mut seg_has_delivery = true; // rune 0 is always Delivery
     let mut seg_has_effect = false;
+    let mut seg_mod_count = 0usize;
+    let mut seg_used_mods: u16 = 0;
     let mut trigger_count = 0usize;
+
+    let mod_bit = |r: Rune| -> u16 {
+        let idx = (r as usize).saturating_sub(13);
+        if idx < 16 { 1u16 << idx } else { 0 }
+    };
 
     for &r in &buf.runes[1..] {
         match r.category() {
@@ -1147,12 +1154,17 @@ pub fn valid_rune_mask(
                 trigger_count += 1;
                 seg_has_delivery = false;
                 seg_has_effect = false;
+                seg_mod_count = 0;
+                seg_used_mods = 0;
             }
-            RuneCategory::Modifier => {}
+            RuneCategory::Modifier => {
+                seg_mod_count += 1;
+                seg_used_mods |= mod_bit(r);
+            }
         }
     }
 
-    // CAST (index 1): valid iff current segment has >= 1 Effect, cooldown == 0, and enough mana
+    // CAST (index 1): valid iff last segment is complete (>= 1 Effect), cooldown == 0, and enough mana
     if seg_has_effect && buf.global_cd <= 0.0 {
         let cost = estimate_partial_mana(&buf.runes).clamp(6.0, 120.0);
         if current_mana >= cost {
@@ -1180,11 +1192,16 @@ pub fn valid_rune_mask(
             let allowed_cat = match r.category() {
                 // Delivery only right after a Trigger when at least 1 slot remains for an Effect
                 RuneCategory::Delivery => !seg_has_delivery && !seg_has_effect && remaining_after >= 1,
-                // Modifier only when at least 1 slot remains for an Effect (or segment already has an Effect)
-                RuneCategory::Modifier => seg_has_effect || remaining_after >= 1,
+                // Modifier: max 2 per segment, no duplicate identical modifier in same segment,
+                // and must leave at least 1 slot for an Effect if segment has no Effect yet
+                RuneCategory::Modifier => {
+                    seg_mod_count < 2
+                        && (seg_used_mods & mod_bit(r)) == 0
+                        && (seg_has_effect || remaining_after >= 1)
+                }
                 // Effect always valid to complete or enrich the current segment
                 RuneCategory::Elemental | RuneCategory::Arcane => true,
-                // Trigger only after an Effect, max 3 triggers, and at least 1 slot remains for next Effect
+                // Trigger only after an Effect, max 3 triggers, and >= 1 slot remains for next Effect
                 RuneCategory::Trigger => seg_has_effect && trigger_count < 3 && remaining_after >= 1,
             };
             if !allowed_cat {
@@ -1244,6 +1261,52 @@ mod tests {
             }
         }
         assert!(compiled_count >= 900, "Expected >=900 valid compiled spells, got {compiled_count}");
+    }
+
+    #[test]
+    fn test_grammar_mask_no_modifier_spam_or_dangling_tail() {
+        // 1. No repeated identical modifier in the same segment
+        let mut buf = LiveRuneBuffer::default();
+        buf.runes = vec![Rune::Bolt, Rune::Bounce];
+        let mask = valid_rune_mask(&buf, 150.0, 150.0, false, 8);
+        assert!(!mask[3 + Rune::Bounce as usize], "Duplicate Bounce in same segment must be masked out");
+        assert!(mask[3 + Rune::Split as usize], "Different second modifier must still be allowed");
+        assert!(!mask[1], "CAST must be forbidden before an Effect is chosen");
+
+        // 2. Max 2 modifiers per segment -> 3rd modifier forbidden, Effects allowed
+        buf.runes = vec![Rune::Bolt, Rune::Bounce, Rune::Split];
+        let mask2 = valid_rune_mask(&buf, 150.0, 150.0, false, 8);
+        for m in Rune::MODIFIERS {
+            assert!(!mask2[3 + m as usize], "3rd modifier {:?} in same segment must be forbidden", m);
+        }
+        assert!(mask2[3 + Rune::Fire as usize], "Effect must be allowed after 2 modifiers");
+        assert!(!mask2[1], "CAST must still be forbidden without Effect");
+
+        // 3. No dangling Trigger at max_len - 1 (remaining_after == 0)
+        buf.runes = vec![Rune::Bolt, Rune::Fire];
+        let mask_end = valid_rune_mask(&buf, 150.0, 150.0, false, 3);
+        for tr in Rune::TRIGGERS {
+            assert!(!mask_end[3 + tr as usize], "Trigger {:?} must be forbidden when 0 slots remain after it", tr);
+        }
+        assert!(mask_end[1], "CAST must be allowed on complete segment");
+
+        // 4. No dangling Delivery after Trigger when only 1 slot remains (remaining_after == 0 after Delivery)
+        buf.runes = vec![Rune::Bolt, Rune::Fire, Rune::OnExpire];
+        let mask_trig = valid_rune_mask(&buf, 150.0, 150.0, false, 4);
+        assert!(!mask_trig[1], "CAST must be forbidden on dangling Trigger");
+        for d in Rune::DELIVERIES {
+            assert!(!mask_trig[3 + d as usize], "Delivery {:?} must be forbidden with no slot left for Effect", d);
+        }
+        for m in Rune::MODIFIERS {
+            assert!(!mask_trig[3 + m as usize], "Modifier {:?} must be forbidden with no slot left for Effect", m);
+        }
+        assert!(mask_trig[3 + Rune::Lightning as usize], "Direct Effect after Trigger must be allowed in final slot");
+
+        // 5. After Trigger in a new segment, modifier counter resets so Bounce is allowed again
+        buf.runes = vec![Rune::Bolt, Rune::Bounce, Rune::Fire, Rune::OnHit];
+        let mask_new_seg = valid_rune_mask(&buf, 150.0, 150.0, false, 8);
+        assert!(mask_new_seg[3 + Rune::Bounce as usize], "Modifier set resets in new segment after Trigger");
+        assert!(!mask_new_seg[1], "CAST must be forbidden on unfinished segment after Trigger");
     }
 
     #[test]

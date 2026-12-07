@@ -22,6 +22,16 @@ use std::path::{Path, PathBuf};
 pub const LEAGUE_SIZE: usize = 4;
 pub const ACTION_REPEAT: usize = 4;
 
+pub const PERMANENT_AGENT_NAMES: [&str; 4] = ["Vaelor", "Nyxis", "Kaelen", "Sorin"];
+pub const PERMANENT_AGENT_COLORS: [[f32; 3]; 4] = [
+    [0.95, 0.34, 0.24], // Vaelor: Crimson Flame
+    [0.18, 0.78, 0.98], // Nyxis: Electric Cyan
+    [0.24, 0.88, 0.42], // Kaelen: Emerald Jade
+    [0.76, 0.36, 0.98], // Sorin: Violet Amethyst
+];
+pub const AGENT_INIT_LRS: [f32; 4] = [2.4e-4, 3.0e-4, 3.6e-4, 2.0e-4];
+pub const AGENT_INIT_ENTROPIES: [f32; 4] = [0.010, 0.016, 0.022, 0.028];
+
 #[derive(Debug, Clone, Default)]
 pub struct TrainStepProfile {
     pub sim_step_ms: f64,
@@ -624,7 +634,8 @@ pub struct LeagueManager {
     pub last_sensei_wr_right: f32,
     pub best_sensei_winrate: f32,
     pub best_elo: f32,
-    pub best_guard_policy: Option<SpatialGRUActorCritic>,
+    pub best_guard_policies: Vec<Option<SpatialGRUActorCritic>>,
+    pub best_agent_elos: Vec<f32>,
     pub last_profile: TrainStepProfile,
     pub name_gen: UniqueNameGen,
     pub rng: Xoshiro256PlusPlus,
@@ -632,25 +643,41 @@ pub struct LeagueManager {
 
 impl LeagueManager {
     pub fn new(pop_size: usize, seed: u64) -> Self {
-        let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
+        let rng = Xoshiro256PlusPlus::seed_from_u64(seed);
         let mut name_gen = UniqueNameGen::default();
         let pop = pop_size.max(LEAGUE_SIZE);
         let mut agents = Vec::with_capacity(pop);
         for i in 0..pop {
-            let g = Grimoire::random_free(&mut rng, 3);
-            let name = name_gen.next_unique();
+            let mut agent_rng = Xoshiro256PlusPlus::seed_from_u64(
+                seed ^ ((i as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+            );
+            let g = Grimoire::random_free(&mut agent_rng, 3);
+            let name = if i < PERMANENT_AGENT_NAMES.len() {
+                let _ = name_gen.next_unique();
+                PERMANENT_AGENT_NAMES[i].to_string()
+            } else {
+                name_gen.next_unique()
+            };
+            let color = if i < PERMANENT_AGENT_COLORS.len() {
+                PERMANENT_AGENT_COLORS[i]
+            } else {
+                unique_mage_color(i)
+            };
+            let mut rl_cfg = RlConfig::default();
+            rl_cfg.lr = AGENT_INIT_LRS[i % AGENT_INIT_LRS.len()];
+            rl_cfg.entropy_coef = AGENT_INIT_ENTROPIES[i % AGENT_INIT_ENTROPIES.len()];
             agents.push(LeagueAgent {
                 id: i,
                 name,
-                color: unique_mage_color(i),
+                color,
                 generation: 1,
                 elo: 1000.0,
                 wins: 0,
                 matches: 0,
                 total_weaves: 0,
                 grimoire: g,
-                rl_cfg: RlConfig::default(),
-                policy: SpatialGRUActorCritic::new(&mut rng),
+                rl_cfg,
+                policy: SpatialGRUActorCritic::new(&mut agent_rng),
             });
         }
         Self {
@@ -681,7 +708,8 @@ impl LeagueManager {
             last_sensei_wr_right: 0.0,
             best_sensei_winrate: 0.0,
             best_elo: 1000.0,
-            best_guard_policy: None,
+            best_guard_policies: vec![None; pop],
+            best_agent_elos: vec![1000.0; pop],
             last_profile: TrainStepProfile::default(),
             name_gen,
             rng,
@@ -730,11 +758,13 @@ impl LeagueManager {
     }
 
     pub fn apply_global_hyperparams(&mut self) {
-        let lr = self.global_lr.clamp(1e-5, 3e-3);
-        let ent = self.global_entropy_coef.clamp(0.0, 0.1);
-        for a in &mut self.agents {
-            a.rl_cfg.lr = lr;
-            a.rl_cfg.entropy_coef = ent;
+        let base_lr = self.global_lr.clamp(1e-5, 3e-3);
+        let base_ent = self.global_entropy_coef.clamp(0.0, 0.1);
+        let lr_spread = [0.85_f32, 1.0, 1.15, 0.72];
+        let ent_spread = [0.68_f32, 1.0, 1.32, 1.68];
+        for (i, a) in self.agents.iter_mut().enumerate() {
+            a.rl_cfg.lr = (base_lr * lr_spread[i % 4]).clamp(1e-5, 3e-3);
+            a.rl_cfg.entropy_coef = (base_ent * ent_spread[i % 4]).clamp(0.002, 0.1);
         }
     }
 
@@ -1103,19 +1133,43 @@ impl LeagueManager {
                     sp.agent.policy.adam_v = vec![0.0; pc];
                     sp.agent.policy.adam_t = 0;
                 }
-                // Clone loaded model across the active training pool so TURBO TRAIN continues directly from it!
+                // Load SingleModel into Slot 0 and keep Slots 1..3 as independent sparring agents (ZERO clones!)
                 let pop = self.agents.len().max(LEAGUE_SIZE);
                 let mut new_agents = Vec::with_capacity(pop);
-                for i in 0..pop {
-                    let mut clone_ag = sp.agent.clone();
-                    clone_ag.id = i;
-                    clone_ag.color = unique_mage_color(i);
-                    if i > 0 {
-                        clone_ag.name = format!("{} #{}", sp.agent.name, i + 1);
+                let mut slot0 = sp.agent.clone();
+                slot0.id = 0;
+                slot0.color = PERMANENT_AGENT_COLORS[0];
+                let slot0_name = slot0.name.clone();
+                new_agents.push(slot0);
+
+                for i in 1..pop {
+                    let mut sp_rng = Xoshiro256PlusPlus::seed_from_u64(
+                        self.rng.gen::<u64>() ^ ((i as u64 + 1).wrapping_mul(0xD1B5_4A32_D192_ED03)),
+                    );
+                    let mut name = PERMANENT_AGENT_NAMES[i % PERMANENT_AGENT_NAMES.len()].to_string();
+                    if name == slot0_name {
+                        name = format!("{} Prime", PERMANENT_AGENT_NAMES[(i + 1) % PERMANENT_AGENT_NAMES.len()]);
                     }
-                    new_agents.push(clone_ag);
+                    let mut rl_cfg = RlConfig::default();
+                    rl_cfg.lr = AGENT_INIT_LRS[i % AGENT_INIT_LRS.len()];
+                    rl_cfg.entropy_coef = AGENT_INIT_ENTROPIES[i % AGENT_INIT_ENTROPIES.len()];
+                    new_agents.push(LeagueAgent {
+                        id: i,
+                        name,
+                        color: PERMANENT_AGENT_COLORS[i % PERMANENT_AGENT_COLORS.len()],
+                        generation: sp.meta.generation,
+                        elo: 1000.0,
+                        wins: 0,
+                        matches: 0,
+                        total_weaves: 0,
+                        grimoire: Grimoire::random_free(&mut sp_rng, 3),
+                        rl_cfg,
+                        policy: SpatialGRUActorCritic::new(&mut sp_rng),
+                    });
                 }
                 self.agents = new_agents;
+                self.best_guard_policies = self.agents.iter().map(|a| Some(a.policy.clone())).collect();
+                self.best_agent_elos = self.agents.iter().map(|a| a.elo).collect();
                 self.hall_of_fame.push(HallOfFameEntry {
                     generation: sp.meta.generation,
                     name: format!("{} (Sparring)", sp.agent.name),
@@ -1146,6 +1200,8 @@ impl LeagueManager {
                     }
                 }
                 self.agents = lp.agents;
+                self.best_guard_policies = self.agents.iter().map(|a| Some(a.policy.clone())).collect();
+                self.best_agent_elos = self.agents.iter().map(|a| a.elo).collect();
                 self.hall_of_fame = lp.hall_of_fame;
                 self.generation = lp.meta.generation;
                 self.total_env_steps = lp.meta.total_env_steps;
@@ -1309,39 +1365,42 @@ impl LeagueManager {
 
         self.total_env_steps += all_samples.len() as u64;
 
-        // Train primary agent 0 via true supervised Behavioral Cloning (Cross-Entropy + Aim MSE + Value MSE)
-        let (bc_loss, bc_acc) = self.agents[0].policy.bc_supervised_update(
-            &all_samples,
-            1.5e-3,
-            epochs.max(1),
-            128,
-            &mut self.rng,
-        );
-        // Tighten aim exploration std after BC (std ~= 0.26 instead of 0.70) & use gentle PPO fine-tune LR
-        self.agents[0].policy.aim_log_std = [-1.35, -1.35];
+        // Train ALL 4 independent agents in parallel from their own orthogonal initializations & minibatch orders (NO cloning!)
+        let agent_seeds: Vec<u64> = (0..self.agents.len()).map(|_| self.rng.gen()).collect();
+        let ep_cnt = epochs.max(1);
+        let bc_stats: Vec<(f32, f32)> = self
+            .agents
+            .par_iter_mut()
+            .enumerate()
+            .map(|(i, ag)| {
+                let mut local_rng = Xoshiro256PlusPlus::seed_from_u64(agent_seeds[i]);
+                let lr_i = 1.5e-3 * [0.90_f32, 1.0, 1.12, 0.82][i % 4];
+                let res = ag.policy.bc_supervised_update(&all_samples, lr_i, ep_cnt, 128, &mut local_rng);
+                ag.policy.aim_log_std = [-1.35, -1.35];
+                res
+            })
+            .collect();
+        let (bc_loss, bc_acc) = bc_stats[0];
         self.global_lr = 1.5e-4;
-        self.global_entropy_coef = 0.008;
+        self.global_entropy_coef = 0.012;
         self.apply_global_hyperparams();
-        // Copy BC-trained base weights across the league population so all agents start sighted & skilled
-        let trained_policy = self.agents[0].policy.clone();
-        for a in self.agents.iter_mut().skip(1) {
-            a.policy = trained_policy.clone();
-        }
-        // Seed Hall of Fame with the BC checkpoint for Anti-Forgetting sparring
+
+        // Seed Hall of Fame with Agent 0's BC checkpoint & personal best guards for all 4 agents
         self.hall_of_fame.push(HallOfFameEntry {
             generation: self.generation,
             name: format!("{} (BC Seed)", self.agents[0].name),
             elo: 1050.0,
             grimoire: self.agents[0].grimoire.clone(),
-            policy: Some(trained_policy.clone()),
+            policy: Some(self.agents[0].policy.clone()),
         });
+        self.best_guard_policies = self.agents.iter().map(|a| Some(a.policy.clone())).collect();
+        self.best_agent_elos = self.agents.iter().map(|a| a.elo).collect();
         self.sensei_pretrained = true;
         self.last_ppo_stats.policy_loss = bc_loss;
 
         let (wr_tot, wr_l, wr_r) = self.evaluate_vs_sensei_split(8);
         if wr_tot >= self.best_sensei_winrate {
             self.best_sensei_winrate = wr_tot;
-            self.best_guard_policy = Some(self.agents[0].policy.clone());
         }
         (bc_loss, bc_acc, wr_tot, wr_l, wr_r)
     }
@@ -1421,7 +1480,6 @@ impl LeagueManager {
     }
 
     pub fn run_parallel_training_round(&mut self, num_arenas: usize, steps_per_arena: usize) {
-        self.apply_global_hyperparams();
         let pop = self.agents.len();
         let max_len = self.curriculum_max_runes();
         let tmode = self.train_mode;
@@ -1451,12 +1509,15 @@ impl LeagueManager {
 
         let mut tasks = Vec::with_capacity(num_arenas);
         for a in 0..num_arenas {
+            // Always field distinct league agents (shuffled permutation of 0..pop) — never clones vs clones!
+            let mut perm: Vec<usize> = (0..pop).collect();
+            for i in (1..perm.len()).rev() {
+                let j = self.rng.gen_range(0..=i);
+                perm.swap(i, j);
+            }
             let mut ids = [0usize; 4];
             for k in 0..4 {
-                ids[k] = self.rng.gen_range(0..pop);
-            }
-            if ids[1] == ids[0] && pop > 1 {
-                ids[1] = (ids[0] + 1) % pop;
+                ids[k] = perm[k % perm.len()];
             }
             let biome = Biome::ALL[(a + self.generation as usize) % Biome::ALL.len()];
             let swap_sides = self.rng.gen_bool(0.5);
@@ -1874,30 +1935,44 @@ impl LeagueManager {
         if self.generation % 4 == 0 {
             self.pbt_evolve_step();
         }
+        // Personal per-agent best snapshot tracking (each agent rolls back ONLY to its own best weights!)
+        if self.best_guard_policies.len() < self.agents.len() {
+            self.best_guard_policies.resize(self.agents.len(), None);
+        }
+        if self.best_agent_elos.len() < self.agents.len() {
+            self.best_agent_elos.resize(self.agents.len(), 1000.0);
+        }
+        for i in 0..self.agents.len() {
+            if self.agents[i].elo > self.best_agent_elos[i] + 15.0 || self.best_guard_policies[i].is_none() {
+                self.best_agent_elos[i] = self.agents[i].elo;
+                self.best_guard_policies[i] = Some(self.agents[i].policy.clone());
+            }
+        }
+
         if sensei_games > 0 {
             let wr = sensei_wins as f32 / sensei_games as f32;
             self.last_sensei_winrate = wr;
             if wr > self.best_sensei_winrate {
                 self.best_sensei_winrate = wr;
-                let top = self.top_agent_index();
-                self.best_guard_policy = Some(self.agents[top].policy.clone());
+                for i in 0..self.agents.len() {
+                    self.best_guard_policies[i] = Some(self.agents[i].policy.clone());
+                }
             } else if self.sensei_pretrained
                 && self.best_sensei_winrate >= 0.35
                 && wr + 0.25 < self.best_sensei_winrate
                 && sensei_games >= 4
             {
-                // Anti-degradation guard (ported from elementa-rl): restore weakest agent from best checkpoint & lower LR
-                if let Some(ref guard) = self.best_guard_policy {
-                    let worst = self
-                        .agents
-                        .iter()
-                        .enumerate()
-                        .min_by(|(_, a), (_, b)| a.elo.total_cmp(&b.elo))
-                        .map(|(i, _)| i)
-                        .unwrap_or(0);
-                    self.agents[worst].policy = guard.clone();
-                    self.global_lr = (self.global_lr * 0.85).max(5e-5);
-                    self.apply_global_hyperparams();
+                // Personal anti-degradation guard: restore weakest agent ONLY from its own best snapshot
+                let worst = self
+                    .agents
+                    .iter()
+                    .enumerate()
+                    .min_by(|(_, a), (_, b)| a.elo.total_cmp(&b.elo))
+                    .map(|(i, _)| i)
+                    .unwrap_or(0);
+                if let Some(ref own_guard) = self.best_guard_policies[worst] {
+                    self.agents[worst].policy = own_guard.clone();
+                    self.agents[worst].rl_cfg.lr = (self.agents[worst].rl_cfg.lr * 0.85).max(5e-5);
                 }
             }
         }
@@ -1906,7 +1981,6 @@ impl LeagueManager {
         let top_elo = self.agents[top_idx].elo;
         if top_elo > self.best_elo + 20.0 {
             self.best_elo = top_elo;
-            self.best_guard_policy = Some(self.agents[top_idx].policy.clone());
         }
         let mut eval_wall_ms = 0.0_f64;
         if self.ppo_updates % 30 == 0 && self.sensei_pretrained {
@@ -1915,13 +1989,12 @@ impl LeagueManager {
             eval_wall_ms = te.elapsed().as_secs_f64() * 1000.0;
             if wr_tot >= self.best_sensei_winrate {
                 self.best_sensei_winrate = wr_tot;
-                self.best_guard_policy = Some(self.agents[top_idx].policy.clone());
+                self.best_guard_policies[top_idx] = Some(self.agents[top_idx].policy.clone());
             } else if wr_tot + 0.25 < self.best_sensei_winrate {
-                // Anti-degradation rollback for top agent if PPO drifted too far
-                if let Some(ref guard) = self.best_guard_policy {
-                    self.agents[top_idx].policy = guard.clone();
-                    self.global_lr = (self.global_lr * 0.8).max(5e-5);
-                    self.apply_global_hyperparams();
+                // Personal rollback for top agent ONLY to its own best snapshot
+                if let Some(ref own_guard) = self.best_guard_policies[top_idx] {
+                    self.agents[top_idx].policy = own_guard.clone();
+                    self.agents[top_idx].rl_cfg.lr = (self.agents[top_idx].rl_cfg.lr * 0.8).max(5e-5);
                 }
             }
         }
@@ -1998,37 +2071,22 @@ impl LeagueManager {
             self.hall_of_fame.remove(0);
         }
 
-        let max_runes = self.curriculum_max_runes();
-        let replace_count = (self.agents.len() / 4).max(1);
-        for k in 0..replace_count {
+        // Hyperparameters-ONLY PBT (v2.2.1): NEVER copy neural weights or overwrite agent names!
+        // Each of the 4 permanent agent lines keeps its own independent weights, name, and color.
+        let best_lr = self.agents[best_id].rl_cfg.lr;
+        let best_ent = self.agents[best_id].rl_cfg.entropy_coef;
+        let tune_count = (self.agents.len() / 2).max(1);
+        for k in 0..tune_count {
             let weak_id = order[self.agents.len() - 1 - k];
-            let parent_a = order[k % replace_count];
-            let parent_b = order[(k + 1) % replace_count.max(2).min(self.agents.len())];
-
-            let parent_name = self.agents[parent_a].name.clone();
-            let mut child_grimoire = if self.rng.gen_bool(0.5) {
-                Grimoire::crossover(
-                    &self.agents[parent_a].grimoire,
-                    &self.agents[parent_b].grimoire,
-                    &mut self.rng,
-                )
-            } else {
-                self.agents[parent_a].grimoire.clone()
-            };
-            child_grimoire = child_grimoire.mutate(&mut self.rng, max_runes);
-
-            let parent_policy = self.agents[parent_a].policy.clone();
-            let mut child_cfg = self.agents[parent_a].rl_cfg.clone();
-            let lr_mult = if self.rng.gen_bool(0.5) { 1.2 } else { 0.82 };
-            child_cfg.lr = (child_cfg.lr * lr_mult).clamp(5e-5, 4e-4);
-            child_cfg.entropy_coef = (child_cfg.entropy_coef * 0.98).clamp(0.003, 0.04);
-
-            self.agents[weak_id].policy = parent_policy;
-            self.agents[weak_id].grimoire = child_grimoire;
-            self.agents[weak_id].rl_cfg = child_cfg;
-            self.agents[weak_id].elo = (self.agents[parent_a].elo + 1000.0) * 0.5;
-            self.agents[weak_id].name = self.name_gen.next_descendant(&parent_name);
-            self.agents[weak_id].generation = self.generation;
+            if weak_id == best_id {
+                continue;
+            }
+            let lr_mult = if self.rng.gen_bool(0.5) { 1.18 } else { 0.84 };
+            let ent_mult = if self.rng.gen_bool(0.5) { 1.15 } else { 0.88 };
+            let blended_lr = 0.5 * self.agents[weak_id].rl_cfg.lr + 0.5 * best_lr;
+            let blended_ent = 0.5 * self.agents[weak_id].rl_cfg.entropy_coef + 0.5 * best_ent;
+            self.agents[weak_id].rl_cfg.lr = (blended_lr * lr_mult).clamp(5e-5, 4.5e-4);
+            self.agents[weak_id].rl_cfg.entropy_coef = (blended_ent * ent_mult).clamp(0.004, 0.04);
         }
     }
 }

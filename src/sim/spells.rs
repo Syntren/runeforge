@@ -460,7 +460,7 @@ impl SimState {
             });
             self.execute_weave(mage_id, wt, origin_x, origin_y, dir_x, dir_y, target_x, target_y);
             self.push_event(
-                format!("M{} DUAL-WEAVE: {}!", mage_id + 1, wt.name()),
+                format!("{} DUAL-WEAVE: {}!", self.mages[mage_id].name, wt.name()),
                 col_b,
             );
             self.weave_counts[(wt as usize).min(5)] += 1;
@@ -909,8 +909,13 @@ impl SimState {
             if let Some(m) = self.mages.get_mut(ref_id) {
                 m.reflects += 1;
             }
+            let rname = self
+                .mages
+                .get(ref_id)
+                .map(|m| m.name.clone())
+                .unwrap_or_else(|| format!("M{}", ref_id + 1));
             self.push_event(
-                format!("M{} REFLECTED BEAM!", ref_id + 1),
+                format!("{rname} REFLECTED BEAM!"),
                 [0.9, 0.96, 1.0],
             );
             // Mirror beam back toward original caster (bounded to prevent Reflect<->Reflect infinite ping-pong!)
@@ -1583,7 +1588,12 @@ impl SimState {
                     color: [0.92, 0.96, 1.0],
                     life: 0.25,
                 });
-                self.push_event(format!("M{} REFLECTED!", ref_id + 1), [0.9, 0.96, 1.0]);
+                let rname = self
+                    .mages
+                    .get(ref_id)
+                    .map(|m| m.name.clone())
+                    .unwrap_or_else(|| format!("M{}", ref_id + 1));
+                self.push_event(format!("{rname} REFLECTED!"), [0.9, 0.96, 1.0]);
                 self.projectiles[pi] = p;
                 pi += 1;
                 continue;
@@ -1721,7 +1731,7 @@ impl SimState {
     }
 
     pub fn push_event(&mut self, text: String, color: [f32; 3]) {
-        if self.combat_log.len() >= 50 {
+        if self.combat_log.len() >= 40 {
             self.combat_log.remove(0);
         }
         self.combat_log.push(CombatEvent {

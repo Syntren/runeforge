@@ -101,13 +101,21 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     var base_col = mix(sky_top, sky_bot, y_t);
 
-    // Subtle twinkling stars in Dusk/Night
-    if (cam.tod > 0.5 && y_t < 0.65) {
-        let star_cell = floor(world_xy * 0.055);
+    // Crisp 1-2px circular twinkling star dots in Dusk/Night
+    if (cam.tod > 0.5 && y_t < 0.68) {
+        let star_grid = world_xy * 0.045;
+        let star_cell = floor(star_grid);
+        let star_f = fract(star_grid);
         let h = hash21(star_cell);
-        if (h > 0.992) {
-            let tw = 0.5 + 0.5 * sin(cam.time * 3.0 + h * 90.0);
-            base_col = base_col + vec3<f32>(0.75, 0.82, 1.0) * (tw * (1.0 - y_t));
+        if (h > 0.92) {
+            let jx = 0.2 + 0.6 * hash21(star_cell + vec2<f32>(17.3, 41.7));
+            let jy = 0.2 + 0.6 * hash21(star_cell + vec2<f32>(93.1, 11.9));
+            let d = length(star_f - vec2<f32>(jx, jy));
+            let star_r = mix(0.045, 0.085, hash21(star_cell + vec2<f32>(5.2, 7.8)));
+            let dot_mask = smoothstep(star_r, star_r * 0.2, d);
+            let tw = 0.55 + 0.45 * sin(cam.time * (2.0 + h * 3.0) + h * 90.0);
+            let night_fade = select(0.55, 1.0, cam.tod > 1.5);
+            base_col = base_col + vec3<f32>(0.85, 0.90, 1.0) * (dot_mask * tw * night_fade * (1.0 - y_t));
         }
     }
 

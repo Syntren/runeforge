@@ -1255,8 +1255,7 @@ struct InputState {
     jump: bool,
     lmb: bool,
     rmb: bool,
-    q_key: bool,
-    e_key: bool,
+    clear_req: bool,
     cursor_px: [f32; 2],
 }
 
@@ -1328,7 +1327,6 @@ impl RuneForgeApp {
                 }
                 FighterController::HumanP1 => {
                     self.sim.mages[i].name = "Player 1".to_string();
-                    self.sim.mages[i].set_grimoire(self.ui_state.forge_grimoire.clone());
                 }
                 FighterController::SenseiScript => {}
             }
@@ -1550,13 +1548,6 @@ impl RuneForgeApp {
                 }
             }
         }
-        if let Some(target_mode) = self.ui_state.apply_p1_grimoire.take() {
-            self.ui_state.selected_mode = target_mode;
-            self.ui_state.fighter_controllers[0] = FighterController::HumanP1;
-            self.sim = SimState::new(self.seed, target_mode, self.ui_state.selected_biome);
-            self.sync_sim_fighters();
-        }
-
         if self.ui_state.start_live_tournament_req {
             self.ui_state.start_live_tournament_req = false;
             self.ui_state.tournament = Some(LiveTournament::start_from_league(&self.league));
@@ -1751,29 +1742,28 @@ impl RuneForgeApp {
                 let inp = match ctrl {
                     FighterController::HumanP1 => {
                         let move_dir = (self.input.right as i8) - (self.input.left as i8);
-                        let main_hand_cast = if self.input.lmb {
-                            1
-                        } else if self.input.q_key {
-                            2
-                        } else {
-                            0
-                        };
-                        let off_hand_cast = if self.input.rmb {
-                            1
-                        } else if self.input.e_key {
-                            2
-                        } else {
-                            0
-                        };
+                        let mut main_rune_action = if self.input.lmb { 1 } else { 0 };
+                        let mut off_rune_action = if self.input.rmb { 1 } else { 0 };
+                        if self.input.clear_req {
+                            self.input.clear_req = false;
+                            main_rune_action = 2;
+                            off_rune_action = 2;
+                        } else if let Some((is_off, act)) = self.ui_state.p1_pending_rune_act.take() {
+                            if is_off {
+                                off_rune_action = act;
+                            } else {
+                                main_rune_action = act;
+                            }
+                        }
                         MageInput {
                             move_dir,
                             jump: self.input.jump,
                             aim_target_x: p1_world_x.clamp(0.0, WORLD_W),
                             aim_target_y: p1_world_y.clamp(0.0, WORLD_H),
-                            main_hand_cast,
-                            off_hand_cast,
-                            main_rune_action: 0,
-                            off_rune_action: 0,
+                            main_hand_cast: 0,
+                            off_hand_cast: 0,
+                            main_rune_action,
+                            off_rune_action,
                             off_hand_mode: self.ui_state.p1_off_mode,
                         }
                     }
@@ -2090,7 +2080,7 @@ impl ApplicationHandler for RuneForgeApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gpu.is_none() {
             let attrs = Window::default_attributes()
-                .with_title("RuneForge v2.2.0 — 40-Rune Live Weaving, BC+PPO League & Spatial Deep RL")
+                .with_title("RuneForge v2.2.1 — 40-Rune Live Weaving, 4 Independent Agents & Spatial Deep RL")
                 .with_inner_size(LogicalSize::new(1440.0, 860.0));
             let window = Arc::new(
                 event_loop
@@ -2149,8 +2139,12 @@ impl ApplicationHandler for RuneForgeApp {
                         }
                         KeyCode::KeyS | KeyCode::ArrowDown => self.input.down = pressed,
                         KeyCode::Space => self.input.jump = pressed,
-                        KeyCode::KeyQ => self.input.q_key = pressed,
-                        KeyCode::KeyE => self.input.e_key = pressed,
+                        KeyCode::KeyR if pressed && !kev.repeat && is_p1 => {
+                            self.input.clear_req = true;
+                        }
+                        KeyCode::Tab if pressed && !kev.repeat && is_p1 => {
+                            self.ui_state.p1_weave_off_hand = !self.ui_state.p1_weave_off_hand;
+                        }
                         KeyCode::KeyC if pressed && !kev.repeat => {
                             self.ui_state.reset_cam_req = true;
                         }

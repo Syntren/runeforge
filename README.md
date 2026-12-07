@@ -1,14 +1,15 @@
-# RuneForge (v2.2.0)
+# RuneForge (v2.2.1)
 
 **RuneForge** is a high-performance 2D Deep RL elemental mage combat arena built from scratch in **100% stable Rust**. Inspired by the physical dual-hand combat of *ElementaRL* and the sequential spellcrafting of *Noita / Ars Nouveau / Magicka*, mages weave custom spells **live during combat from all 40 runes**, perceive the entire arena through **2D Spatial Vision**, read their opponent's live hand telegraphs & cast history, and adapt across **Best-of-3** rounds using a persistent **`minGRU`** hidden state.
 
 ---
 
-## Highlights (v2.0.0 – v2.2.0)
+## Highlights (v2.0.0 – v2.2.1)
 
 - **Real-Time 40-Rune Live Weaving**: Both Main Hand and Off Hand maintain independent `LiveRuneBuffer` states (`4 ticks/rune`, `43` discrete actions: `Wait`, `Cast`, `Clear`, + all `40` runes) enforced by strict step-wise `-1e9` grammar & mana masking.
 - **Ultra-Fast v2.2.0 RL Engine (`96,733 agent_steps/s` / `32,242 arena_steps/s` end-to-end on CPU, `13.4×` over v2.1.0)**:
-  - **4-Agent Active League (`LEAGUE_SIZE = 4`)** with parallel zero-alloc per-agent updates, **4-Mage Tournament Bracket** (`Semifinals → Grand Final`), and **Anti-Forgetting Opponent Pool** (35% live self-play, 35% Hall of Fame snapshots, 30% Sighted Sensei v2).
+  - **4 Permanent Independent Agents (`Vaelor`, `Nyxis`, `Kaelen`, `Sorin`, zero clone monoculture)**: distinct orthogonal weight initializations, contrasting colors, diverse exploration profiles, hyperparameters-only PBT (never copying weights or names between agents), personal per-agent degradation rollback guards, **4-Mage Tournament Bracket** (`Semifinals → Grand Final`), and **Anti-Forgetting Opponent Pool**.
+- **Strict Anti-Spam Live Grammar & Clean 4-Tab UI (`Arena | Tournament | Analytics | Models & Train`)**: max 2 unique modifiers per segment (no duplicate modifier spam or dangling trigger/delivery tails), compact live 40-rune weaving bar in `Play P1` / `Sandbox`, Mage-vs-Mage elastic body separation, 40-entry live `Combat Events` feed, and crisp circular twinkling night stars.
   - **Compact SOTA Architecture (`~84K` params)**: `SpatialEncoder(152→48, SiLU)` + `MLP(240→128, RMSNorm + SiLU)` + **Residual `minGRU(128)`** (Feng et al., ICLR 2025) with 16-step zero-matmul **Truncated BPTT**, **Symlog Value Targets** (DreamerV3), **`target_kl` early stopping**, and **`faer` BLAS-level AVX2/AVX-512 GEMM** for both BC and PPO.
   - **`ACTION_REPEAT = 4`** aligned 1:1 with `RUNE_CHANNEL_TICKS = 4` (full 60 Hz physics preserved), **Exact Horizontal Mirror Augmentation (`Left ↔ Right`)**, **3–5-Rune Sensei v2** combos, and **30-Match Deterministic Eval Suite (`--eval-model`)**.
 - **Clean 2-Row Top Bar & Full `Models & Train` Manager**:

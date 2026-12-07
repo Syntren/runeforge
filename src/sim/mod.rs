@@ -260,11 +260,41 @@ impl SimState {
                 }
             }
         }
+        let target_name = self
+            .mages
+            .get(target_id)
+            .map(|m| m.name.clone())
+            .unwrap_or_else(|| format!("M{}", target_id + 1));
         if died {
-            self.push_event(
-                format!("M{} ELIMINATED!", target_id + 1),
-                [1.0, 0.35, 0.30],
-            );
+            let msg = if let Some(att) = attacker_id {
+                if att != target_id {
+                    let att_name = self
+                        .mages
+                        .get(att)
+                        .map(|m| m.name.clone())
+                        .unwrap_or_else(|| format!("M{}", att + 1));
+                    format!("{att_name} ELIMINATED {target_name}!")
+                } else {
+                    format!("{target_name} ELIMINATED!")
+                }
+            } else {
+                format!("{target_name} ELIMINATED!")
+            };
+            self.push_event(msg, [1.0, 0.35, 0.30]);
+        } else if dmg >= 8.0 {
+            if let Some(att) = attacker_id {
+                if att != target_id {
+                    let (att_name, att_col) = self
+                        .mages
+                        .get(att)
+                        .map(|m| (m.name.clone(), m.color))
+                        .unwrap_or_else(|| (format!("M{}", att + 1), [1.0, 0.78, 0.4]));
+                    self.push_event(
+                        format!("{att_name} hit {target_name} (-{dmg:.0} HP)"),
+                        att_col,
+                    );
+                }
+            }
         }
         dmg
     }
@@ -682,6 +712,51 @@ impl SimState {
             m.step_cape(wx, wy, FIXED_DT);
         }
 
+        // Soft elastic Mage-vs-Mage body separation (prevents mages overlapping in the same pixel)
+        let min_dist = 2.0 * MAGE_RADIUS;
+        let min_dist2 = min_dist * min_dist;
+        let n_mages = self.mages.len();
+        for i in 0..n_mages {
+            if !self.mages[i].alive {
+                continue;
+            }
+            for j in (i + 1)..n_mages {
+                if !self.mages[j].alive {
+                    continue;
+                }
+                let dx = self.mages[j].x - self.mages[i].x;
+                let dy = self.mages[j].y - self.mages[i].y;
+                let d2 = dx * dx + dy * dy;
+                if d2 < min_dist2 {
+                    let (nx, ny, dist) = if d2 > 1e-6 {
+                        let d = d2.sqrt();
+                        (dx / d, dy / d, d)
+                    } else {
+                        (if (i + j) % 2 == 0 { 1.0 } else { -1.0 }, 0.0, 0.0)
+                    };
+                    let overlap = min_dist - dist;
+                    let half = overlap * 0.52;
+                    let ix = (self.mages[i].x - nx * half).clamp(MAGE_RADIUS, WORLD_W - MAGE_RADIUS);
+                    let iy = (self.mages[i].y - ny * half).clamp(MAGE_RADIUS, WORLD_H - MAGE_RADIUS);
+                    let jx = (self.mages[j].x + nx * half).clamp(MAGE_RADIUS, WORLD_W - MAGE_RADIUS);
+                    let jy = (self.mages[j].y + ny * half).clamp(MAGE_RADIUS, WORLD_H - MAGE_RADIUS);
+                    if !self.terrain.is_solid_world(ix, iy) {
+                        self.mages[i].x = ix;
+                        self.mages[i].y = iy;
+                    }
+                    if !self.terrain.is_solid_world(jx, jy) {
+                        self.mages[j].x = jx;
+                        self.mages[j].y = jy;
+                    }
+                    let push_v = overlap * 10.0;
+                    self.mages[i].vx -= nx * push_v;
+                    self.mages[i].vy -= ny * push_v * 0.5;
+                    self.mages[j].vx += nx * push_v;
+                    self.mages[j].vy += ny * push_v * 0.5;
+                }
+            }
+        }
+
         for (tid, dmg) in dot_damage {
             self.apply_damage(tid, None, dmg);
         }
@@ -944,5 +1019,33 @@ mod tests {
         sim.cast_spell(1, 3, OffHandMode::Guard);
         assert_eq!(sim.mages[1].statuses.burning, 0.0);
         assert!(sim.mages[1].statuses.cleanse_immunity > 1.0);
+    }
+
+    #[test]
+    fn test_mage_body_separation() {
+        let mut sim = SimState::new(77, ArenaMode::Duel1v1, Biome::ShatteredSkyIslands);
+        sim.terrain.cells.fill(Material::Empty);
+        // Place two mages at the exact same pixel
+        sim.mages[0].x = 1200.0;
+        sim.mages[0].y = 600.0;
+        sim.mages[1].x = 1200.0;
+        sim.mages[1].y = 600.0;
+        sim.mages[0].vx = 0.0;
+        sim.mages[0].vy = 0.0;
+        sim.mages[1].vx = 0.0;
+        sim.mages[1].vy = 0.0;
+
+        for _ in 0..5 {
+            sim.step();
+        }
+        let dx = sim.mages[1].x - sim.mages[0].x;
+        let dy = sim.mages[1].y - sim.mages[0].y;
+        let dist = (dx * dx + dy * dy).sqrt();
+        assert!(
+            dist >= 2.0 * MAGE_RADIUS - 0.5,
+            "Overlapping mages must separate to >= 2*MAGE_RADIUS ({}), got {:.2}",
+            2.0 * MAGE_RADIUS,
+            dist
+        );
     }
 }

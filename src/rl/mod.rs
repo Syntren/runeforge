@@ -514,4 +514,59 @@ mod tests {
         assert_eq!(ma.move_dir, 0);
         assert_eq!(ma.main_hand, 5);
     }
+
+    #[test]
+    fn test_league_no_clone_monoculture() {
+        let mut league = LeagueManager::new(LEAGUE_SIZE, 2026);
+        assert_eq!(league.agents.len(), 4);
+        let init_names: Vec<String> = league.agents.iter().map(|a| a.name.clone()).collect();
+        let unique_init: std::collections::HashSet<&String> = init_names.iter().collect();
+        assert_eq!(unique_init.len(), 4, "All 4 league agents must have distinct permanent names");
+
+        // Record distinct initial weights across all 4 agents
+        let init_w: Vec<f32> = league.agents.iter().map(|a| a.policy.fc_fused.w[0]).collect();
+        for i in 0..4 {
+            for j in (i + 1)..4 {
+                assert!(
+                    (init_w[i] - init_w[j]).abs() > 1e-6,
+                    "Agents {i} and {j} must start with distinct weights"
+                );
+            }
+        }
+
+        // Skew Elo and run multiple PBT evolve steps: names and weights must NEVER be cloned!
+        league.agents[0].elo = 1280.0;
+        league.agents[1].elo = 1120.0;
+        league.agents[2].elo = 980.0;
+        league.agents[3].elo = 860.0;
+        for _ in 0..5 {
+            league.pbt_evolve_step();
+        }
+
+        let after_names: Vec<String> = league.agents.iter().map(|a| a.name.clone()).collect();
+        assert_eq!(after_names, init_names, "PBT must NEVER overwrite permanent agent names");
+        for i in 0..4 {
+            assert_eq!(
+                league.agents[i].policy.fc_fused.w[0], init_w[i],
+                "PBT must NEVER copy weights from one agent to another (agent {i})"
+            );
+        }
+        for i in 0..4 {
+            for j in (i + 1)..4 {
+                assert!(
+                    (league.agents[i].policy.fc_fused.w[0] - league.agents[j].policy.fc_fused.w[0]).abs() > 1e-6,
+                    "Agents {i} and {j} must remain non-clones after PBT"
+                );
+            }
+        }
+
+        // Tournament bracket must field all 4 distinct agents
+        let tourney = LiveTournament::start_from_league(&league);
+        let mut tourney_ids = std::collections::HashSet::new();
+        for m in &tourney.matches {
+            tourney_ids.insert(m.a_id);
+            tourney_ids.insert(m.b_id);
+        }
+        assert_eq!(tourney_ids.len(), 4, "4-Mage Tournament must field all 4 distinct agents");
+    }
 }

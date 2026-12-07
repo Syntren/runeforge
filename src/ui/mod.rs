@@ -4,7 +4,7 @@ use crate::rl::{
     LOCAL_H, LOCAL_W, OPP_BASE,
 };
 use std::path::PathBuf;
-use crate::runes::{Grimoire, OffHandMode, Rune, RuneCategory, WeaveType};
+use crate::runes::{valid_rune_mask, OffHandMode, Rune, WeaveType};
 use crate::sim::{
     ArenaMode, Biome, Material, ParticleKind, SimState, TimeOfDay, Weather, GRID_H, GRID_W,
     MAGE_MAX_HP, MAGE_MAX_MANA, WORLD_H, WORLD_W,
@@ -38,7 +38,6 @@ impl SimSpeed {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiTab {
     Arena,
-    GrimoireForge,
     LeagueTournament,
     Models,
     Analytics,
@@ -56,13 +55,12 @@ pub struct UiState {
     pub reset_requested: bool,
     pub selected_biome: Biome,
     pub selected_mode: ArenaMode,
-    pub forge_grimoire: Grimoire,
-    pub forge_active_slot: usize,
-    pub apply_p1_grimoire: Option<ArenaMode>,
     pub run_training_gen: bool,
     pub run_sensei_warmup: bool,
     pub status_msg: String,
     pub p1_off_mode: OffHandMode,
+    pub p1_weave_off_hand: bool,
+    pub p1_pending_rune_act: Option<(bool, u8)>,
     // Models & Train (v2.0.1)
     pub loaded_models: Vec<ModelSnapshot>,
     pub checkpoint_metas: Vec<CheckpointMeta>,
@@ -117,13 +115,12 @@ impl Default for UiState {
             reset_requested: false,
             selected_biome: Biome::GrandMageSpire,
             selected_mode: ArenaMode::Duel1v1, // Default startup mode: 1v1 Duel!
-            forge_grimoire: Grimoire::pyro_weaver(),
-            forge_active_slot: 0,
-            apply_p1_grimoire: None,
             run_training_gen: false,
             run_sensei_warmup: false,
             status_msg: String::new(),
             p1_off_mode: OffHandMode::Converge,
+            p1_weave_off_hand: false,
+            p1_pending_rune_act: None,
             loaded_models: Vec::new(),
             checkpoint_metas: Vec::new(),
             fighter_controllers: [
@@ -193,12 +190,11 @@ pub fn draw_ui(
     egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
         // ROW 1: Navigation tabs + always-visible Save/Load buttons + Active Trainer Badge
         ui.horizontal_wrapped(|ui| {
-            ui.strong("RuneForge v2.2.0");
+            ui.strong("RuneForge v2.2.1");
             ui.separator();
 
             for (tab, label) in [
                 (UiTab::Arena, "Arena"),
-                (UiTab::GrimoireForge, "Grimoire Forge"),
                 (UiTab::LeagueTournament, "Tournament"),
                 (UiTab::Analytics, "Analytics"),
                 (UiTab::Models, "Models & Train"),
@@ -268,8 +264,22 @@ pub fn draw_ui(
                             .selectable_value(&mut ui_state.selected_mode, m, mode_name(m))
                             .clicked()
                         {
-                            if m == ArenaMode::PlayP1 {
-                                ui_state.fighter_controllers[0] = FighterController::HumanP1;
+                            match m {
+                                ArenaMode::PlayP1 | ArenaMode::Sandbox => {
+                                    ui_state.fighter_controllers[0] = FighterController::HumanP1;
+                                    ui_state.fighter_controllers[1] = FighterController::NeuralNet(1);
+                                    ui_state.fighter_controllers[2] = FighterController::NeuralNet(2);
+                                    ui_state.fighter_controllers[3] = FighterController::NeuralNet(3);
+                                }
+                                ArenaMode::Ffa4 | ArenaMode::Team2v2 => {
+                                    ui_state.fighter_controllers = [
+                                        FighterController::NeuralNet(0),
+                                        FighterController::NeuralNet(1),
+                                        FighterController::NeuralNet(2),
+                                        FighterController::NeuralNet(3),
+                                    ];
+                                }
+                                _ => {}
                             }
                             ui_state.reset_requested = true;
                         }
@@ -472,7 +482,6 @@ pub fn draw_ui(
 
     match ui_state.tab {
         UiTab::Arena => draw_arena_overlay(ctx, sim, league, ui_state, cam_rect_world),
-        UiTab::GrimoireForge => draw_grimoire_forge(ctx, ui_state),
         UiTab::LeagueTournament => draw_league_tab(ctx, league, ui_state),
         UiTab::Models => draw_models_tab(ctx, league, ui_state),
         UiTab::Analytics => draw_analytics_tab(ctx, league),
@@ -486,37 +495,116 @@ fn draw_arena_overlay(
     ui_state: &mut UiState,
     cam_rect_world: [f32; 4],
 ) {
+    let show_live_bar = ui_state.selected_mode == ArenaMode::PlayP1
+        || ui_state.selected_mode == ArenaMode::Sandbox
+        || ui_state.fighter_controllers[0] == FighterController::HumanP1;
+
+    // Compact Live 40-Rune Weaving Bar ONLY for Play P1 & Sandbox (fair 4 ticks/rune cadence!)
+    if show_live_bar && !sim.mages.is_empty() {
+        let p1 = &sim.mages[0];
+        let active_buf = if ui_state.p1_weave_off_hand {
+            &p1.off_buf
+        } else {
+            &p1.main_buf
+        };
+        let mask = valid_rune_mask(
+            active_buf,
+            p1.mana,
+            MAGE_MAX_MANA,
+            p1.statuses.silenced > 0.0,
+            sim.max_live_buffer_len,
+        );
+        egui::TopBottomPanel::bottom("live_weave_bar").show(ctx, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let hand_label = if ui_state.p1_weave_off_hand {
+                    "Weaving: OFF HAND (RMB=CAST)"
+                } else {
+                    "Weaving: MAIN HAND (LMB=CAST)"
+                };
+                if ui
+                    .button(egui::RichText::new(hand_label).strong().color(
+                        if ui_state.p1_weave_off_hand {
+                            egui::Color32::from_rgb(115, 215, 255)
+                        } else {
+                            egui::Color32::from_rgb(255, 200, 110)
+                        },
+                    ))
+                    .on_hover_text("Switch active weaving hand (Tab)")
+                    .clicked()
+                {
+                    ui_state.p1_weave_off_hand = !ui_state.p1_weave_off_hand;
+                }
+                if ui.small_button("CAST Main (LMB)").clicked() {
+                    ui_state.p1_pending_rune_act = Some((false, 1));
+                }
+                if ui.small_button("CAST Off (RMB)").clicked() {
+                    ui_state.p1_pending_rune_act = Some((true, 1));
+                }
+                if ui.small_button("CLEAR (R)").clicked() {
+                    ui_state.p1_pending_rune_act = Some((ui_state.p1_weave_off_hand, 2));
+                }
+                ui.separator();
+                ui.small(
+                    egui::RichText::new(format!("Main: {}", p1.main_buf.display_live()))
+                        .color(egui::Color32::from_rgb(255, 200, 110)),
+                );
+                ui.separator();
+                ui.small(
+                    egui::RichText::new(format!("Off: {}", p1.off_buf.display_live()))
+                        .color(egui::Color32::from_rgb(115, 215, 255)),
+                );
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(3.0, 2.0);
+                for (i, &r) in Rune::ALL.iter().enumerate() {
+                    let allowed = mask[3 + i];
+                    let c = r.color();
+                    let col = if allowed {
+                        egui::Color32::from_rgb(
+                            (c[0] * 255.0) as u8,
+                            (c[1] * 255.0) as u8,
+                            (c[2] * 255.0) as u8,
+                        )
+                    } else {
+                        egui::Color32::from_gray(85)
+                    };
+                    let btn = egui::Button::new(egui::RichText::new(r.name()).size(11.0).color(col))
+                        .min_size(egui::vec2(0.0, 18.0));
+                    if ui.add_enabled(allowed, btn).clicked() {
+                        ui_state.p1_pending_rune_act =
+                            Some((ui_state.p1_weave_off_hand, (i as u8) + 3));
+                    }
+                }
+            });
+        });
+    }
+
     egui::SidePanel::right("live_grimoires")
         .default_width(315.0)
         .show(ctx, |ui| {
-            if ui_state.selected_mode == ArenaMode::PlayP1 {
+            if show_live_bar {
                 let mode_str = match ui_state.p1_off_mode {
                     OffHandMode::Converge => "CONVERGE (Dual-Weave)",
-                    OffHandMode::Guard => "GUARD (Local Defense/Dash)",
+                    OffHandMode::Guard => "GUARD (Defense)",
                 };
-                ui.group(|ui| {
-                    ui.strong("Play P1 Controls");
-                    ui.small("A/D Move | W/Space Jump | Mouse Aim");
-                    ui.small("Main: LMB (S1) / Q (S2) | Off: RMB (S3) / E (S4)");
-                    ui.colored_label(
-                        egui::Color32::LIGHT_BLUE,
-                        format!("Shift Off-Hand Mode: {mode_str}"),
-                    );
-                });
+                ui.small(format!(
+                    "P1: A/D Move · W/Space Jump · LMB/RMB Cast · R Clear · Tab Hand · Shift {mode_str}"
+                ));
                 ui.separator();
             }
 
             ui.horizontal(|ui| {
-                ui.heading("Live Mages");
+                ui.strong(format!("Live Mages ({})", sim.mages.len()));
                 if ui_state.follow_mage.is_some() && ui.small_button("Unfollow").clicked() {
                     ui_state.follow_mage = None;
                 }
             });
 
-            // ScrollArea ensures M4 never clips in 4-Mage FFA / 2v2!
+            // Dynamic height ensures all 4 mages + Combat Events + Minimap fit cleanly on 1920x1080!
+            let mages_max_h = (ui.available_height() - 320.0).clamp(240.0, 560.0);
             egui::ScrollArea::vertical()
                 .id_salt("mages_scroll")
-                .max_height(350.0)
+                .max_height(mages_max_h)
                 .show(ui, |ui| {
                     for m in &sim.mages {
                         let col = egui::Color32::from_rgb(
@@ -525,20 +613,23 @@ fn draw_arena_overlay(
                             (m.color[2] * 255.0) as u8,
                         );
                         let is_followed = ui_state.follow_mage == Some(m.id);
-                        let frame = egui::Frame::group(ui.style()).stroke(if is_followed {
-                            egui::Stroke::new(1.5_f32, egui::Color32::GOLD)
-                        } else {
-                            ui.style().visuals.widgets.noninteractive.bg_stroke
-                        });
+                        let frame = egui::Frame::group(ui.style())
+                            .inner_margin(egui::Margin::symmetric(6.0, 4.0))
+                            .stroke(if is_followed {
+                                egui::Stroke::new(1.5_f32, egui::Color32::GOLD)
+                            } else {
+                                ui.style().visuals.widgets.noninteractive.bg_stroke
+                            });
                         frame.show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
                             ui.horizontal(|ui| {
                                 if ui
                                     .selectable_label(
                                         is_followed,
                                         egui::RichText::new(format!(
-                                            "{} {}",
+                                            "{}{}",
                                             m.name,
-                                            if m.alive { "" } else { "(KO)" }
+                                            if m.alive { "" } else { " (KO)" }
                                         ))
                                         .color(col)
                                         .strong(),
@@ -557,7 +648,7 @@ fn draw_arena_overlay(
                                 );
                             });
 
-                            // HP Bar: Green > 60%, Yellow 30..60%, Red < 30%
+                            // Compact HP + Mana bars side by side
                             let hp_frac = (m.hp / MAGE_MAX_HP).clamp(0.0, 1.0);
                             let hp_col = if hp_frac > 0.6 {
                                 egui::Color32::from_rgb(52, 195, 88)
@@ -566,47 +657,44 @@ fn draw_arena_overlay(
                             } else {
                                 egui::Color32::from_rgb(225, 62, 58)
                             };
-                            ui.add(
-                                egui::ProgressBar::new(hp_frac)
-                                    .fill(hp_col)
-                                    .text(format!("HP {:.0}/{:.0}", m.hp, MAGE_MAX_HP)),
-                            );
-
-                            // Mana Bar: Rich Blue/Cyan
                             let mana_frac = (m.mana / MAGE_MAX_MANA).clamp(0.0, 1.0);
-                            ui.add(
-                                egui::ProgressBar::new(mana_frac)
-                                    .fill(egui::Color32::from_rgb(42, 148, 238))
-                                    .text(format!(
-                                        "Mana {:.0} {}",
-                                        m.mana,
-                                        if m.grounded { "(+22/s)" } else { "(+9/s)" }
-                                    )),
-                            );
+                            ui.columns(2, |cols| {
+                                cols[0].add(
+                                    egui::ProgressBar::new(hp_frac)
+                                        .desired_height(14.0)
+                                        .fill(hp_col)
+                                        .text(format!("HP {:.0}", m.hp)),
+                                );
+                                cols[1].add(
+                                    egui::ProgressBar::new(mana_frac)
+                                        .desired_height(14.0)
+                                        .fill(egui::Color32::from_rgb(42, 148, 238))
+                                        .text(format!("MP {:.0}", m.mana)),
+                                );
+                            });
 
-                            // Shield Overlay Bar when active (Gold/White)
                             if m.statuses.shield_hp > 0.5 {
                                 let sh_frac = (m.statuses.shield_hp / 130.0).clamp(0.0, 1.0);
                                 ui.add(
                                     egui::ProgressBar::new(sh_frac)
+                                        .desired_height(12.0)
                                         .fill(egui::Color32::from_rgb(245, 224, 130))
                                         .text(format!("Shield {:.0}", m.statuses.shield_hp)),
                                 );
                             }
 
-                            // Live 40-Rune Weaving Buffers (Main & Off Hands) + Last 3 Cast Spells
+                            // Compact Live 40-Rune Buffers + Recent Cast
                             ui.small(
-                                egui::RichText::new(format!("R-Live: {}", m.main_buf.display_live()))
+                                egui::RichText::new(format!("R: {}", m.main_buf.display_live()))
                                     .color(egui::Color32::from_rgb(255, 200, 110)),
                             );
                             ui.small(
-                                egui::RichText::new(format!("L-Live: {}", m.off_buf.display_live()))
+                                egui::RichText::new(format!("L: {}", m.off_buf.display_live()))
                                     .color(egui::Color32::from_rgb(115, 215, 255)),
                             );
-                            if !m.cast_history.is_empty() {
-                                let recent: Vec<&str> = m.cast_history.iter().rev().take(3).map(|s| s.as_str()).collect();
+                            if let Some(last_spell) = m.cast_history.last() {
                                 ui.small(
-                                    egui::RichText::new(format!("Recent: {}", recent.join(" | ")))
+                                    egui::RichText::new(format!("Last: {last_spell}"))
                                         .color(egui::Color32::from_rgb(165, 170, 185)),
                                 );
                             }
@@ -618,15 +706,21 @@ fn draw_arena_overlay(
             ui.strong("Combat Events (Newest First)");
             egui::ScrollArea::vertical()
                 .id_salt("events_scroll")
-                .max_height(130.0)
+                .max_height(125.0)
                 .show(ui, |ui| {
-                    for ev in sim.combat_log.iter().rev().take(25) {
+                    if sim.combat_log.is_empty() {
+                        ui.small(
+                            egui::RichText::new("Waiting for spells & impacts...")
+                                .color(egui::Color32::GRAY),
+                        );
+                    }
+                    for ev in sim.combat_log.iter().rev().take(40) {
                         let c = egui::Color32::from_rgb(
                             (ev.color[0] * 255.0) as u8,
                             (ev.color[1] * 255.0) as u8,
                             (ev.color[2] * 255.0) as u8,
                         );
-                        ui.colored_label(c, format!("[{:.1}s] {}", ev.time, ev.text));
+                        ui.small(egui::RichText::new(format!("[{:.1}s] {}", ev.time, ev.text)).color(c));
                     }
                 });
 
@@ -779,119 +873,6 @@ fn draw_arena_overlay(
     }
 }
 
-fn draw_grimoire_forge(ctx: &egui::Context, ui_state: &mut UiState) {
-    egui::CentralPanel::default().show(ctx, |ui| {
-        ui.heading("Grimoire Forge — Free Dual-Hand 40-Rune Spellcrafter");
-        ui.horizontal(|ui| {
-            if ui.button("Randomize Free Grimoire").clicked() {
-                let mut rng = rand::thread_rng();
-                ui_state.forge_grimoire = Grimoire::random_free(&mut rng, 5);
-            }
-            ui.separator();
-            if ui.button("Test in Sandbox").clicked() {
-                ui_state.apply_p1_grimoire = Some(ArenaMode::Sandbox);
-                ui_state.tab = UiTab::Arena;
-            }
-            if ui.button("Fight Top AI (Play P1)").clicked() {
-                ui_state.apply_p1_grimoire = Some(ArenaMode::PlayP1);
-                ui_state.tab = UiTab::Arena;
-            }
-        });
-
-        ui.separator();
-        ui.columns(2, |cols| {
-            cols[0].strong("Main Hand (Slots 1–2) & Off Hand (Slots 3–4)");
-            for s in 0..4 {
-                let hand_label = if s < 2 {
-                    format!("Main Hand — Slot {}", s + 1)
-                } else {
-                    format!("Off Hand — Slot {}", s + 1)
-                };
-                let selected = ui_state.forge_active_slot == s;
-                cols[0].group(|ui| {
-                    ui.horizontal(|ui| {
-                        if ui.selectable_label(selected, &hand_label).clicked() {
-                            ui_state.forge_active_slot = s;
-                        }
-                        if ui.small_button("Pop").clicked() {
-                            ui_state.forge_grimoire.slots[s].runes.pop();
-                        }
-                        if ui.small_button("Clear").clicked() {
-                            ui_state.forge_grimoire.slots[s].runes.clear();
-                        }
-                    });
-                    ui.label(ui_state.forge_grimoire.slots[s].display_formula());
-                    match ui_state.forge_grimoire.slots[s].compile() {
-                        Ok(comp) => {
-                            ui.colored_label(
-                                egui::Color32::LIGHT_GREEN,
-                                format!(
-                                    "Valid | Mana: {:.1} | CD: {:.2}s | Recoil: {:.0}",
-                                    comp.mana_cost, comp.cooldown, comp.recoil
-                                ),
-                            );
-                        }
-                        Err(err) => {
-                            ui.colored_label(
-                                egui::Color32::LIGHT_RED,
-                                format!("Grammar Error: {err:?}"),
-                            );
-                        }
-                    }
-                });
-            }
-
-            cols[0].separator();
-            cols[0].strong("Detected Dual-Cast Weaving Resonances:");
-            let weaves = ui_state.forge_grimoire.weave_synergies();
-            if weaves.is_empty() {
-                cols[0].label("Pair compatible elements across Main & Off hands (Fire+Wind, Earth+Fire, Water+Ice, Water+Lightning, GravityWell+Earth, Shield+Reflect).");
-            } else {
-                for (ms, os, wt) in weaves {
-                    cols[0].colored_label(
-                        egui::Color32::GOLD,
-                        format!("Slot {} + Slot {} => {} (+15% Resonance)", ms + 1, os + 1, wt.name()),
-                    );
-                }
-            }
-
-            cols[1].strong(format!(
-                "40-Rune Palette (Appending to Slot {})",
-                ui_state.forge_active_slot + 1
-            ));
-            let categories = [
-                (RuneCategory::Delivery, "1. Delivery (8)"),
-                (RuneCategory::Trigger, "2. Triggers (5)"),
-                (RuneCategory::Modifier, "3. Modifiers (9)"),
-                (RuneCategory::Elemental, "4. Elemental & Force (10)"),
-                (RuneCategory::Arcane, "5. Arcane, Sustain & Utility (8)"),
-            ];
-            egui::ScrollArea::vertical().show(&mut cols[1], |ui| {
-                for (cat, title) in categories {
-                    ui.strong(title);
-                    ui.horizontal_wrapped(|ui| {
-                        for r in Rune::ALL.iter().copied().filter(|r| r.category() == cat) {
-                            let c = r.color();
-                            let col = egui::Color32::from_rgb(
-                                (c[0] * 255.0) as u8,
-                                (c[1] * 255.0) as u8,
-                                (c[2] * 255.0) as u8,
-                            );
-                            if ui.button(egui::RichText::new(r.name()).color(col)).clicked() {
-                                let slot = &mut ui_state.forge_grimoire.slots[ui_state.forge_active_slot];
-                                if slot.runes.len() < 8 {
-                                    slot.runes.push(r);
-                                }
-                            }
-                        }
-                    });
-                    ui.add_space(6.0);
-                }
-            });
-        });
-    });
-}
-
 fn draw_league_tab(ctx: &egui::Context, league: &mut LeagueManager, ui_state: &mut UiState) {
     egui::CentralPanel::default().show(ctx, |ui| {
         ui.heading(format!(
@@ -1020,7 +1001,7 @@ fn draw_league_tab(ctx: &egui::Context, league: &mut LeagueManager, ui_state: &m
                     }
                 });
             } else {
-                cols[1].label("Click 'Start Live Tournament (8 Mages)' to watch Quarterfinals, Semifinals, and Grand Final match-by-match on the live arena!");
+                cols[1].label("Click 'Start Live Tournament (4 Mages)' to watch Semifinals and Grand Final match-by-match on the live arena!");
             }
         });
     });

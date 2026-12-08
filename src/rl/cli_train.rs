@@ -1,3 +1,4 @@
+use crate::rl::checkpoint::{format_sim_time, format_sim_time_long};
 use crate::rl::{LeagueManager, TrainMode, TrainStepProfile, LEAGUE_SIZE};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,10 +27,11 @@ pub fn run_cli_eval(path: &Path) -> Result<(), String> {
     let t0 = Instant::now();
     let report = league.evaluate_top_30_matches();
     report.print_report(&format!(
-        "{} | Gen {} | {} steps | {:.2}s",
+        "{} | Gen {} | {} steps | Sim {} | {:.2}s",
         meta.name,
         meta.generation,
         meta.total_env_steps,
+        format_sim_time(meta.total_sim_ticks),
         t0.elapsed().as_secs_f64()
     ));
     Ok(())
@@ -61,7 +63,7 @@ pub fn run_cli_training(cfg: CliTrainConfig) -> Result<(), String> {
             format!("{} updates", cfg.updates)
         };
         println!(
-            "[CLI] Starting fresh RuneForge v2.3.0 training | pop={} | mode={:?} | envs={} | {} | bc_steps={} | save={}",
+            "[CLI] Starting fresh RuneForge v3.0.0 training | pop={} | mode={:?} | envs={} | {} | bc_steps={} | save={}",
             LEAGUE_SIZE,
             cfg.mode,
             cfg.envs,
@@ -73,14 +75,14 @@ pub fn run_cli_training(cfg: CliTrainConfig) -> Result<(), String> {
 
     if cfg.bc_steps > 0 {
         println!(
-            "[CLI] Running Supervised Behavioral Cloning (BC) from Sighted Sensei v2 ({} samples, {} epochs, Left+Right symmetric)...",
+            "[CLI] Running Supervised Behavioral Cloning (BC) from Sighted Sensei v3 ({} samples, {} epochs, Left+Right symmetric)...",
             cfg.bc_steps, cfg.bc_epochs
         );
         let t_bc = Instant::now();
         let (bc_loss, bc_acc, wr_tot, wr_l, wr_r) =
             league.run_sensei_bc_pretrain(cfg.bc_steps, cfg.bc_epochs);
         println!(
-            "[CLI] BC Pretrain done in {:.2}s | BC_Loss={:.4} | MainRune_Acc={:.1}% | WR vs Sensei={:.1}% (Left {:.1}% / Right {:.1}%)",
+            "[CLI] BC Pretrain done in {:.2}s | BC_Loss={:.4} | Rune_Acc={:.1}% | WR vs Sensei={:.1}% (Left {:.1}% / Right {:.1}%)",
             t_bc.elapsed().as_secs_f64(),
             bc_loss,
             bc_acc * 100.0,
@@ -151,9 +153,10 @@ pub fn run_cli_training(cfg: CliTrainConfig) -> Result<(), String> {
             || (cfg.time_budget_secs > 0 && t_start.elapsed().as_secs() >= cfg.time_budget_secs)
         {
             println!(
-                "[Upd {:>4}] Gen {:>3} | {:>6.0} arena_st/s ({:>6.0} agent_st/s) | TopElo {:>6.1} | PLoss {:>7.4} | VLoss {:>7.4} | MaxRunes {} | AvgSpell {:.2}",
+                "[Upd {:>4}] Gen {:>3} | Sim {:>7} | {:>6.0} arena_st/s ({:>6.0} agent_st/s) | TopElo {:>6.1} | PLoss {:>7.4} | VLoss {:>7.4} | MaxRunes {} | AvgSpell {:.2}",
                 u,
                 league.generation,
+                format_sim_time(league.total_sim_ticks),
                 arena_sps,
                 agent_sps,
                 top_elo,
@@ -192,7 +195,7 @@ pub fn run_cli_training(cfg: CliTrainConfig) -> Result<(), String> {
     league.save_full_league_rfv2(
         &save_name,
         &format!(
-            "CLI v2.2 ({:?}, {} upd, WR30 {:.0}%)",
+            "CLI v3.0 ({:?}, {} upd, WR30 {:.0}%)",
             cfg.mode,
             league.ppo_updates,
             report.sensei_wr_30 * 100.0
@@ -204,7 +207,7 @@ pub fn run_cli_training(cfg: CliTrainConfig) -> Result<(), String> {
         let _ = league.save_best_champion(report.sensei_wr_30);
     }
 
-    println!("\n=== RuneForge v2.3.0 CLI Training Summary ===");
+    println!("\n=== RuneForge v3.0.0 CLI Training Summary ===");
     println!("  Saved checkpoint : {}", cfg.save_path.display());
     println!("  Train Elapsed    : {:.2} s ({} updates)", train_elapsed, done_updates);
     println!(
@@ -212,6 +215,7 @@ pub fn run_cli_training(cfg: CliTrainConfig) -> Result<(), String> {
         e2e_arena_sps, e2e_agent_sps
     );
     println!("  Generation / Stp : Gen {} | {} env steps", league.generation, league.total_env_steps);
+    println!("  Simulated Time   : {} ({} ticks)", format_sim_time_long(league.total_sim_ticks), league.total_sim_ticks);
     report.print_report("Post-Train Top Agent");
 
     Ok(())

@@ -10,7 +10,7 @@ pub use checkpoint::{
     find_best_checkpoint_in_dir, load_checkpoint_any, load_playable_snapshot, read_checkpoint_meta,
     resolve_model_path, save_checkpoint_rfv2, scan_checkpoints_dir, AdamStateData, CheckpointKind,
     CheckpointMeta, CheckpointPayload, FullLeaguePayload, SingleModelPayload,
-    CHECKPOINT_VERSION_V21,
+    format_sim_time, format_sim_time_long, CHECKPOINT_VERSION_V21, CHECKPOINT_VERSION_V3,
 };
 pub use cli_train::{run_cli_eval, run_cli_training, CliTrainConfig};
 pub use league::{
@@ -20,17 +20,17 @@ pub use league::{
 };
 pub use obs::{
     build_observation, build_observation_into, compute_action_mask, compute_step_reward,
-    ActionMask, DualHandAction, RewardSnapshot, OBS_DIM, OBS_MAGE_BASE, OBS_MAGE_LOS_OFFSET,
+    ActionMask, DualHandAction, RewardSnapshot, SingleHandAction, OBS_DIM, OBS_MAGE_BASE, OBS_MAGE_LOS_OFFSET,
     OBS_RAYS_BASE, OBS_RAY_MAX_DIST,
 };
 pub use ppo_v2::{
-    softmax_masked_43, BcSampleV2, Bo3SeriesState, SpatialGRUActorCritic, TransitionV2, CHECKPOINT_VERSION_V2,
+    softmax_masked_43, softmax_masked_47, BcSampleV2, Bo3SeriesState, SpatialGRUActorCritic, TransitionV2, CHECKPOINT_VERSION_V2,
     GRU_DIM_V2,
 };
 pub use spatial::{
     build_spatial_observation_into, compute_live_action_mask, global_idx, local_idx, mirror_action, mirror_spatial_obs,
     pool_spatial_features, LiveActionMask, SpatialObservation, GLOBAL_CH, GLOBAL_H, GLOBAL_W,
-    LOCAL_CELL_WORLD, LOCAL_CH, LOCAL_H, LOCAL_W, OPP_BASE, OPP_STRIDE, SCALAR_OBS_DIM,
+    CURSOR_BASE, FIELD_ENT_BASE, LOCAL_CELL_WORLD, LOCAL_CH, LOCAL_H, LOCAL_W, MATTER_BASE, OPP_BASE, OPP_STRIDE, PROJ_BASE, SCALAR_OBS_DIM,
     SPATIAL_POOL_DIM,
 };
 pub use ppo::{
@@ -55,29 +55,29 @@ mod tests {
         // Mage 0 at (1000, 800)
         sim.mages[0].x = 1000.0;
         sim.mages[0].y = 800.0;
-        // Put enemy mage 1 directly ABOVE mage 0 by 2 local cells (-128px in Y -> ly = 5 - 2 = 3, lx = 7)
+        // Put enemy mage 1 directly ABOVE mage 0 by 2 local cells (-96px in Y -> ly = 4, lx = 8)
         sim.mages[1].x = 1000.0;
-        sim.mages[1].y = 800.0 - 128.0;
-        // Put solid stone wall directly BELOW mage 0 by 2 local cells (+128px in Y -> ly = 5 + 2 = 7, lx = 7)
-        sim.terrain.fill_circle(1000.0, 800.0 + 128.0, 36.0, crate::sim::Material::Stone);
-        // Put Water pool to the RIGHT by 2 local cells (+128px in X -> ly = 5, lx = 9)
+        sim.mages[1].y = 800.0 - 96.0;
+        // Put solid stone wall directly BELOW mage 0 at ly=8 (+120px in Y)
+        sim.terrain.fill_circle(1000.0, 800.0 + 120.0, 42.0, crate::sim::Material::Stone);
+        // Put Water pool to the RIGHT by 2 local cells (+96px in X -> ly = 6, lx = 10)
         for _ in 0..4 {
-            sim.fields.spawn_particle(1000.0 + 128.0, 800.0, 0.0, 0.0, 5.0, crate::sim::ParticleKind::Water, -1);
+            sim.fields.spawn_particle(1000.0 + 96.0, 800.0, 0.0, 0.0, 5.0, crate::sim::ParticleKind::Water, -1);
         }
-        // Put Lava hazard to the LEFT by 2 local cells (-128px in X -> ly = 5, lx = 5)
+        // Put Lava hazard to the LEFT by 2 local cells (-96px in X -> ly = 6, lx = 6)
         for _ in 0..4 {
-            sim.fields.spawn_particle(1000.0 - 128.0, 800.0, 0.0, 0.0, 5.0, crate::sim::ParticleKind::Lava, -1);
+            sim.fields.spawn_particle(1000.0 - 96.0, 800.0, 0.0, 0.0, 5.0, crate::sim::ParticleKind::Lava, -1);
         }
 
         let mut obs = SpatialObservation::default();
         build_spatial_observation_into(&sim, 0, false, 0, 0, &mut obs);
 
         // Verify exact LocalGrid alignment with ZERO Y-flip!
-        assert_eq!(obs.local_grid[local_idx(5, 3, 7)], -1.0, "Enemy above mage must appear at ly=3, lx=7");
-        assert!(obs.local_grid[local_idx(0, 7, 7)] > 0.5, "Stone below mage must appear at ly=7, lx=7");
-        assert!(obs.local_grid[local_idx(1, 5, 9)] > 0.5, "Water right of mage must appear at ly=5, lx=9");
-        assert!(obs.local_grid[local_idx(2, 5, 5)] > 0.5, "Lava left of mage must appear at ly=5, lx=5");
-        // Verify GlobalGrid alignment (x=1000 -> gx=5, y=672 -> gy=3)
+        assert_eq!(obs.local_grid[local_idx(7, 4, 8)], -1.0, "Enemy above mage must appear at Ch7 (ly=4, lx=8)");
+        assert!(obs.local_grid[local_idx(0, 8, 8)] > 0.5, "Stone below mage must appear at ly=8, lx=8");
+        assert!(obs.local_grid[local_idx(1, 6, 10)] > 0.5, "Water right of mage must appear at Ch1 (ly=6, lx=10)");
+        assert!(obs.local_grid[local_idx(3, 6, 6)] > 0.5, "Lava left of mage must appear at Ch3 (ly=6, lx=6)");
+        // Verify GlobalGrid alignment (x=1000 -> gx=5, y=704 -> gy=3)
         assert_eq!(obs.global_grid[global_idx(3, 3, 5)], -1.0, "Enemy must appear in GlobalGrid at (gy=3, gx=5)");
     }
 
@@ -85,23 +85,22 @@ mod tests {
     fn test_opponent_telegraph_and_history_in_obs() {
         let mut sim = SimState::new(102, ArenaMode::Duel1v1, Biome::GrandMageSpire);
         // Opponent (mage 1) starts weaving Beam -> Lightning
-        sim.mages[1].main_buf.push_rune(crate::runes::Rune::Beam, 8);
-        sim.mages[1].main_buf.channel_cd = 0;
-        sim.mages[1].main_buf.push_rune(crate::runes::Rune::Lightning, 8);
+        sim.mages[1].rune_buf.push_rune(crate::runes::Rune::Beam, 8);
+        sim.mages[1].rune_buf.channel_cd = 0;
+        sim.mages[1].rune_buf.push_rune(crate::runes::Rune::Lightning, 8);
 
         let mut obs = SpatialObservation::default();
         build_spatial_observation_into(&sim, 0, false, 0, 0, &mut obs);
-        // Opponent live telegraph in mage 0's obs: base + 16..24 (Main Hand telegraph)
-        // [0]=len_norm, [1]=ready, [2]=has_beam, [4]=has_fire_elec
+        // Opponent live telegraph in mage 0's obs: base + 16..24 (single-hand telegraph)
         assert!(obs.scalar[OPP_BASE + 16] > 0.2, "Opponent live buffer len must be visible before CAST");
         assert_eq!(obs.scalar[OPP_BASE + 18], 1.0, "Opponent Beam telegraph must be visible before CAST");
         assert_eq!(obs.scalar[OPP_BASE + 20], 1.0, "Opponent Lightning telegraph must be visible before CAST");
 
         // Now opponent CASTs -> enters cast_history and style_counters!
-        assert!(sim.apply_live_rune_action(1, false, 1, crate::runes::OffHandMode::Converge, 8));
+        assert!(sim.apply_live_rune_action(1, 1, 8));
         build_spatial_observation_into(&sim, 0, false, 0, 0, &mut obs);
-        assert!(obs.scalar[OPP_BASE + 35] > 0.0, "Cast spell must appear in opponent last-4 history");
-        assert!(obs.scalar[OPP_BASE + 36] > 0.0, "Offensive cast must update opponent behavioral style profile");
+        assert!(obs.scalar[OPP_BASE + 29] > 0.0, "Cast spell must appear in opponent last-4 history");
+        assert!(obs.scalar[OPP_BASE + 30] > 0.0, "Offensive cast must update opponent behavioral style profile");
     }
 
     #[test]
@@ -135,15 +134,14 @@ mod tests {
             build_spatial_observation_into(&sim, 0, step == 0, 0, 0, &mut obs);
             let mask = compute_live_action_mask(&sim, 0);
             let fwd = net.forward(&obs, &h);
-            let probs = softmax_masked_43(&fwd.logits_main_rune, &mask.main_rune);
-            for (i, &allowed) in mask.main_rune.iter().enumerate() {
+            let probs = softmax_masked_47(&fwd.logits_rune, &mask.rune);
+            for (i, &allowed) in mask.rune.iter().enumerate() {
                 if !allowed {
                     assert_eq!(probs[i], 0.0, "Masked rune action {i} must have exact 0.0 prob");
                 }
             }
             let (act, lp, val, h_next, pool) = net.sample_action(&obs, &h, &mask, &mut rng);
-            assert!(mask.main_rune[act.main_hand as usize], "Sampled main action must obey grammar mask");
-            assert!(mask.off_rune[act.off_hand as usize], "Sampled off action must obey grammar mask");
+            assert!(mask.rune[act.rune_act as usize], "Sampled rune action must obey grammar mask");
             let inp0 = act.to_mage_input(sim.mages[0].x, sim.mages[0].y);
             sim.step_with_inputs(&[inp0, crate::sim::MageInput::default()]);
             batch.push(TransitionV2 {
@@ -193,27 +191,30 @@ mod tests {
         sim.mages[1].x = 1100.0;
         sim.mages[1].y = 600.0;
 
-        // 1. Enemy is Wet -> Sensei weaves Lightning on Main Hand!
+        // 1. Enemy is Wet -> Sensei weaves Lightning / Beam->Amplify->Lightning!
         sim.mages[1].statuses.wet = 4.0;
-        sim.mages[0].main_buf.push_rune(crate::runes::Rune::Bolt, 8);
-        sim.mages[0].main_buf.channel_cd = 0;
+        sim.mages[0].rune_buf.push_rune(crate::runes::Rune::Bolt, 8);
+        sim.mages[0].rune_buf.channel_cd = 0;
         let act_wet = sensei_action(&sim, 0);
         assert!(act_wet.is_live_rune_act);
-        assert!(act_wet.main_hand == (crate::runes::Rune::Lightning as u8) + 3 || act_wet.main_hand == 2, "Sensei must weave Lightning or Clear to switch to Beam->Amplify->Lightning on wet enemy");
+        assert!(act_wet.rune_act == (crate::runes::Rune::Lightning as u8) + 3 || act_wet.rune_act == 2, "Sensei must weave Lightning or Clear to switch to Beam->Amplify->Lightning on wet enemy");
 
-        // 2. Self is Burning -> Sensei weaves Self -> Cleanse on Off Hand!
+        // 2. Self is Burning -> Sensei weaves Self -> Cleanse!
         sim.mages[0].statuses.burning = 3.0;
-        sim.mages[0].off_buf.push_rune(crate::runes::Rune::SelfCast, 8);
-        sim.mages[0].off_buf.channel_cd = 0;
+        sim.mages[0].rune_buf.clear();
+        sim.mages[0].rune_buf.push_rune(crate::runes::Rune::SelfCast, 8);
+        sim.mages[0].rune_buf.channel_cd = 0;
         let act_burn = sensei_action(&sim, 0);
-        assert_eq!(act_burn.off_hand, (crate::runes::Rune::Cleanse as u8) + 3);
+        assert_eq!(act_burn.rune_act, (crate::runes::Rune::Cleanse as u8) + 3);
 
-        // 3. Blocked by wall at long distance -> Sensei holds mana (main_hand == 0) while navigating!
-        sim.mages[0].main_buf.clear();
+        // 3. Blocked by wall at long distance -> Sensei holds mana (rune_act == 0) while navigating!
+        sim.mages[0].statuses.burning = 0.0;
+        sim.mages[0].statuses.shield_hp = 50.0;
+        sim.mages[0].rune_buf.clear();
         sim.mages[1].x = 1600.0;
         sim.terrain.fill_rect(260, 100, 275, 220, crate::sim::Material::Stone);
         let act_wall = sensei_action(&sim, 0);
-        assert_eq!(act_wall.main_hand, 0, "Sensei should not blindly spam mana into a distant wall");
+        assert_eq!(act_wall.rune_act, 0, "Sensei should not blindly spam mana into a distant wall");
     }
 
     #[test]
@@ -331,7 +332,7 @@ mod tests {
                 off_hand: [true, true, true],
             };
             let (act, lp, val, h_next) = net.sample_action(&obs, &h, &mask, &mut rng);
-            assert_ne!(act.main_hand, 2, "Masked action must never be sampled");
+            assert_ne!(act.rune_act, 2, "Masked action must never be sampled");
             batch.push(Transition {
                 obs,
                 h_prev: h,
@@ -420,7 +421,7 @@ mod tests {
         );
         for k in 0..crate::runes::RUNE_ACTION_COUNT {
             assert!(
-                (fwd_before.logits_main_rune[k] - fwd_after.logits_main_rune[k]).abs() < 1e-6,
+                (fwd_before.logits_rune[k] - fwd_after.logits_rune[k]).abs() < 1e-6,
                 "Loaded model main rune logits must match exactly"
             );
         }
@@ -486,34 +487,112 @@ mod tests {
     }
 
     #[test]
-    fn test_mirror_spatial_obs_and_action_symmetry() {
+    fn test_v3_mirror_obs_and_action_symmetry() {
         let mut obs = SpatialObservation::default();
         obs.local_grid[local_idx(0, 2, 1)] = 0.75;
+        obs.local_grid[local_idx(7, 5, 3)] = 1.0; // Cursor in Ch7
         obs.global_grid[global_idx(3, 1, 2)] = -1.0;
         obs.scalar[0] = 0.4;
         obs.scalar[2] = 0.6;
         obs.scalar[4] = 0.8;
-        obs.scalar[46 + 0] = 0.25; // East ray
-        obs.scalar[46 + 4] = 0.90; // West ray
+        obs.scalar[34 + 0] = 0.25; // East ray
+        obs.scalar[34 + 4] = 0.90; // West ray
+        obs.scalar[CURSOR_BASE] = 0.45;
+        obs.scalar[PROJ_BASE] = 0.35;
+        obs.scalar[PROJ_BASE + 2] = -0.25;
+        obs.scalar[FIELD_ENT_BASE + 2] = 0.6;
         obs.scalar[OPP_BASE] = 0.5;
-        obs.scalar[OPP_BASE + 32] = 0.7;
+        obs.scalar[OPP_BASE + 26] = 0.7;
 
         let m = mirror_spatial_obs(&obs);
         assert_eq!(m.local_grid[local_idx(0, 2, LOCAL_W - 2)], 0.75);
+        assert_eq!(m.local_grid[local_idx(7, 5, LOCAL_W - 4)], 1.0);
         assert_eq!(m.global_grid[global_idx(3, 1, GLOBAL_W - 3)], -1.0);
         assert_eq!(m.scalar[0], -0.4);
         assert_eq!(m.scalar[2], -0.6);
         assert_eq!(m.scalar[4], -0.8);
-        assert_eq!(m.scalar[46 + 0], 0.90);
-        assert_eq!(m.scalar[46 + 4], 0.25);
+        assert_eq!(m.scalar[34 + 0], 0.90);
+        assert_eq!(m.scalar[34 + 4], 0.25);
+        assert_eq!(m.scalar[CURSOR_BASE], -0.45);
+        assert_eq!(m.scalar[PROJ_BASE], -0.35);
+        assert_eq!(m.scalar[PROJ_BASE + 2], 0.25);
+        assert_eq!(m.scalar[FIELD_ENT_BASE + 2], -0.6);
         assert_eq!(m.scalar[OPP_BASE], -0.5);
-        assert_eq!(m.scalar[OPP_BASE + 32], -0.7);
+        assert_eq!(m.scalar[OPP_BASE + 26], -0.7);
 
-        let act = DualHandAction { aim_dx: 0.65, aim_dy: -0.2, move_dir: 2, jump: 1, main_hand: 5, off_hand: 3, is_live_rune_act: true, off_hand_mode: crate::runes::OffHandMode::Converge };
+        let act = SingleHandAction { aim_dx: 0.65, aim_dy: -0.2, move_dir: 2, jump: 1, rune_act: 5, is_live_rune_act: true };
         let ma = mirror_action(act);
         assert_eq!(ma.aim_dx, -0.65);
         assert_eq!(ma.move_dir, 0);
-        assert_eq!(ma.main_hand, 5);
+        assert_eq!(ma.rune_act, 5);
+    }
+
+    #[test]
+    fn test_all_seeing_obs_cursor_projectiles_zones_beams() {
+        let mut sim = SimState::new(303, ArenaMode::Duel1v1, Biome::ShatteredSkyIslands);
+        sim.terrain.cells.fill(crate::sim::Material::Empty);
+        sim.mages[0].x = 800.0;
+        sim.mages[0].y = 600.0;
+        sim.mages[0].aim_x = 992.0; // +192px right (+4 cells in LocalGrid)
+        sim.mages[0].aim_y = 600.0;
+
+        sim.mages[1].x = 940.0;
+        sim.mages[1].y = 600.0;
+        sim.mages[1].aim_x = 800.0;
+        sim.mages[1].aim_y = 600.0;
+        sim.mages[1].aim_angle = std::f32::consts::PI;
+        sim.mages[1].mana = 100.0;
+
+        // Enemy casts Bolt -> Fire (spawns enemy Projectile)
+        sim.mages[1].rune_buf.push_rune(crate::runes::Rune::Bolt, 8);
+        sim.mages[1].rune_buf.channel_cd = 0;
+        sim.mages[1].rune_buf.push_rune(crate::runes::Rune::Fire, 8);
+        assert!(sim.apply_live_rune_action(1, 1, 8));
+
+        // Enemy casts Zone -> Acid (spawns enemy SpellZone)
+        sim.mages[1].mana = 100.0;
+        sim.mages[1].rune_buf.global_cd = 0.0;
+        sim.mages[1].rune_buf.channel_cd = 0;
+        sim.mages[1].rune_buf.push_rune(crate::runes::Rune::Zone, 8);
+        sim.mages[1].rune_buf.channel_cd = 0;
+        sim.mages[1].rune_buf.push_rune(crate::runes::Rune::Acid, 8);
+        assert!(sim.apply_live_rune_action(1, 1, 8));
+
+        // Enemy casts Beam -> Lightning (spawns enemy BeamEvent)
+        sim.mages[1].mana = 100.0;
+        sim.mages[1].rune_buf.global_cd = 0.0;
+        sim.mages[1].rune_buf.channel_cd = 0;
+        sim.mages[1].rune_buf.push_rune(crate::runes::Rune::Beam, 8);
+        sim.mages[1].rune_buf.channel_cd = 0;
+        sim.mages[1].rune_buf.push_rune(crate::runes::Rune::Lightning, 8);
+        assert!(sim.apply_live_rune_action(1, 1, 8));
+
+        let mut obs = SpatialObservation::default();
+        build_spatial_observation_into(&sim, 0, false, 0, 0, &mut obs);
+
+        // Cursor visible in scalar [42..44] and LocalGrid Ch7
+        assert!((obs.scalar[CURSOR_BASE] - (192.0 / 640.0)).abs() < 1e-3);
+        let has_enemy_in_ch7 = (0..LOCAL_H * LOCAL_W)
+            .any(|i| obs.local_grid[7 * LOCAL_H * LOCAL_W + i] <= -0.9);
+        assert!(has_enemy_in_ch7, "Enemy mage must appear in LocalGrid Ch7");
+        // Projectile visible in scalar PROJ_BASE
+        assert!(obs.scalar[PROJ_BASE] > 0.0, "Enemy projectile rel_x must appear in PROJ_BASE");
+        assert!(obs.scalar[PROJ_BASE + 2] < 0.0, "Enemy projectile vx must appear in PROJ_BASE");
+        // Zone & Beam visible in FIELD_ENT_BASE and Ch4
+        assert!(obs.scalar[FIELD_ENT_BASE + 4] > 0.0 && obs.scalar[FIELD_ENT_BASE + 5] > 0.0, "Active SpellZone/Beam must appear in FIELD_ENT_BASE");
+        let ch4_sum: f32 = (0..LOCAL_H * LOCAL_W)
+            .map(|i| obs.local_grid[4 * LOCAL_H * LOCAL_W + i])
+            .sum();
+        assert!(ch4_sum > 0.5, "Projectiles, zones and beams must populate LocalGrid Ch4");
+    }
+
+    #[test]
+    fn test_format_sim_time() {
+        assert_eq!(format_sim_time(0), "0m 0s");
+        assert_eq!(format_sim_time(42 * 60 * 60 + 18 * 60), "42m 18s");
+        assert_eq!(format_sim_time((14 * 3600 + 25 * 60) * 60), "14h 25m");
+        assert_eq!(format_sim_time((46 * 3600 + 14 * 60) * 60), "1d 22h");
+        assert_eq!(format_sim_time_long((46 * 3600 + 14 * 60) * 60), "1 Day, 22 hours, 14 min");
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use crate::runes::{detect_weave, CompiledSpell, Grimoire, LiveRuneBuffer, OffHandMode, Rune, SPELL_EMBED_DIM};
+use crate::runes::{CompiledSpell, Grimoire, LiveRuneBuffer, Rune, SPELL_EMBED_DIM};
 use serde::{Deserialize, Serialize};
 
 pub const MAGE_MAX_HP: f32 = 250.0;
@@ -24,6 +24,8 @@ pub struct StatusEffects {
     pub reflect_timer: f32,
     #[serde(default)]
     pub reflect_cd: f32,
+    #[serde(default)]
+    pub dodge_timer: f32,
 }
 
 impl StatusEffects {
@@ -42,6 +44,7 @@ impl StatusEffects {
         self.shield_cd = (self.shield_cd - dt).max(0.0);
         self.reflect_timer = (self.reflect_timer - dt).max(0.0);
         self.reflect_cd = (self.reflect_cd - dt).max(0.0);
+        self.dodge_timer = (self.dodge_timer - dt).max(0.0);
     }
 
     pub fn cleanse(&mut self) {
@@ -104,7 +107,7 @@ impl OpponentStyleCounters {
                         self.defensive_casts += 1;
                         self.reflect_shield_casts += 1;
                     }
-                    Rune::Blink | Rune::Swap => {
+                    Rune::Warp | Rune::Swap => {
                         self.mobility_casts += 1;
                     }
                     _ => {}
@@ -152,23 +155,15 @@ pub struct MageState {
     pub on_ice: bool,
     pub jumps_left: u8,
     pub statuses: StatusEffects,
-    pub off_hand_mode: OffHandMode,
     pub grimoire: Grimoire,
     pub cached_embeds: [[f32; SPELL_EMBED_DIM]; 4],
     pub cached_mana_costs: [f32; 4],
-    pub cached_weave_compat: [f32; 4],
     pub cooldowns: [f32; 4],
-    pub main_buf: LiveRuneBuffer,
-    pub off_buf: LiveRuneBuffer,
+    pub rune_buf: LiveRuneBuffer,
     pub cast_history: Vec<String>,
     pub cast_history_embeds: [[f32; SPELL_EMBED_DIM]; 4],
     pub style_counters: OpponentStyleCounters,
-    pub main_hand_glow: f32,
-    pub off_hand_glow: f32,
-    pub last_main_cast_time: f32,
-    pub last_off_cast_time: f32,
-    pub last_main_elem: Option<Rune>,
-    pub last_off_elem: Option<Rune>,
+    pub hand_glow: f32,
     pub color: [f32; 3],
     pub cape: [[f32; 2]; 6],
     pub cape_prev: [[f32; 2]; 6],
@@ -212,23 +207,15 @@ impl MageState {
             on_ice: false,
             jumps_left: 2,
             statuses: StatusEffects::default(),
-            off_hand_mode: OffHandMode::Converge,
             grimoire: Grimoire::default(),
             cached_embeds: [[0.0; SPELL_EMBED_DIM]; 4],
             cached_mana_costs: [15.0; 4],
-            cached_weave_compat: [0.0; 4],
             cooldowns: [0.0; 4],
-            main_buf: LiveRuneBuffer::default(),
-            off_buf: LiveRuneBuffer::default(),
+            rune_buf: LiveRuneBuffer::default(),
             cast_history: Vec::with_capacity(4),
             cast_history_embeds: [[0.0; SPELL_EMBED_DIM]; 4],
             style_counters: OpponentStyleCounters::default(),
-            main_hand_glow: 0.0,
-            off_hand_glow: 0.0,
-            last_main_cast_time: -10.0,
-            last_off_cast_time: -10.0,
-            last_main_elem: None,
-            last_off_elem: None,
+            hand_glow: 0.0,
             color,
             cape,
             cape_prev: cape,
@@ -258,29 +245,13 @@ impl MageState {
             self.cached_embeds[s] = compiled[s].embedding;
             self.cached_mana_costs[s] = compiled[s].mana_cost;
         }
-        let mut widx = 0;
-        for m_slot in 0..2 {
-            for o_slot in 2..4 {
-                self.cached_weave_compat[widx] = if detect_weave(
-                    compiled[m_slot].primary_effect,
-                    compiled[o_slot].primary_effect,
-                )
-                .is_some()
-                {
-                    1.0
-                } else {
-                    0.0
-                };
-                widx += 1;
-            }
-        }
     }
 
-    /// Updates cursor position with physical angular inertia (no instant 180-deg teleport in 1 tick).
+    /// Updates cursor position with physical angular inertia up to 640px (equal to human mouse!).
     pub fn steer_cursor_toward(&mut self, target_x: f32, target_y: f32, dt: f32) {
         let dx = target_x - self.x;
         let dy = target_y - self.y;
-        let desired_dist = (dx * dx + dy * dy).sqrt().clamp(40.0, 520.0);
+        let desired_dist = (dx * dx + dy * dy).sqrt().clamp(32.0, 640.0);
         let desired_angle = dy.atan2(dx);
 
         let mut diff = desired_angle - self.aim_angle;

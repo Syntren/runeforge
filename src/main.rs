@@ -14,7 +14,7 @@ use std::path::PathBuf;
 #[command(
     name = "runeforge",
     version,
-    about = "RuneForge v2.3.0: 2D Deep RL Mage Arena with Live 40-Rune Weaving, 4 Independent Agents & Zero-Friction CLI"
+    about = "RuneForge v3.0.0: 2D Deep RL Mage Arena with Single-Hand 44-Rune Physical Weaving, All-Seeing Vision & 3-Layer Physics"
 )]
 struct Cli {
     /// Run reproducible headless benchmarks instead of launching the GUI
@@ -65,7 +65,7 @@ struct Cli {
     #[arg(long)]
     reset_optimizer: bool,
 
-    /// Supervised Behavioral Cloning (BC) samples from Sighted Sensei v2 before PPO
+    /// Supervised Behavioral Cloning (BC) samples from Sighted Sensei v3 before PPO
     #[arg(long, alias = "sensei-warmup")]
     bc_steps: Option<usize>,
 

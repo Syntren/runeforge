@@ -1,7 +1,6 @@
 use rayon::prelude::*;
 use wide::f32x8;
 use crate::rl::obs::{ActionMask, DualHandAction, OBS_DIM};
-use crate::runes::OffHandMode;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -524,37 +523,24 @@ impl PolicyNet {
         let p_move = softmax3(out.logits_move, &[true, true, true]);
         let p_jump = softmax2(out.logits_jump);
         let p_main = softmax3(out.logits_main, &mask.main_hand);
-        let p_off = softmax3(out.logits_off, &mask.off_hand);
-        let p_mode = softmax2(out.logits_mode);
 
         let move_dir = sample_cat(&p_move, rng) as u8;
         let jump = sample_cat(&p_jump, rng) as u8;
         let main_hand = sample_cat(&p_main, rng) as u8;
-        let off_hand = sample_cat(&p_off, rng) as u8;
-        let mode_idx = sample_cat(&p_mode, rng);
-        let off_hand_mode = if mode_idx == 0 {
-            OffHandMode::Converge
-        } else {
-            OffHandMode::Guard
-        };
 
         let lp = gaussian_log_prob(aim_dx, out.aim_mean[0], std0)
             + gaussian_log_prob(aim_dy, out.aim_mean[1], std1)
             + p_move[move_dir as usize].max(1e-8).ln()
             + p_jump[jump as usize].max(1e-8).ln()
-            + p_main[main_hand as usize].max(1e-8).ln()
-            + p_off[off_hand as usize].max(1e-8).ln()
-            + p_mode[mode_idx].max(1e-8).ln();
+            + p_main[main_hand as usize].max(1e-8).ln();
 
         let act = DualHandAction {
             aim_dx,
             aim_dy,
             move_dir,
             jump,
-            main_hand,
-            off_hand,
+            rune_act: main_hand,
             is_live_rune_act: false,
-            off_hand_mode,
         };
         (act, lp, out.value, out.gru_cache.h)
     }
@@ -638,36 +624,23 @@ impl PolicyNet {
             let p_move = softmax3(l_move[k], &[true, true, true]);
             let p_jump = softmax2(l_jump[k]);
             let p_main = softmax3(l_main[k], &masks[k].main_hand);
-            let p_off = softmax3(l_off[k], &masks[k].off_hand);
-            let p_mode = softmax2(l_mode[k]);
 
             let move_dir = sample_cat(&p_move, rng) as u8;
             let jump = sample_cat(&p_jump, rng) as u8;
             let main_hand = sample_cat(&p_main, rng) as u8;
-            let off_hand = sample_cat(&p_off, rng) as u8;
-            let mode_idx = sample_cat(&p_mode, rng);
-            let off_hand_mode = if mode_idx == 0 {
-                OffHandMode::Converge
-            } else {
-                OffHandMode::Guard
-            };
             lps[k] = gaussian_log_prob(aim_dx, m0, std0)
                 + gaussian_log_prob(aim_dy, m1, std1)
                 + p_move[move_dir as usize].max(1e-8).ln()
                 + p_jump[jump as usize].max(1e-8).ln()
-                + p_main[main_hand as usize].max(1e-8).ln()
-                + p_off[off_hand as usize].max(1e-8).ln()
-                + p_mode[mode_idx].max(1e-8).ln();
+                + p_main[main_hand as usize].max(1e-8).ln();
             vals[k] = vals_raw[k][0];
             acts[k] = DualHandAction {
                 aim_dx,
                 aim_dy,
                 move_dir,
                 jump,
-                main_hand,
-                off_hand,
+                rune_act: main_hand,
                 is_live_rune_act: false,
-                off_hand_mode,
             };
         }
         (acts, lps, vals, h_new)
@@ -812,15 +785,12 @@ impl PolicyNet {
                     let p_main = softmax3(out.logits_main, &tr.mask.main_hand);
                     let p_off = softmax3(out.logits_off, &tr.mask.off_hand);
                     let p_mode = softmax2(out.logits_mode);
-                    let mode_idx = usize::from(tr.action.off_hand_mode == OffHandMode::Guard);
 
                     let new_lp = gaussian_log_prob(tr.action.aim_dx, out.aim_mean[0], std0)
                         + gaussian_log_prob(tr.action.aim_dy, out.aim_mean[1], std1)
                         + p_move[tr.action.move_dir as usize].max(1e-8).ln()
                         + p_jump[tr.action.jump as usize].max(1e-8).ln()
-                        + p_main[tr.action.main_hand as usize].max(1e-8).ln()
-                        + p_off[tr.action.off_hand as usize].max(1e-8).ln()
-                        + p_mode[mode_idx].max(1e-8).ln();
+                        + p_main[(tr.action.rune_act as usize).min(2)].max(1e-8).ln();
 
                     let ratio = (new_lp - tr.log_prob).clamp(-10.0, 10.0).exp();
                     let surr1 = ratio * adv;
@@ -858,9 +828,9 @@ impl PolicyNet {
 
                     let d_move = cat_logit_grad3(&p_move, tr.action.move_dir as usize, d_lp, ent_w);
                     let d_jump = cat_logit_grad2(&p_jump, tr.action.jump as usize, d_lp, ent_w);
-                    let d_main = cat_logit_grad3(&p_main, tr.action.main_hand as usize, d_lp, ent_w);
-                    let d_off = cat_logit_grad3(&p_off, tr.action.off_hand as usize, d_lp, ent_w);
-                    let d_mode = cat_logit_grad2(&p_mode, mode_idx, d_lp, ent_w);
+                    let d_main = cat_logit_grad3(&p_main, (tr.action.rune_act as usize).min(2), d_lp, ent_w);
+                    let d_off = [0.0_f32; 3];
+                    let d_mode = [0.0_f32; 2];
 
                     // Backprop through all heads into h
                     let mut d_h = [0.0_f32; HIDDEN_DIM];

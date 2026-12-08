@@ -4,7 +4,6 @@ use crate::rl::{
     CheckpointKind, FighterController, LeagueManager, LiveTournament, SpatialObservation,
     GRU_DIM_V2, LEAGUE_SIZE,
 };
-use crate::runes::OffHandMode;
 use crate::sim::{
     ArenaMode, MageInput, Material, ParticleKind, SimState, TimeOfDay, GRID_H, GRID_W, MAGE_MAX_HP,
     MAGE_MAX_MANA, WORLD_H, WORLD_W,
@@ -1076,33 +1075,17 @@ impl GpuState {
             let staff_tip_y = m.y + sa * 40.0 + ca * 8.0;
             self.instances.push(InstanceGpu {
                 pos: [staff_tip_x, staff_tip_y],
-                size: [15.0 + m.main_hand_glow * 14.0; 2],
+                size: [15.0 + m.hand_glow * 14.0; 2],
                 color_a: [1.0, 0.74, 0.28, 0.98],
                 color_b: [1.0; 4],
                 rot: 0.0,
                 kind: 0,
-                aux: 1.2 + m.main_hand_glow * 2.2,
+                aux: 1.2 + m.hand_glow * 2.2,
                 _pad: 0.0,
             });
 
-            let off_hx = m.x + ca * 20.0 + sa * 15.0;
-            let off_hy = m.y + sa * 20.0 - ca * 15.0;
-            self.instances.push(InstanceGpu {
-                pos: [off_hx, off_hy],
-                size: [14.0 + m.off_hand_glow * 14.0; 2],
-                color_a: [0.35, 0.88, 1.0, 0.98],
-                color_b: [1.0; 4],
-                rot: 0.0,
-                kind: 0,
-                aux: 1.2 + m.off_hand_glow * 2.2,
-                _pad: 0.0,
-            });
-
-            // Stage 11: Real-time orbiting rune glyphs around Main Hand & Off Hand!
-            for (buf, hx, hy) in [
-                (&m.main_buf, staff_tip_x, staff_tip_y),
-                (&m.off_buf, off_hx, off_hy),
-            ] {
+            // Stage 11: Real-time orbiting rune glyphs around Single Hand!
+            for (buf, hx, hy) in [(&m.rune_buf, staff_tip_x, staff_tip_y)] {
                 let n_r = buf.runes.len();
                 if n_r > 0 {
                     let orbit_r = 16.0 + (n_r as f32) * 3.0;
@@ -1844,29 +1827,20 @@ impl RuneForgeApp {
                 let inp = match ctrl {
                     FighterController::HumanP1 => {
                         let move_dir = (self.input.right as i8) - (self.input.left as i8);
-                        let mut main_rune_action = if self.input.lmb { 1 } else { 0 };
-                        let mut off_rune_action = if self.input.rmb { 1 } else { 0 };
+                        let mut rune_action = if self.input.lmb { 1 } else if self.input.rmb { 2 } else { 0 };
                         if self.input.clear_req {
                             self.input.clear_req = false;
-                            main_rune_action = 2;
-                            off_rune_action = 2;
-                        } else if let Some((is_off, act)) = self.ui_state.p1_pending_rune_act.take() {
-                            if is_off {
-                                off_rune_action = act;
-                            } else {
-                                main_rune_action = act;
-                            }
+                            rune_action = 2;
+                        } else if let Some(act) = self.ui_state.p1_pending_rune_act.take() {
+                            rune_action = act;
                         }
                         MageInput {
                             move_dir,
                             jump: self.input.jump,
                             aim_target_x: p1_world_x.clamp(0.0, WORLD_W),
                             aim_target_y: p1_world_y.clamp(0.0, WORLD_H),
-                            main_hand_cast: 0,
-                            off_hand_cast: 0,
-                            main_rune_action,
-                            off_rune_action,
-                            off_hand_mode: self.ui_state.p1_off_mode,
+                            hand_cast: 0,
+                            rune_action,
                         }
                     }
                     FighterController::SenseiScript => {
@@ -2182,7 +2156,7 @@ impl ApplicationHandler for RuneForgeApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gpu.is_none() {
             let attrs = Window::default_attributes()
-                .with_title("RuneForge v2.3.0 — Destructible Collapse, 3-Layer Fluids & 40-Rune Overhaul")
+                .with_title("RuneForge v3.0.0 — Single-Hand 44 Physical Runes, All-Seeing Vision & SimTime")
                 .with_inner_size(LogicalSize::new(1440.0, 860.0));
             let window = Arc::new(
                 event_loop
@@ -2244,20 +2218,11 @@ impl ApplicationHandler for RuneForgeApp {
                         KeyCode::KeyR if pressed && !kev.repeat && is_p1 => {
                             self.input.clear_req = true;
                         }
-                        KeyCode::Tab if pressed && !kev.repeat && is_p1 => {
-                            self.ui_state.p1_weave_off_hand = !self.ui_state.p1_weave_off_hand;
-                        }
                         KeyCode::KeyC if pressed && !kev.repeat => {
                             self.ui_state.reset_cam_req = true;
                         }
                         KeyCode::KeyV if pressed && !kev.repeat => {
                             self.ui_state.show_ai_vision = !self.ui_state.show_ai_vision;
-                        }
-                        KeyCode::ShiftLeft | KeyCode::ShiftRight if pressed && !kev.repeat => {
-                            self.ui_state.p1_off_mode = match self.ui_state.p1_off_mode {
-                                OffHandMode::Converge => OffHandMode::Guard,
-                                OffHandMode::Guard => OffHandMode::Converge,
-                            };
                         }
                         _ => {}
                     }

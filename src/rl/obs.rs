@@ -1,4 +1,4 @@
-use crate::runes::{OffHandMode, SPELL_EMBED_DIM};
+use crate::runes::SPELL_EMBED_DIM;
 use crate::sim::{
     ArenaMode, MageInput, SimState, MAGE_MAX_HP, MAGE_MAX_MANA, SUDDEN_DEATH_START, WORLD_H,
     WORLD_W,
@@ -13,44 +13,39 @@ pub const OBS_RAYS_BASE: usize = 48;
 pub const OBS_RAY_MAX_DIST: f32 = 336.0;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-pub struct DualHandAction {
+pub struct SingleHandAction {
     pub aim_dx: f32,
     pub aim_dy: f32,
-    pub move_dir: u8,          // 0=Left, 1=Idle, 2=Right
-    pub jump: u8,              // 0=None, 1=Jump
-    pub main_hand: u8,         // 0=Idle, 1=Slot0, 2=Slot1
-    pub off_hand: u8,          // 0=Idle, 1=Slot2, 2=Slot3
+    pub move_dir: u8,     // 0=Left, 1=Idle, 2=Right
+    pub jump: u8,         // 0=None, 1=Jump
+    pub rune_act: u8,     // 0=Idle, 1=CAST, 2=CLEAR, 3..47=Rune (or legacy slot)
     pub is_live_rune_act: bool,
-    pub off_hand_mode: OffHandMode,
 }
 
-impl Default for DualHandAction {
+pub type DualHandAction = SingleHandAction;
+
+impl Default for SingleHandAction {
     fn default() -> Self {
         Self {
             aim_dx: 0.0,
             aim_dy: 0.0,
             move_dir: 1,
             jump: 0,
-            main_hand: 0,
-            off_hand: 0,
+            rune_act: 0,
             is_live_rune_act: false,
-            off_hand_mode: OffHandMode::Converge,
         }
     }
 }
 
-impl DualHandAction {
+impl SingleHandAction {
     pub fn to_mage_input(self, mage_x: f32, mage_y: f32) -> MageInput {
         MageInput {
             move_dir: (self.move_dir as i8) - 1,
             jump: self.jump > 0,
-            aim_target_x: (mage_x + self.aim_dx * 320.0).clamp(0.0, WORLD_W),
-            aim_target_y: (mage_y + self.aim_dy * 320.0).clamp(0.0, WORLD_H),
-            main_hand_cast: if self.is_live_rune_act { 0 } else { self.main_hand },
-            off_hand_cast: if self.is_live_rune_act { 0 } else { self.off_hand },
-            main_rune_action: if self.is_live_rune_act { self.main_hand } else { 0 },
-            off_rune_action: if self.is_live_rune_act { self.off_hand } else { 0 },
-            off_hand_mode: self.off_hand_mode,
+            aim_target_x: (mage_x + self.aim_dx * 640.0).clamp(0.0, WORLD_W),
+            aim_target_y: (mage_y + self.aim_dy * 640.0).clamp(0.0, WORLD_H),
+            hand_cast: if self.is_live_rune_act { 0 } else { self.rune_act },
+            rune_action: if self.is_live_rune_act { self.rune_act } else { 0 },
         }
     }
 }
@@ -208,9 +203,9 @@ pub fn build_observation_into(sim: &SimState, mage_id: usize, out: &mut [f32; OB
         out[132 + s] = if me.mana >= me.cached_mana_costs[s] { 1.0 } else { 0.0 };
         out[136 + s] = (me.cooldowns[s] / 3.0).min(1.0);
     }
-    out[140..144].copy_from_slice(&me.cached_weave_compat);
-    out[144] = me.main_hand_glow;
-    out[145] = me.off_hand_glow;
+    out[140..144].fill(0.0);
+    out[144] = me.hand_glow;
+    out[145] = 0.0;
     out[146] = if me.statuses.silenced > 0.0 { 1.0 } else { 0.0 };
     out[147] = if me.statuses.reflect_timer > 0.0 { 1.0 } else { 0.0 };
 }

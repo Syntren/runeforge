@@ -3,7 +3,6 @@ use crate::rl::{
     DualHandAction, LiveActionMask, RlConfig, SpatialGRUActorCritic, SpatialObservation,
     TransitionV2, GRU_DIM_V2, SPATIAL_POOL_DIM,
 };
-use crate::runes::OffHandMode;
 use crate::sim::{
     ArenaMode, Biome, MageInput, ParticleKind, SimState, Weather, FIXED_DT,
 };
@@ -139,18 +138,15 @@ fn bench_ppo_update_v2(seed: u64) -> f64 {
     let mut batch = Vec::with_capacity(8192);
     let mut mask = LiveActionMask::default();
     for i in 0..15 {
-        mask.main_rune[i] = true;
-        mask.off_rune[i] = true;
+        mask.rune[i] = true;
     }
     let act = DualHandAction {
         aim_dx: 0.4,
         aim_dy: -0.2,
         move_dir: 2,
         jump: 0,
-        main_hand: 5,
-        off_hand: 3,
+        rune_act: 5,
         is_live_rune_act: true,
-        off_hand_mode: OffHandMode::Converge,
     };
     for i in 0..8192 {
         let mut scalar = [0.0_f32; crate::rl::SCALAR_OBS_DIM];

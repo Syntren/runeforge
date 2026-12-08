@@ -1,24 +1,36 @@
+use crate::rl::obs::SingleHandAction;
 use crate::runes::{valid_rune_mask, RUNE_ACTION_COUNT};
 use crate::sim::{
-    ArenaMode, Material, ParticleKind, SimState, GRID_H, GRID_W, MAGE_MAX_HP,
-    MAGE_MAX_MANA, SUDDEN_DEATH_START, WORLD_H, WORLD_W,
+    ArenaMode, ElementalFields, Material, ParticleKind, SimState, FIELD_W, GRID_H, GRID_W,
+    MAGE_MAX_HP, MAGE_MAX_MANA, SUDDEN_DEATH_START, WORLD_H, WORLD_W,
 };
 
-pub const LOCAL_W: usize = 15;
-pub const LOCAL_H: usize = 11;
-pub const LOCAL_CH: usize = 6;
-pub const LOCAL_CELL_WORLD: f32 = 64.0;
-pub const LOCAL_FLAT: usize = LOCAL_CH * LOCAL_H * LOCAL_W; // 990
+pub const LOCAL_W: usize = 16;
+pub const LOCAL_H: usize = 12;
+pub const LOCAL_CH: usize = 8;
+pub const LOCAL_CELL_WORLD: f32 = 48.0; // 768 x 576 px window around mage
+pub const LOCAL_FLAT: usize = LOCAL_CH * LOCAL_H * LOCAL_W; // 1536
 
 pub const GLOBAL_W: usize = 16;
 pub const GLOBAL_H: usize = 8;
 pub const GLOBAL_CH: usize = 4;
 pub const GLOBAL_FLAT: usize = GLOBAL_CH * GLOBAL_H * GLOBAL_W; // 512
 
-pub const SPATIAL_POOL_DIM: usize = 152; // Local 6x5x4 (120) + Global 4x4x2 (32)
-pub const SCALAR_OBS_DIM: usize = 192;
-pub const OPP_BASE: usize = 54;
-pub const OPP_STRIDE: usize = 46;
+// 2x2 Max+Avg pooling: Local (8 x 6 x 8 = 384) + Global (4 x 4 x 8 = 128) = 512
+pub const SPATIAL_POOL_DIM: usize = 512;
+
+pub const MAX_OBS_PROJ: usize = 8;
+pub const PROJ_STRIDE: usize = 8;
+pub const MAX_OBS_FIELD_ENT: usize = 4;
+pub const FIELD_ENT_STRIDE: usize = 7;
+
+pub const SCALAR_OBS_DIM: usize = 272;
+pub const CURSOR_BASE: usize = 42;
+pub const MATTER_BASE: usize = 54;
+pub const PROJ_BASE: usize = 60;
+pub const FIELD_ENT_BASE: usize = 124;
+pub const OPP_BASE: usize = 152;
+pub const OPP_STRIDE: usize = 40;
 
 #[derive(Debug, Clone)]
 pub struct SpatialObservation {
@@ -39,18 +51,14 @@ impl Default for SpatialObservation {
 
 #[derive(Debug, Clone, Copy)]
 pub struct LiveActionMask {
-    pub main_rune: [bool; RUNE_ACTION_COUNT],
-    pub off_rune: [bool; RUNE_ACTION_COUNT],
+    pub rune: [bool; RUNE_ACTION_COUNT],
 }
 
 impl Default for LiveActionMask {
     fn default() -> Self {
         let mut m = [false; RUNE_ACTION_COUNT];
         m[0] = true;
-        Self {
-            main_rune: m,
-            off_rune: m,
-        }
+        Self { rune: m }
     }
 }
 
@@ -69,52 +77,35 @@ pub fn compute_live_action_mask(sim: &SimState, mage_id: usize) -> LiveActionMas
         return LiveActionMask::default();
     };
     let silenced = !m.alive || m.statuses.silenced > 0.0 || m.statuses.frozen > 0.0;
-    let mut main_rune = valid_rune_mask(
-        &m.main_buf,
+    let mut rune = valid_rune_mask(
+        &m.rune_buf,
         m.mana,
         MAGE_MAX_MANA,
         silenced,
         sim.max_live_buffer_len,
     );
-    let mut off_rune = valid_rune_mask(
-        &m.off_buf,
-        m.mana,
-        MAGE_MAX_MANA,
-        silenced,
-        sim.max_live_buffer_len,
-    );
-    // Forbid Reflect weaving/casting while active or on 2.5s cooldown
     if m.statuses.reflect_timer > 0.0 || m.statuses.reflect_cd > 0.0 {
         let ref_act = 3 + crate::runes::Rune::Reflect as usize;
-        main_rune[ref_act] = false;
-        off_rune[ref_act] = false;
-        if m.main_buf.runes.contains(&crate::runes::Rune::Reflect) {
-            main_rune[1] = false;
-        }
-        if m.off_buf.runes.contains(&crate::runes::Rune::Reflect) {
-            off_rune[1] = false;
+        rune[ref_act] = false;
+        if m.rune_buf.runes.contains(&crate::runes::Rune::Reflect) {
+            rune[1] = false;
         }
     }
-    // Forbid Shield spam while on 2.0s shield cooldown
     if m.statuses.shield_cd > 0.0 {
         let sh_act = 3 + crate::runes::Rune::Shield as usize;
-        main_rune[sh_act] = false;
-        off_rune[sh_act] = false;
-        if m.main_buf.runes.contains(&crate::runes::Rune::Shield) {
-            main_rune[1] = false;
-        }
-        if m.off_buf.runes.contains(&crate::runes::Rune::Shield) {
-            off_rune[1] = false;
+        rune[sh_act] = false;
+        if m.rune_buf.runes.contains(&crate::runes::Rune::Shield) {
+            rune[1] = false;
         }
     }
-    LiveActionMask {
-        main_rune,
-        off_rune,
-    }
+    LiveActionMask { rune }
 }
 
-/// Zero-allocation builder for the full v2.0 2D Spatial Vision + Live Opponent Telegraphing observation.
-/// Strictly preserves world-Y alignment (no Y-flip: gy=0 is above mage, gy=LOCAL_H-1 is below mage).
+/// Zero-allocation builder for v3.0 All-Seeing Spatial Vision:
+/// - 8-channel 16x12 LocalGrid (48px cells, Max-pooled to 8x6)
+/// - 4-channel 16x8 GlobalGrid (200px cells, Max-pooled to 8x4)
+/// - 272-dim Scalar: self(22) + rune_buf(12) + 8 DDA rays(8) + cursor probe(12) + nearby matter(6)
+///   + 8 nearest projectiles/traps(64) + 4 nearest zones/beams/boulders/wells(28) + 3 opponents(120).
 pub fn build_spatial_observation_into(
     sim: &SimState,
     mage_id: usize,
@@ -131,25 +122,26 @@ pub fn build_spatial_observation_into(
         return;
     };
 
-    // 1. Local Egocentric Grid (6 x 15 x 11, step = 64 world units, centered at me.x, me.y)
-    let half_w = (LOCAL_W / 2) as f32; // 7.0
-    let half_h = (LOCAL_H / 2) as f32; // 5.0
+    // 1. 8-Channel Local Egocentric Grid (8 x 16 x 12, cell = 48px)
+    let half_w = (LOCAL_W as f32) * 0.5 - 0.5;
+    let half_h = (LOCAL_H as f32) * 0.5 - 0.5;
     let origin_x = me.x - half_w * LOCAL_CELL_WORLD;
     let origin_y = me.y - half_h * LOCAL_CELL_WORLD;
+    let plane = LOCAL_H * LOCAL_W;
 
     let cells = &sim.terrain.cells;
     for ly in 0..LOCAL_H {
         let wy = origin_y + (ly as f32) * LOCAL_CELL_WORLD;
         let row_base = ly * LOCAL_W;
-        if wy < 0.0 || wy >= WORLD_H {
+        if wy < 0.0 || wy >= WORLD_H || wy >= sim.void_level_y {
             for lx in 0..LOCAL_W {
                 out.local_grid[row_base + lx] = 1.0;
             }
             continue;
         }
         let gcy = (wy * 0.25) as isize;
-        let gy_a = (gcy - 4).clamp(0, (GRID_H - 1) as isize) as usize * GRID_W;
-        let gy_b = (gcy + 4).clamp(0, (GRID_H - 1) as isize) as usize * GRID_W;
+        let gy_a = (gcy - 3).clamp(0, (GRID_H - 1) as isize) as usize * GRID_W;
+        let gy_b = (gcy + 3).clamp(0, (GRID_H - 1) as isize) as usize * GRID_W;
 
         for lx in 0..LOCAL_W {
             let wx = origin_x + (lx as f32) * LOCAL_CELL_WORLD;
@@ -158,8 +150,8 @@ pub fn build_spatial_observation_into(
                 continue;
             }
             let gcx = (wx * 0.25) as isize;
-            let gx_a = (gcx - 4).clamp(0, (GRID_W - 1) as isize) as usize;
-            let gx_b = (gcx + 4).clamp(0, (GRID_W - 1) as isize) as usize;
+            let gx_a = (gcx - 3).clamp(0, (GRID_W - 1) as isize) as usize;
+            let gx_b = (gcx + 3).clamp(0, (GRID_W - 1) as isize) as usize;
 
             let m0 = cells[gy_a + gx_a];
             let m1 = cells[gy_a + gx_b];
@@ -179,19 +171,19 @@ pub fn build_spatial_observation_into(
             let cell_off = row_base + lx;
             out.local_grid[cell_off] = solid_hits;
             if metal_hits > 0.0 {
-                out.local_grid[LOCAL_H * LOCAL_W + cell_off] = metal_hits;
+                out.local_grid[plane + cell_off] = metal_hits;
             }
             let (f_wx, f_wy) = sim.fields.sample_wind(wx, wy);
             let w2 = f_wx * f_wx + f_wy * f_wy;
             if w2 > 1.0 {
-                out.local_grid[4 * LOCAL_H * LOCAL_W + cell_off] = (w2.sqrt() * (1.0 / 600.0)).min(1.0);
+                out.local_grid[6 * plane + cell_off] = (w2.sqrt() * (1.0 / 600.0)).min(1.0);
             }
         }
     }
 
-    // 2. Global Arena Overview Map (4 x 16 x 8) — O(1) copy from incremental terrain cache!
-    const GW_STEP: f32 = WORLD_W / GLOBAL_W as f32; // 200.0
-    const GH_STEP: f32 = WORLD_H / GLOBAL_H as f32; // 200.0
+    // 2. Global Arena Overview Map (4 x 16 x 8)
+    const GW_STEP: f32 = WORLD_W / GLOBAL_W as f32;
+    const GH_STEP: f32 = WORLD_H / GLOBAL_H as f32;
     let g_plane = GLOBAL_H * GLOBAL_W;
     out.global_grid[0..g_plane].copy_from_slice(&sim.terrain.global_solid);
     out.global_grid[g_plane..2 * g_plane].copy_from_slice(&sim.terrain.global_metal);
@@ -202,21 +194,70 @@ pub fn build_spatial_observation_into(
         }
     }
 
-    // Scatter particles into LocalGrid (Ch1=Water, Ch2=Fire/BlueFire/Acid/Lava) & GlobalGrid
-    let p_step = if sim.fields.particle_count() > 800 { 2 } else { 1 };
+    // Scatter particles into separate LocalGrid channels: Ch1=Water, Ch2=Fire/BlueFire, Ch3=Acid/Lava
+    // AND simultaneously count nearby manipulable matter around self & cursor!
+    let p_step = if sim.fields.particle_count() > 1600 { 2 } else { 1 };
     let inv_local = 1.0 / LOCAL_CELL_WORLD;
     let inv_gw = 1.0 / GW_STEP;
     let inv_gh = 1.0 / GH_STEP;
+
+    let mut near_water = 0u32;
+    let mut near_fire = 0u32;
+    let mut near_acid = 0u32;
+    let mut near_lava = 0u32;
+    let mut near_ice_deb = 0u32;
+    let mut cursor_matter = 0u32;
+    let mut c_water = false;
+    let mut c_acid = false;
+    let mut c_lava = false;
+    let mut c_fire = false;
 
     for i in (0..sim.fields.particle_count()).step_by(p_step) {
         let px = sim.fields.px[i];
         let py = sim.fields.py[i];
         let kind = sim.fields.pkind[i];
+
+        // Local matter probe around mage (190px) & cursor (90px)
+        let dm2 = (px - me.x).powi(2) + (py - me.y).powi(2);
+        if dm2 <= 190.0 * 190.0 {
+            match kind {
+                ParticleKind::Water => near_water += 1,
+                ParticleKind::Fire | ParticleKind::BlueFire => near_fire += 1,
+                ParticleKind::Acid => near_acid += 1,
+                ParticleKind::Lava => near_lava += 1,
+                ParticleKind::IceShard | ParticleKind::Debris => near_ice_deb += 1,
+                _ => {}
+            }
+        }
+        let dc2 = (px - me.aim_x).powi(2) + (py - me.aim_y).powi(2);
+        if dc2 <= 90.0 * 90.0 {
+            if matches!(
+                kind,
+                ParticleKind::Water
+                    | ParticleKind::Acid
+                    | ParticleKind::Lava
+                    | ParticleKind::Fire
+                    | ParticleKind::BlueFire
+                    | ParticleKind::IceShard
+                    | ParticleKind::Debris
+            ) {
+                cursor_matter += 1;
+            }
+            if dc2 <= 42.0 * 42.0 {
+                match kind {
+                    ParticleKind::Water => c_water = true,
+                    ParticleKind::Acid => c_acid = true,
+                    ParticleKind::Lava => c_lava = true,
+                    ParticleKind::Fire | ParticleKind::BlueFire => c_fire = true,
+                    _ => {}
+                }
+            }
+        }
+
         let (lch, gch) = match kind {
             ParticleKind::Water => (1, 1),
-            ParticleKind::Fire | ParticleKind::BlueFire | ParticleKind::Acid | ParticleKind::Lava => {
-                (2, 2)
-            }
+            ParticleKind::Fire | ParticleKind::BlueFire => (2, 2),
+            ParticleKind::Acid | ParticleKind::Lava => (3, 2),
             _ => continue,
         };
         let lx = ((px - origin_x) * inv_local + 0.5).floor() as isize;
@@ -231,7 +272,7 @@ pub fn build_spatial_observation_into(
         out.global_grid[gidx] = (out.global_grid[gidx] + 0.25).min(1.0);
     }
 
-    // Scatter active enemy projectiles, zones, gravity wells (Ch3) & boulders (Ch4) into LocalGrid
+    // Ch4: enemy projectiles, traps, SpellZones, and BeamEvents!
     for p in &sim.projectiles {
         if p.owner == mage_id {
             continue;
@@ -239,26 +280,52 @@ pub fn build_spatial_observation_into(
         let lx = ((p.x - origin_x) * inv_local + 0.5).floor() as isize;
         let ly = ((p.y - origin_y) * inv_local + 0.5).floor() as isize;
         if lx >= 0 && ly >= 0 && (lx as usize) < LOCAL_W && (ly as usize) < LOCAL_H {
-            let idx = local_idx(3, ly as usize, lx as usize);
-            out.local_grid[idx] = 1.0;
+            out.local_grid[local_idx(4, ly as usize, lx as usize)] = 1.0;
         }
     }
+    for z in &sim.zones {
+        if z.owner == mage_id {
+            continue;
+        }
+        let lx = ((z.x - origin_x) * inv_local + 0.5).floor() as isize;
+        let ly = ((z.y - origin_y) * inv_local + 0.5).floor() as isize;
+        if lx >= 0 && ly >= 0 && (lx as usize) < LOCAL_W && (ly as usize) < LOCAL_H {
+            out.local_grid[local_idx(4, ly as usize, lx as usize)] = 1.0;
+        }
+    }
+    for b in &sim.beams {
+        if b.owner == mage_id {
+            continue;
+        }
+        for step in 0..=4 {
+            let t = step as f32 * 0.25;
+            let bx = b.x0 + (b.x1 - b.x0) * t;
+            let by = b.y0 + (b.y1 - b.y0) * t;
+            let lx = ((bx - origin_x) * inv_local + 0.5).floor() as isize;
+            let ly = ((by - origin_y) * inv_local + 0.5).floor() as isize;
+            if lx >= 0 && ly >= 0 && (lx as usize) < LOCAL_W && (ly as usize) < LOCAL_H {
+                out.local_grid[local_idx(4, ly as usize, lx as usize)] = 1.0;
+            }
+        }
+    }
+
+    // Ch5: GravityWells and Boulders
     for g in &sim.gravity_wells {
         let lx = ((g.x - origin_x) * inv_local + 0.5).floor() as isize;
         let ly = ((g.y - origin_y) * inv_local + 0.5).floor() as isize;
         if lx >= 0 && ly >= 0 && (lx as usize) < LOCAL_W && (ly as usize) < LOCAL_H {
-            out.local_grid[local_idx(3, ly as usize, lx as usize)] = 1.0;
+            out.local_grid[local_idx(5, ly as usize, lx as usize)] = 1.0;
         }
     }
     for b in &sim.boulders {
         let lx = ((b.x - origin_x) * inv_local + 0.5).floor() as isize;
         let ly = ((b.y - origin_y) * inv_local + 0.5).floor() as isize;
         if lx >= 0 && ly >= 0 && (lx as usize) < LOCAL_W && (ly as usize) < LOCAL_H {
-            out.local_grid[local_idx(4, ly as usize, lx as usize)] = 1.0;
+            out.local_grid[local_idx(5, ly as usize, lx as usize)] = 1.0;
         }
     }
 
-    // Scatter all living mages into LocalGrid (Ch5) & GlobalGrid (Ch3)
+    // Ch7: Living mages & GlobalGrid Ch3
     for m in &sim.mages {
         if !m.alive {
             continue;
@@ -275,7 +342,7 @@ pub fn build_spatial_observation_into(
             let lx = ((m.x - origin_x) * inv_local + 0.5).floor() as isize;
             let ly = ((m.y - origin_y) * inv_local + 0.5).floor() as isize;
             if lx >= 0 && ly >= 0 && (lx as usize) < LOCAL_W && (ly as usize) < LOCAL_H {
-                out.local_grid[local_idx(5, ly as usize, lx as usize)] = sign;
+                out.local_grid[local_idx(7, ly as usize, lx as usize)] = sign;
             }
         }
     }
@@ -288,7 +355,7 @@ pub fn build_spatial_observation_into(
     s[3] = (me.vy / 600.0).clamp(-2.0, 2.0);
     s[4] = me.aim_angle.cos();
     s[5] = me.aim_angle.sin();
-    s[6] = (me.aim_dist / 400.0).clamp(0.0, 2.0);
+    s[6] = (me.aim_dist / 640.0).clamp(0.0, 1.5);
     s[7] = me.hp / MAGE_MAX_HP;
     s[8] = me.mana / MAGE_MAX_MANA;
     s[9] = if me.grounded { 1.0 } else { 0.0 };
@@ -305,22 +372,15 @@ pub fn build_spatial_observation_into(
     s[20] = (my_series_wins as f32) * 0.5;
     s[21] = (opp_series_wins as f32) * 0.5;
 
-    // 4. Own Live Rune Buffers [22..46] (Main 12 + Off 12)
-    let mt = me.main_buf.telegraph_vec();
-    s[22..30].copy_from_slice(&mt);
-    s[30] = me.main_buf.channel_cd as f32 / 4.0;
-    s[31] = (me.main_buf.global_cd / 2.0).min(1.0);
-    s[32] = (me.main_buf.estimated_mana() / MAGE_MAX_MANA).min(1.5);
-    s[33] = me.main_hand_glow;
+    // 4. Own Single-Hand Live Rune Buffer [22..34]
+    let rt = me.rune_buf.telegraph_vec();
+    s[22..30].copy_from_slice(&rt);
+    s[30] = me.rune_buf.channel_cd as f32 / 4.0;
+    s[31] = (me.rune_buf.global_cd / 2.0).min(1.0);
+    s[32] = (me.rune_buf.estimated_mana() / MAGE_MAX_MANA).min(1.5);
+    s[33] = me.hand_glow;
 
-    let ot = me.off_buf.telegraph_vec();
-    s[34..42].copy_from_slice(&ot);
-    s[42] = me.off_buf.channel_cd as f32 / 4.0;
-    s[43] = (me.off_buf.global_cd / 2.0).min(1.0);
-    s[44] = (me.off_buf.estimated_mana() / MAGE_MAX_MANA).min(1.5);
-    s[45] = me.off_hand_glow;
-
-    // 5. 8 Exact DDA Radial Terrain Rays [46..54] (precomputed unit directions)
+    // 5. 8 Exact DDA Radial Terrain Rays [34..42]
     const RAY_DIST: f32 = 336.0;
     const INV_RAY_DIST: f32 = 1.0 / RAY_DIST;
     const D45: f32 = std::f32::consts::FRAC_1_SQRT_2 * RAY_DIST;
@@ -335,13 +395,161 @@ pub fn build_spatial_observation_into(
         (D45, -D45),
     ];
     for (r, &(dx, dy)) in RAY8.iter().enumerate() {
-        s[46 + r] = match sim.terrain.raycast_dda(me.x, me.y, me.x + dx, me.y + dy) {
+        s[34 + r] = match sim.terrain.raycast_dda(me.x, me.y, me.x + dx, me.y + dy) {
             Some(d) => (d * INV_RAY_DIST).clamp(0.0, 1.0),
             None => 1.0,
         };
     }
 
-    // 6. Opponent Perception [54..192] (up to 3 nearest mages x 46 floats each)
+    // 6. Own Cursor Coordinates & Exact Probe Under Cursor [42..54]
+    let cur_dx = me.aim_x - me.x;
+    let cur_dy = me.aim_y - me.y;
+    let cur_dist = (cur_dx * cur_dx + cur_dy * cur_dy).sqrt();
+    let (cfx, cfy) = ElementalFields::field_coords(me.aim_x, me.aim_y);
+    let cfidx = cfy * FIELD_W + cfx;
+    let cur_in_solid = sim.terrain.is_solid_world(me.aim_x, me.aim_y);
+    let cur_over_void = me.aim_y > sim.void_level_y
+        || sim.terrain.raycast_dda(me.aim_x, me.aim_y, me.aim_x, WORLD_H - 4.0).is_none();
+    let cur_los = sim.terrain.has_line_of_sight(me.x, me.y, me.aim_x, me.aim_y);
+    let mut cur_enemy_d2 = f32::MAX;
+    for m in &sim.mages {
+        if m.alive && m.id != mage_id {
+            let d2 = (m.x - me.aim_x).powi(2) + (m.y - me.aim_y).powi(2);
+            if d2 < cur_enemy_d2 {
+                cur_enemy_d2 = d2;
+            }
+        }
+    }
+    let cur_enemy_dist = if cur_enemy_d2 < f32::MAX {
+        (cur_enemy_d2.sqrt() / 800.0).min(2.0)
+    } else {
+        2.0
+    };
+    s[CURSOR_BASE + 0] = (cur_dx / 640.0).clamp(-1.5, 1.5);
+    s[CURSOR_BASE + 1] = (cur_dy / 640.0).clamp(-1.5, 1.5);
+    s[CURSOR_BASE + 2] = (cur_dist / 640.0).clamp(0.0, 1.5);
+    s[CURSOR_BASE + 3] = if cur_in_solid { 1.0 } else { 0.0 };
+    s[CURSOR_BASE + 4] = if c_water || sim.fields.water_density[cfidx] > 0 { 1.0 } else { 0.0 };
+    s[CURSOR_BASE + 5] = if c_acid || sim.fields.acid_density[cfidx] > 0 { 1.0 } else { 0.0 };
+    s[CURSOR_BASE + 6] = if c_lava || sim.fields.lava_density[cfidx] > 0 { 1.0 } else { 0.0 };
+    s[CURSOR_BASE + 7] = if c_fire || sim.fields.fire_density[cfidx] > 0 || sim.fields.blue_fire_density[cfidx] > 0 { 1.0 } else { 0.0 };
+    s[CURSOR_BASE + 8] = if cur_over_void { 1.0 } else { 0.0 };
+    s[CURSOR_BASE + 9] = if cur_los { 1.0 } else { 0.0 };
+    s[CURSOR_BASE + 10] = cur_enemy_dist;
+    s[CURSOR_BASE + 11] = (cursor_matter as f32 / 16.0).min(1.0);
+
+    // 7. Manipulable Matter Probe Around Self [54..60]
+    let near_boulders = sim
+        .boulders
+        .iter()
+        .filter(|b| (b.x - me.x).powi(2) + (b.y - me.y).powi(2) <= 220.0 * 220.0)
+        .count();
+    s[MATTER_BASE + 0] = (near_water as f32 / 16.0).min(1.0);
+    s[MATTER_BASE + 1] = (near_fire as f32 / 16.0).min(1.0);
+    s[MATTER_BASE + 2] = (near_acid as f32 / 16.0).min(1.0);
+    s[MATTER_BASE + 3] = (near_lava as f32 / 16.0).min(1.0);
+    s[MATTER_BASE + 4] = (near_ice_deb as f32 / 16.0).min(1.0);
+    s[MATTER_BASE + 5] = (near_boulders as f32 / 4.0).min(1.0);
+
+    // 8. Explicit 8 Nearest Projectiles / Traps / Orbs [60..124]
+    let mut proj_list: [(f32, usize); 32] = [(f32::MAX, 0); 32];
+    let mut pc = 0usize;
+    for (pi, p) in sim.projectiles.iter().enumerate() {
+        let d2 = (p.x - me.x).powi(2) + (p.y - me.y).powi(2);
+        if pc < 32 {
+            proj_list[pc] = (d2, pi);
+            pc += 1;
+        }
+    }
+    proj_list[..pc].sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (slot, &(_, pi)) in proj_list[..pc.min(MAX_OBS_PROJ)].iter().enumerate() {
+        let p = &sim.projectiles[pi];
+        let b = PROJ_BASE + slot * PROJ_STRIDE;
+        let elem = p.segment.effects.first().map(|r| *r as u8 as f32 / 44.0).unwrap_or(0.5);
+        s[b + 0] = ((p.x - me.x) / 800.0).clamp(-2.0, 2.0);
+        s[b + 1] = ((p.y - me.y) / 800.0).clamp(-2.0, 2.0);
+        s[b + 2] = (p.vx / 900.0).clamp(-2.0, 2.0);
+        s[b + 3] = (p.vy / 900.0).clamp(-2.0, 2.0);
+        s[b + 4] = (p.radius / 40.0).clamp(0.0, 2.0);
+        s[b + 5] = if p.owner == mage_id { -1.0 } else { 1.0 };
+        s[b + 6] = elem;
+        s[b + 7] = match p.kind {
+            crate::sim::ProjectileKind::RuneTrap => 1.0,
+            crate::sim::ProjectileKind::Orb => 0.5,
+            _ => 0.0,
+        };
+    }
+
+    // 9. Explicit 4 Nearest Zones / Beams / Boulders / GravityWells [124..152]
+    // [rel_x/800, rel_y/800, dir_or_vx, dir_or_vy, radius/200, kind_code, is_enemy]
+    let mut ents: [(f32, [f32; FIELD_ENT_STRIDE]); 24] = [(f32::MAX, [0.0; FIELD_ENT_STRIDE]); 24];
+    let mut ec = 0usize;
+    let mut push_ent = |d2: f32, feat: [f32; FIELD_ENT_STRIDE]| {
+        if ec < 24 {
+            ents[ec] = (d2, feat);
+            ec += 1;
+        }
+    };
+    for z in &sim.zones {
+        let d2 = (z.x - me.x).powi(2) + (z.y - me.y).powi(2);
+        push_ent(d2, [
+            ((z.x - me.x) / 800.0).clamp(-2.0, 2.0),
+            ((z.y - me.y) / 800.0).clamp(-2.0, 2.0),
+            0.0,
+            0.0,
+            (z.radius / 200.0).clamp(0.0, 2.0),
+            0.25, // Zone
+            if z.owner == mage_id { -1.0 } else { 1.0 },
+        ]);
+    }
+    for bm in &sim.beams {
+        let mx = (bm.x0 + bm.x1) * 0.5;
+        let my = (bm.y0 + bm.y1) * 0.5;
+        let d2 = (mx - me.x).powi(2) + (my - me.y).powi(2);
+        let dx = bm.x1 - bm.x0;
+        let dy = bm.y1 - bm.y0;
+        let len = (dx * dx + dy * dy).sqrt().max(1.0);
+        push_ent(d2, [
+            ((mx - me.x) / 800.0).clamp(-2.0, 2.0),
+            ((my - me.y) / 800.0).clamp(-2.0, 2.0),
+            dx / len,
+            dy / len,
+            (len / 400.0).clamp(0.0, 2.5),
+            0.50, // Beam
+            if bm.owner == mage_id { -1.0 } else { 1.0 },
+        ]);
+    }
+    for bl in &sim.boulders {
+        let d2 = (bl.x - me.x).powi(2) + (bl.y - me.y).powi(2);
+        push_ent(d2, [
+            ((bl.x - me.x) / 800.0).clamp(-2.0, 2.0),
+            ((bl.y - me.y) / 800.0).clamp(-2.0, 2.0),
+            (bl.vx / 700.0).clamp(-2.0, 2.0),
+            (bl.vy / 700.0).clamp(-2.0, 2.0),
+            (bl.radius / 200.0).clamp(0.0, 2.0),
+            0.75, // Boulder
+            if bl.owner == mage_id { -1.0 } else { 1.0 },
+        ]);
+    }
+    for gw in &sim.gravity_wells {
+        let d2 = (gw.x - me.x).powi(2) + (gw.y - me.y).powi(2);
+        push_ent(d2, [
+            ((gw.x - me.x) / 800.0).clamp(-2.0, 2.0),
+            ((gw.y - me.y) / 800.0).clamp(-2.0, 2.0),
+            0.0,
+            0.0,
+            (gw.radius / 200.0).clamp(0.0, 2.0),
+            1.0, // GravityWell
+            if gw.owner == mage_id { -1.0 } else { 1.0 },
+        ]);
+    }
+    ents[..ec].sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (slot, &(_, feat)) in ents[..ec.min(MAX_OBS_FIELD_ENT)].iter().enumerate() {
+        let b = FIELD_ENT_BASE + slot * FIELD_ENT_STRIDE;
+        s[b..b + FIELD_ENT_STRIDE].copy_from_slice(&feat);
+    }
+
+    // 10. Opponent Perception [152..272] (up to 3 nearest mages x 40 floats each)
     let mut others: [(f32, usize); 4] = [(f32::MAX, 0); 4];
     let mut oc = 0usize;
     for m in &sim.mages {
@@ -359,7 +567,6 @@ pub fn build_spatial_observation_into(
     for (slot, &(_, oid)) in others[..oc.min(3)].iter().enumerate() {
         let o = &sim.mages[oid];
         let base = OPP_BASE + slot * OPP_STRIDE;
-        // Core state + LOS [0..16]
         s[base] = ((o.x - me.x) / 1000.0).clamp(-2.0, 2.0);
         s[base + 1] = ((o.y - me.y) / 800.0).clamp(-2.0, 2.0);
         s[base + 2] = (o.vx / 500.0).clamp(-2.0, 2.0);
@@ -385,49 +592,50 @@ pub fn build_spatial_observation_into(
             0.0
         };
 
-        // Live Opponent Telegraph: what this opponent is weaving RIGHT NOW [16..32]
-        let om_tel = o.main_buf.telegraph_vec();
-        let oo_tel = o.off_buf.telegraph_vec();
-        s[base + 16..base + 24].copy_from_slice(&om_tel);
-        s[base + 24..base + 32].copy_from_slice(&oo_tel);
+        // Single-hand live telegraph [16..24]
+        let o_tel = o.rune_buf.telegraph_vec();
+        s[base + 16..base + 24].copy_from_slice(&o_tel);
 
-        // Exact unit direction vector to opponent [32..34] + recent cast history [34..36]
+        // Unit direction vector [24..26] + exact opponent cursor [26..28]
         let odx = o.x - me.x;
         let ody = o.y - me.y;
         let odist = (odx * odx + ody * ody).sqrt().max(1.0);
-        s[base + 32] = odx / odist;
-        s[base + 33] = ody / odist;
+        s[base + 24] = odx / odist;
+        s[base + 25] = ody / odist;
+        s[base + 26] = ((o.aim_x - me.x) / 640.0).clamp(-2.0, 2.0);
+        s[base + 27] = ((o.aim_y - me.y) / 640.0).clamp(-2.0, 2.0);
+
+        // Cast history [28..30]
         for k in 0..2 {
             let emb = &o.cast_history_embeds[2 + k];
-            s[base + 34 + k] = (emb[4] + emb[5] * 2.0 + emb[6] * 3.0 + emb[7] * 4.0 + emb[10] * 5.0 + emb[11] * 6.0) * 0.1;
+            s[base + 28 + k] = (emb[4] + emb[5] * 2.0 + emb[6] * 3.0 + emb[7] * 4.0 + emb[10] * 5.0 + emb[11] * 6.0) * 0.1;
         }
 
-        // Opponent Behavioral Style Profile [36..46]
+        // Behavioral Style Profile [30..40]
         let style = o.style_counters.to_feature_vec();
-        s[base + 36..base + 46].copy_from_slice(&style);
+        s[base + 30..base + 40].copy_from_slice(&style);
     }
 }
 
-/// Fast strided spatial pooling of LocalGrid (6x15x11 -> 6x5x4 = 120) and GlobalGrid (4x16x8 -> 4x4x2 = 32)
-/// into a 152-float feature vector for the SpatialEncoder linear projection.
+/// Crisp 2x2 Max+Avg spatial pooling:
+/// - LocalGrid (8 x 12 x 16) -> 2x2 pool -> 8 x 6 x 8 = 384 (MaxPool on walls/hazards/projectiles/beams/wells/mages!)
+/// - GlobalGrid (4 x 8 x 16) -> 2x2 pool -> 4 x 4 x 8 = 128 (MaxPool on mages & solid/metal!)
 pub fn pool_spatial_features(obs: &SpatialObservation, out: &mut [f32; SPATIAL_POOL_DIM]) {
     let mut cursor = 0usize;
-    // LocalGrid: 6 channels x 5 (x stride 3) x 4 (y stride 3, covering 11 rows) = 120
     for ch in 0..LOCAL_CH {
         let ch_off = ch * LOCAL_H * LOCAL_W;
-        for py in 0..4 {
-            let y0 = py * 3;
-            let y1 = (y0 + 3).min(LOCAL_H);
-            for px in 0..5 {
-                let x0 = px * 3;
-                let x1 = x0 + 3;
+        let use_max = matches!(ch, 0 | 1 | 3 | 4 | 5 | 7);
+        for py in 0..6 {
+            let y0 = py * 2;
+            for px in 0..8 {
+                let x0 = px * 2;
                 let mut acc = 0.0_f32;
                 let mut max_abs = 0.0_f32;
                 let mut max_val = 0.0_f32;
-                for y in y0..y1 {
-                    let row = ch_off + y * LOCAL_W;
-                    for x in x0..x1 {
-                        let v = obs.local_grid[row + x];
+                for dy in 0..2 {
+                    let row = ch_off + (y0 + dy) * LOCAL_W + x0;
+                    for dx in 0..2 {
+                        let v = obs.local_grid[row + dx];
                         acc += v;
                         if v.abs() > max_abs {
                             max_abs = v.abs();
@@ -435,26 +643,24 @@ pub fn pool_spatial_features(obs: &SpatialObservation, out: &mut [f32; SPATIAL_P
                         }
                     }
                 }
-                // Preserve sharp signals (projectiles/enemies) via max-abs while keeping average density
-                out[cursor] = if ch >= 3 { max_val } else { acc / ((y1 - y0) * 3) as f32 };
+                out[cursor] = if use_max { max_val } else { acc * 0.25 };
                 cursor += 1;
             }
         }
     }
-    // GlobalGrid: 4 channels x 4 (x stride 4) x 2 (y stride 4) = 32
     for ch in 0..GLOBAL_CH {
         let ch_off = ch * GLOBAL_H * GLOBAL_W;
-        for py in 0..2 {
-            let y0 = py * 4;
-            for px in 0..4 {
-                let x0 = px * 4;
+        for py in 0..4 {
+            let y0 = py * 2;
+            for px in 0..8 {
+                let x0 = px * 2;
                 let mut acc = 0.0_f32;
                 let mut max_abs = 0.0_f32;
                 let mut max_val = 0.0_f32;
-                for y in y0..(y0 + 4) {
-                    let row = ch_off + y * GLOBAL_W;
-                    for x in x0..(x0 + 4) {
-                        let v = obs.global_grid[row + x];
+                for dy in 0..2 {
+                    let row = ch_off + (y0 + dy) * GLOBAL_W + x0;
+                    for dx in 0..2 {
+                        let v = obs.global_grid[row + dx];
                         acc += v;
                         if v.abs() > max_abs {
                             max_abs = v.abs();
@@ -462,18 +668,16 @@ pub fn pool_spatial_features(obs: &SpatialObservation, out: &mut [f32; SPATIAL_P
                         }
                     }
                 }
-                out[cursor] = if ch == 3 { max_val } else { acc * 0.0625 };
+                out[cursor] = if ch == 3 || ch == 0 { max_val } else { acc * 0.25 };
                 cursor += 1;
             }
         }
     }
 }
 
-/// Exact horizontal (Left <-> Right) mirror of a SpatialObservation (LocalGrid, GlobalGrid, scalar velocities,
-/// aim cos, 8 DDA rays, and all 3 opponent relative vectors) for symmetry data augmentation!
+/// Exact horizontal (Left <-> Right) mirror of a v3.0 SpatialObservation.
 pub fn mirror_spatial_obs(obs: &SpatialObservation) -> SpatialObservation {
     let mut out = SpatialObservation::default();
-    // Mirror LocalGrid (6 x 11 x 15) along X
     for ch in 0..LOCAL_CH {
         for y in 0..LOCAL_H {
             let row = (ch * LOCAL_H + y) * LOCAL_W;
@@ -482,7 +686,6 @@ pub fn mirror_spatial_obs(obs: &SpatialObservation) -> SpatialObservation {
             }
         }
     }
-    // Mirror GlobalGrid (4 x 8 x 16) along X
     for ch in 0..GLOBAL_CH {
         for y in 0..GLOBAL_H {
             let row = (ch * GLOBAL_H + y) * GLOBAL_W;
@@ -496,24 +699,44 @@ pub fn mirror_spatial_obs(obs: &SpatialObservation) -> SpatialObservation {
     s[0] = -s[0]; // x_norm
     s[2] = -s[2]; // vx
     s[4] = -s[4]; // cos(aim_angle)
-    // Mirror 8 DDA rays [46..54]: 0(E)<->4(W), 1(SE)<->3(SW), 5(NW)<->7(NE)
-    s.swap(46 + 0, 46 + 4);
-    s.swap(46 + 1, 46 + 3);
-    s.swap(46 + 5, 46 + 7);
-    // Mirror 3 opponent relative X, vx, cos(aim)
+
+    // 8 DDA rays [34..42]: 0(E)<->4(W), 1(SE)<->3(SW), 5(NW)<->7(NE)
+    s.swap(34 + 0, 34 + 4);
+    s.swap(34 + 1, 34 + 3);
+    s.swap(34 + 5, 34 + 7);
+
+    // Own cursor rel_x
+    s[CURSOR_BASE + 0] = -s[CURSOR_BASE + 0];
+
+    // 8 Projectiles rel_x, vx
+    for slot in 0..MAX_OBS_PROJ {
+        let b = PROJ_BASE + slot * PROJ_STRIDE;
+        s[b + 0] = -s[b + 0];
+        s[b + 2] = -s[b + 2];
+    }
+
+    // 4 Field entities rel_x, dir_or_vx
+    for slot in 0..MAX_OBS_FIELD_ENT {
+        let b = FIELD_ENT_BASE + slot * FIELD_ENT_STRIDE;
+        s[b + 0] = -s[b + 0];
+        s[b + 2] = -s[b + 2];
+    }
+
+    // 3 Opponents rel_x, opp_vx, cos(aim), unit_dx, enemy_cursor_rel_x
     for slot in 0..3 {
         let base = OPP_BASE + slot * OPP_STRIDE;
-        s[base] = -s[base];         // rel_x
-        s[base + 2] = -s[base + 2]; // opp_vx
-        s[base + 4] = -s[base + 4];   // cos(opp_aim)
-        s[base + 32] = -s[base + 32]; // unit_dx to opponent
+        s[base + 0] = -s[base + 0];
+        s[base + 2] = -s[base + 2];
+        s[base + 4] = -s[base + 4];
+        s[base + 24] = -s[base + 24];
+        s[base + 26] = -s[base + 26];
     }
     out
 }
 
-/// Exact horizontal (Left <-> Right) mirror of a DualHandAction.
+/// Exact horizontal (Left <-> Right) mirror of a SingleHandAction.
 #[inline]
-pub fn mirror_action(mut act: crate::rl::obs::DualHandAction) -> crate::rl::obs::DualHandAction {
+pub fn mirror_action(mut act: SingleHandAction) -> SingleHandAction {
     act.aim_dx = -act.aim_dx;
     act.move_dir = match act.move_dir {
         0 => 2,

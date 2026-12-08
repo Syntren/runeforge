@@ -1,12 +1,11 @@
 use crate::runes::{
-    detect_weave, CompiledSpell, OffHandMode, Rune, SpellSegment, WeaveType,
+    detect_spell_fusion, CompiledSpell, Rune, SpellSegment, WeaveType,
 };
 use crate::sim::entities::{Boulder, GravityWell, MAGE_RADIUS};
 use crate::sim::fields::ParticleKind;
 use crate::sim::terrain::{Material, CELL_SIZE, WORLD_H, WORLD_W};
 use crate::sim::{SimState, FIXED_DT};
 
-pub const WEAVE_WINDOW_SECS: f32 = 0.15;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProjectileKind {
@@ -113,13 +112,11 @@ pub struct CombatEvent {
 
 impl SimState {
 
-    /// Applies a real-time v2.0 rune action (`0=Idle, 1=CAST, 2=CLEAR, 3..43=Rune`) to Main or Off hand.
+    /// Applies a real-time v3.0 single-hand rune action (`0=Idle, 1=CAST, 2=CLEAR, 3..47=Rune`).
     pub fn apply_live_rune_action(
         &mut self,
         mage_id: usize,
-        is_off_hand: bool,
         action: u8,
-        off_mode: OffHandMode,
         max_len: usize,
     ) -> bool {
         if mage_id >= self.mages.len() || action == 0 {
@@ -129,12 +126,7 @@ impl SimState {
             return false;
         }
         if action == 2 {
-            // CLEAR buffer
-            if is_off_hand {
-                self.mages[mage_id].off_buf.clear();
-            } else {
-                self.mages[mage_id].main_buf.clear();
-            }
+            self.mages[mage_id].rune_buf.clear();
             return true;
         }
         if self.mages[mage_id].statuses.silenced > 0.0 || self.mages[mage_id].statuses.frozen > 0.0 {
@@ -142,28 +134,18 @@ impl SimState {
         }
         if action >= 3 && (action as usize) < crate::runes::RUNE_ACTION_COUNT {
             let rune = Rune::ALL[(action - 3) as usize];
-            let pushed = if is_off_hand {
-                self.mages[mage_id].off_buf.push_rune(rune, max_len)
-            } else {
-                self.mages[mage_id].main_buf.push_rune(rune, max_len)
-            };
+            let pushed = self.mages[mage_id].rune_buf.push_rune(rune, max_len);
             if pushed {
-                if is_off_hand {
-                    self.mages[mage_id].off_hand_glow = 0.65;
-                } else {
-                    self.mages[mage_id].main_hand_glow = 0.65;
-                }
+                self.mages[mage_id].hand_glow = 0.65;
             }
             return pushed;
         }
-        // action == 1 => CAST live buffer!
-        let (compiled, formula_str, origin_x, origin_y, aim_dx, aim_dy, aim_x, aim_y) = {
+        let (compiled, formula_str, origin_x, origin_y, dir_x, dir_y, target_x, target_y) = {
             let m = &self.mages[mage_id];
-            let buf = if is_off_hand { &m.off_buf } else { &m.main_buf };
-            if buf.runes.is_empty() || buf.global_cd > 0.0 {
+            if m.rune_buf.runes.is_empty() || m.rune_buf.global_cd > 0.0 {
                 return false;
             }
-            let Ok(comp) = crate::runes::compile_spell(&buf.runes) else {
+            let Ok(comp) = crate::runes::compile_spell(&m.rune_buf.runes) else {
                 return false;
             };
             if m.mana < comp.mana_cost {
@@ -182,7 +164,8 @@ impl SimState {
             let len = (dx * dx + dy * dy).sqrt().max(1.0);
             dx /= len;
             dy /= len;
-            let fstr = buf
+            let fstr = m
+                .rune_buf
                 .runes
                 .iter()
                 .map(|r| r.name())
@@ -191,50 +174,15 @@ impl SimState {
             (comp, fstr, m.x, m.y, dx, dy, m.aim_x, m.aim_y)
         };
 
-        // Track global rune telemetry for v2.0 analytics
         for &r in &compiled.runes {
             self.rune_usage_counts[r as usize] += 1;
         }
         self.total_live_spell_len += compiled.runes.len() as u64;
         self.total_live_casts += 1;
 
-        // Guard mode local smart orientation for Off Hand
-        let (mut dir_x, mut dir_y, mut target_x, mut target_y) = (aim_dx, aim_dy, aim_x, aim_y);
-        if is_off_hand && off_mode == OffHandMode::Guard {
-            let ef = compiled.primary_effect;
-            if matches!(ef, Rune::Reflect | Rune::Shield | Rune::Earth) {
-                if let Some((px, py)) = self.nearest_threat_projectile(mage_id, 280.0) {
-                    let dx = px - origin_x;
-                    let dy = py - origin_y;
-                    let d = (dx * dx + dy * dy).sqrt().max(1.0);
-                    dir_x = dx / d;
-                    dir_y = dy / d;
-                    target_x = px;
-                    target_y = py;
-                }
-            } else if matches!(ef, Rune::Wind | Rune::ForcePush | Rune::Fire) {
-                let m = &self.mages[mage_id];
-                if m.vx.abs() > 20.0 || m.vy.abs() > 20.0 {
-                    let vlen = (m.vx * m.vx + m.vy * m.vy).sqrt().max(1.0);
-                    dir_x = -m.vx / vlen;
-                    dir_y = -m.vy / vlen;
-                } else {
-                    dir_x = 0.0;
-                    dir_y = 1.0;
-                }
-                target_x = origin_x + dir_x * 120.0;
-                target_y = origin_y + dir_y * 120.0;
-            } else if matches!(ef, Rune::Heal | Rune::Cleanse) {
-                target_x = origin_x;
-                target_y = origin_y;
-            }
-        }
-
-        // Deduct mana, clear buffer, record history & check Dual-Cast Weaving!
-        let weave_triggered = {
+        let fusion_triggered = {
             let m = &mut self.mages[mage_id];
             m.mana -= compiled.mana_cost;
-            m.off_hand_mode = off_mode;
             m.vx -= dir_x * compiled.recoil * 0.45;
             m.vy -= dir_y * compiled.recoil * 0.45;
 
@@ -249,17 +197,10 @@ impl SimState {
                 gcd = gcd.max(2.0);
                 m.statuses.shield_cd = 2.0;
             }
-            if is_off_hand {
-                m.off_buf.clear();
-                m.off_buf.global_cd = gcd;
-                m.off_hand_glow = 1.0;
-            } else {
-                m.main_buf.clear();
-                m.main_buf.global_cd = gcd;
-                m.main_hand_glow = 1.0;
-            }
+            m.rune_buf.clear();
+            m.rune_buf.global_cd = gcd;
+            m.hand_glow = 1.0;
 
-            // Record into cast history (last 4 spells) & live opponent behavioral profile!
             if m.cast_history.len() >= 4 {
                 m.cast_history.remove(0);
             }
@@ -268,100 +209,32 @@ impl SimState {
             m.cast_history_embeds[3] = compiled.embedding;
             m.style_counters.record_cast(&compiled);
 
-            let now = self.time;
-            let mut weave = None;
-            if is_off_hand {
-                if off_mode == OffHandMode::Converge
-                    && (now - m.last_main_cast_time) <= WEAVE_WINDOW_SECS
-                {
-                    if let Some(prev_elem) = m.last_main_elem {
-                        weave = detect_weave(prev_elem, compiled.primary_effect)
-                            .or_else(|| detect_weave(prev_elem, compiled.primary_delivery));
-                    }
-                }
-                m.last_off_cast_time = now;
-                m.last_off_elem = Some(compiled.primary_effect);
-            } else {
-                if m.off_hand_mode == OffHandMode::Converge
-                    && (now - m.last_off_cast_time) <= WEAVE_WINDOW_SECS
-                {
-                    if let Some(prev_elem) = m.last_off_elem {
-                        weave = detect_weave(prev_elem, compiled.primary_effect)
-                            .or_else(|| detect_weave(prev_elem, compiled.primary_delivery));
-                    }
-                }
-                m.last_main_cast_time = now;
-                m.last_main_elem = Some(compiled.primary_effect);
-            }
-            if weave.is_some() {
+            let fusion = detect_spell_fusion(&compiled.runes);
+            if fusion.is_some() {
                 m.weaves += 1;
             }
-            weave
+            fusion
         };
 
-        let col_a = compiled.primary_effect.color();
-        if let Some(wt) = weave_triggered {
-            let col_b = match wt {
-                WeaveType::BlueFireJet => [0.20, 0.72, 1.0],
-                WeaveType::MagmaBoulder => [1.0, 0.35, 0.08],
-                WeaveType::CryoWall => [0.55, 0.96, 1.0],
-                WeaveType::StormArc => [0.95, 0.95, 0.35],
-                WeaveType::OrbitalSingularity => [0.68, 0.30, 1.0],
-                WeaveType::PrismaticDome => [0.92, 0.96, 1.0],
-            };
-            self.mandalas.push(MandalaEvent {
-                x: origin_x + dir_x * 22.0,
-                y: origin_y + dir_y * 22.0,
-                radius: 44.0,
-                color_a: col_a,
-                color_b: col_b,
-                dual_weave: true,
-                life: 0.45,
-                max_life: 0.45,
-            });
-            self.execute_weave(mage_id, wt, origin_x, origin_y, dir_x, dir_y, target_x, target_y);
-            self.push_event(
-                format!("{} DUAL-WEAVE: {}!", self.mages[mage_id].name, wt.name()),
-                col_b,
-            );
-            self.weave_counts[(wt as usize).min(5)] += 1;
-        } else {
-            self.mandalas.push(MandalaEvent {
-                x: origin_x + dir_x * 18.0,
-                y: origin_y + dir_y * 18.0,
-                radius: 26.0,
-                color_a: col_a,
-                color_b: col_a,
-                dual_weave: false,
-                life: 0.25,
-                max_life: 0.25,
-            });
-        }
-
-        let power_bonus = if weave_triggered.is_some() { 1.15 } else { 1.0 };
-        self.execute_compiled_spell(
+        self.emit_fusion_and_execute(
             mage_id,
             &compiled,
+            fusion_triggered,
             origin_x,
             origin_y,
             dir_x,
             dir_y,
             target_x,
             target_y,
-            power_bonus,
         );
         true
     }
 
-    /// Casts a spell from `slot_idx` (0..2 = Main Hand, 2..4 = Off Hand) with full Dual-Hand Casting & Weaving.
-    pub fn cast_spell(&mut self, mage_id: usize, slot_idx: usize, off_mode: OffHandMode) -> bool {
+    pub fn cast_spell(&mut self, mage_id: usize, slot_idx: usize) -> bool {
         if slot_idx >= 4 || mage_id >= self.mages.len() {
             return false;
         }
-        let is_off_hand = slot_idx >= 2;
-
-        // Validate mage state & compile spell
-        let (compiled, origin_x, origin_y, aim_dx, aim_dy, aim_x, aim_y) = {
+        let (compiled, origin_x, origin_y, dir_x, dir_y, target_x, target_y) = {
             let m = &self.mages[mage_id];
             if !m.alive || m.statuses.silenced > 0.0 || m.statuses.frozen > 0.0 {
                 return false;
@@ -383,82 +256,49 @@ impl SimState {
             (comp, m.x, m.y, dx, dy, m.aim_x, m.aim_y)
         };
 
-        // Determine effective cast direction for Off Hand Guard mode
-        let (mut dir_x, mut dir_y, mut target_x, mut target_y) = (aim_dx, aim_dy, aim_x, aim_y);
-        if is_off_hand && off_mode == OffHandMode::Guard {
-            let ef = compiled.primary_effect;
-            if matches!(ef, Rune::Reflect | Rune::Shield | Rune::Earth) {
-                // Orient directly toward nearest incoming enemy projectile!
-                if let Some((px, py)) = self.nearest_threat_projectile(mage_id, 280.0) {
-                    let dx = px - origin_x;
-                    let dy = py - origin_y;
-                    let d = (dx * dx + dy * dy).sqrt().max(1.0);
-                    dir_x = dx / d;
-                    dir_y = dy / d;
-                    target_x = px;
-                    target_y = py;
-                }
-            } else if matches!(ef, Rune::Wind | Rune::ForcePush | Rune::Fire) {
-                // Reactive propulsion opposite to movement velocity without disturbing Main Hand aim
-                let m = &self.mages[mage_id];
-                if m.vx.abs() > 20.0 || m.vy.abs() > 20.0 {
-                    let vlen = (m.vx * m.vx + m.vy * m.vy).sqrt().max(1.0);
-                    dir_x = -m.vx / vlen;
-                    dir_y = -m.vy / vlen;
-                } else {
-                    dir_x = 0.0;
-                    dir_y = 1.0; // downward boost
-                }
-                target_x = origin_x + dir_x * 120.0;
-                target_y = origin_y + dir_y * 120.0;
-            } else if matches!(ef, Rune::Heal | Rune::Cleanse) {
-                target_x = origin_x;
-                target_y = origin_y;
-            }
-        }
-
-        // Deduct mana, set cooldown, apply conservation-of-momentum recoil
-        let weave_triggered = {
+        let fusion_triggered = {
             let m = &mut self.mages[mage_id];
             m.mana -= compiled.mana_cost;
             m.cooldowns[slot_idx] = compiled.cooldown;
-            m.off_hand_mode = off_mode;
             m.vx -= dir_x * compiled.recoil * 0.45;
             m.vy -= dir_y * compiled.recoil * 0.45;
-
-            let now = self.time;
-            let mut weave = None;
-            if is_off_hand {
-                m.off_hand_glow = 1.0;
-                if off_mode == OffHandMode::Converge && (now - m.last_main_cast_time) <= WEAVE_WINDOW_SECS {
-                    if let Some(prev_elem) = m.last_main_elem {
-                        weave = detect_weave(prev_elem, compiled.primary_effect)
-                            .or_else(|| detect_weave(prev_elem, compiled.primary_delivery));
-                    }
-                }
-                m.last_off_cast_time = now;
-                m.last_off_elem = Some(compiled.primary_effect);
-            } else {
-                m.main_hand_glow = 1.0;
-                if m.off_hand_mode == OffHandMode::Converge
-                    && (now - m.last_off_cast_time) <= WEAVE_WINDOW_SECS
-                {
-                    if let Some(prev_elem) = m.last_off_elem {
-                        weave = detect_weave(prev_elem, compiled.primary_effect)
-                            .or_else(|| detect_weave(prev_elem, compiled.primary_delivery));
-                    }
-                }
-                m.last_main_cast_time = now;
-                m.last_main_elem = Some(compiled.primary_effect);
-            }
-            if weave.is_some() {
+            m.hand_glow = 1.0;
+            let fusion = detect_spell_fusion(&compiled.runes);
+            if fusion.is_some() {
                 m.weaves += 1;
             }
-            weave
+            fusion
         };
 
+        self.emit_fusion_and_execute(
+            mage_id,
+            &compiled,
+            fusion_triggered,
+            origin_x,
+            origin_y,
+            dir_x,
+            dir_y,
+            target_x,
+            target_y,
+        );
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_fusion_and_execute(
+        &mut self,
+        mage_id: usize,
+        compiled: &CompiledSpell,
+        fusion_triggered: Option<WeaveType>,
+        origin_x: f32,
+        origin_y: f32,
+        dir_x: f32,
+        dir_y: f32,
+        target_x: f32,
+        target_y: f32,
+    ) {
         let col_a = compiled.primary_effect.color();
-        if let Some(wt) = weave_triggered {
+        if let Some(wt) = fusion_triggered {
             let col_b = match wt {
                 WeaveType::BlueFireJet => [0.20, 0.72, 1.0],
                 WeaveType::MagmaBoulder => [1.0, 0.35, 0.08],
@@ -479,7 +319,7 @@ impl SimState {
             });
             self.execute_weave(mage_id, wt, origin_x, origin_y, dir_x, dir_y, target_x, target_y);
             self.push_event(
-                format!("{} DUAL-WEAVE: {}!", self.mages[mage_id].name, wt.name()),
+                format!("{} FUSION: {}!", self.mages[mage_id].name, wt.name()),
                 col_b,
             );
             self.weave_counts[(wt as usize).min(5)] += 1;
@@ -496,10 +336,10 @@ impl SimState {
             });
         }
 
-        let power_bonus = if weave_triggered.is_some() { 1.15 } else { 1.0 };
+        let power_bonus = if fusion_triggered.is_some() { 1.15 } else { 1.0 };
         self.execute_compiled_spell(
             mage_id,
-            &compiled,
+            compiled,
             origin_x,
             origin_y,
             dir_x,
@@ -508,9 +348,9 @@ impl SimState {
             target_y,
             power_bonus,
         );
-        true
     }
 
+    #[allow(dead_code)]
     fn nearest_threat_projectile(&self, mage_id: usize, radius: f32) -> Option<(f32, f32)> {
         let m = self.mages.get(mage_id)?;
         let mut best_d2 = radius * radius;
@@ -664,6 +504,22 @@ impl SimState {
         ty: f32,
         power_bonus: f32,
     ) {
+        let (ox, oy) = if seg.warp_origin {
+            let (wx, wy) = self.find_safe_blink_pos(ox, oy, tx, ty);
+            self.mandalas.push(MandalaEvent {
+                x: wx,
+                y: wy,
+                radius: 30.0,
+                color_a: [0.56, 0.44, 1.0],
+                color_b: [0.90, 0.72, 1.0],
+                dual_weave: true,
+                life: 0.30,
+                max_life: 0.30,
+            });
+            (wx, wy)
+        } else {
+            (ox, oy)
+        };
         let delivery = seg.delivery.unwrap_or(Rune::Bolt);
         let fan_count = if seg.split_count > 0 { 3 } else { 1 };
         let fan_power = if seg.split_count > 0 {
@@ -1407,20 +1263,30 @@ impl SimState {
                         m.statuses.cleanse();
                     }
                 }
-                Rune::Blink => {
+                Rune::Warp => {
                     if let Some(m) = self.mages.get(owner) {
-                        let (ox, oy) = (m.x, m.y);
+                        let (ox, oy, ax, ay) = (m.x, m.y, m.aim_x, m.aim_y);
                         let (target_x, target_y) = if seg.delivery == Some(Rune::SelfCast) {
-                            let dist = if seg.amplify_count > 0 { 380.0 } else { 260.0 };
-                            (ox + dx * dist, oy + dy * dist)
+                            (ax, ay)
                         } else {
                             (x, y)
                         };
                         let (bx, by) = self.find_safe_blink_pos(ox, oy, target_x, target_y);
+                        self.mandalas.push(MandalaEvent {
+                            x: ox, y: oy, radius: 28.0,
+                            color_a: [0.56, 0.44, 1.0], color_b: [0.95, 0.85, 1.0],
+                            dual_weave: false, life: 0.25, max_life: 0.25,
+                        });
+                        self.mandalas.push(MandalaEvent {
+                            x: bx, y: by, radius: 34.0,
+                            color_a: [0.56, 0.44, 1.0], color_b: [0.95, 0.85, 1.0],
+                            dual_weave: true, life: 0.30, max_life: 0.30,
+                        });
                         if let Some(m_mut) = self.mages.get_mut(owner) {
                             m_mut.x = bx;
                             m_mut.y = by;
                             m_mut.vy = m_mut.vy.min(0.0);
+                            m_mut.statuses.dodge_timer = m_mut.statuses.dodge_timer.max(0.15);
                         }
                     }
                 }
@@ -1461,8 +1327,263 @@ impl SimState {
                         } else {
                             0.0
                         };
+                        let (tx, ty) = self.mages.get(tid).map(|m| (m.x, m.y)).unwrap_or((x, y));
                         if let Some(c) = self.mages.get_mut(owner) {
                             c.mana = (c.mana + drained * 0.6).min(crate::sim::MAGE_MAX_MANA);
+                            let (cx, cy) = (c.x, c.y);
+                            for k in 0..6 {
+                                let t = (k as f32 + 0.5) / 6.0;
+                                self.fields.spawn_particle(
+                                    tx + (cx - tx) * t,
+                                    ty + (cy - ty) * t,
+                                    (cx - tx) * 1.5,
+                                    (cy - ty) * 1.5,
+                                    0.45,
+                                    ParticleKind::Spark,
+                                    owner as i8,
+                                );
+                            }
+                        }
+                    }
+                }
+                Rune::Gather => {
+                    let g_rad = if seg.aoe_count > 0 { 280.0 } else { 180.0 };
+                    let g_rad2 = g_rad * g_rad;
+                    let (cx, cy) = if seg.delivery == Some(Rune::SelfCast) && !seg.warp_origin {
+                        self.mages.get(owner).map(|m| (m.x, m.y)).unwrap_or((x, y))
+                    } else {
+                        (x, y)
+                    };
+                    let mut gathered = 0usize;
+                    for pi in 0..self.fields.px.len() {
+                        if !matches!(
+                            self.fields.pkind[pi],
+                            ParticleKind::Water | ParticleKind::Acid | ParticleKind::Lava
+                            | ParticleKind::Fire | ParticleKind::BlueFire | ParticleKind::IceShard | ParticleKind::Debris
+                        ) {
+                            continue;
+                        }
+                        let pdx = cx - self.fields.px[pi];
+                        let pdy = cy - self.fields.py[pi];
+                        let d2 = pdx * pdx + pdy * pdy;
+                        if d2 <= g_rad2 {
+                            let d = d2.sqrt().max(1.0);
+                            self.fields.pvx[pi] = (pdx / d) * 260.0 - (pdy / d) * 110.0;
+                            self.fields.pvy[pi] = (pdy / d) * 260.0 + (pdx / d) * 110.0;
+                            self.fields.plife[pi] = (self.fields.plife[pi] + 4.0).min(18.0);
+                            self.fields.powner[pi] = owner as i8;
+                            gathered += 1;
+                        }
+                    }
+                    for b in &mut self.boulders {
+                        let bdx = cx - b.x;
+                        let bdy = cy - b.y;
+                        let d2 = bdx * bdx + bdy * bdy;
+                        if d2 <= g_rad2 {
+                            let d = d2.sqrt().max(1.0);
+                            b.vx = (bdx / d) * 240.0;
+                            b.vy = (bdy / d) * 240.0 - 60.0;
+                            b.owner = owner;
+                            gathered += 1;
+                        }
+                    }
+                    for p in &mut self.projectiles {
+                        if p.owner == owner {
+                            continue;
+                        }
+                        let pdx = cx - p.x;
+                        let pdy = cy - p.y;
+                        if pdx * pdx + pdy * pdy <= g_rad2 {
+                            p.vx = pdx * 2.2;
+                            p.vy = pdy * 2.2;
+                        }
+                    }
+                    if gathered < 4 {
+                        let mut rip_deb = Vec::new();
+                        let destroyed = self.terrain.carve_crater(cx, cy + 28.0, 36.0, 70, &mut rip_deb);
+                        if destroyed > 0 {
+                            for k in 0..12 {
+                                let a = (k as f32) * std::f32::consts::TAU / 12.0;
+                                self.fields.spawn_particle(
+                                    cx + a.cos() * 24.0,
+                                    cy + a.sin() * 24.0,
+                                    -a.cos() * 140.0,
+                                    -a.sin() * 140.0 - 40.0,
+                                    5.0,
+                                    ParticleKind::Debris,
+                                    owner as i8,
+                                );
+                            }
+                        }
+                    }
+                }
+                Rune::Hurl => {
+                    let h_rad2 = (190.0 * seg.aoe_mult()).powi(2);
+                    let (cx, cy, aim_x, aim_y) = self
+                        .mages
+                        .get(owner)
+                        .map(|m| {
+                            let base = if seg.delivery == Some(Rune::SelfCast) && !seg.warp_origin {
+                                (m.x, m.y)
+                            } else {
+                                (x, y)
+                            };
+                            (base.0, base.1, m.aim_x, m.aim_y)
+                        })
+                        .unwrap_or((x, y, x + dx * 200.0, y + dy * 200.0));
+                    let h_spd = 780.0 * seg.speed_mult();
+                    for pi in 0..self.fields.px.len() {
+                        if !matches!(
+                            self.fields.pkind[pi],
+                            ParticleKind::Water | ParticleKind::Acid | ParticleKind::Lava
+                            | ParticleKind::Fire | ParticleKind::BlueFire | ParticleKind::IceShard | ParticleKind::Debris
+                        ) {
+                            continue;
+                        }
+                        let px = self.fields.px[pi];
+                        let py = self.fields.py[pi];
+                        if (px - cx).powi(2) + (py - cy).powi(2) <= h_rad2 {
+                            let tdx = aim_x - px;
+                            let tdy = aim_y - py;
+                            let td = (tdx * tdx + tdy * tdy).sqrt().max(1.0);
+                            self.fields.pvx[pi] = (tdx / td) * h_spd;
+                            self.fields.pvy[pi] = (tdy / td) * h_spd;
+                            self.fields.powner[pi] = owner as i8;
+                            self.fields.plife[pi] = self.fields.plife[pi].max(3.5);
+                        }
+                    }
+                    for b in &mut self.boulders {
+                        if (b.x - cx).powi(2) + (b.y - cy).powi(2) <= h_rad2 {
+                            let tdx = aim_x - b.x;
+                            let tdy = aim_y - b.y;
+                            let td = (tdx * tdx + tdy * tdy).sqrt().max(1.0);
+                            b.vx = (tdx / td) * 680.0;
+                            b.vy = (tdy / td) * 680.0 - 50.0;
+                            b.owner = owner;
+                        }
+                    }
+                }
+                Rune::Transmute => {
+                    let t_rad = 150.0 * seg.aoe_mult();
+                    let t_rad2 = t_rad * t_rad;
+                    let (cx, cy) = if seg.delivery == Some(Rune::SelfCast) && !seg.warp_origin {
+                        self.mages.get(owner).map(|m| (m.x, m.y)).unwrap_or((x, y))
+                    } else {
+                        (x, y)
+                    };
+                    let has_fire_seg = seg.effects.contains(&Rune::Fire);
+                    let has_acid_seg = seg.effects.contains(&Rune::Acid);
+                    let mut debris_to_boulder = 0usize;
+                    let mut boulder_pos = (cx, cy);
+                    for pi in 0..self.fields.px.len() {
+                        let px = self.fields.px[pi];
+                        let py = self.fields.py[pi];
+                        if (px - cx).powi(2) + (py - cy).powi(2) > t_rad2 {
+                            continue;
+                        }
+                        match self.fields.pkind[pi] {
+                            ParticleKind::Water => {
+                                if has_acid_seg {
+                                    self.fields.pkind[pi] = ParticleKind::Acid;
+                                    self.fields.plife[pi] = 10.0;
+                                } else if has_fire_seg {
+                                    self.fields.pkind[pi] = ParticleKind::Steam;
+                                    self.fields.pvy[pi] = -140.0;
+                                    self.fields.plife[pi] = 2.5;
+                                } else {
+                                    self.fields.pkind[pi] = ParticleKind::IceShard;
+                                    self.fields.plife[pi] = 2.6;
+                                }
+                                self.fields.powner[pi] = owner as i8;
+                            }
+                            ParticleKind::IceShard => {
+                                self.fields.pkind[pi] = ParticleKind::Water;
+                                self.fields.plife[pi] = 12.0;
+                                self.fields.powner[pi] = owner as i8;
+                            }
+                            ParticleKind::Fire => {
+                                self.fields.pkind[pi] = ParticleKind::BlueFire;
+                                self.fields.plife[pi] = 2.2;
+                                self.fields.powner[pi] = owner as i8;
+                            }
+                            ParticleKind::Debris => {
+                                if has_fire_seg {
+                                    self.fields.pkind[pi] = ParticleKind::Lava;
+                                    self.fields.plife[pi] = 11.0;
+                                } else {
+                                    debris_to_boulder += 1;
+                                    boulder_pos = (px, py);
+                                    self.fields.plife[pi] = 0.0;
+                                }
+                                self.fields.powner[pi] = owner as i8;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if debris_to_boulder >= 3 {
+                        self.boulders.push(Boulder {
+                            x: boulder_pos.0,
+                            y: boulder_pos.1,
+                            vx: dx * 260.0,
+                            vy: dy * 260.0 - 60.0,
+                            radius: 19.0,
+                            mass: 2.2,
+                            angle: 0.0,
+                            ang_vel: 3.0,
+                            hp: 80.0,
+                            life: 5.0,
+                            owner,
+                            is_magma: false,
+                            is_ice: false,
+                        });
+                    }
+                }
+                Rune::Redirect => {
+                    let r_rad2 = (220.0 * seg.aoe_mult()).powi(2);
+                    let (cx, cy, aim_x, aim_y) = self
+                        .mages
+                        .get(owner)
+                        .map(|m| {
+                            let base = if seg.delivery == Some(Rune::SelfCast) && !seg.warp_origin {
+                                (m.x, m.y)
+                            } else {
+                                (x, y)
+                            };
+                            (base.0, base.1, m.aim_x, m.aim_y)
+                        })
+                        .unwrap_or((x, y, x + dx * 200.0, y + dy * 200.0));
+                    for p in &mut self.projectiles {
+                        if (p.x - cx).powi(2) + (p.y - cy).powi(2) <= r_rad2 {
+                            let spd = (p.vx * p.vx + p.vy * p.vy).sqrt().max(420.0);
+                            let tdx = aim_x - p.x;
+                            let tdy = aim_y - p.y;
+                            let td = (tdx * tdx + tdy * tdy).sqrt().max(1.0);
+                            p.vx = (tdx / td) * spd;
+                            p.vy = (tdy / td) * spd;
+                            p.owner = owner;
+                        }
+                    }
+                    for b in &mut self.boulders {
+                        if (b.x - cx).powi(2) + (b.y - cy).powi(2) <= r_rad2 {
+                            let spd = (b.vx * b.vx + b.vy * b.vy).sqrt().max(450.0);
+                            let tdx = aim_x - b.x;
+                            let tdy = aim_y - b.y;
+                            let td = (tdx * tdx + tdy * tdy).sqrt().max(1.0);
+                            b.vx = (tdx / td) * spd;
+                            b.vy = (tdy / td) * spd;
+                            b.owner = owner;
+                        }
+                    }
+                    for pi in 0..self.fields.px.len() {
+                        let px = self.fields.px[pi];
+                        let py = self.fields.py[pi];
+                        if (px - cx).powi(2) + (py - cy).powi(2) <= r_rad2 {
+                            let tdx = aim_x - px;
+                            let tdy = aim_y - py;
+                            let td = (tdx * tdx + tdy * tdy).sqrt().max(1.0);
+                            self.fields.pvx[pi] = (tdx / td) * 520.0;
+                            self.fields.pvy[pi] = (tdy / td) * 520.0;
+                            self.fields.powner[pi] = owner as i8;
                         }
                     }
                 }

@@ -1,9 +1,9 @@
-use crate::rl::obs::DualHandAction;
+use crate::rl::obs::SingleHandAction;
 use crate::rl::ppo::{fast_tanh, sigmoid, softmax2, softmax3, LinearLayer, PpoStats, RlConfig};
 use crate::rl::spatial::{
     pool_spatial_features, LiveActionMask, SpatialObservation, SCALAR_OBS_DIM, SPATIAL_POOL_DIM,
 };
-use crate::runes::{OffHandMode, RUNE_ACTION_COUNT};
+use crate::runes::RUNE_ACTION_COUNT;
 use faer::linalg::matmul::matmul;
 use faer::{Accum, MatMut, MatRef, Par};
 use rand::seq::SliceRandom;
@@ -11,7 +11,7 @@ use rand::Rng;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-pub const CHECKPOINT_VERSION_V2: u32 = 3; // v2.2 minGRU(128) + RMSNorm + SiLU
+pub const CHECKPOINT_VERSION_V2: u32 = 4; // v3.0 single-hand 44-rune minGRU(128) + All-Seeing Vision
 pub const SPATIAL_EMBED_DIM: usize = 48;
 pub const FUSED_IN_DIM: usize = SCALAR_OBS_DIM + SPATIAL_EMBED_DIM; // 240
 pub const MLP_DIM_V2: usize = 128;
@@ -163,9 +163,7 @@ pub struct SpatialGRUActorCritic {
     pub aim_log_std: [f32; 2],
     pub head_move: LinearLayer,      // 128 -> 3
     pub head_jump: LinearLayer,      // 128 -> 2
-    pub head_mode: LinearLayer,      // 128 -> 2
-    pub head_main_rune: LinearLayer, // 128 -> 43
-    pub head_off_rune: LinearLayer,  // 128 -> 43
+    pub head_rune: LinearLayer,      // 128 -> 47
     pub head_value: LinearLayer,     // 128 -> 1 (Symlog space!)
     #[serde(skip)]
     pub adam_m: Vec<f32>,
@@ -185,9 +183,7 @@ pub struct ForwardOutV2 {
     pub aim_mean: [f32; 2],
     pub logits_move: [f32; 3],
     pub logits_jump: [f32; 2],
-    pub logits_mode: [f32; 2],
-    pub logits_main_rune: [f32; RUNE_ACTION_COUNT],
-    pub logits_off_rune: [f32; RUNE_ACTION_COUNT],
+    pub logits_rune: [f32; RUNE_ACTION_COUNT],
     pub value: f32, // decoded real value via symexp
 }
 
@@ -197,7 +193,7 @@ pub struct BcSampleV2 {
     pub scalar: [f32; SCALAR_OBS_DIM],
     pub h_prev: [f32; GRU_DIM_V2],
     pub mask: LiveActionMask,
-    pub target_action: DualHandAction,
+    pub target_action: SingleHandAction,
     pub target_return: f32,
 }
 
@@ -207,7 +203,7 @@ pub struct TransitionV2 {
     pub scalar: [f32; SCALAR_OBS_DIM],
     pub h_prev: [f32; GRU_DIM_V2],
     pub mask: LiveActionMask,
-    pub action: DualHandAction,
+    pub action: SingleHandAction,
     pub log_prob: f32,
     pub value: f32,
     pub reward: f32,
@@ -236,9 +232,7 @@ impl SpatialGRUActorCritic {
             aim_log_std: [-0.85, -0.85],
             head_move: LinearLayer::new(GRU_DIM_V2, 3, 0.08, rng),
             head_jump: LinearLayer::new(GRU_DIM_V2, 2, 0.08, rng),
-            head_mode: LinearLayer::new(GRU_DIM_V2, 2, 0.08, rng),
-            head_main_rune: LinearLayer::new(GRU_DIM_V2, RUNE_ACTION_COUNT, 0.05, rng),
-            head_off_rune: LinearLayer::new(GRU_DIM_V2, RUNE_ACTION_COUNT, 0.05, rng),
+            head_rune: LinearLayer::new(GRU_DIM_V2, RUNE_ACTION_COUNT, 0.05, rng),
             head_value: LinearLayer::new(GRU_DIM_V2, 1, 0.5, rng),
             adam_m: Vec::new(),
             adam_v: Vec::new(),
@@ -260,9 +254,7 @@ impl SpatialGRUActorCritic {
             + 2
             + lin(&self.head_move)
             + lin(&self.head_jump)
-            + lin(&self.head_mode)
-            + lin(&self.head_main_rune)
-            + lin(&self.head_off_rune)
+            + lin(&self.head_rune)
             + lin(&self.head_value)
     }
 
@@ -299,17 +291,13 @@ impl SpatialGRUActorCritic {
         let mut aim_raw = [0.0; 2];
         let mut logits_move = [0.0; 3];
         let mut logits_jump = [0.0; 2];
-        let mut logits_mode = [0.0; 2];
-        let mut logits_main_rune = [0.0; RUNE_ACTION_COUNT];
-        let mut logits_off_rune = [0.0; RUNE_ACTION_COUNT];
+        let mut logits_rune = [0.0; RUNE_ACTION_COUNT];
         let mut val = [0.0; 1];
 
         self.head_aim.forward(h, &mut aim_raw);
         self.head_move.forward(h, &mut logits_move);
         self.head_jump.forward(h, &mut logits_jump);
-        self.head_mode.forward(h, &mut logits_mode);
-        self.head_main_rune.forward(h, &mut logits_main_rune);
-        self.head_off_rune.forward(h, &mut logits_off_rune);
+        self.head_rune.forward(h, &mut logits_rune);
         self.head_value.forward(h, &mut val);
 
         ForwardOutV2 {
@@ -321,9 +309,7 @@ impl SpatialGRUActorCritic {
             aim_mean: [fast_tanh(aim_raw[0]), fast_tanh(aim_raw[1])],
             logits_move,
             logits_jump,
-            logits_mode,
-            logits_main_rune,
-            logits_off_rune,
+            logits_rune,
             value: symexp(val[0]),
         }
     }
@@ -343,7 +329,7 @@ impl SpatialGRUActorCritic {
         h_prev: &[f32; GRU_DIM_V2],
         mask: &LiveActionMask,
         rng: &mut R,
-    ) -> (DualHandAction, [f32; GRU_DIM_V2]) {
+    ) -> (SingleHandAction, [f32; GRU_DIM_V2]) {
         let out = self.forward(obs, h_prev);
         let inv_t = 1.0 / 0.65_f32;
         let p_move = softmax3(
@@ -351,35 +337,22 @@ impl SpatialGRUActorCritic {
             &[true, true, true],
         );
         let p_jump = softmax2([out.logits_jump[0] * inv_t, out.logits_jump[1] * inv_t]);
-        let p_mode = softmax2([out.logits_mode[0] * inv_t, out.logits_mode[1] * inv_t]);
-        let mut lm = [0.0_f32; RUNE_ACTION_COUNT];
-        let mut lo = [0.0_f32; RUNE_ACTION_COUNT];
+        let mut lr_scaled = [0.0_f32; RUNE_ACTION_COUNT];
         for i in 0..RUNE_ACTION_COUNT {
-            lm[i] = out.logits_main_rune[i] * inv_t;
-            lo[i] = out.logits_off_rune[i] * inv_t;
+            lr_scaled[i] = out.logits_rune[i] * inv_t;
         }
-        let p_main = softmax_masked_43(&lm, &mask.main_rune);
-        let p_off = softmax_masked_43(&lo, &mask.off_rune);
+        let p_rune = softmax_masked_47(&lr_scaled, &mask.rune);
 
         let move_dir = sample_cat(&p_move, rng) as u8;
         let jump = sample_cat(&p_jump, rng) as u8;
-        let mode_idx = sample_cat(&p_mode, rng);
-        let main_hand = sample_cat(&p_main, rng) as u8;
-        let off_hand = sample_cat(&p_off, rng) as u8;
-        let off_hand_mode = if mode_idx == 0 {
-            OffHandMode::Converge
-        } else {
-            OffHandMode::Guard
-        };
-        let act = DualHandAction {
+        let rune_act = sample_cat(&p_rune, rng) as u8;
+        let act = SingleHandAction {
             aim_dx: out.aim_mean[0].clamp(-1.0, 1.0),
             aim_dy: out.aim_mean[1].clamp(-1.0, 1.0),
             move_dir,
             jump,
-            main_hand,
-            off_hand,
+            rune_act,
             is_live_rune_act: true,
-            off_hand_mode,
         };
         (act, out.gru_cache.h)
     }
@@ -390,7 +363,7 @@ impl SpatialGRUActorCritic {
         h_prev: &[f32; GRU_DIM_V2],
         mask: &LiveActionMask,
         rng: &mut R,
-    ) -> (DualHandAction, f32, f32, [f32; GRU_DIM_V2], [f32; SPATIAL_POOL_DIM]) {
+    ) -> (SingleHandAction, f32, f32, [f32; GRU_DIM_V2], [f32; SPATIAL_POOL_DIM]) {
         let out = self.forward(obs, h_prev);
 
         let std0 = self.aim_log_std[0].clamp(-2.2, 0.2).exp();
@@ -401,38 +374,25 @@ impl SpatialGRUActorCritic {
 
         let p_move = softmax3(out.logits_move, &[true, true, true]);
         let p_jump = softmax2(out.logits_jump);
-        let p_mode = softmax2(out.logits_mode);
-        let p_main = softmax_masked_43(&out.logits_main_rune, &mask.main_rune);
-        let p_off = softmax_masked_43(&out.logits_off_rune, &mask.off_rune);
+        let p_rune = softmax_masked_47(&out.logits_rune, &mask.rune);
 
         let move_dir = sample_cat(&p_move, rng) as u8;
         let jump = sample_cat(&p_jump, rng) as u8;
-        let mode_idx = sample_cat(&p_mode, rng);
-        let main_hand = sample_cat(&p_main, rng) as u8;
-        let off_hand = sample_cat(&p_off, rng) as u8;
-        let off_hand_mode = if mode_idx == 0 {
-            OffHandMode::Converge
-        } else {
-            OffHandMode::Guard
-        };
+        let rune_act = sample_cat(&p_rune, rng) as u8;
 
         let lp = gaussian_log_prob(aim_dx, out.aim_mean[0], std0)
             + gaussian_log_prob(aim_dy, out.aim_mean[1], std1)
             + p_move[move_dir as usize].max(1e-8).ln()
             + p_jump[jump as usize].max(1e-8).ln()
-            + p_mode[mode_idx].max(1e-8).ln()
-            + p_main[main_hand as usize].max(1e-8).ln()
-            + p_off[off_hand as usize].max(1e-8).ln();
+            + p_rune[rune_act as usize].max(1e-8).ln();
 
-        let act = DualHandAction {
+        let act = SingleHandAction {
             aim_dx,
             aim_dy,
             move_dir,
             jump,
-            main_hand,
-            off_hand,
+            rune_act,
             is_live_rune_act: true,
-            off_hand_mode,
         };
         (act, lp, out.value, out.gru_cache.h, out.spatial_pool)
     }
@@ -443,7 +403,7 @@ impl SpatialGRUActorCritic {
         h_prevs: &[[f32; GRU_DIM_V2]; 4],
         masks: &[LiveActionMask; 4],
         rng: &mut R,
-    ) -> ([DualHandAction; 4], [f32; 4], [f32; 4], [[f32; GRU_DIM_V2]; 4]) {
+    ) -> ([SingleHandAction; 4], [f32; 4], [f32; 4], [[f32; GRU_DIM_V2]; 4]) {
         let mut pools = [[0.0_f32; SPATIAL_POOL_DIM]; 4];
         for b in 0..4 {
             pool_spatial_features(&obs[b], &mut pools[b]);
@@ -482,23 +442,19 @@ impl SpatialGRUActorCritic {
         let mut aim_raw = [[0.0_f32; 2]; 4];
         let mut logits_move = [[0.0_f32; 3]; 4];
         let mut logits_jump = [[0.0_f32; 2]; 4];
-        let mut logits_mode = [[0.0_f32; 2]; 4];
-        let mut logits_main_rune = [[0.0_f32; RUNE_ACTION_COUNT]; 4];
-        let mut logits_off_rune = [[0.0_f32; RUNE_ACTION_COUNT]; 4];
+        let mut logits_rune = [[0.0_f32; RUNE_ACTION_COUNT]; 4];
         let mut vals = [[0.0_f32; 1]; 4];
 
         self.head_aim.forward_batch4(&feats, &mut aim_raw);
         self.head_move.forward_batch4(&feats, &mut logits_move);
         self.head_jump.forward_batch4(&feats, &mut logits_jump);
-        self.head_mode.forward_batch4(&feats, &mut logits_mode);
-        self.head_main_rune.forward_batch4(&feats, &mut logits_main_rune);
-        self.head_off_rune.forward_batch4(&feats, &mut logits_off_rune);
+        self.head_rune.forward_batch4(&feats, &mut logits_rune);
         self.head_value.forward_batch4(&feats, &mut vals);
 
         let std0 = self.aim_log_std[0].clamp(-2.2, 0.2).exp();
         let std1 = self.aim_log_std[1].clamp(-2.2, 0.2).exp();
 
-        let mut acts = [DualHandAction::default(); 4];
+        let mut acts = [SingleHandAction::default(); 4];
         let mut lps = [0.0_f32; 4];
         let mut vs = [0.0_f32; 4];
 
@@ -511,38 +467,25 @@ impl SpatialGRUActorCritic {
 
             let p_move = softmax3(logits_move[b], &[true, true, true]);
             let p_jump = softmax2(logits_jump[b]);
-            let p_mode = softmax2(logits_mode[b]);
-            let p_main = softmax_masked_43(&logits_main_rune[b], &masks[b].main_rune);
-            let p_off = softmax_masked_43(&logits_off_rune[b], &masks[b].off_rune);
+            let p_rune = softmax_masked_47(&logits_rune[b], &masks[b].rune);
 
             let move_dir = sample_cat(&p_move, rng) as u8;
             let jump = sample_cat(&p_jump, rng) as u8;
-            let mode_idx = sample_cat(&p_mode, rng);
-            let main_hand = sample_cat(&p_main, rng) as u8;
-            let off_hand = sample_cat(&p_off, rng) as u8;
-            let off_hand_mode = if mode_idx == 0 {
-                OffHandMode::Converge
-            } else {
-                OffHandMode::Guard
-            };
+            let rune_act = sample_cat(&p_rune, rng) as u8;
 
             lps[b] = gaussian_log_prob(aim_dx, m0, std0)
                 + gaussian_log_prob(aim_dy, m1, std1)
                 + p_move[move_dir as usize].max(1e-8).ln()
                 + p_jump[jump as usize].max(1e-8).ln()
-                + p_mode[mode_idx].max(1e-8).ln()
-                + p_main[main_hand as usize].max(1e-8).ln()
-                + p_off[off_hand as usize].max(1e-8).ln();
+                + p_rune[rune_act as usize].max(1e-8).ln();
             vs[b] = symexp(vals[b][0]);
-            acts[b] = DualHandAction {
+            acts[b] = SingleHandAction {
                 aim_dx,
                 aim_dy,
                 move_dir,
                 jump,
-                main_hand,
-                off_hand,
+                rune_act,
                 is_live_rune_act: true,
-                off_hand_mode,
             };
         }
 
@@ -589,17 +532,13 @@ impl SpatialGRUActorCritic {
         let mut aim_raw = vec![0.0_f32; mb * 2];
         let mut l_move = vec![0.0_f32; mb * 3];
         let mut l_jump = vec![0.0_f32; mb * 2];
-        let mut l_mode = vec![0.0_f32; mb * 2];
-        let mut l_main = vec![0.0_f32; mb * RUNE_ACTION_COUNT];
-        let mut l_off = vec![0.0_f32; mb * RUNE_ACTION_COUNT];
+        let mut l_rune = vec![0.0_f32; mb * RUNE_ACTION_COUNT];
         let mut val_raw = vec![0.0_f32; mb];
 
         let mut d_aim = vec![0.0_f32; mb * 2];
         let mut d_move = vec![0.0_f32; mb * 3];
         let mut d_jump = vec![0.0_f32; mb * 2];
-        let mut d_mode = vec![0.0_f32; mb * 2];
-        let mut d_main = vec![0.0_f32; mb * RUNE_ACTION_COUNT];
-        let mut d_off = vec![0.0_f32; mb * RUNE_ACTION_COUNT];
+        let mut d_rune = vec![0.0_f32; mb * RUNE_ACTION_COUNT];
         let mut d_val = vec![0.0_f32; mb];
 
         let mut d_h = vec![0.0_f32; mb * GRU_DIM_V2];
@@ -672,13 +611,10 @@ impl SpatialGRUActorCritic {
                 gemm_fwd_bias(&h_out, m, GRU_DIM_V2, &self.head_aim.w, &self.head_aim.b, 2, &mut aim_raw);
                 gemm_fwd_bias(&h_out, m, GRU_DIM_V2, &self.head_move.w, &self.head_move.b, 3, &mut l_move);
                 gemm_fwd_bias(&h_out, m, GRU_DIM_V2, &self.head_jump.w, &self.head_jump.b, 2, &mut l_jump);
-                gemm_fwd_bias(&h_out, m, GRU_DIM_V2, &self.head_mode.w, &self.head_mode.b, 2, &mut l_mode);
-                gemm_fwd_bias(&h_out, m, GRU_DIM_V2, &self.head_main_rune.w, &self.head_main_rune.b, RUNE_ACTION_COUNT, &mut l_main);
-                gemm_fwd_bias(&h_out, m, GRU_DIM_V2, &self.head_off_rune.w, &self.head_off_rune.b, RUNE_ACTION_COUNT, &mut l_off);
+                gemm_fwd_bias(&h_out, m, GRU_DIM_V2, &self.head_rune.w, &self.head_rune.b, RUNE_ACTION_COUNT, &mut l_rune);
                 gemm_fwd_bias(&h_out, m, GRU_DIM_V2, &self.head_value.w, &self.head_value.b, 1, &mut val_raw);
 
-                d_main[..m * RUNE_ACTION_COUNT].fill(0.0);
-                d_off[..m * RUNE_ACTION_COUNT].fill(0.0);
+                d_rune[..m * RUNE_ACTION_COUNT].fill(0.0);
 
                 for s in 0..m {
                     let smp = &samples[indices[start + s]];
@@ -686,48 +622,36 @@ impl SpatialGRUActorCritic {
                     let m1 = fast_tanh(aim_raw[s * 2 + 1]);
                     let p_move = softmax3([l_move[s * 3], l_move[s * 3 + 1], l_move[s * 3 + 2]], &[true, true, true]);
                     let p_jump = softmax2([l_jump[s * 2], l_jump[s * 2 + 1]]);
-                    let p_mode = softmax2([l_mode[s * 2], l_mode[s * 2 + 1]]);
-                    let lm_arr: &[f32; RUNE_ACTION_COUNT] = l_main[s * RUNE_ACTION_COUNT..(s + 1) * RUNE_ACTION_COUNT].try_into().unwrap();
-                    let lo_arr: &[f32; RUNE_ACTION_COUNT] = l_off[s * RUNE_ACTION_COUNT..(s + 1) * RUNE_ACTION_COUNT].try_into().unwrap();
-                    let p_main = softmax_masked_43(lm_arr, &smp.mask.main_rune);
-                    let p_off = softmax_masked_43(lo_arr, &smp.mask.off_rune);
+                    let lr_arr: &[f32; RUNE_ACTION_COUNT] = l_rune[s * RUNE_ACTION_COUNT..(s + 1) * RUNE_ACTION_COUNT].try_into().unwrap();
+                    let p_rune = softmax_masked_47(lr_arr, &smp.mask.rune);
 
                     let t_move = (smp.target_action.move_dir as usize).min(2);
                     let t_jump = (smp.target_action.jump as usize).min(1);
-                    let t_mode = usize::from(smp.target_action.off_hand_mode == OffHandMode::Guard);
-                    let t_main = (smp.target_action.main_hand as usize).min(RUNE_ACTION_COUNT - 1);
-                    let t_off = (smp.target_action.off_hand as usize).min(RUNE_ACTION_COUNT - 1);
+                    let t_rune = (smp.target_action.rune_act as usize).min(RUNE_ACTION_COUNT - 1);
 
                     let ce = -p_move[t_move].max(1e-8).ln()
                         - p_jump[t_jump].max(1e-8).ln()
-                        - p_mode[t_mode].max(1e-8).ln()
-                        - 1.6 * p_main[t_main].max(1e-8).ln()
-                        - 1.6 * p_off[t_off].max(1e-8).ln();
+                        - 2.0 * p_rune[t_rune].max(1e-8).ln();
                     let ae0 = m0 - smp.target_action.aim_dx.clamp(-1.0, 1.0);
                     let ae1 = m1 - smp.target_action.aim_dy.clamp(-1.0, 1.0);
                     let target_v_sym = symlog(smp.target_return);
                     let verr = (val_raw[s] - target_v_sym).clamp(-4.0, 4.0);
                     ep_loss += ce + 5.0 * (ae0 * ae0 + ae1 * ae1) + 0.25 * verr * verr;
 
-                    let pred_main = p_main.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i).unwrap_or(0);
-                    if pred_main == t_main {
+                    let pred_rune = p_rune.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i).unwrap_or(0);
+                    if pred_rune == t_rune {
                         ep_correct += 1;
                     }
 
                     d_aim[s * 2] = 10.0 * ae0 * (1.0 - m0 * m0) * inv_c;
                     d_aim[s * 2 + 1] = 10.0 * ae1 * (1.0 - m1 * m1) * inv_c;
                     let jump_w = if t_jump == 1 { 5.0 } else { 1.0 };
-                    let main_w = if t_main == 1 { 4.5 } else if t_main > 0 { 3.5 } else { 1.0 };
-                    let off_w = if t_off == 1 { 3.5 } else if t_off > 0 { 2.5 } else { 1.0 };
+                    let rune_w = if t_rune == 1 { 4.5 } else if t_rune > 0 { 3.5 } else { 1.0 };
                     for i in 0..3 { d_move[s * 3 + i] = 1.5 * (p_move[i] - f32::from(i == t_move)) * inv_c; }
                     for i in 0..2 { d_jump[s * 2 + i] = jump_w * (p_jump[i] - f32::from(i == t_jump)) * inv_c; }
-                    for i in 0..2 { d_mode[s * 2 + i] = (p_mode[i] - f32::from(i == t_mode)) * inv_c; }
                     for i in 0..RUNE_ACTION_COUNT {
-                        if smp.mask.main_rune[i] {
-                            d_main[s * RUNE_ACTION_COUNT + i] = main_w * (p_main[i] - f32::from(i == t_main)) * inv_c;
-                        }
-                        if smp.mask.off_rune[i] {
-                            d_off[s * RUNE_ACTION_COUNT + i] = off_w * (p_off[i] - f32::from(i == t_off)) * inv_c;
+                        if smp.mask.rune[i] {
+                            d_rune[s * RUNE_ACTION_COUNT + i] = rune_w * (p_rune[i] - f32::from(i == t_rune)) * inv_c;
                         }
                     }
                     d_val[s] = 0.5 * verr * inv_c;
@@ -749,9 +673,7 @@ impl SpatialGRUActorCritic {
                 cursor += 2;
                 bp_h!(self.head_move, d_move, 3);
                 bp_h!(self.head_jump, d_jump, 2);
-                bp_h!(self.head_mode, d_mode, 2);
-                bp_h!(self.head_main_rune, d_main, RUNE_ACTION_COUNT);
-                bp_h!(self.head_off_rune, d_off, RUNE_ACTION_COUNT);
+                bp_h!(self.head_rune, d_rune, RUNE_ACTION_COUNT);
                 bp_h!(self.head_value, d_val, 1);
                 let _ = cursor;
 
@@ -879,17 +801,13 @@ impl SpatialGRUActorCritic {
         let mut aim_raw = vec![0.0_f32; mb * 2];
         let mut l_move = vec![0.0_f32; mb * 3];
         let mut l_jump = vec![0.0_f32; mb * 2];
-        let mut l_mode = vec![0.0_f32; mb * 2];
-        let mut l_main = vec![0.0_f32; mb * RUNE_ACTION_COUNT];
-        let mut l_off = vec![0.0_f32; mb * RUNE_ACTION_COUNT];
+        let mut l_rune = vec![0.0_f32; mb * RUNE_ACTION_COUNT];
         let mut val_raw = vec![0.0_f32; mb];
 
         let mut d_aim = vec![0.0_f32; mb * 2];
         let mut d_move = vec![0.0_f32; mb * 3];
         let mut d_jump = vec![0.0_f32; mb * 2];
-        let mut d_mode = vec![0.0_f32; mb * 2];
-        let mut d_main = vec![0.0_f32; mb * RUNE_ACTION_COUNT];
-        let mut d_off = vec![0.0_f32; mb * RUNE_ACTION_COUNT];
+        let mut d_rune = vec![0.0_f32; mb * RUNE_ACTION_COUNT];
         let mut d_val = vec![0.0_f32; mb];
 
         let mut d_h = vec![0.0_f32; mb * GRU_DIM_V2];
@@ -974,9 +892,7 @@ impl SpatialGRUActorCritic {
                 gemm_fwd_bias(&h_out, m, GRU_DIM_V2, &self.head_aim.w, &self.head_aim.b, 2, &mut aim_raw);
                 gemm_fwd_bias(&h_out, m, GRU_DIM_V2, &self.head_move.w, &self.head_move.b, 3, &mut l_move);
                 gemm_fwd_bias(&h_out, m, GRU_DIM_V2, &self.head_jump.w, &self.head_jump.b, 2, &mut l_jump);
-                gemm_fwd_bias(&h_out, m, GRU_DIM_V2, &self.head_mode.w, &self.head_mode.b, 2, &mut l_mode);
-                gemm_fwd_bias(&h_out, m, GRU_DIM_V2, &self.head_main_rune.w, &self.head_main_rune.b, RUNE_ACTION_COUNT, &mut l_main);
-                gemm_fwd_bias(&h_out, m, GRU_DIM_V2, &self.head_off_rune.w, &self.head_off_rune.b, RUNE_ACTION_COUNT, &mut l_off);
+                gemm_fwd_bias(&h_out, m, GRU_DIM_V2, &self.head_rune.w, &self.head_rune.b, RUNE_ACTION_COUNT, &mut l_rune);
                 gemm_fwd_bias(&h_out, m, GRU_DIM_V2, &self.head_value.w, &self.head_value.b, 1, &mut val_raw);
 
                 // 2. PPO Losses & Output Gradients
@@ -999,20 +915,14 @@ impl SpatialGRUActorCritic {
                     let m1 = fast_tanh(aim_raw[s * 2 + 1]);
                     let p_move = softmax3([l_move[s * 3], l_move[s * 3 + 1], l_move[s * 3 + 2]], &[true, true, true]);
                     let p_jump = softmax2([l_jump[s * 2], l_jump[s * 2 + 1]]);
-                    let p_mode = softmax2([l_mode[s * 2], l_mode[s * 2 + 1]]);
-                    let lm_arr: &[f32; RUNE_ACTION_COUNT] = l_main[s * RUNE_ACTION_COUNT..(s + 1) * RUNE_ACTION_COUNT].try_into().unwrap();
-                    let lo_arr: &[f32; RUNE_ACTION_COUNT] = l_off[s * RUNE_ACTION_COUNT..(s + 1) * RUNE_ACTION_COUNT].try_into().unwrap();
-                    let p_main = softmax_masked_43(lm_arr, &tr.mask.main_rune);
-                    let p_off = softmax_masked_43(lo_arr, &tr.mask.off_rune);
-                    let mode_idx = usize::from(tr.action.off_hand_mode == OffHandMode::Guard);
+                    let lr_arr: &[f32; RUNE_ACTION_COUNT] = l_rune[s * RUNE_ACTION_COUNT..(s + 1) * RUNE_ACTION_COUNT].try_into().unwrap();
+                    let p_rune = softmax_masked_47(lr_arr, &tr.mask.rune);
 
                     let new_lp = gaussian_log_prob(tr.action.aim_dx, m0, std0)
                         + gaussian_log_prob(tr.action.aim_dy, m1, std1)
                         + p_move[tr.action.move_dir as usize].max(1e-8).ln()
                         + p_jump[tr.action.jump as usize].max(1e-8).ln()
-                        + p_mode[mode_idx].max(1e-8).ln()
-                        + p_main[tr.action.main_hand as usize].max(1e-8).ln()
-                        + p_off[tr.action.off_hand as usize].max(1e-8).ln();
+                        + p_rune[tr.action.rune_act as usize].max(1e-8).ln();
 
                     let log_ratio = (new_lp - tr.log_prob).clamp(-10.0, 10.0);
                     let ratio = log_ratio.exp();
@@ -1035,9 +945,7 @@ impl SpatialGRUActorCritic {
 
                     mb_ent += entropy_slice(&p_move)
                         + entropy_slice(&p_jump)
-                        + entropy_slice(&p_mode)
-                        + entropy_slice(&p_main)
-                        + entropy_slice(&p_off);
+                        + entropy_slice(&p_rune);
 
                     let err0 = (tr.action.aim_dx - m0) / (std0 * std0);
                     let err1 = (tr.action.aim_dy - m1) / (std1 * std1);
@@ -1048,9 +956,7 @@ impl SpatialGRUActorCritic {
 
                     cat_logit_grad_slice(&p_move, tr.action.move_dir as usize, d_lp, ent_w_move, &mut d_move[s * 3..(s + 1) * 3]);
                     cat_logit_grad_slice(&p_jump, tr.action.jump as usize, d_lp, ent_w_move, &mut d_jump[s * 2..(s + 1) * 2]);
-                    cat_logit_grad_slice(&p_mode, mode_idx, d_lp, ent_w_move, &mut d_mode[s * 2..(s + 1) * 2]);
-                    cat_logit_grad_slice(&p_main, tr.action.main_hand as usize, d_lp, ent_w_rune, &mut d_main[s * RUNE_ACTION_COUNT..(s + 1) * RUNE_ACTION_COUNT]);
-                    cat_logit_grad_slice(&p_off, tr.action.off_hand as usize, d_lp, ent_w_rune, &mut d_off[s * RUNE_ACTION_COUNT..(s + 1) * RUNE_ACTION_COUNT]);
+                    cat_logit_grad_slice(&p_rune, tr.action.rune_act as usize, d_lp, ent_w_rune, &mut d_rune[s * RUNE_ACTION_COUNT..(s + 1) * RUNE_ACTION_COUNT]);
                 }
 
                 // 3. Batched Backward via faer GEMM
@@ -1071,9 +977,7 @@ impl SpatialGRUActorCritic {
                 cursor += 2;
                 bp_head_faer!(self.head_move, d_move, 3);
                 bp_head_faer!(self.head_jump, d_jump, 2);
-                bp_head_faer!(self.head_mode, d_mode, 2);
-                bp_head_faer!(self.head_main_rune, d_main, RUNE_ACTION_COUNT);
-                bp_head_faer!(self.head_off_rune, d_off, RUNE_ACTION_COUNT);
+                bp_head_faer!(self.head_rune, d_rune, RUNE_ACTION_COUNT);
                 bp_head_faer!(self.head_value, d_val, 1);
                 let _ = cursor;
 
@@ -1218,9 +1122,7 @@ impl SpatialGRUActorCritic {
         self.aim_log_std[1] = self.aim_log_std[1].clamp(-2.2, 0.2);
         step_lin!(self.head_move);
         step_lin!(self.head_jump);
-        step_lin!(self.head_mode);
-        step_lin!(self.head_main_rune);
-        step_lin!(self.head_off_rune);
+        step_lin!(self.head_rune);
         step_lin!(self.head_value);
     }
 
@@ -1297,7 +1199,7 @@ fn gemm_bwd(
 }
 
 #[inline]
-pub fn softmax_masked_43(
+pub fn softmax_masked_47(
     logits: &[f32; RUNE_ACTION_COUNT],
     mask: &[bool; RUNE_ACTION_COUNT],
 ) -> [f32; RUNE_ACTION_COUNT] {
@@ -1377,3 +1279,5 @@ fn box_muller<R: Rng>(rng: &mut R) -> (f32, f32) {
     let r = (-2.0 * u1.ln()).sqrt();
     (r * u2.cos(), r * u2.sin())
 }
+
+pub use softmax_masked_47 as softmax_masked_43;

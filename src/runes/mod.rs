@@ -12,9 +12,10 @@ pub enum RuneCategory {
     Modifier,
     Elemental,
     Arcane,
+    Manipulation,
 }
 
-/// Complete specification of all 40 sequential runes across 5 categories.
+/// Complete specification of all 44 sequential runes across 6 categories (v3.0).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum Rune {
@@ -58,21 +59,27 @@ pub enum Rune {
     Shatter = 30,
     ForcePush = 31,
 
-    // 5. Arcane, Sustain & Utility (8)
+    // 5. Arcane, Sustain & Utility (8) — Blink upgraded to dual-role Warp!
     Heal = 32,
     Siphon = 33,
     Shield = 34,
     Reflect = 35,
     Cleanse = 36,
-    Blink = 37,
+    Warp = 37,
     Swap = 38,
     ManaDrain = 39,
+
+    // 6. Physical Elemental Manipulators (4)
+    Gather = 40,
+    Hurl = 41,
+    Transmute = 42,
+    Redirect = 43,
 }
 
 impl Rune {
-    pub const COUNT: usize = 40;
+    pub const COUNT: usize = 44;
 
-    pub const ALL: [Rune; 40] = [
+    pub const ALL: [Rune; 44] = [
         Rune::SelfCast,
         Rune::Touch,
         Rune::Bolt,
@@ -110,9 +117,13 @@ impl Rune {
         Rune::Shield,
         Rune::Reflect,
         Rune::Cleanse,
-        Rune::Blink,
+        Rune::Warp,
         Rune::Swap,
         Rune::ManaDrain,
+        Rune::Gather,
+        Rune::Hurl,
+        Rune::Transmute,
+        Rune::Redirect,
     ];
 
     pub const DELIVERIES: [Rune; 8] = [
@@ -162,9 +173,16 @@ impl Rune {
         Rune::Shield,
         Rune::Reflect,
         Rune::Cleanse,
-        Rune::Blink,
+        Rune::Warp,
         Rune::Swap,
         Rune::ManaDrain,
+    ];
+
+    pub const MANIPULATORS: [Rune; 4] = [
+        Rune::Gather,
+        Rune::Hurl,
+        Rune::Transmute,
+        Rune::Redirect,
     ];
 
     #[inline]
@@ -174,13 +192,17 @@ impl Rune {
             8..=12 => RuneCategory::Trigger,
             13..=21 => RuneCategory::Modifier,
             22..=31 => RuneCategory::Elemental,
-            _ => RuneCategory::Arcane,
+            32..=39 => RuneCategory::Arcane,
+            _ => RuneCategory::Manipulation,
         }
     }
 
     #[inline]
     pub const fn is_effect(self) -> bool {
-        matches!(self.category(), RuneCategory::Elemental | RuneCategory::Arcane)
+        matches!(
+            self.category(),
+            RuneCategory::Elemental | RuneCategory::Arcane | RuneCategory::Manipulation
+        )
     }
 
     pub const fn name(self) -> &'static str {
@@ -222,9 +244,13 @@ impl Rune {
             Rune::Shield => "Shield",
             Rune::Reflect => "Reflect",
             Rune::Cleanse => "Cleanse",
-            Rune::Blink => "Blink",
+            Rune::Warp => "Warp",
             Rune::Swap => "Swap",
             Rune::ManaDrain => "ManaDrain",
+            Rune::Gather => "Gather",
+            Rune::Hurl => "Hurl",
+            Rune::Transmute => "Transmute",
+            Rune::Redirect => "Redirect",
         }
     }
 
@@ -243,7 +269,7 @@ impl Rune {
             Rune::Delay => 3.0,
             Rune::Pulse => 10.0,
             Rune::Chain => 9.0,
-            Rune::Amplify => 0.0, // handled as +60% multiplier
+            Rune::Amplify => 0.0,
             Rune::Aoe => 7.0,
             Rune::Split => 11.0,
             Rune::Accelerate => 5.0,
@@ -267,29 +293,34 @@ impl Rune {
             Rune::Shield => 14.0,
             Rune::Reflect => 13.0,
             Rune::Cleanse => 10.0,
-            Rune::Blink => 15.0,
+            Rune::Warp => 12.0,
             Rune::Swap => 16.0,
             Rune::ManaDrain => 12.0,
+            Rune::Gather => 5.0,
+            Rune::Hurl => 6.0,
+            Rune::Transmute => 7.0,
+            Rune::Redirect => 6.0,
         }
     }
 
     pub const fn base_cooldown(self) -> f32 {
         match self {
-            Rune::SelfCast => 0.35,
-            Rune::Touch => 0.40,
-            Rune::Bolt => 0.35,
-            Rune::Beam => 0.75,
-            Rune::Orb => 0.65,
-            Rune::Zone => 1.10,
-            Rune::Orbit => 1.00,
-            Rune::RuneTrap => 0.90,
+            Rune::SelfCast => 0.30,
+            Rune::Touch => 0.35,
+            Rune::Bolt => 0.30,
+            Rune::Beam => 0.70,
+            Rune::Orb => 0.60,
+            Rune::Zone => 1.00,
+            Rune::Orbit => 0.90,
+            Rune::RuneTrap => 0.85,
             Rune::Pulse => 0.45,
             Rune::Chain => 0.35,
-            Rune::GravityWell => 1.40,
-            Rune::Heal => 1.30,
+            Rune::GravityWell => 1.35,
+            Rune::Heal => 1.25,
             Rune::Shield => 1.20,
             Rune::Reflect => 2.60,
-            Rune::Blink | Rune::Swap => 1.25,
+            Rune::Warp | Rune::Swap => 1.15,
+            Rune::Gather | Rune::Hurl | Rune::Transmute | Rune::Redirect => 0.18,
             _ => 0.12,
         }
     }
@@ -311,18 +342,16 @@ impl Rune {
             Rune::Shield => [0.35, 0.78, 0.98],
             Rune::Reflect => [0.92, 0.96, 1.0],
             Rune::Cleanse => [0.98, 0.96, 0.70],
-            Rune::Blink => [0.46, 0.42, 1.0],
+            Rune::Warp => [0.56, 0.44, 1.0],
             Rune::Swap => [0.90, 0.36, 0.96],
             Rune::ManaDrain => [0.28, 0.46, 0.98],
+            Rune::Gather => [0.38, 0.92, 0.86],
+            Rune::Hurl => [1.0, 0.78, 0.28],
+            Rune::Transmute => [0.82, 0.58, 1.0],
+            Rune::Redirect => [0.50, 0.96, 0.68],
             _ => [0.75, 0.75, 0.85],
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum OffHandMode {
-    Converge,
-    Guard,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -348,7 +377,7 @@ impl WeaveType {
     }
 }
 
-/// Checks if two elemental/arcane runes form a Dual-Cast Weaving resonance.
+/// Checks if two elemental/arcane runes form an Elemental Fusion resonance.
 pub fn detect_weave(a: Rune, b: Rune) -> Option<WeaveType> {
     match (a, b) {
         (Rune::Fire, Rune::Wind) | (Rune::Wind, Rune::Fire) => Some(WeaveType::BlueFireJet),
@@ -366,6 +395,18 @@ pub fn detect_weave(a: Rune, b: Rune) -> Option<WeaveType> {
         }
         _ => None,
     }
+}
+
+/// v3.0 Single-Spell Elemental Fusion detector: scans all rune pairs within a single cast!
+pub fn detect_spell_fusion(runes: &[Rune]) -> Option<WeaveType> {
+    for i in 0..runes.len() {
+        for j in (i + 1)..runes.len() {
+            if let Some(w) = detect_weave(runes[i], runes[j]) {
+                return Some(w);
+            }
+        }
+    }
+    None
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -392,6 +433,8 @@ pub struct SpellSegment {
     pub pierce_count: u8,
     pub heavy_arc: bool,
     pub duration_count: u8,
+    #[serde(default)]
+    pub warp_origin: bool,
     pub effects: Vec<Rune>,
 }
 
@@ -456,46 +499,54 @@ pub fn compile_spell(runes: &[Rune]) -> Result<CompiledSpell, GrammarError> {
         pierce_count: 0,
         heavy_arc: false,
         duration_count: 0,
+        warp_origin: false,
         effects: Vec::new(),
     };
-    let mut seen_effect = false;
-    let mut trigger_count = 0usize;
+    let mut has_warp_mod = false;
 
     for &r in &runes[1..] {
         match r.category() {
             RuneCategory::Delivery => {
-                if cur.delivery.is_some() || seen_effect {
+                if !cur.effects.is_empty() || has_warp_mod {
                     return Err(GrammarError::UnexpectedDeliveryAfterEffect);
                 }
                 cur.delivery = Some(r);
             }
-            RuneCategory::Modifier => {
-                match r {
-                    Rune::Amplify => cur.amplify_count += 1,
-                    Rune::Aoe => cur.aoe_count += 1,
-                    Rune::Split => cur.split_count += 1,
-                    Rune::Accelerate => cur.accelerate_count += 1,
-                    Rune::Homing => cur.homing = true,
-                    Rune::Bounce => cur.bounce_count += 1,
-                    Rune::Pierce => cur.pierce_count += 1,
-                    Rune::HeavyArc => cur.heavy_arc = true,
-                    Rune::Duration => cur.duration_count += 1,
-                    _ => {}
+            RuneCategory::Modifier => match r {
+                Rune::Amplify => cur.amplify_count += 1,
+                Rune::Aoe => cur.aoe_count += 1,
+                Rune::Split => cur.split_count += 1,
+                Rune::Accelerate => cur.accelerate_count += 1,
+                Rune::Homing => cur.homing = true,
+                Rune::Bounce => cur.bounce_count += 1,
+                Rune::Pierce => cur.pierce_count += 1,
+                Rune::HeavyArc => cur.heavy_arc = true,
+                Rune::Duration => cur.duration_count += 1,
+                _ => {}
+            },
+            RuneCategory::Elemental | RuneCategory::Arcane | RuneCategory::Manipulation => {
+                if r == Rune::Warp && cur.effects.is_empty() {
+                    has_warp_mod = true;
+                } else {
+                    if has_warp_mod {
+                        cur.warp_origin = true;
+                        has_warp_mod = false;
+                    }
+                    cur.effects.push(r);
                 }
-            }
-            RuneCategory::Elemental | RuneCategory::Arcane => {
-                cur.effects.push(r);
-                seen_effect = true;
             }
             RuneCategory::Trigger => {
-                if !seen_effect {
+                if has_warp_mod {
+                    cur.effects.push(Rune::Warp);
+                    has_warp_mod = false;
+                }
+                if cur.effects.is_empty() {
                     return Err(GrammarError::MissingEffectInSegment);
                 }
-                trigger_count += 1;
-                if trigger_count > 3 {
+                segments.push(cur);
+                if segments.len() > 3 {
                     return Err(GrammarError::TooManyTriggers);
                 }
-                segments.push(cur);
                 cur = SpellSegment {
                     trigger: Some(r),
                     delivery: None,
@@ -508,14 +559,17 @@ pub fn compile_spell(runes: &[Rune]) -> Result<CompiledSpell, GrammarError> {
                     pierce_count: 0,
                     heavy_arc: false,
                     duration_count: 0,
+                    warp_origin: false,
                     effects: Vec::new(),
                 };
-                seen_effect = false;
             }
         }
     }
 
-    if !seen_effect {
+    if has_warp_mod {
+        cur.effects.push(Rune::Warp);
+    }
+    if cur.effects.is_empty() {
         return Err(if cur.trigger.is_some() {
             GrammarError::DanglingTrigger
         } else {
@@ -524,24 +578,28 @@ pub fn compile_spell(runes: &[Rune]) -> Result<CompiledSpell, GrammarError> {
     }
     segments.push(cur);
 
-    // Transparent mana, cooldown, and recoil formulas
-    let mut mana = 0.0_f32;
-    let mut cd = 0.0_f32;
-    let mut amp_total = 0i32;
+    let mut base_mana = 0.0_f32;
+    let mut total_cd = 0.0_f32;
+    let mut amps = 0i32;
+    let mut warp_mod_count = 0i32;
+    for seg in &segments {
+        if seg.warp_origin {
+            warp_mod_count += 1;
+        }
+    }
     for &r in runes {
         if r == Rune::Amplify {
-            amp_total += 1;
+            amps += 1;
         } else {
-            mana += r.base_mana();
+            base_mana += r.base_mana();
         }
-        cd += r.base_cooldown();
+        total_cd += r.base_cooldown();
     }
-    mana *= 1.60_f32.powi(amp_total);
-    let mana_cost = mana.clamp(6.0, 120.0);
-    let cooldown = cd.clamp(0.28, 4.5);
-
-    let primary_delivery = runes[0];
+    let warp_mult = if warp_mod_count > 0 { 1.35_f32.powi(warp_mod_count) } else { 1.0 };
+    let mana_cost = (base_mana * 1.60_f32.powi(amps) * warp_mult).clamp(6.0, 120.0);
+    let cooldown = total_cd.clamp(0.25, 3.8);
     let primary_effect = segments[0].effects[0];
+    let primary_delivery = segments[0].delivery.unwrap_or(Rune::SelfCast);
 
     let mut recoil = match primary_delivery {
         Rune::SelfCast => 0.0,
@@ -603,7 +661,8 @@ fn compute_embedding(
                 Rune::Acid | Rune::ManaDrain => e[9] += 1.0,
                 Rune::Heal | Rune::Siphon | Rune::Cleanse => e[10] += 1.0,
                 Rune::Shield | Rune::Reflect => e[11] += 1.0,
-                Rune::Blink | Rune::Swap => e[12] += 1.0,
+                Rune::Warp | Rune::Swap => e[12] += 1.0,
+                Rune::Gather | Rune::Hurl | Rune::Transmute | Rune::Redirect => e[11] += 0.5,
                 _ => {}
             }
         }
@@ -823,7 +882,7 @@ impl Grimoire {
                 Rune::Cleanse,
                 Rune::ForcePush,
                 Rune::Wind,
-                Rune::Blink,
+                Rune::Warp,
             ];
             runes.push(def_pool[rng.gen_range(0..def_pool.len())]);
             return SpellFormula::new(runes);
@@ -880,7 +939,7 @@ impl Grimoire {
                         RuneCategory::Delivery => Rune::DELIVERIES[rng.gen_range(0..Rune::DELIVERIES.len())],
                         RuneCategory::Modifier => Rune::MODIFIERS[rng.gen_range(0..Rune::MODIFIERS.len())],
                         RuneCategory::Trigger => Rune::TRIGGERS[rng.gen_range(0..Rune::TRIGGERS.len())],
-                        RuneCategory::Elemental | RuneCategory::Arcane => {
+                        RuneCategory::Elemental | RuneCategory::Arcane | RuneCategory::Manipulation => {
                             Rune::EFFECTS[rng.gen_range(0..Rune::EFFECTS.len())]
                         }
                     };
@@ -1004,7 +1063,7 @@ pub fn unique_mage_color(index: usize) -> [f32; 3] {
 }
 
 
-pub const RUNE_ACTION_COUNT: usize = 43; // 0=Idle, 1=CAST, 2=CLEAR, 3..43 = 40 Runes
+pub const RUNE_ACTION_COUNT: usize = 47; // 0=Idle, 1=CAST, 2=CLEAR, 3..47 = 44 Runes
 pub const RUNE_CHANNEL_TICKS: u8 = 4;    // ~0.067s per rune at 60 Hz
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1114,9 +1173,8 @@ pub fn estimate_partial_mana(runes: &[Rune]) -> f32 {
     (mana * 1.60_f32.powi(amps)).clamp(0.0, 250.0)
 }
 
-/// Exact step-wise grammar mask for Real-Time 40-Rune Weaving (`[bool; 43]`):
-/// `0 = Idle`, `1 = CAST`, `2 = CLEAR`, `3..43 = Rune::ALL[0..40]`.
-/// Guarantees that any sequence of masked actions compiles cleanly with zero invalid spells!
+/// Exact step-wise grammar mask for Real-Time 44-Rune Weaving (`[bool; 47]`):
+/// `0 = Idle`, `1 = CAST`, `2 = CLEAR`, `3..47 = Rune::ALL[0..44]`.
 pub fn valid_rune_mask(
     buf: &LiveRuneBuffer,
     current_mana: f32,
@@ -1148,10 +1206,12 @@ pub fn valid_rune_mask(
         return mask;
     }
 
-    // Analyze current segment state (strict anti-spam for modifiers & effects, no dangling tail)
-    let mut seg_has_delivery = true; // rune 0 is always Delivery
+    let mut seg_has_delivery = true;
     let mut seg_has_effect = false;
+    let mut seg_has_non_warp_effect = false;
+    let mut seg_has_warp = false;
     let mut seg_effect_count = 0usize;
+    let mut seg_manip_count = 0usize;
     let mut seg_used_effects: u32 = 0;
     let mut seg_mod_count = 0usize;
     let mut seg_used_mods: u16 = 0;
@@ -1171,14 +1231,31 @@ pub fn valid_rune_mask(
             RuneCategory::Delivery => seg_has_delivery = true,
             RuneCategory::Elemental | RuneCategory::Arcane => {
                 seg_has_effect = true;
-                seg_effect_count += 1;
+                if r == Rune::Warp {
+                    seg_has_warp = true;
+                    if seg_has_non_warp_effect {
+                        seg_effect_count += 1;
+                    }
+                } else {
+                    seg_has_non_warp_effect = true;
+                    seg_effect_count += 1;
+                }
+                seg_used_effects |= eff_bit(r);
+            }
+            RuneCategory::Manipulation => {
+                seg_has_effect = true;
+                seg_has_non_warp_effect = true;
+                seg_manip_count += 1;
                 seg_used_effects |= eff_bit(r);
             }
             RuneCategory::Trigger => {
                 trigger_count += 1;
                 seg_has_delivery = false;
                 seg_has_effect = false;
+                seg_has_non_warp_effect = false;
+                seg_has_warp = false;
                 seg_effect_count = 0;
+                seg_manip_count = 0;
                 seg_used_effects = 0;
                 seg_mod_count = 0;
                 seg_used_mods = 0;
@@ -1192,16 +1269,12 @@ pub fn valid_rune_mask(
 
     let cur_cost = estimate_partial_mana(&buf.runes).clamp(6.0, 120.0);
 
-    // CAST (index 1): valid iff last segment is complete (>= 1 Effect), cooldown == 0, and enough mana
     if seg_has_effect && buf.global_cd <= 0.0 && current_mana >= cur_cost {
         mask[1] = true;
     }
 
-    // Prevent mana deadlock: if buffer is already valid to CAST but exceeds current_mana + 35.0,
-    // do not allow piling even more expensive runes on top (agent must wait to CAST or CLEAR).
     let block_more_runes = seg_has_effect && cur_cost > current_mana + 35.0;
 
-    // Appending next rune (indices 3..43): strictly enforce cur_len < max_len!
     if !block_more_runes && buf.channel_cd == 0 && cur_len < max_len {
         let base_mana = {
             let mut m = 0.0_f32;
@@ -1216,25 +1289,31 @@ pub fn valid_rune_mask(
             (m, amps)
         };
         let remaining_after = max_len - cur_len - 1;
-        let mana_cap = max_mana.min(90.0);
+        let mana_cap = max_mana.min(95.0);
 
         for (i, &r) in Rune::ALL.iter().enumerate() {
             let allowed_cat = match r.category() {
-                // Delivery only right after a Trigger when at least 1 slot remains for an Effect
-                RuneCategory::Delivery => !seg_has_delivery && !seg_has_effect && remaining_after >= 1,
-                // Modifier: max 2 per segment, no duplicate identical modifier in same segment,
-                // and must leave at least 1 slot for an Effect if segment has no Effect yet
+                RuneCategory::Delivery => {
+                    !seg_has_delivery && !seg_has_effect && remaining_after >= 1
+                }
                 RuneCategory::Modifier => {
                     seg_mod_count < 2
                         && (seg_used_mods & mod_bit(r)) == 0
                         && (seg_has_effect || remaining_after >= 1)
                 }
-                // Effect: max 1 of each Effect per segment, max 2 distinct Effects per segment (NO Shatter x5!)
                 RuneCategory::Elemental | RuneCategory::Arcane => {
-                    seg_effect_count < 2 && (seg_used_effects & eff_bit(r)) == 0
+                    if r == Rune::Warp {
+                        !seg_has_warp && seg_effect_count < 2
+                    } else {
+                        seg_manip_count == 0 && seg_effect_count < 2 && (seg_used_effects & eff_bit(r)) == 0
+                    }
                 }
-                // Trigger only after an Effect, max 3 triggers, and >= 1 slot remains for next Effect
-                RuneCategory::Trigger => seg_has_effect && trigger_count < 3 && remaining_after >= 1,
+                RuneCategory::Manipulation => {
+                    seg_manip_count < 3 && seg_effect_count == 0 && (seg_used_effects & eff_bit(r)) == 0
+                }
+                RuneCategory::Trigger => {
+                    seg_has_effect && trigger_count < 3 && remaining_after >= 1
+                }
             };
             if !allowed_cat {
                 continue;
@@ -1370,15 +1449,25 @@ mod tests {
                     assert!(buf.runes.len() <= max_len, "Buffer exceeded max_len {max_len}: {:?}", buf.runes);
                 }
             }
-            // Verify ZERO duplicate effects and <= 2 effects per segment
+            // Verify ZERO duplicate effects and <= 2 non-manip effects (or <= 3 manipulators) per segment
             let mut seg_effs: Vec<Rune> = Vec::new();
+            let mut non_manip = 0usize;
+            let mut manips = 0usize;
             for &r in &buf.runes {
                 if r.category() == RuneCategory::Trigger {
                     seg_effs.clear();
+                    non_manip = 0;
+                    manips = 0;
                 } else if r.is_effect() {
                     assert!(!seg_effs.contains(&r), "Duplicate effect {:?} in same segment: {:?}", r, buf.runes);
                     seg_effs.push(r);
-                    assert!(seg_effs.len() <= 2, "More than 2 effects in same segment: {:?}", buf.runes);
+                    if r.category() == RuneCategory::Manipulation {
+                        manips += 1;
+                        assert!(manips <= 3, "More than 3 manipulators in same segment: {:?}", buf.runes);
+                    } else if r != Rune::Warp {
+                        non_manip += 1;
+                        assert!(non_manip <= 2, "More than 2 effects in same segment: {:?}", buf.runes);
+                    }
                 }
             }
         }
@@ -1393,7 +1482,7 @@ mod tests {
 
     #[test]
     fn all_40_runes_have_valid_categories() {
-        assert_eq!(Rune::ALL.len(), 40);
+        assert_eq!(Rune::ALL.len(), 44);
         let delivery = Rune::ALL
             .iter()
             .filter(|r| r.category() == RuneCategory::Delivery)
@@ -1414,7 +1503,11 @@ mod tests {
             .iter()
             .filter(|r| r.category() == RuneCategory::Arcane)
             .count();
-        assert_eq!((delivery, triggers, modifiers, elemental, arcane), (8, 5, 9, 10, 8));
+        let manip = Rune::ALL
+            .iter()
+            .filter(|r| r.category() == RuneCategory::Manipulation)
+            .count();
+        assert_eq!((delivery, triggers, modifiers, elemental, arcane, manip), (8, 5, 9, 10, 8, 4));
     }
 
     #[test]
@@ -1453,6 +1546,7 @@ mod tests {
         assert_eq!(detect_weave(Rune::Water, Rune::Ice), Some(WeaveType::CryoWall));
         assert_eq!(detect_weave(Rune::Water, Rune::Lightning), Some(WeaveType::StormArc));
         assert_eq!(detect_weave(Rune::Shield, Rune::Reflect), Some(WeaveType::PrismaticDome));
+        assert_eq!(detect_spell_fusion(&[Rune::Bolt, Rune::Fire, Rune::Wind]), Some(WeaveType::BlueFireJet));
 
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(99);
         let mut g = Grimoire::pyro_weaver();

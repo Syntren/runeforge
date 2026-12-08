@@ -13,14 +13,14 @@ pub use fields::{
 };
 pub use spells::{
     BeamEvent, ClashFlash, CombatEvent, DelayedSegment, MandalaEvent, Projectile, ProjectileKind,
-    SpellZone, WEAVE_WINDOW_SECS,
+    SpellZone,
 };
 pub use terrain::{
     Biome, DebrisSpawn, Material, TerrainGrid, CELL_SIZE, CHUNKS_X, CHUNKS_Y, CHUNK_SIZE, GRID_H,
     GRID_W, WORLD_H, WORLD_W,
 };
 
-use crate::runes::{unique_mage_color, Grimoire, OffHandMode, UniqueNameGen};
+use crate::runes::{unique_mage_color, Grimoire, UniqueNameGen};
 use rand::{Rng, SeedableRng};
 use rand_xoshiro::Xoshiro256PlusPlus;
 use serde::{Deserialize, Serialize};
@@ -46,11 +46,8 @@ pub struct MageInput {
     pub jump: bool,
     pub aim_target_x: f32,
     pub aim_target_y: f32,
-    pub main_hand_cast: u8,   // Legacy/macro slot trigger (0=Idle, 1=Slot0, 2=Slot1)
-    pub off_hand_cast: u8,    // Legacy/macro slot trigger (0=Idle, 1=Slot2, 2=Slot3)
-    pub main_rune_action: u8, // v2.0 live action: 0=Idle, 1=CAST, 2=CLEAR, 3..43=Rune
-    pub off_rune_action: u8,  // v2.0 live action: 0=Idle, 1=CAST, 2=CLEAR, 3..43=Rune
-    pub off_hand_mode: OffHandMode,
+    pub hand_cast: u8,   // Legacy/test macro slot trigger (0=Idle, 1..=4=Slot 0..3)
+    pub rune_action: u8, // v3.0 single-hand live action: 0=Idle, 1=CAST, 2=CLEAR, 3..47=Rune
 }
 
 impl Default for MageInput {
@@ -60,11 +57,8 @@ impl Default for MageInput {
             jump: false,
             aim_target_x: WORLD_W * 0.5,
             aim_target_y: WORLD_H * 0.5,
-            main_hand_cast: 0,
-            off_hand_cast: 0,
-            main_rune_action: 0,
-            off_rune_action: 0,
-            off_hand_mode: OffHandMode::Converge,
+            hand_cast: 0,
+            rune_action: 0,
         }
     }
 }
@@ -92,7 +86,7 @@ pub struct SimState {
     pub clash_flashes: Vec<ClashFlash>,
     pub combat_log: Vec<CombatEvent>,
     pub weave_counts: [u32; 6],
-    pub rune_usage_counts: [u32; 40],
+    pub rune_usage_counts: [u32; 44],
     pub total_live_spell_len: u64,
     pub total_live_casts: u64,
     pub max_live_buffer_len: usize,
@@ -128,7 +122,7 @@ impl SimState {
             clash_flashes: Vec::with_capacity(64),
             combat_log: Vec::with_capacity(32),
             weave_counts: [0; 6],
-            rune_usage_counts: [0; 40],
+            rune_usage_counts: [0; 44],
             total_live_spell_len: 0,
             total_live_casts: 0,
             max_live_buffer_len: 8,
@@ -227,7 +221,7 @@ impl SimState {
         let Some(target) = self.mages.get_mut(target_id) else {
             return 0.0;
         };
-        if !target.alive {
+        if !target.alive || target.statuses.dodge_timer > 0.0 {
             return 0.0;
         }
         let mut dmg = raw_damage * mult;
@@ -438,66 +432,20 @@ impl SimState {
         self.step_boulders();
         self.step_mages(inputs);
 
-        // Execute v2.0 live 40-rune weaving actions + fair Play P1 recipe macros (4 ticks/rune!)
+        // Execute v3.0 single-hand 44-rune live weaving actions
         let max_len = self.max_live_buffer_len;
         for idx in 0..self.mages.len() {
             if let Some(inp) = inputs.get(idx) {
-                // Fair macro queue for Play P1: pressing LMB/Q/RMB/E feeds the recipe into the live buffer at 4 ticks/rune
-                if inp.main_hand_cast == 1 || inp.main_hand_cast == 2 {
-                    let slot = (inp.main_hand_cast - 1) as usize;
-                    if self.mages[idx].main_buf.queued_recipe.is_empty() && self.mages[idx].main_buf.runes.is_empty() {
-                        let r = self.mages[idx].grimoire.slots[slot].runes.clone();
-                        self.mages[idx].main_buf.queued_recipe = r;
-                        self.mages[idx].main_buf.queued_cast_when_done = true;
-                    }
+                if inp.hand_cast > 0 {
+                    self.cast_spell(idx, (inp.hand_cast - 1) as usize);
                 }
-                if inp.off_hand_cast == 1 || inp.off_hand_cast == 2 {
-                    let slot = (inp.off_hand_cast + 1) as usize;
-                    if self.mages[idx].off_buf.queued_recipe.is_empty() && self.mages[idx].off_buf.runes.is_empty() {
-                        let r = self.mages[idx].grimoire.slots[slot].runes.clone();
-                        self.mages[idx].off_buf.queued_recipe = r;
-                        self.mages[idx].off_buf.queued_cast_when_done = true;
-                    }
-                }
-
-                // Step queued Play P1 recipe at exact same RUNE_CHANNEL_TICKS = 4 speed as AI!
-                let mut main_act = inp.main_rune_action;
-                if main_act == 0 && !self.mages[idx].main_buf.queued_recipe.is_empty() {
-                    if self.mages[idx].main_buf.channel_cd == 0 {
-                        let next_r = self.mages[idx].main_buf.queued_recipe.remove(0);
-                        main_act = (next_r as u8) + 3;
-                    }
-                } else if main_act == 0
-                    && self.mages[idx].main_buf.queued_cast_when_done
-                    && self.mages[idx].main_buf.queued_recipe.is_empty()
-                    && !self.mages[idx].main_buf.runes.is_empty()
-                {
-                    main_act = 1; // CAST!
-                }
-
-                let mut off_act = inp.off_rune_action;
-                if off_act == 0 && !self.mages[idx].off_buf.queued_recipe.is_empty() {
-                    if self.mages[idx].off_buf.channel_cd == 0 {
-                        let next_r = self.mages[idx].off_buf.queued_recipe.remove(0);
-                        off_act = (next_r as u8) + 3;
-                    }
-                } else if off_act == 0
-                    && self.mages[idx].off_buf.queued_cast_when_done
-                    && self.mages[idx].off_buf.queued_recipe.is_empty()
-                    && !self.mages[idx].off_buf.runes.is_empty()
-                {
-                    off_act = 1; // CAST!
-                }
-
-                if main_act != 0 {
-                    self.apply_live_rune_action(idx, false, main_act, inp.off_hand_mode, max_len);
-                }
-                if off_act != 0 {
-                    self.apply_live_rune_action(idx, true, off_act, inp.off_hand_mode, max_len);
+                if inp.rune_action != 0 {
+                    self.apply_live_rune_action(idx, inp.rune_action, max_len);
                 }
             }
         }
 
+        self.step_hurled_particles();
         self.step_spells();
         self.check_round_end();
     }
@@ -669,14 +617,12 @@ impl SimState {
             for cd in &mut m.cooldowns {
                 *cd = (*cd - FIXED_DT).max(0.0);
             }
-            m.main_buf.tick(FIXED_DT);
-            m.off_buf.tick(FIXED_DT);
+            m.rune_buf.tick(FIXED_DT);
             m.style_counters.total_ticks += 1;
             if !m.grounded {
                 m.style_counters.airborne_ticks += 1;
             }
-            m.main_hand_glow = (m.main_hand_glow - FIXED_DT * 2.5).max(0.0);
-            m.off_hand_glow = (m.off_hand_glow - FIXED_DT * 2.5).max(0.0);
+            m.hand_glow = (m.hand_glow - FIXED_DT * 2.5).max(0.0);
 
             m.steer_cursor_toward(inp.aim_target_x, inp.aim_target_y, FIXED_DT);
 
@@ -899,6 +845,64 @@ impl SimState {
         }
     }
 
+    fn step_hurled_particles(&mut self) {
+        let n_p = self.fields.px.len();
+        if n_p == 0 {
+            return;
+        }
+        let mut hits: Vec<(usize, usize, ParticleKind, f32, f32)> = Vec::new();
+        for pi in 0..n_p {
+            let owner = self.fields.powner[pi];
+            if owner < 0 {
+                continue;
+            }
+            let vx = self.fields.pvx[pi];
+            let vy = self.fields.pvy[pi];
+            if vx * vx + vy * vy < 380.0 * 380.0 {
+                continue;
+            }
+            let oid = owner as usize;
+            let px = self.fields.px[pi];
+            let py = self.fields.py[pi];
+            for m in &self.mages {
+                if !m.alive || m.id == oid {
+                    continue;
+                }
+                let dx = m.x - px;
+                let dy = m.y - py;
+                if dx * dx + dy * dy <= (MAGE_RADIUS + 8.0).powi(2) {
+                    hits.push((m.id, oid, self.fields.pkind[pi], vx, vy));
+                    self.fields.plife[pi] = 0.0;
+                    break;
+                }
+            }
+        }
+        for (tid, oid, kind, vx, vy) in hits {
+            let dmg = match kind {
+                ParticleKind::BlueFire | ParticleKind::Lava => 11.0,
+                ParticleKind::IceShard | ParticleKind::Acid => 9.0,
+                ParticleKind::Debris => 8.0,
+                ParticleKind::Fire => 7.0,
+                ParticleKind::Water => 5.5,
+                _ => 4.0,
+            };
+            self.apply_damage(tid, Some(oid), dmg);
+            if let Some(m) = self.mages.get_mut(tid) {
+                m.vx += vx * 0.14;
+                m.vy += vy * 0.10 - 30.0;
+                match kind {
+                    ParticleKind::Water => m.statuses.wet = m.statuses.wet.max(3.5),
+                    ParticleKind::IceShard => m.statuses.chilled = m.statuses.chilled.max(2.5),
+                    ParticleKind::Fire | ParticleKind::BlueFire | ParticleKind::Lava => {
+                        m.statuses.burning = m.statuses.burning.max(2.5)
+                    }
+                    ParticleKind::Acid => m.statuses.corroded = m.statuses.corroded.max(3.5),
+                    _ => {}
+                }
+            }
+        }
+    }
+
     fn check_round_end(&mut self) {
         if self.mode == ArenaMode::Sandbox {
             return;
@@ -928,46 +932,35 @@ mod tests {
 
 
     #[test]
-    fn test_live_dual_weaving_and_timing() {
+    fn test_live_single_hand_fusion_and_timing() {
         let mut sim = SimState::new(99, ArenaMode::Duel1v1, Biome::GrandMageSpire);
-        // Mage 0 weaves a 2-rune spell (Bolt -> Fire) on Main and (Bolt -> Wind) on Off
-        // Mage 1 weaves a 6-rune spell (Bolt -> Amplify -> Split -> Fire -> OnHit -> Shatter)
-        let seq0_main = [Rune::Bolt, Rune::Fire];
-        let seq0_off = [Rune::Bolt, Rune::Wind];
-        let seq1_main = [Rune::Bolt, Rune::Amplify, Rune::Split, Rune::Fire, Rune::OnHit, Rune::Shatter];
-        let (mut i0m, mut i0o, mut i1m) = (0usize, 0usize, 0usize);
+        let seq0 = [Rune::Bolt, Rune::Fire, Rune::Wind];
+        let seq1 = [Rune::Bolt, Rune::Amplify, Rune::Split, Rune::Fire, Rune::OnHit, Rune::Shatter];
+        let (mut i0, mut i1) = (0usize, 0usize);
         let (mut t0_cast, mut t1_cast) = (0u64, 0u64);
 
         for tick in 1..=60u64 {
             let mut inps = [MageInput::default(); 2];
-            if i0m < seq0_main.len() && sim.mages[0].main_buf.channel_cd == 0 {
-                inps[0].main_rune_action = (seq0_main[i0m] as u8) + 3;
-                i0m += 1;
-            } else if i0m == seq0_main.len() && t0_cast == 0 {
-                inps[0].main_rune_action = 1; // CAST
+            if i0 < seq0.len() && sim.mages[0].rune_buf.channel_cd == 0 {
+                inps[0].rune_action = (seq0[i0] as u8) + 3;
+                i0 += 1;
+            } else if i0 == seq0.len() && t0_cast == 0 {
+                inps[0].rune_action = 1;
                 t0_cast = tick;
             }
-            if i0o < seq0_off.len() && sim.mages[0].off_buf.channel_cd == 0 {
-                inps[0].off_rune_action = (seq0_off[i0o] as u8) + 3;
-                i0o += 1;
-            } else if i0o == seq0_off.len() && i0m == seq0_main.len() && sim.mages[0].weaves == 0 {
-                inps[0].off_rune_action = 1; // CAST simultaneously for Dual-Cast Weaving!
-                inps[0].off_hand_mode = OffHandMode::Converge;
-            }
-
-            if i1m < seq1_main.len() && sim.mages[1].main_buf.channel_cd == 0 {
-                inps[1].main_rune_action = (seq1_main[i1m] as u8) + 3;
-                i1m += 1;
-            } else if i1m == seq1_main.len() && t1_cast == 0 {
-                inps[1].main_rune_action = 1;
+            if i1 < seq1.len() && sim.mages[1].rune_buf.channel_cd == 0 {
+                inps[1].rune_action = (seq1[i1] as u8) + 3;
+                i1 += 1;
+            } else if i1 == seq1.len() && t1_cast == 0 {
+                inps[1].rune_action = 1;
                 t1_cast = tick;
             }
             sim.step_with_inputs(&inps);
         }
 
         assert!(t0_cast > 0 && t1_cast > 0, "Both spells must cast");
-        assert!(t0_cast < t1_cast, "2-rune spell (tick {t0_cast}) must cast faster than 6-rune spell (tick {t1_cast})");
-        assert!(sim.mages[0].weaves >= 1, "Synchronous live CAST of Fire+Wind must trigger Dual-Cast Weaving!");
+        assert!(t0_cast < t1_cast, "3-rune spell ({t0_cast}) must cast faster than 6-rune spell ({t1_cast})");
+        assert!(sim.mages[0].weaves >= 1, "Single-spell Fire+Wind must trigger Elemental Fusion!");
     }
 
     #[test]
@@ -1074,10 +1067,8 @@ mod tests {
     #[test]
     fn dual_hand_weaving_fire_plus_wind_spawns_blue_fire_and_dual_mandala() {
         let mut sim = SimState::new(42, ArenaMode::Sandbox, Biome::GrandMageSpire);
-        sim.mages[0].grimoire.slots[0] = SpellFormula::new(vec![Rune::Bolt, Rune::Fire]);
-        sim.mages[0].grimoire.slots[2] = SpellFormula::new(vec![Rune::Bolt, Rune::Wind]);
-        assert!(sim.cast_spell(0, 0, OffHandMode::Converge));
-        assert!(sim.cast_spell(0, 2, OffHandMode::Converge));
+        sim.mages[0].grimoire.slots[0] = SpellFormula::new(vec![Rune::Bolt, Rune::Fire, Rune::Wind]);
+        assert!(sim.cast_spell(0, 0));
         assert_eq!(sim.mages[0].weaves, 1);
         assert!(sim.mandalas.iter().any(|m| m.dual_weave));
         assert!(sim.fields.pkind.iter().any(|&k| k == ParticleKind::BlueFire));
@@ -1086,16 +1077,12 @@ mod tests {
     #[test]
     fn dual_hand_weaving_earth_fire_and_water_lightning() {
         let mut sim = SimState::new(43, ArenaMode::Sandbox, Biome::GrandMageSpire);
-        sim.mages[0].grimoire.slots[0] = SpellFormula::new(vec![Rune::Bolt, Rune::Earth]);
-        sim.mages[0].grimoire.slots[2] = SpellFormula::new(vec![Rune::Bolt, Rune::Fire]);
-        sim.cast_spell(0, 0, OffHandMode::Converge);
-        sim.cast_spell(0, 2, OffHandMode::Converge);
+        sim.mages[0].grimoire.slots[0] = SpellFormula::new(vec![Rune::Bolt, Rune::Earth, Rune::Fire]);
+        sim.cast_spell(0, 0);
         assert!(sim.boulders.iter().any(|b| b.is_magma));
 
-        sim.mages[1].grimoire.slots[0] = SpellFormula::new(vec![Rune::Bolt, Rune::Water]);
-        sim.mages[1].grimoire.slots[2] = SpellFormula::new(vec![Rune::Bolt, Rune::Lightning]);
-        sim.cast_spell(1, 0, OffHandMode::Converge);
-        sim.cast_spell(1, 2, OffHandMode::Converge);
+        sim.mages[1].grimoire.slots[0] = SpellFormula::new(vec![Rune::Bolt, Rune::Water, Rune::Lightning]);
+        sim.cast_spell(1, 0);
         assert_eq!(sim.mages[1].weaves, 1);
     }
 
@@ -1115,8 +1102,8 @@ mod tests {
         sim.mages[1].grimoire.slots[0] = SpellFormula::new(vec![Rune::Beam, Rune::Lightning]);
 
         // Crossing beams trigger Beam Clash!
-        sim.cast_spell(0, 0, OffHandMode::Converge);
-        sim.cast_spell(1, 0, OffHandMode::Converge);
+        sim.cast_spell(0, 0);
+        sim.cast_spell(1, 0);
         assert!(sim.beam_clashes >= 1, "Crossing beams must trigger Beam Clash");
 
         // Reflect flips projectile owner!
@@ -1126,7 +1113,7 @@ mod tests {
         sim.mages[0].cooldowns[0] = 0.0;
         sim.mages[0].mana = 150.0;
         sim.mages[0].grimoire.slots[0] = SpellFormula::new(vec![Rune::Bolt, Rune::Fire]);
-        sim.cast_spell(0, 0, OffHandMode::Converge);
+        sim.cast_spell(0, 0);
         for _ in 0..15 {
             sim.step_spells();
         }
@@ -1145,7 +1132,7 @@ mod tests {
 
         sim.mages[1].x = 1045.0;
         sim.mages[1].y = 400.0;
-        sim.cast_spell(0, 0, OffHandMode::Converge);
+        sim.cast_spell(0, 0);
         assert!(sim.mages[0].hp > 150.0, "Siphon must heal caster on hit");
         assert!(sim.mages[1].hp < 250.0);
 
@@ -1153,7 +1140,7 @@ mod tests {
         sim.mages[1].statuses.frozen = 2.0;
         sim.mages[1].grimoire.slots[3] = SpellFormula::new(vec![Rune::SelfCast, Rune::Cleanse]);
         sim.mages[1].statuses.frozen = 0.0;
-        sim.cast_spell(1, 3, OffHandMode::Guard);
+        sim.cast_spell(1, 3);
         assert_eq!(sim.mages[1].statuses.burning, 0.0);
         assert!(sim.mages[1].statuses.cleanse_immunity > 1.0);
     }
@@ -1191,19 +1178,19 @@ mod tests {
         let mut sim = SimState::new(88, ArenaMode::Duel1v1, Biome::GrandMageSpire);
         sim.mages[0].mana = 150.0;
         // Weave Self -> Reflect on Off Hand and CAST
-        assert!(sim.mages[0].off_buf.push_rune(Rune::SelfCast, 6));
-        sim.mages[0].off_buf.channel_cd = 0;
-        assert!(sim.mages[0].off_buf.push_rune(Rune::Reflect, 6));
-        assert!(sim.apply_live_rune_action(0, true, 1, OffHandMode::Guard, 6));
+        assert!(sim.mages[0].rune_buf.push_rune(Rune::SelfCast, 6));
+        sim.mages[0].rune_buf.channel_cd = 0;
+        assert!(sim.mages[0].rune_buf.push_rune(Rune::Reflect, 6));
+        assert!(sim.apply_live_rune_action(0, 1, 6));
         assert!(
             sim.mages[0].statuses.reflect_cd >= 2.0,
             "Reflect cooldown must be >= 2.0s, got {:.2}",
             sim.mages[0].statuses.reflect_cd
         );
         assert!(
-            sim.mages[0].off_buf.global_cd >= 2.0,
+            sim.mages[0].rune_buf.global_cd >= 2.0,
             "Reflect hand global_cd must be >= 2.0s, got {:.2}",
-            sim.mages[0].off_buf.global_cd
+            sim.mages[0].rune_buf.global_cd
         );
 
         // Advance 1.0s (60 ticks): Reflect must STILL be blocked from re-casting!
@@ -1212,13 +1199,13 @@ mod tests {
         }
         let mask = crate::rl::compute_live_action_mask(&sim, 0);
         assert!(
-            !mask.off_rune[3 + Rune::Reflect as usize],
+            !mask.rune[3 + Rune::Reflect as usize],
             "Reflect must stay masked out at 1.0s (cooldown >= 2.0s)"
         );
-        sim.mages[0].off_buf.runes = vec![Rune::SelfCast, Rune::Reflect];
-        sim.mages[0].off_buf.global_cd = 0.0;
+        sim.mages[0].rune_buf.runes = vec![Rune::SelfCast, Rune::Reflect];
+        sim.mages[0].rune_buf.global_cd = 0.0;
         assert!(
-            !sim.apply_live_rune_action(0, true, 1, OffHandMode::Guard, 6),
+            !sim.apply_live_rune_action(0, 1, 6),
             "Reflect cast must be rejected while reflect_cd > 0"
         );
     }
@@ -1314,7 +1301,7 @@ mod tests {
         sim.mages[1].statuses.shield_hp = 60.0;
         sim.mages[1].statuses.shield_timer = 3.0;
         sim.mages[0].grimoire.slots[0] = SpellFormula::new(vec![Rune::Touch, Rune::ForcePush]);
-        sim.cast_spell(0, 0, OffHandMode::Converge);
+        sim.cast_spell(0, 0);
         assert!(
             sim.mages[1].vx > 100.0,
             "ForcePush must still knock back a shielded mage at 0.35x, got vx={:.1}",
@@ -1353,7 +1340,7 @@ mod tests {
         sim.mages[0].aim_x = 1200.0;
         sim.mages[0].aim_y = sim.mages[0].y;
         sim.mages[0].grimoire.slots[0] = SpellFormula::new(vec![Rune::SelfCast, Rune::Earth]);
-        assert!(sim.cast_spell(0, 0, OffHandMode::Guard));
+        assert!(sim.cast_spell(0, 0));
         assert!(
             !sim.terrain.is_solid_world(sim.mages[0].x, sim.mages[0].y),
             "Self -> Earth must never trap caster inside stone"
@@ -1370,8 +1357,8 @@ mod tests {
         sim.mages[0].x = 1150.0;
         sim.mages[0].aim_x = 1500.0;
         sim.mages[0].aim_y = sim.mages[0].y;
-        sim.mages[0].grimoire.slots[0] = SpellFormula::new(vec![Rune::SelfCast, Rune::Blink]);
-        assert!(sim.cast_spell(0, 0, OffHandMode::Guard));
+        sim.mages[0].grimoire.slots[0] = SpellFormula::new(vec![Rune::SelfCast, Rune::Warp]);
+        assert!(sim.cast_spell(0, 0));
         assert!(sim.mages[0].x > 1180.0 && sim.mages[0].x < 1280.0, "Blink must advance and stop safely before wall, got x={}", sim.mages[0].x);
         assert!(!sim.terrain.is_solid_world(sim.mages[0].x, sim.mages[0].y));
 
@@ -1385,7 +1372,7 @@ mod tests {
         sim.mages[0].cooldowns[0] = 0.0;
         sim.mages[0].mana = 150.0;
         sim.mages[0].grimoire.slots[0] = SpellFormula::new(vec![Rune::Zone, Rune::Aoe, Rune::Swap]);
-        assert!(sim.cast_spell(0, 0, OffHandMode::Converge));
+        assert!(sim.cast_spell(0, 0));
         for _ in 0..8 {
             sim.step_spells();
         }
@@ -1395,7 +1382,7 @@ mod tests {
         sim.mages[0].cooldowns[0] = 0.0;
         sim.mages[0].mana = 150.0;
         sim.mages[0].grimoire.slots[0] = SpellFormula::new(vec![Rune::Beam, Rune::Fire, Rune::OnExpire, Rune::Shatter]);
-        assert!(sim.cast_spell(0, 0, OffHandMode::Converge));
+        assert!(sim.cast_spell(0, 0));
         assert!(!sim.delayed.is_empty(), "Beam -> OnExpire must schedule delayed detonation");
 
         // 5. Bounce + Shatter damages wall on bounce!
@@ -1407,7 +1394,7 @@ mod tests {
         sim.mages[0].cooldowns[0] = 0.0;
         sim.mages[0].mana = 150.0;
         sim.mages[0].grimoire.slots[0] = SpellFormula::new(vec![Rune::Bolt, Rune::Bounce, Rune::Shatter]);
-        assert!(sim.cast_spell(0, 0, OffHandMode::Converge));
+        assert!(sim.cast_spell(0, 0));
         for _ in 0..15 {
             sim.step_spells();
         }
@@ -1431,8 +1418,92 @@ mod tests {
         sim.mages[1].cooldowns[0] = 0.0;
         sim.mages[1].mana = 150.0;
         sim.mages[1].grimoire.slots[0] = SpellFormula::new(vec![Rune::Bolt, Rune::Fire]);
-        sim.cast_spell(1, 0, OffHandMode::Converge);
+        sim.cast_spell(1, 0);
         sim.step_spells();
         assert!(sim.spell_clashes > clashes_before, "Boulder vs enemy Bolt must trigger mid-air spell clash");
+    }
+
+    #[test]
+    fn test_warp_self_and_spell_origin_at_cursor() {
+        let mut sim = SimState::new(300, ArenaMode::Duel1v1, Biome::ShatteredSkyIslands);
+        sim.terrain.cells.fill(Material::Empty);
+        sim.terrain.fill_rect(100, 260, 700, 275, Material::Stone);
+        // Separating wall at x = 1400..1440
+        sim.terrain.fill_rect(350, 140, 360, 260, Material::Stone);
+
+        // 1. Self -> Warp teleports caster to cursor (clamped safely before wall!)
+        sim.mages[0].x = 1100.0;
+        sim.mages[0].y = 900.0;
+        sim.mages[0].aim_x = 1520.0;
+        sim.mages[0].aim_y = 900.0;
+        sim.mages[0].mana = 150.0;
+        sim.mages[0].grimoire.slots[0] = SpellFormula::new(vec![Rune::SelfCast, Rune::Warp]);
+        assert!(sim.cast_spell(0, 0));
+        assert!(sim.mages[0].x > 1250.0 && sim.mages[0].x < 1400.0, "Self->Warp must teleport toward cursor and stop safely before wall, got {}", sim.mages[0].x);
+        assert!(sim.mages[0].statuses.dodge_timer > 0.1, "Self->Warp must grant brief dodge window");
+
+        // 2. Zone -> Warp -> Fire teleports spell origin directly to cursor!
+        sim.mages[0].x = 900.0;
+        sim.mages[0].y = 900.0;
+        sim.mages[0].aim_x = 1280.0;
+        sim.mages[0].aim_y = 780.0;
+        sim.mages[0].cooldowns[1] = 0.0;
+        sim.mages[0].mana = 150.0;
+        sim.mages[0].grimoire.slots[1] = SpellFormula::new(vec![Rune::Zone, Rune::Warp, Rune::Fire]);
+        assert!(sim.cast_spell(0, 1));
+        assert!(!sim.zones.is_empty());
+        assert!((sim.zones[0].x - 1280.0).abs() < 20.0 && (sim.zones[0].y - 780.0).abs() < 20.0);
+    }
+
+    #[test]
+    fn test_manipulators_gather_transmute_hurl_redirect() {
+        let mut sim = SimState::new(301, ArenaMode::Sandbox, Biome::ShatteredSkyIslands);
+        sim.terrain.cells.fill(Material::Empty);
+        sim.terrain.fill_rect(100, 280, 700, 295, Material::Stone);
+
+        sim.mages[0].x = 1000.0;
+        sim.mages[0].y = 1000.0;
+        sim.mages[0].aim_x = 1220.0;
+        sim.mages[0].aim_y = 1000.0;
+        sim.mages[1].x = 1220.0;
+        sim.mages[1].y = 1000.0;
+
+        // Spawn Water near mage 0
+        for k in 0..16 {
+            sim.fields.spawn_particle(960.0 + k as f32 * 4.0, 1010.0, 0.0, 0.0, 10.0, ParticleKind::Water, -1);
+        }
+
+        // 1. Self -> Gather -> Transmute -> Hurl converts Water -> IceShard and launches at mage 1!
+        sim.mages[0].mana = 150.0;
+        sim.mages[0].grimoire.slots[0] = SpellFormula::new(vec![Rune::SelfCast, Rune::Gather, Rune::Transmute, Rune::Hurl]);
+        assert!(sim.cast_spell(0, 0));
+        assert!(sim.fields.pkind.iter().any(|&k| k == ParticleKind::IceShard), "Transmute must convert Water into IceShard");
+        let hp1_before = sim.mages[1].hp;
+        for _ in 0..35 {
+            sim.step();
+        }
+        assert!(sim.mages[1].hp < hp1_before, "Hurled IceShards must damage enemy mage 1");
+
+        // 2. Redirect flips enemy Bolt toward mage 0's cursor and takes ownership!
+        sim.projectiles.clear();
+        sim.mages[1].x = 1350.0;
+        sim.mages[1].y = 1000.0;
+        sim.mages[1].aim_x = 1000.0;
+        sim.mages[1].aim_y = 1000.0;
+        sim.mages[1].cooldowns[0] = 0.0;
+        sim.mages[1].mana = 150.0;
+        sim.mages[1].grimoire.slots[0] = SpellFormula::new(vec![Rune::Bolt, Rune::Fire]);
+        assert!(sim.cast_spell(1, 0));
+        // Move projectile right in front of mage 0
+        sim.projectiles[0].x = 1060.0;
+        sim.projectiles[0].y = 1000.0;
+        sim.mages[0].aim_x = 1350.0;
+        sim.mages[0].aim_y = 1000.0;
+        sim.mages[0].cooldowns[1] = 0.0;
+        sim.mages[0].mana = 150.0;
+        sim.mages[0].grimoire.slots[1] = SpellFormula::new(vec![Rune::SelfCast, Rune::Redirect]);
+        assert!(sim.cast_spell(0, 1));
+        assert_eq!(sim.projectiles[0].owner, 0, "Redirect must flip projectile owner to caster");
+        assert!(sim.projectiles[0].vx > 200.0, "Redirect must bend velocity toward caster's cursor");
     }
 }

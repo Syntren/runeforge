@@ -1,9 +1,9 @@
-use crate::rl::obs::{compute_step_reward, DualHandAction, RewardSnapshot};
+use crate::rl::obs::{compute_step_reward, SingleHandAction, RewardSnapshot};
 use crate::rl::ppo::{PpoStats, RlConfig};
 use crate::rl::checkpoint::{
     current_timestamp_label, load_checkpoint_any, save_checkpoint_rfv2, AdamStateData,
     CheckpointKind, CheckpointMeta, CheckpointPayload, FullLeaguePayload, SingleModelPayload,
-    CHECKPOINT_VERSION_V21,
+    CHECKPOINT_VERSION_V3,
 };
 use crate::rl::ppo_v2::{
     BcSampleV2, Bo3SeriesState, SpatialGRUActorCritic, TransitionV2, CHECKPOINT_VERSION_V2, GRU_DIM_V2,
@@ -11,7 +11,7 @@ use crate::rl::ppo_v2::{
 use crate::rl::spatial::{
     build_spatial_observation_into, compute_live_action_mask, LiveActionMask, SpatialObservation,
 };
-use crate::runes::{unique_mage_color, Grimoire, OffHandMode, Rune, UniqueNameGen};
+use crate::runes::{unique_mage_color, Grimoire, Rune, UniqueNameGen};
 use crate::sim::{ArenaMode, Biome, MageInput, SimState, MAGE_MAX_HP, WORLD_W};
 use rand::{Rng, SeedableRng};
 use rand_xoshiro::Xoshiro256PlusPlus;
@@ -111,7 +111,7 @@ impl EvalReport {
             self.mean_damage_dealt, self.mean_damage_taken
         );
         println!(
-            "  AvgSpellLen      : {:.2} | ActiveRunes (>1%): {}/40",
+            "  AvgSpellLen      : {:.2} | ActiveRunes (>1%): {}/44",
             self.avg_spell_len, self.active_runes_count
         );
         println!(
@@ -185,15 +185,15 @@ fn step_live_recipe(
     }
 }
 
-/// Sighted Dynamic Sensei v2 (Live 40-Rune Weaver):
-/// Dynamically weaves counter-spells on the fly using all 40 runes based on real-time LOS,
-/// enemy Wet/telegraphs, incoming projectiles, self statuses, and Dual-Cast Weaving!
-pub fn sensei_action(sim: &SimState, mage_id: usize) -> DualHandAction {
+/// Sighted Dynamic Sensei v3 (Single-Hand 44-Rune Weaver + Warp + Manipulators):
+/// Dynamically weaves counter-spells on the fly using all 44 runes, single-spell elemental fusions,
+/// dual-role Warp (escape or spell-origin behind cover), and physical Gather/Transmute/Hurl!
+pub fn sensei_action(sim: &SimState, mage_id: usize) -> SingleHandAction {
     let Some(me) = sim.mages.get(mage_id) else {
-        return DualHandAction::default();
+        return SingleHandAction::default();
     };
     if !me.alive {
-        return DualHandAction::default();
+        return SingleHandAction::default();
     }
 
     let mut best_d2 = f32::MAX;
@@ -211,7 +211,7 @@ pub fn sensei_action(sim: &SimState, mage_id: usize) -> DualHandAction {
 
     let (tx, ty, enemy_wet, enemy_telegraph_beam) = if let Some(tid) = target_id {
         let e = &sim.mages[tid];
-        let beam_tel = e.main_buf.runes.contains(&Rune::Beam) || e.off_buf.runes.contains(&Rune::Beam);
+        let beam_tel = e.rune_buf.runes.contains(&Rune::Beam);
         (e.x, e.y, e.statuses.wet > 0.0, beam_tel)
     } else {
         (WORLD_W * 0.5, 800.0, false, false)
@@ -257,44 +257,44 @@ pub fn sensei_action(sim: &SimState, mage_id: usize) -> DualHandAction {
 
     let silenced = me.statuses.silenced > 0.0;
     let max_len = sim.max_live_buffer_len;
-    let aim_dx = (dx / dist).clamp(-1.0, 1.0);
-    let aim_dy = (dy / dist).clamp(-1.0, 1.0);
+    let mut aim_dx = (dx / 640.0).clamp(-1.0, 1.0);
+    let mut aim_dy = (dy / 640.0).clamp(-1.0, 1.0);
 
-    // 1. Rich 2-5 rune dynamic Off-Hand recipes (NEVER spam Shield when shield_hp >= 20 — save mana for MainHand!)
-    let phase = ((sim.tick / 90) + (mage_id as u64)) % 5;
-    let (off_recipe, off_hand_mode): (Option<&[Rune]>, OffHandMode) =
-        if me.statuses.burning > 0.0 || me.statuses.corroded > 0.0 {
-            (Some(&[Rune::SelfCast, Rune::Cleanse]), OffHandMode::Guard)
-        } else if threatened && me.statuses.reflect_timer <= 0.05 {
-            (Some(&[Rune::SelfCast, Rune::Reflect]), OffHandMode::Guard)
-        } else if me.hp < MAGE_MAX_HP * 0.48 && !has_los {
-            if max_len >= 3 {
-                (Some(&[Rune::SelfCast, Rune::Duration, Rune::Heal]), OffHandMode::Guard)
-            } else {
-                (Some(&[Rune::SelfCast, Rune::Heal]), OffHandMode::Guard)
-            }
-        } else if me.statuses.shield_hp < 20.0 && me.mana > 40.0 {
-            if max_len >= 3 {
-                (Some(&[Rune::SelfCast, Rune::Duration, Rune::Shield]), OffHandMode::Guard)
-            } else {
-                (Some(&[Rune::SelfCast, Rune::Shield]), OffHandMode::Guard)
-            }
-        } else if has_los && me.mana > 55.0 && phase == 0 {
-            // Fire + Wind Dual-Cast Weaving -> Blue Fire Jet!
-            (Some(&[Rune::Bolt, Rune::Wind]), OffHandMode::Converge)
-        } else if has_los && me.mana > 65.0 && phase == 2 && max_len >= 3 {
-            // Water + Ice / Lightning setup
-            (Some(&[Rune::Bolt, Rune::Aoe, Rune::Water]), OffHandMode::Converge)
-        } else if has_los && me.mana > 70.0 && phase == 4 && max_len >= 3 {
-            (Some(&[Rune::Orb, Rune::GravityWell, Rune::Acid]), OffHandMode::Converge)
+    // Check nearby loose particles for physical manipulators (Gather / Transmute / Hurl)
+    let nearby_matter = (0..sim.fields.particle_count()).filter(|&i| {
+        (sim.fields.px[i] - me.x).powi(2) + (sim.fields.py[i] - me.y).powi(2) < 190.0 * 190.0
+    }).count();
+
+    let phase = ((sim.tick / 90) + (mage_id as u64)) % 6;
+    let need_warp_escape = (in_hazard || (threatened && me.hp < MAGE_MAX_HP * 0.45)) && me.mana > 25.0;
+
+    let recipe: Option<&[Rune]> = if me.statuses.burning > 0.0 || me.statuses.corroded > 0.0 {
+        Some(&[Rune::SelfCast, Rune::Cleanse])
+    } else if threatened && me.statuses.reflect_timer <= 0.05 && me.statuses.reflect_cd <= 0.0 {
+        Some(&[Rune::SelfCast, Rune::Reflect])
+    } else if need_warp_escape {
+        // Warp self upward & away from danger
+        aim_dx = if me.x > WORLD_W * 0.5 { -0.45 } else { 0.45 };
+        aim_dy = -0.35;
+        Some(&[Rune::SelfCast, Rune::Warp])
+    } else if me.hp < MAGE_MAX_HP * 0.48 && !has_los {
+        if max_len >= 3 {
+            Some(&[Rune::SelfCast, Rune::Duration, Rune::Heal])
         } else {
-            (None, OffHandMode::Converge) // Conserve mana for offensive Main-Hand combos!
-        };
-
-    // 2. Rich 3-5 rune tactical Main-Hand combos (direct Shatter blasts through stone columns!)
-    let main_recipe: Option<&[Rune]> = if !has_los {
-        if dist < 560.0 && me.mana > 22.0 {
-            if max_len >= 3 {
+            Some(&[Rune::SelfCast, Rune::Heal])
+        }
+    } else if me.statuses.shield_hp < 20.0 && me.statuses.shield_cd <= 0.0 && me.mana > 45.0 {
+        if max_len >= 3 {
+            Some(&[Rune::SelfCast, Rune::Duration, Rune::Shield])
+        } else {
+            Some(&[Rune::SelfCast, Rune::Shield])
+        }
+    } else if !has_los {
+        if dist < 580.0 && me.mana > 26.0 {
+            if max_len >= 3 && phase % 2 == 0 && me.mana > 40.0 {
+                // Warp spell origin behind cover at enemy cursor!
+                Some(&[Rune::Bolt, Rune::Warp, Rune::Fire])
+            } else if max_len >= 3 {
                 Some(&[Rune::Bolt, Rune::Aoe, Rune::Shatter])
             } else {
                 Some(&[Rune::Bolt, Rune::Shatter])
@@ -308,37 +308,47 @@ pub fn sensei_action(sim: &SimState, mage_id: usize) -> DualHandAction {
         } else {
             Some(&[Rune::Bolt, Rune::Lightning])
         }
+    } else if nearby_matter >= 10 && phase == 2 && me.mana > 30.0 {
+        if max_len >= 3 {
+            Some(&[Rune::Gather, Rune::Transmute, Rune::Hurl])
+        } else {
+            Some(&[Rune::Gather, Rune::Hurl])
+        }
     } else if me.hp < MAGE_MAX_HP * 0.55 {
         if max_len >= 3 {
             Some(&[Rune::Bolt, Rune::Homing, Rune::Siphon])
         } else {
             Some(&[Rune::Bolt, Rune::Siphon])
         }
-    } else if max_len >= 5 && phase == 1 {
-        Some(&[Rune::Bolt, Rune::OnHit, Rune::Water, Rune::Delay, Rune::Lightning])
+    } else if max_len >= 3 && phase == 0 {
+        // Single-spell fusion: Fire + Wind -> Blue Fire Jet!
+        Some(&[Rune::Bolt, Rune::Fire, Rune::Wind])
+    } else if max_len >= 3 && phase == 1 {
+        // Single-spell fusion: Earth + Fire -> Magma Boulder!
+        Some(&[Rune::Bolt, Rune::Earth, Rune::Fire])
     } else if max_len >= 3 && phase == 3 {
-        Some(&[Rune::Bolt, Rune::Accelerate, Rune::Ice])
-    } else if max_len >= 3 {
+        // Single-spell fusion: Water + Ice -> Cryo Wall!
+        Some(&[Rune::Bolt, Rune::Water, Rune::Ice])
+    } else if max_len >= 3 && phase == 4 {
         Some(&[Rune::Bolt, Rune::Split, Rune::Fire])
+    } else if max_len >= 3 {
+        Some(&[Rune::Bolt, Rune::Accelerate, Rune::Lightning])
     } else {
         Some(&[Rune::Bolt, Rune::Fire])
     };
 
-    let main_hand = match main_recipe {
-        Some(rec) => step_live_recipe(&me.main_buf, rec, me.mana, silenced, max_len),
+    let rune_act = match recipe {
+        Some(rec) => step_live_recipe(&me.rune_buf, rec, me.mana, silenced, max_len),
         None => 0,
     };
-    let off_hand = match off_recipe { Some(rec) => step_live_recipe(&me.off_buf, rec, me.mana, silenced, max_len), None => 0 };
 
-    DualHandAction {
+    SingleHandAction {
         aim_dx,
         aim_dy,
         move_dir,
         jump,
-        main_hand,
-        off_hand,
+        rune_act,
         is_live_rune_act: true,
-        off_hand_mode,
     }
 }
 
@@ -613,12 +623,13 @@ pub struct LeagueManager {
     pub hall_of_fame: Vec<HallOfFameEntry>,
     pub generation: u32,
     pub total_env_steps: u64,
+    pub total_sim_ticks: u64,
     pub ppo_updates: u64,
     pub active_checkpoint_name: String,
     pub sensei_pretrained: bool,
     pub elo_history: Vec<(u32, f32, f32)>,
     pub weave_totals: [u32; 6],
-    pub rune_usage_totals: [u32; 40],
+    pub rune_usage_totals: [u32; 44],
     pub total_live_spell_len: u64,
     pub total_live_casts: u64,
     pub bo3_r1_wins: u32,
@@ -688,12 +699,13 @@ impl LeagueManager {
             hall_of_fame: Vec::new(),
             generation: 0,
             total_env_steps: 0,
+            total_sim_ticks: 0,
             ppo_updates: 0,
             active_checkpoint_name: "new_session".to_string(),
             sensei_pretrained: false,
             elo_history: vec![(0, 1000.0, 1000.0)],
             weave_totals: [0; 6],
-            rune_usage_totals: [0; 40],
+            rune_usage_totals: [0; 44],
             total_live_spell_len: 0,
             total_live_casts: 0,
             bo3_r1_wins: 0,
@@ -829,8 +841,7 @@ impl LeagueManager {
             perturb(&mut pol.fc_fused.w, &mut rng);
             perturb(&mut pol.gru.w_z.w, &mut rng);
             perturb(&mut pol.gru.w_n.w, &mut rng);
-            perturb(&mut pol.head_main_rune.w, &mut rng);
-            perturb(&mut pol.head_off_rune.w, &mut rng);
+            perturb(&mut pol.head_rune.w, &mut rng);
             let pc = pol.param_count();
             pol.adam_m = vec![0.0; pc];
             pol.adam_v = vec![0.0; pc];
@@ -937,8 +948,7 @@ impl LeagueManager {
                         inputs[1] = act1.to_mage_input(sim.mages[1].x, sim.mages[1].y);
                     } else {
                         for s in 0..2 {
-                            inputs[s].main_rune_action = 0;
-                            inputs[s].off_rune_action = 0;
+                            inputs[s].rune_action = 0;
                             inputs[s].jump = false;
                         }
                     }
@@ -987,7 +997,7 @@ impl LeagueManager {
             .map(|m| (m, Biome::ALL[m % Biome::ALL.len()], m >= 15))
             .collect();
 
-        let results: Vec<(bool, bool, f32, f32, [u32; 40], u64, u64)> = tasks
+        let results: Vec<(bool, bool, f32, f32, [u32; 44], u64, u64)> = tasks
             .into_par_iter()
             .map(|(m, biome, spawn_right)| {
                 let seed = 0xE7A1_0000_u64.wrapping_add(m as u64 * 7919);
@@ -1014,8 +1024,7 @@ impl LeagueManager {
                         inputs[1] = act1.to_mage_input(sim.mages[1].x, sim.mages[1].y);
                     } else {
                         for s in 0..2 {
-                            inputs[s].main_rune_action = 0;
-                            inputs[s].off_rune_action = 0;
+                            inputs[s].rune_action = 0;
                             inputs[s].jump = false;
                         }
                     }
@@ -1042,7 +1051,7 @@ impl LeagueManager {
 
         let (mut l_w, mut r_w) = (0usize, 0usize);
         let (mut dmg_dealt, mut dmg_taken) = (0.0_f32, 0.0_f32);
-        let mut rune_totals = [0u32; 40];
+        let mut rune_totals = [0u32; 44];
         let (mut slen, mut scasts) = (0u64, 0u64);
         for (is_r, won, dd, dt, ru, sl, sc) in results {
             if is_r {
@@ -1052,7 +1061,7 @@ impl LeagueManager {
             }
             dmg_dealt += dd;
             dmg_taken += dt;
-            for k in 0..40 {
+            for k in 0..44 {
                 rune_totals[k] += ru[k];
             }
             slen += sl;
@@ -1107,13 +1116,14 @@ impl LeagueManager {
         let idx = agent_idx.min(self.agents.len().saturating_sub(1));
         let ag = &self.agents[idx];
         let meta = CheckpointMeta {
-            format_version: CHECKPOINT_VERSION_V21,
+            format_version: CHECKPOINT_VERSION_V3,
             kind: CheckpointKind::SingleModel,
             name: name.to_string(),
             description: description.to_string(),
             saved_at: current_timestamp_label(),
             generation: self.generation,
             total_env_steps: self.total_env_steps,
+            total_sim_ticks: self.total_sim_ticks,
             ppo_updates: self.ppo_updates,
             elo: ag.elo,
             curriculum_max_runes: self.curriculum_max_runes(),
@@ -1146,13 +1156,14 @@ impl LeagueManager {
         let top_idx = self.top_agent_index();
         let top_ag = &self.agents[top_idx];
         let meta = CheckpointMeta {
-            format_version: CHECKPOINT_VERSION_V21,
+            format_version: CHECKPOINT_VERSION_V3,
             kind: CheckpointKind::FullLeague,
             name: name.to_string(),
             description: description.to_string(),
             saved_at: current_timestamp_label(),
             generation: self.generation,
             total_env_steps: self.total_env_steps,
+            total_sim_ticks: self.total_sim_ticks,
             ppo_updates: self.ppo_updates,
             elo: top_ag.elo,
             curriculum_max_runes: self.curriculum_max_runes(),
@@ -1268,6 +1279,7 @@ impl LeagueManager {
                 });
                 self.generation = sp.meta.generation;
                 self.total_env_steps = sp.meta.total_env_steps;
+                self.total_sim_ticks = sp.meta.total_sim_ticks;
                 self.ppo_updates = sp.meta.ppo_updates;
                 self.sensei_pretrained = sp.meta.sensei_pretrained;
                 self.active_checkpoint_name = fname;
@@ -1295,11 +1307,12 @@ impl LeagueManager {
                 self.hall_of_fame = lp.hall_of_fame;
                 self.generation = lp.meta.generation;
                 self.total_env_steps = lp.meta.total_env_steps;
+                self.total_sim_ticks = lp.meta.total_sim_ticks;
                 self.ppo_updates = lp.meta.ppo_updates;
                 self.sensei_pretrained = lp.meta.sensei_pretrained;
                 self.elo_history = lp.elo_history;
                 self.weave_totals = lp.weave_totals;
-                self.rune_usage_totals = [0; 40]; for (i, &v) in lp.rune_usage_totals.iter().take(40).enumerate() { self.rune_usage_totals[i] = v; }
+                self.rune_usage_totals = [0; 44]; for (i, &v) in lp.rune_usage_totals.iter().take(44).enumerate() { self.rune_usage_totals[i] = v; }
                 self.total_live_spell_len = lp.total_live_spell_len;
                 self.total_live_casts = lp.total_live_casts;
                 self.bo3_r1_wins = lp.bo3_r1_wins;
@@ -1399,8 +1412,7 @@ impl LeagueManager {
                         for rep in 0..ACTION_REPEAT {
                             if rep > 0 {
                                 for s in 0..n_slots {
-                                    inputs[s].main_rune_action = 0;
-                                    inputs[s].off_rune_action = 0;
+                                    inputs[s].rune_action = 0;
                                     inputs[s].jump = false;
                                 }
                             }
@@ -1454,6 +1466,7 @@ impl LeagueManager {
             .collect();
 
         self.total_env_steps += all_samples.len() as u64;
+        self.total_sim_ticks += (all_samples.len() / 2 * ACTION_REPEAT) as u64;
 
         // Train ALL 4 independent agents in parallel from their own orthogonal initializations & minibatch orders (NO cloning!)
         let agent_seeds: Vec<u64> = (0..self.agents.len()).map(|_| self.rng.gen()).collect();
@@ -1666,7 +1679,7 @@ impl LeagueManager {
             transitions: Vec<(usize, TransitionV2)>,
             elo_events: Vec<(usize, Option<usize>, f32, bool)>, // (agent_a, opt_agent_b_or_none_for_ext, ext_elo, a_won)
             weave_counts: [u32; 6],
-            rune_usage: [u32; 40],
+            rune_usage: [u32; 44],
             spell_len_sum: u64,
             spell_casts: u64,
             mage_weaves: [u32; 4],
@@ -1697,7 +1710,7 @@ impl LeagueManager {
                 let mut obs = SpatialObservation::default();
                 let mut elo_events = Vec::new();
                 let mut weave_counts = [0u32; 6];
-                let mut rune_usage = [0u32; 40];
+                let mut rune_usage = [0u32; 44];
                 let mut spell_len_sum = 0u64;
                 let mut spell_casts = 0u64;
                 let mut mage_weaves = [0u32; 4];
@@ -1724,7 +1737,7 @@ impl LeagueManager {
                     let mut pools = [[0.0_f32; crate::rl::spatial::SPATIAL_POOL_DIM]; 4];
                     let mut scalars = [[0.0_f32; crate::rl::spatial::SCALAR_OBS_DIM]; 4];
                     let mut masks = [LiveActionMask::default(); 4];
-                    let mut acts = [DualHandAction::default(); 4];
+                    let mut acts = [SingleHandAction::default(); 4];
                     let mut lps = [0.0_f32; 4];
                     let mut vals = [0.0_f32; 4];
                     let h_prev = h;
@@ -1785,8 +1798,7 @@ impl LeagueManager {
                     for rep in 0..ACTION_REPEAT {
                         if rep > 0 {
                             for slot in 0..n_slots {
-                                inputs[slot].main_rune_action = 0;
-                                inputs[slot].off_rune_action = 0;
+                                inputs[slot].rune_action = 0;
                                 inputs[slot].jump = false;
                             }
                         }
@@ -1831,7 +1843,7 @@ impl LeagueManager {
                         for k in 0..6 {
                             weave_counts[k] += sim.weave_counts[k];
                         }
-                        for k in 0..40 {
+                        for k in 0..44 {
                             rune_usage[k] += sim.rune_usage_counts[k];
                         }
                         spell_len_sum += sim.total_live_spell_len;
@@ -1923,6 +1935,7 @@ impl LeagueManager {
         for res in results {
             let _ = (res.mode, res.opp);
             self.total_env_steps += res.env_steps;
+            self.total_sim_ticks += res.env_steps;
             round_arena_steps += res.env_steps;
             round_agent_steps += res.agent_steps;
             sum_sim_ms += res.sim_ms;
@@ -1933,7 +1946,7 @@ impl LeagueManager {
             for k in 0..6 {
                 self.weave_totals[k] += res.weave_counts[k];
             }
-            for k in 0..40 {
+            for k in 0..44 {
                 self.rune_usage_totals[k] += res.rune_usage[k];
             }
             self.total_live_spell_len += res.spell_len_sum;

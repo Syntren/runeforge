@@ -158,3 +158,21 @@ Measured on the same Intel Core i7-1165G7 (`RUSTFLAGS='-C target-cpu=native' car
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
 | **v2.2.2** | `30,935` / `92,836` | `756.3 ms` (20.3%) | `1,596.8 ms` (42.9%) | `1,177.0 ms` (31.6%) | `26/40` | `36/36` |
 | **v2.3.0** (Collapse + 3-Layer Fluids + Wall-Slam + 40-Rune Overhaul) | **`28,116` / `84,377`** (peak `89.7k`) | `1,103.5 ms` (27.0%) | `1,632.1 ms` (39.9%) | `1,156.0 ms` (28.3%) | **`27/40`** | **`40/40`** |
+
+---
+
+## 7. RuneForge v3.0.0 Benchmarks (Single-Hand 44 Runes & All-Seeing Vision)
+
+Measured on the target workstation (`i7-1165G7`, `RUSTFLAGS='-C target-cpu=native' cargo build --release`) using:
+`./target/release/runeforge --train --fresh --bc-steps 6000 --bc-epochs 8 --profile-train --updates 40 --envs 16 --save /tmp/v300_chk`
+
+- **BC Pretrain (`6,000` Sensei v3 samples, `8` epochs, Left+Right symmetric)**: `1.55 s` | `BC_Loss = 1.1905` | `Rune_Acc = 92.5%` | `WR vs Sensei = 25.0% (Left 25.0% / Right 25.0%)`
+- **40-Update PPO Rollout + Update Throughput (profiled)**: **`25,453 arena_steps/s`** | **`76,380 agent_steps/s`** (`9,035.1 ms` active compute; `24,333 arena_steps/s` / `73,019 agent_steps/s` end-to-end in `9.45 s`)
+  - `sim_step`: `2,022.40 ms` (`22.4%`)
+  - `obs_and_spatial_grid`: `460.43 ms` (`5.1%`)
+  - `policy_forward_rollout`: `4,165.27 ms` (`46.1%`)
+  - `ppo_backward_and_optim`: `2,352.80 ms` (`26.0%`)
+  - `sensei_eval_overhead`: `34.17 ms` (`0.4%`)
+- **Post-Train 30-Match Deterministic Eval (`Gen 40`, `235,971 env steps`, `Sim 1h 7m / 241,971 ticks`)**:
+  - `SenseiWR_30`: **`40.0%`** (`Left: 46.7% | Right: 33.3%`) | `TopElo`: **`1176.0`**
+  - `AvgSpellLen`: **`2.73`** | `ActiveRunes (>1%)`: **`14/44`** (including `Warp` at `2.3%`)

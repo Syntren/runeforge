@@ -9,7 +9,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const RFV2_MAGIC: &[u8; 4] = b"RFV2";
 pub const RFV3_LZ4_MAGIC: &[u8; 4] = b"RFV3";
-pub const CHECKPOINT_VERSION_V21: u32 = 22;
+pub const CHECKPOINT_VERSION_V3: u32 = 30;
+pub const CHECKPOINT_VERSION_V21: u32 = CHECKPOINT_VERSION_V3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CheckpointKind {
@@ -37,6 +38,8 @@ pub struct CheckpointMeta {
     pub saved_at: String,
     pub generation: u32,
     pub total_env_steps: u64,
+    #[serde(default)]
+    pub total_sim_ticks: u64,
     pub ppo_updates: u64,
     pub elo: f32,
     pub curriculum_max_runes: usize,
@@ -90,6 +93,43 @@ pub struct FullLeaguePayload {
 pub enum CheckpointPayload {
     SingleModel(SingleModelPayload),
     FullLeague(FullLeaguePayload),
+}
+
+
+/// Compact simulated time formatter (`60 Hz` ticks):
+/// `< 1h` -> `"42m 18s"`, `1h..23h` -> `"14h 25m"`, `>= 24h` -> `"1d 22h"`.
+pub fn format_sim_time(ticks: u64) -> String {
+    let total_secs = ticks / 60;
+    let days = total_secs / 86400;
+    let hours = (total_secs % 86400) / 3600;
+    let mins = (total_secs % 3600) / 60;
+    let secs = total_secs % 60;
+    if days > 0 {
+        format!("{days}d {hours}h")
+    } else if hours > 0 {
+        format!("{hours}h {mins}m")
+    } else {
+        format!("{mins}m {secs}s")
+    }
+}
+
+/// Verbose simulated time formatter for CLI Summary & Checkpoint cards.
+pub fn format_sim_time_long(ticks: u64) -> String {
+    let total_secs = ticks / 60;
+    let days = total_secs / 86400;
+    let hours = (total_secs % 86400) / 3600;
+    let mins = (total_secs % 3600) / 60;
+    let secs = total_secs % 60;
+    if days > 0 {
+        let d_word = if days == 1 { "Day" } else { "Days" };
+        let h_word = if hours == 1 { "hour" } else { "hours" };
+        format!("{days} {d_word}, {hours} {h_word}, {mins} min")
+    } else if hours > 0 {
+        let h_word = if hours == 1 { "hour" } else { "hours" };
+        format!("{hours} {h_word}, {mins} min")
+    } else {
+        format!("{mins} min, {secs}s")
+    }
 }
 
 /// Formats current UTC-ish timestamp cleanly without pulling in heavy chrono crates.
@@ -181,6 +221,12 @@ pub fn read_checkpoint_meta<P: AsRef<Path>>(path: P) -> Result<CheckpointMeta, S
 
     // Legacy v2.0 JSON ModelSnapshot fallback
     let snap = ModelSnapshot::load_from_path(path)?;
+    if snap.format_version != CHECKPOINT_VERSION_V3 {
+        return Err(format!(
+            "Incompatible v{} JSON checkpoint — RuneForge v3.0 requires v3 checkpoints (version {})",
+            snap.format_version, CHECKPOINT_VERSION_V3
+        ));
+    }
     Ok(CheckpointMeta {
         format_version: snap.format_version,
         kind: CheckpointKind::SingleModel,
@@ -189,6 +235,7 @@ pub fn read_checkpoint_meta<P: AsRef<Path>>(path: P) -> Result<CheckpointMeta, S
         saved_at: snap.saved_at,
         generation: snap.generation,
         total_env_steps: snap.total_steps,
+        total_sim_ticks: snap.total_steps,
         ppo_updates: snap.generation as u64,
         elo: snap.elo,
         curriculum_max_runes: 5,
@@ -226,8 +273,8 @@ pub fn load_checkpoint_any<P: AsRef<Path>>(path: P) -> Result<CheckpointPayload,
             CheckpointPayload::SingleModel(sp) => {
                 if sp.meta.format_version != CHECKPOINT_VERSION_V21 {
                     return Err(format!(
-                        "Unsupported .rfv2 version {} (expected {})",
-                        sp.meta.format_version, CHECKPOINT_VERSION_V21
+                        "Incompatible v{} checkpoint — RuneForge v3.0 requires v3 checkpoints (version {})",
+                        sp.meta.format_version, CHECKPOINT_VERSION_V3
                     ));
                 }
                 sp.meta.file_path = Some(path.to_path_buf());
@@ -236,8 +283,8 @@ pub fn load_checkpoint_any<P: AsRef<Path>>(path: P) -> Result<CheckpointPayload,
             CheckpointPayload::FullLeague(lp) => {
                 if lp.meta.format_version != CHECKPOINT_VERSION_V21 {
                     return Err(format!(
-                        "Unsupported .rfv2 version {} (expected {})",
-                        lp.meta.format_version, CHECKPOINT_VERSION_V21
+                        "Incompatible v{} checkpoint — RuneForge v3.0 requires v3 checkpoints (version {})",
+                        lp.meta.format_version, CHECKPOINT_VERSION_V3
                     ));
                 }
                 lp.meta.file_path = Some(path.to_path_buf());
@@ -249,6 +296,12 @@ pub fn load_checkpoint_any<P: AsRef<Path>>(path: P) -> Result<CheckpointPayload,
 
     // Legacy v2.0 JSON ModelSnapshot fallback
     let snap = ModelSnapshot::load_from_path(path)?;
+    if snap.format_version != CHECKPOINT_VERSION_V3 {
+        return Err(format!(
+            "Incompatible v{} JSON checkpoint — RuneForge v3.0 requires v3 checkpoints (version {})",
+            snap.format_version, CHECKPOINT_VERSION_V3
+        ));
+    }
     let pc = snap.policy.param_count();
     let meta = CheckpointMeta {
         format_version: snap.format_version,
@@ -258,6 +311,7 @@ pub fn load_checkpoint_any<P: AsRef<Path>>(path: P) -> Result<CheckpointPayload,
         saved_at: snap.saved_at.clone(),
         generation: snap.generation,
         total_env_steps: snap.total_steps,
+        total_sim_ticks: snap.total_steps,
         ppo_updates: snap.generation as u64,
         elo: snap.elo,
         curriculum_max_runes: 5,

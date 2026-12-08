@@ -1,10 +1,11 @@
 use crate::rl::{
-    build_spatial_observation_into, local_idx, CheckpointKind, CheckpointMeta, CurriculumOverride,
-    FighterController, LeagueManager, LiveTournament, ModelSnapshot, SpatialObservation, TrainMode,
-    LOCAL_H, LOCAL_W, OPP_BASE,
+    build_spatial_observation_into, format_sim_time, format_sim_time_long, local_idx,
+    CheckpointKind, CheckpointMeta, CurriculumOverride, FighterController, LeagueManager,
+    LiveTournament, ModelSnapshot, SpatialObservation, TrainMode, LOCAL_H, LOCAL_W, OPP_BASE,
+    PROJ_BASE,
 };
 use std::path::PathBuf;
-use crate::runes::{valid_rune_mask, OffHandMode, Rune, WeaveType};
+use crate::runes::{valid_rune_mask, Rune, WeaveType};
 use crate::sim::{
     ArenaMode, Biome, Material, ParticleKind, SimState, TimeOfDay, Weather, GRID_H, GRID_W,
     MAGE_MAX_HP, MAGE_MAX_MANA, WORLD_H, WORLD_W,
@@ -61,9 +62,7 @@ pub struct UiState {
     pub start_fresh_train_req: bool,
     pub diversify_clones_req: bool,
     pub status_msg: String,
-    pub p1_off_mode: OffHandMode,
-    pub p1_weave_off_hand: bool,
-    pub p1_pending_rune_act: Option<(bool, u8)>,
+    pub p1_pending_rune_act: Option<u8>,
     // Models & Train (v2.0.1)
     pub loaded_models: Vec<ModelSnapshot>,
     pub checkpoint_metas: Vec<CheckpointMeta>,
@@ -124,8 +123,6 @@ impl Default for UiState {
             start_fresh_train_req: false,
             diversify_clones_req: false,
             status_msg: String::new(),
-            p1_off_mode: OffHandMode::Converge,
-            p1_weave_off_hand: false,
             p1_pending_rune_act: None,
             loaded_models: Vec::new(),
             checkpoint_metas: Vec::new(),
@@ -136,7 +133,7 @@ impl Default for UiState {
                 FighterController::NeuralNet(3),
             ],
             save_model_name: String::new(),
-            save_model_desc: "Live 40-rune mage".to_string(),
+            save_model_desc: "Live 44-rune mage".to_string(),
             save_agent_idx: 0,
             manual_load_path: String::new(),
             reset_optimizer_on_load: false,
@@ -196,7 +193,7 @@ pub fn draw_ui(
     egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
         // ROW 1: Navigation tabs + always-visible Save/Load buttons + Active Trainer Badge
         ui.horizontal_wrapped(|ui| {
-            ui.strong("RuneForge v2.3.0");
+            ui.strong("RuneForge v3.0.0");
             ui.separator();
 
             for (tab, label) in [
@@ -235,10 +232,11 @@ pub fn draw_ui(
 
             ui.separator();
             let active_badge = format!(
-                "Active: {} · Gen {} · {:.1}k steps · MaxRunes {}",
+                "Active: {} · Gen {} · {:.1}k steps · Sim: {} · MaxRunes {}",
                 league.active_checkpoint_name,
                 league.generation,
                 league.total_env_steps as f64 / 1000.0,
+                format_sim_time(league.total_sim_ticks),
                 league.curriculum_max_runes()
             );
             let badge_col = if league.generation == 0 && !league.sensei_pretrained {
@@ -680,16 +678,11 @@ fn draw_arena_overlay(
         || ui_state.selected_mode == ArenaMode::Sandbox
         || ui_state.fighter_controllers[0] == FighterController::HumanP1;
 
-    // Compact Live 40-Rune Weaving Bar ONLY for Play P1 & Sandbox (fair 4 ticks/rune cadence!)
+    // Compact Live 44-Rune Single-Hand Weaving Bar for Play P1 & Sandbox (4 ticks/rune cadence!)
     if show_live_bar && !sim.mages.is_empty() {
         let p1 = &sim.mages[0];
-        let active_buf = if ui_state.p1_weave_off_hand {
-            &p1.off_buf
-        } else {
-            &p1.main_buf
-        };
         let mask = valid_rune_mask(
-            active_buf,
+            &p1.rune_buf,
             p1.mana,
             MAGE_MAX_MANA,
             p1.statuses.silenced > 0.0,
@@ -697,42 +690,20 @@ fn draw_arena_overlay(
         );
         egui::TopBottomPanel::bottom("live_weave_bar").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
-                let hand_label = if ui_state.p1_weave_off_hand {
-                    "Weaving: OFF HAND (RMB=CAST)"
-                } else {
-                    "Weaving: MAIN HAND (LMB=CAST)"
-                };
-                if ui
-                    .button(egui::RichText::new(hand_label).strong().color(
-                        if ui_state.p1_weave_off_hand {
-                            egui::Color32::from_rgb(115, 215, 255)
-                        } else {
-                            egui::Color32::from_rgb(255, 200, 110)
-                        },
-                    ))
-                    .on_hover_text("Switch active weaving hand (Tab)")
-                    .clicked()
-                {
-                    ui_state.p1_weave_off_hand = !ui_state.p1_weave_off_hand;
-                }
-                if ui.small_button("CAST Main (LMB)").clicked() {
-                    ui_state.p1_pending_rune_act = Some((false, 1));
-                }
-                if ui.small_button("CAST Off (RMB)").clicked() {
-                    ui_state.p1_pending_rune_act = Some((true, 1));
-                }
-                if ui.small_button("CLEAR (R)").clicked() {
-                    ui_state.p1_pending_rune_act = Some((ui_state.p1_weave_off_hand, 2));
-                }
-                ui.separator();
-                ui.small(
-                    egui::RichText::new(format!("Main: {}", p1.main_buf.display_live()))
+                ui.strong(
+                    egui::RichText::new("Live 44-Rune Weaving (LMB=CAST · RMB/R=CLEAR)")
                         .color(egui::Color32::from_rgb(255, 200, 110)),
                 );
+                if ui.small_button("CAST (LMB)").clicked() {
+                    ui_state.p1_pending_rune_act = Some(1);
+                }
+                if ui.small_button("CLEAR (RMB / R)").clicked() {
+                    ui_state.p1_pending_rune_act = Some(2);
+                }
                 ui.separator();
                 ui.small(
-                    egui::RichText::new(format!("Off: {}", p1.off_buf.display_live()))
-                        .color(egui::Color32::from_rgb(115, 215, 255)),
+                    egui::RichText::new(format!("Buffer: {}", p1.rune_buf.display_live()))
+                        .color(egui::Color32::from_rgb(130, 235, 255)),
                 );
             });
             ui.horizontal_wrapped(|ui| {
@@ -752,8 +723,7 @@ fn draw_arena_overlay(
                     let btn = egui::Button::new(egui::RichText::new(r.name()).size(11.0).color(col))
                         .min_size(egui::vec2(0.0, 18.0));
                     if ui.add_enabled(allowed, btn).clicked() {
-                        ui_state.p1_pending_rune_act =
-                            Some((ui_state.p1_weave_off_hand, (i as u8) + 3));
+                        ui_state.p1_pending_rune_act = Some((i as u8) + 3);
                     }
                 }
             });
@@ -764,13 +734,7 @@ fn draw_arena_overlay(
         .default_width(315.0)
         .show(ctx, |ui| {
             if show_live_bar {
-                let mode_str = match ui_state.p1_off_mode {
-                    OffHandMode::Converge => "CONVERGE (Dual-Weave)",
-                    OffHandMode::Guard => "GUARD (Defense)",
-                };
-                ui.small(format!(
-                    "P1: A/D Move · W/Space Jump · LMB/RMB Cast · R Clear · Tab Hand · Shift {mode_str}"
-                ));
+                ui.small("P1: A/D Move · W/Space Jump · Mouse Aim · LMB Cast · RMB/R Clear");
                 ui.separator();
             }
 
@@ -864,14 +828,10 @@ fn draw_arena_overlay(
                                 );
                             }
 
-                            // Compact Live 40-Rune Buffers + Recent Cast
+                            // Compact Live 44-Rune Buffer + Recent Cast
                             ui.small(
-                                egui::RichText::new(format!("R: {}", m.main_buf.display_live()))
+                                egui::RichText::new(format!("Weave: {}", m.rune_buf.display_live()))
                                     .color(egui::Color32::from_rgb(255, 200, 110)),
-                            );
-                            ui.small(
-                                egui::RichText::new(format!("L: {}", m.off_buf.display_live()))
-                                    .color(egui::Color32::from_rgb(115, 215, 255)),
                             );
                             if let Some(last_spell) = m.cast_history.last() {
                                 ui.small(
@@ -1012,8 +972,10 @@ fn draw_arena_overlay(
                     );
                     ui.label(format!("| Opp Weaving: {opp_tel_len} runes"));
                 });
-                ui.small("LocalGrid 15x11: Gray=Wall | Blue=Water/Metal | Orange=Hazard | Yellow=Proj | Red=Enemy");
-                let (rect, _) = ui.allocate_exact_size(egui::vec2(240.0, 176.0), egui::Sense::hover());
+                ui.small("LocalGrid 16x12 (8ch): Gray=Wall | Blue=Water | Orange=Fire | Green=Acid/Lava | Yellow=Proj/Zone/Beam | Red=Enemy | Cyan=Cursor");
+                let visible_proj = (0..8).filter(|&k| obs.scalar[PROJ_BASE + k * 8 + 4] > 0.0).count();
+                ui.small(format!("Explicit Tracked Projectiles: {visible_proj}/8"));
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(256.0, 192.0), egui::Sense::hover());
                 let painter = ui.painter_at(rect);
                 painter.rect_filled(rect, 3.0, egui::Color32::from_rgb(14, 16, 24));
                 let cw = rect.width() / LOCAL_W as f32;
@@ -1024,15 +986,21 @@ fn draw_arena_overlay(
                         let c1 = obs.local_grid[local_idx(1, ly, lx)];
                         let c2 = obs.local_grid[local_idx(2, ly, lx)];
                         let c3 = obs.local_grid[local_idx(3, ly, lx)];
+                        let c4 = obs.local_grid[local_idx(4, ly, lx)];
                         let c5 = obs.local_grid[local_idx(5, ly, lx)];
-                        let col = if lx == 7 && ly == 5 {
+                        let c7 = obs.local_grid[local_idx(7, ly, lx)];
+                        let col = if (lx == 7 || lx == 8) && (ly == 5 || ly == 6) {
                             egui::Color32::WHITE
+                        } else if c7 > 0.5 {
+                            egui::Color32::from_rgb(75, 240, 255)
                         } else if c5 < -0.5 {
                             egui::Color32::from_rgb(245, 65, 65)
                         } else if c5 > 0.5 {
                             egui::Color32::from_rgb(65, 245, 110)
-                        } else if c3 > 0.2 {
+                        } else if c4 > 0.15 {
                             egui::Color32::YELLOW
+                        } else if c3 > 0.1 {
+                            egui::Color32::from_rgb(110, 235, 85)
                         } else if c2 > 0.1 {
                             egui::Color32::from_rgb(255, 120, 35)
                         } else if c1 > 0.1 {
@@ -1455,7 +1423,7 @@ fn draw_models_tab(ctx: &egui::Context, league: &mut LeagueManager, ui_state: &m
                                             .selectable_label(
                                                 ui_state.fighter_controllers[slot]
                                                     == FighterController::SenseiScript,
-                                                "Sensei Script (Live 40-Rune)",
+                                                "Sensei Script (Live 44-Rune)",
                                             )
                                             .clicked()
                                         {
@@ -1576,9 +1544,10 @@ fn draw_models_tab(ctx: &egui::Context, league: &mut LeagueManager, ui_state: &m
                                 ui.small(format!("({})", fname));
                             });
                             ui.small(format!(
-                                "Gen {} · {:.1}k steps · {} upd · Elo {:.0} · MaxRunes {} · {:.0} KB · {}",
+                                "Gen {} · {:.1}k steps · Sim {} · {} upd · Elo {:.0} · MaxRunes {} · {:.0} KB · {}",
                                 meta.generation,
                                 meta.total_env_steps as f64 / 1000.0,
+                                format_sim_time(meta.total_sim_ticks),
                                 meta.ppo_updates,
                                 meta.elo,
                                 meta.curriculum_max_runes,
@@ -1661,7 +1630,7 @@ fn draw_models_tab(ctx: &egui::Context, league: &mut LeagueManager, ui_state: &m
 
 fn draw_analytics_tab(ctx: &egui::Context, league: &LeagueManager) {
     egui::CentralPanel::default().show(ctx, |ui| {
-        ui.heading("Meta-Analytics, Elo Progression & Dual-Cast Weaving Leaderboard");
+        ui.heading("Meta-Analytics, Elo Progression & Elemental Fusion Leaderboard");
         ui.label(format!(
             "Last PPO Update — Policy Loss: {:.4} | Value Loss: {:.4} | Entropy: {:.4} | Grad Norm: {:.4}",
             league.last_ppo_stats.policy_loss,
@@ -1703,7 +1672,7 @@ fn draw_analytics_tab(ctx: &egui::Context, league: &LeagueManager) {
         }
 
         ui.separator();
-        ui.strong("Dual-Cast Weaving Hit Parade");
+        ui.strong("Single-Spell Elemental Fusion Hit Parade");
         let weaves = [
             WeaveType::BlueFireJet,
             WeaveType::MagmaBoulder,
@@ -1733,6 +1702,8 @@ fn draw_analytics_tab(ctx: &egui::Context, league: &LeagueManager) {
             ui.strong(format!("Avg Woven Spell Length: {:.2} runes ({} casts)", avg_len, league.total_live_casts));
             ui.separator();
             ui.strong(format!("Bo3 Adaptation — R1 WR: {:.1}% | R2-3 WR: {:.1}%", r1_wr, ad_wr));
+            ui.separator();
+            ui.strong(format!("Simulated Time: {}", format_sim_time_long(league.total_sim_ticks)));
         });
 
         // Top 10 most-used runes across all 40 runes

@@ -147,3 +147,14 @@ See **[RESEARCH_EXPERIMENTS.md](RESEARCH_EXPERIMENTS.md)** for the full 16-exper
 | `policy_forward_rollout` (per 15 updates) | 13,165.12 ms | **1,137.65 ms** | **11.6×** |
 | `checkpoint_compress_io` (`lz4_flex`) | 204.91 ms | **5.59 ms** | **36.7×** |
 | Supervised BC Pretrain (`10k` mirrored samples) | 7.65 s | **1.55 s** | **4.9×** |
+
+---
+
+## 6. Real End-to-End `--train --profile-train` Progression (v2.2.2 → v2.3.0)
+
+Measured on the same Intel Core i7-1165G7 (`RUSTFLAGS='-C target-cpu=native' cargo build --release`, `--train --fresh --bc-steps 0 --profile-train --updates 20 --envs 16`):
+
+| Version | Throughput (`arena_st/s` / `agent_st/s`) | `sim_step` (20 upd) | `policy_fwd` | `ppo_backward` | Active Runes | Unit Tests |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **v2.2.2** | `30,935` / `92,836` | `756.3 ms` (20.3%) | `1,596.8 ms` (42.9%) | `1,177.0 ms` (31.6%) | `26/40` | `36/36` |
+| **v2.3.0** (Collapse + 3-Layer Fluids + Wall-Slam + 40-Rune Overhaul) | **`28,116` / `84,377`** (peak `89.7k`) | `1,103.5 ms` (27.0%) | `1,632.1 ms` (39.9%) | `1,156.0 ms` (28.3%) | **`27/40`** | **`40/40`** |

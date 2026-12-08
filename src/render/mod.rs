@@ -899,15 +899,16 @@ impl GpuState {
             let px = sim.fields.px[pi];
             let py = sim.fields.py[pi];
             let (sz, ca, cb, glow) = match pkind {
-                ParticleKind::Water => (22.0, [0.16, 0.62, 1.0, 0.72], [0.78, 0.96, 1.0, 0.95], 0.25),
-                ParticleKind::Acid => (20.0, [0.35, 0.96, 0.18, 0.78], [0.80, 1.0, 0.45, 0.95], 0.75),
-                ParticleKind::Lava => (22.0, [1.0, 0.26, 0.04, 0.88], [1.0, 0.86, 0.28, 1.0], 1.4),
-                ParticleKind::Fire => (18.0, [1.0, 0.42, 0.08, 0.82], [1.0, 0.92, 0.45, 1.0], 1.3),
-                ParticleKind::BlueFire => (22.0, [0.10, 0.55, 1.0, 0.90], [0.65, 0.96, 1.0, 1.0], 2.2),
-                ParticleKind::Steam => (28.0, [0.82, 0.88, 0.94, 0.26], [0.95, 0.98, 1.0, 0.35], 0.0),
-                ParticleKind::IceShard => (13.0, [0.52, 0.92, 1.0, 0.92], [0.95, 1.0, 1.0, 1.0], 0.6),
-                ParticleKind::Ember => (8.0, [1.0, 0.52, 0.15, 0.85], [1.0, 0.90, 0.50, 1.0], 1.0),
-                ParticleKind::Spark => (9.0, [1.0, 0.96, 0.55, 0.95], [1.0, 1.0, 1.0, 1.0], 2.0),
+                ParticleKind::Water => (26.0, [0.14, 0.60, 1.0, 0.82], [0.76, 0.96, 1.0, 0.96], 0.30),
+                ParticleKind::Acid => (24.0, [0.34, 0.96, 0.16, 0.86], [0.82, 1.0, 0.45, 0.98], 0.85),
+                ParticleKind::Lava => (26.0, [1.0, 0.26, 0.04, 0.94], [1.0, 0.88, 0.30, 1.0], 1.5),
+                ParticleKind::Fire => (22.0, [1.0, 0.42, 0.08, 0.86], [1.0, 0.92, 0.45, 1.0], 1.35),
+                ParticleKind::BlueFire => (26.0, [0.10, 0.58, 1.0, 0.94], [0.70, 0.98, 1.0, 1.0], 2.3),
+                ParticleKind::Steam => (30.0, [0.82, 0.88, 0.94, 0.28], [0.95, 0.98, 1.0, 0.36], 0.0),
+                ParticleKind::IceShard => (14.0, [0.52, 0.92, 1.0, 0.94], [0.95, 1.0, 1.0, 1.0], 0.65),
+                ParticleKind::Ember => (9.0, [1.0, 0.52, 0.15, 0.85], [1.0, 0.90, 0.50, 1.0], 1.0),
+                ParticleKind::Spark => (10.0, [1.0, 0.96, 0.55, 0.95], [1.0, 1.0, 1.0, 1.0], 2.0),
+                ParticleKind::Debris => (12.0, [0.58, 0.54, 0.48, 0.95], [0.82, 0.78, 0.72, 1.0], 0.10),
             };
             self.instances.push(InstanceGpu {
                 pos: [px, py],
@@ -2181,7 +2182,7 @@ impl ApplicationHandler for RuneForgeApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gpu.is_none() {
             let attrs = Window::default_attributes()
-                .with_title("RuneForge v2.2.2 — 40-Rune Live Weaving, 4 Independent Agents & Zero-Friction RL")
+                .with_title("RuneForge v2.3.0 — Destructible Collapse, 3-Layer Fluids & 40-Rune Overhaul")
                 .with_inner_size(LogicalSize::new(1440.0, 860.0));
             let window = Arc::new(
                 event_loop

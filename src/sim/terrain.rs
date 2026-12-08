@@ -43,7 +43,7 @@ impl Material {
             Material::Stone => 65,
             Material::Bedrock => 255,
             Material::Ice => 30,
-            Material::Metal => 140,
+            Material::Metal => 95,
             Material::Wood => 28,
             Material::CorrodedStone => 18,
         }
@@ -88,6 +88,9 @@ impl Biome {
     }
 }
 
+pub const MACRO_W: usize = GRID_W / 4; // 200
+pub const MACRO_H: usize = GRID_H / 4; // 100
+
 #[derive(Debug, Clone)]
 pub struct DebrisSpawn {
     pub x: f32,
@@ -98,26 +101,47 @@ pub struct DebrisSpawn {
 }
 
 #[derive(Debug, Clone)]
+pub struct CollapsedChunk {
+    pub x: f32,
+    pub y: f32,
+    pub radius: f32,
+    pub mass: f32,
+    pub is_ice: bool,
+    pub macro_cells: usize,
+}
+
+#[derive(Debug, Clone)]
 pub struct TerrainGrid {
     pub cells: Vec<Material>,
     pub hp: Vec<u8>,
     pub dirty_mask: [u64; DIRTY_WORDS],
     pub visual_dirty: bool,
+    pub structure_dirty: bool,
     pub global_solid: [f32; 128],
     pub global_metal: [f32; 128],
     pub global_cache_dirty: bool,
+    collapse_solid: Vec<u8>,
+    collapse_stamp: Vec<u32>,
+    collapse_cur_stamp: u32,
+    collapse_queue: Vec<u32>,
 }
 
 impl TerrainGrid {
     pub fn new() -> Self {
+        let mn = MACRO_W * MACRO_H;
         Self {
             cells: vec![Material::Empty; GRID_W * GRID_H],
             hp: vec![0; GRID_W * GRID_H],
             dirty_mask: [u64::MAX; DIRTY_WORDS],
             visual_dirty: true,
+            structure_dirty: false,
             global_solid: [0.0; 128],
             global_metal: [0.0; 128],
             global_cache_dirty: true,
+            collapse_solid: vec![0; mn],
+            collapse_stamp: vec![0; mn],
+            collapse_cur_stamp: 1,
+            collapse_queue: Vec::with_capacity(4096),
         }
     }
 
@@ -435,6 +459,9 @@ impl TerrainGrid {
                 }
             }
         }
+        if destroyed > 0 {
+            self.structure_dirty = true;
+        }
         destroyed
     }
 
@@ -468,8 +495,20 @@ impl TerrainGrid {
                         if self.hp[idx] <= 10 {
                             self.cells[idx] = Material::Empty;
                             self.hp[idx] = 0;
+                            self.structure_dirty = true;
                         } else {
                             self.hp[idx] -= 10;
+                        }
+                        self.mark_dirty(gx as usize, gy as usize);
+                        affected += 1;
+                    }
+                    Material::Metal => {
+                        if self.hp[idx] <= 4 {
+                            self.cells[idx] = Material::Empty;
+                            self.hp[idx] = 0;
+                            self.structure_dirty = true;
+                        } else {
+                            self.hp[idx] -= 4;
                         }
                         self.mark_dirty(gx as usize, gy as usize);
                         affected += 1;
@@ -523,16 +562,220 @@ impl TerrainGrid {
                         if self.hp[idx] <= 12 {
                             self.cells[idx] = Material::Empty;
                             self.hp[idx] = 0;
+                            self.structure_dirty = true;
                             self.mark_dirty(gx as usize, gy as usize);
                         } else {
                             self.hp[idx] -= 12;
+                        }
+                    }
+                    Material::Metal if intense_blue_fire => {
+                        if self.hp[idx] <= 6 {
+                            self.cells[idx] = Material::Empty;
+                            self.hp[idx] = 0;
+                            self.structure_dirty = true;
+                            self.mark_dirty(gx as usize, gy as usize);
+                        } else {
+                            self.hp[idx] -= 6;
                         }
                     }
                     _ => {}
                 }
             }
         }
+        if melted_ice > 0 || burned_wood > 0 {
+            self.structure_dirty = true;
+        }
         (melted_ice, burned_wood)
+    }
+
+    /// Zero-alloc Structural Collapse BFS on 200x100 (4x4) macro grid.
+    /// Runs ONLY when `structure_dirty == true` (0.00 ms on intact maps).
+    /// Any floating solid island disconnected from Bedrock / map edges collapses into falling chunks!
+    pub fn collapse_unsupported(&mut self) -> Vec<CollapsedChunk> {
+        if !self.structure_dirty {
+            return Vec::new();
+        }
+        self.structure_dirty = false;
+
+        let mn = MACRO_W * MACRO_H;
+        if self.collapse_solid.len() != mn {
+            self.collapse_solid.resize(mn, 0);
+            self.collapse_stamp.resize(mn, 0);
+        }
+        self.collapse_cur_stamp = self.collapse_cur_stamp.wrapping_add(2);
+        if self.collapse_cur_stamp >= u32::MAX - 4 {
+            self.collapse_stamp.fill(0);
+            self.collapse_cur_stamp = 2;
+        }
+        let anchor_stamp = self.collapse_cur_stamp;
+        let island_stamp = self.collapse_cur_stamp + 1;
+        self.collapse_queue.clear();
+
+        // Pass 1: Build 200x100 macro solidity & seed anchors (Bedrock or bottom/side borders)
+        for my in 0..MACRO_H {
+            let gy0 = my * 4;
+            let row_m = my * MACRO_W;
+            let is_edge_y = my + 1 == MACRO_H;
+            for mx in 0..MACRO_W {
+                let gx0 = mx * 4;
+                let mut kind = 0u8;
+                'cell_scan: for dy in 0..4 {
+                    let row = (gy0 + dy) * GRID_W + gx0;
+                    for dx in 0..4 {
+                        let m = self.cells[row + dx];
+                        if m == Material::Bedrock {
+                            kind = 2;
+                            break 'cell_scan;
+                        } else if m != Material::Empty {
+                            kind = 1;
+                        }
+                    }
+                }
+                if kind == 1 && (is_edge_y || mx == 0 || mx + 1 == MACRO_W) {
+                    kind = 2;
+                }
+                let midx = row_m + mx;
+                self.collapse_solid[midx] = kind;
+                if kind == 2 {
+                    self.collapse_stamp[midx] = anchor_stamp;
+                    self.collapse_queue.push(midx as u32);
+                }
+            }
+        }
+
+        // Pass 2: 4-connected BFS from all anchors
+        let mut head = 0usize;
+        while head < self.collapse_queue.len() {
+            let cur = self.collapse_queue[head] as usize;
+            head += 1;
+            let mx = cur % MACRO_W;
+            let my = cur / MACRO_W;
+            let neighbors = [
+                (mx > 0).then(|| cur - 1),
+                (mx + 1 < MACRO_W).then(|| cur + 1),
+                (my > 0).then(|| cur - MACRO_W),
+                (my + 1 < MACRO_H).then(|| cur + MACRO_W),
+            ];
+            for nb_opt in neighbors {
+                if let Some(nb) = nb_opt {
+                    if self.collapse_solid[nb] != 0 && self.collapse_stamp[nb] != anchor_stamp {
+                        self.collapse_stamp[nb] = anchor_stamp;
+                        self.collapse_queue.push(nb as u32);
+                    }
+                }
+            }
+        }
+
+        // Pass 3: Collect unsupported floating islands and collapse them into falling chunks!
+        let mut collapsed = Vec::new();
+        let mut island_nodes: Vec<usize> = Vec::new();
+        for start in 0..mn {
+            if self.collapse_solid[start] != 1
+                || self.collapse_stamp[start] == anchor_stamp
+                || self.collapse_stamp[start] == island_stamp
+            {
+                continue;
+            }
+            island_nodes.clear();
+            self.collapse_queue.clear();
+            self.collapse_stamp[start] = island_stamp;
+            self.collapse_queue.push(start as u32);
+            let mut qh = 0usize;
+            let mut sum_x = 0.0_f32;
+            let mut sum_y = 0.0_f32;
+            let mut min_mx = MACRO_W;
+            let mut max_mx = 0usize;
+            let mut ice_cnt = 0usize;
+
+            while qh < self.collapse_queue.len() {
+                let cur = self.collapse_queue[qh] as usize;
+                qh += 1;
+                island_nodes.push(cur);
+                let mx = cur % MACRO_W;
+                let my = cur / MACRO_W;
+                min_mx = min_mx.min(mx);
+                max_mx = max_mx.max(mx);
+                sum_x += (mx as f32 + 0.5) * (CELL_SIZE * 4.0);
+                sum_y += (my as f32 + 0.5) * (CELL_SIZE * 4.0);
+
+                // Erase underlying 4x4 fine cells
+                let gx0 = mx * 4;
+                let gy0 = my * 4;
+                for dy in 0..4 {
+                    let row = (gy0 + dy) * GRID_W + gx0;
+                    for dx in 0..4 {
+                        let mat = self.cells[row + dx];
+                        if mat == Material::Ice {
+                            ice_cnt += 1;
+                        }
+                        if mat != Material::Empty && mat != Material::Bedrock {
+                            self.cells[row + dx] = Material::Empty;
+                            self.hp[row + dx] = 0;
+                        }
+                    }
+                }
+                self.mark_dirty(gx0, gy0);
+
+                let neighbors = [
+                    (mx > 0).then(|| cur - 1),
+                    (mx + 1 < MACRO_W).then(|| cur + 1),
+                    (my > 0).then(|| cur - MACRO_W),
+                    (my + 1 < MACRO_H).then(|| cur + MACRO_W),
+                ];
+                for nb_opt in neighbors {
+                    if let Some(nb) = nb_opt {
+                        if self.collapse_solid[nb] == 1
+                            && self.collapse_stamp[nb] != anchor_stamp
+                            && self.collapse_stamp[nb] != island_stamp
+                        {
+                            self.collapse_stamp[nb] = island_stamp;
+                            self.collapse_queue.push(nb as u32);
+                        }
+                    }
+                }
+            }
+
+            let count = island_nodes.len();
+            if count == 0 {
+                continue;
+            }
+            let cx = sum_x / count as f32;
+            let cy = sum_y / count as f32;
+            let is_ice = ice_cnt > count * 4;
+
+            if count <= 12 {
+                collapsed.push(CollapsedChunk {
+                    x: cx,
+                    y: cy,
+                    radius: (12.0 + (count as f32).sqrt() * 3.0).clamp(14.0, 24.0),
+                    mass: (1.5 + count as f32 * 0.18).clamp(1.6, 3.8),
+                    is_ice,
+                    macro_cells: count,
+                });
+            } else {
+                // Large platform splits into 2..=4 heavy falling boulders across its width
+                let pieces = if count > 50 { 4 } else if count > 26 { 3 } else { 2 };
+                let x_lo = (min_mx as f32 + 0.5) * (CELL_SIZE * 4.0);
+                let x_hi = (max_mx as f32 + 0.5) * (CELL_SIZE * 4.0);
+                for p in 0..pieces {
+                    let t = (p as f32 + 0.5) / pieces as f32;
+                    let px = x_lo + (x_hi - x_lo) * t;
+                    collapsed.push(CollapsedChunk {
+                        x: px,
+                        y: cy,
+                        radius: (18.0 + (count as f32 / pieces as f32).sqrt() * 2.2).clamp(18.0, 28.0),
+                        mass: (2.4 + (count as f32 / pieces as f32) * 0.08).clamp(2.4, 4.5),
+                        is_ice,
+                        macro_cells: count / pieces,
+                    });
+                }
+            }
+        }
+        if !collapsed.is_empty() {
+            self.visual_dirty = true;
+            self.global_cache_dirty = true;
+        }
+        collapsed
     }
 
     /// Simple cellular gravity for loose soil & unstable corroded fragments in dirty chunks.
@@ -613,9 +856,9 @@ impl TerrainGrid {
                 self.fill_rect(170, 250, 330, 264, Material::Stone);
                 self.fill_rect(470, 250, 630, 264, Material::Stone);
                 self.fill_rect(330, 252, 470, 260, Material::Wood);
-                // Central high spire
+                // Central high spire: destructible Stone column (16 cells = 64px) supporting upper platform
                 self.fill_rect(350, 155, 450, 172, Material::Stone);
-                self.fill_rect(390, 172, 410, 252, Material::Metal);
+                self.fill_rect(392, 172, 408, 252, Material::Stone);
                 vec![
                     (980.0, 960.0),
                     (2220.0, 960.0),
@@ -647,10 +890,10 @@ impl TerrainGrid {
                 self.fill_rect(40, 355, 760, 380, Material::Bedrock);
                 self.fill_rect(40, 260, 130, 355, Material::Stone);
                 self.fill_rect(670, 260, 760, 355, Material::Stone);
-                // Conductive metal columns rising out of the water
-                self.fill_rect(220, 195, 244, 355, Material::Metal);
-                self.fill_rect(388, 175, 412, 355, Material::Metal);
-                self.fill_rect(556, 195, 580, 355, Material::Metal);
+                // Thinner conductive metal columns rising out of the water (12-14 cells wide)
+                self.fill_rect(226, 195, 238, 355, Material::Metal);
+                self.fill_rect(393, 175, 407, 355, Material::Metal);
+                self.fill_rect(562, 195, 574, 355, Material::Metal);
                 // Temple decks
                 self.fill_rect(170, 245, 300, 260, Material::Stone);
                 self.fill_rect(500, 245, 630, 260, Material::Stone);
@@ -663,18 +906,23 @@ impl TerrainGrid {
                 ]
             }
             Biome::ShatteredSkyIslands => {
-                // Suspended islands at staggered heights over open abyss
+                // Suspended islands with Bedrock sky-anchors underneath so BFS never collapses them
                 self.fill_rect(90, 285, 240, 308, Material::Stone);
+                self.fill_rect(115, 304, 215, 310, Material::Bedrock);
                 self.fill_rect(90, 278, 240, 285, Material::Soil);
                 self.fill_rect(560, 285, 710, 308, Material::Stone);
+                self.fill_rect(585, 304, 685, 310, Material::Bedrock);
                 self.fill_rect(560, 278, 710, 285, Material::Soil);
 
                 self.fill_rect(300, 315, 500, 338, Material::Stone);
                 self.fill_rect(320, 338, 480, 348, Material::Bedrock);
 
                 self.fill_rect(190, 180, 330, 198, Material::Ice);
+                self.fill_rect(235, 194, 285, 199, Material::Bedrock);
                 self.fill_rect(470, 180, 610, 198, Material::Ice);
+                self.fill_rect(515, 194, 565, 199, Material::Bedrock);
                 self.fill_rect(345, 115, 455, 132, Material::Stone);
+                self.fill_rect(375, 128, 425, 134, Material::Bedrock);
                 vec![
                     (660.0, 1050.0),
                     (2540.0, 1050.0),
@@ -704,6 +952,7 @@ impl TerrainGrid {
                 ]
             }
         };
+        self.structure_dirty = false;
         self.global_cache_dirty = true;
         self.refresh_global_cache();
         spawns

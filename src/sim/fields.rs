@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 pub const FIELD_W: usize = 160;
 pub const FIELD_H: usize = 80;
 pub const FIELD_CELL: f32 = 20.0;
-pub const MAX_PARTICLES: usize = 10_000;
+pub const MAX_PARTICLES: usize = 16_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Weather {
@@ -35,6 +35,7 @@ pub enum ParticleKind {
     IceShard = 6,
     Ember = 7,
     Spark = 8,
+    Debris = 9,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -67,6 +68,11 @@ pub struct ElementalFields {
     pub temp: Vec<f32>,
     pub steam: Vec<f32>,
     pub water_density: Vec<u16>,
+    pub acid_density: Vec<u16>,
+    pub lava_density: Vec<u16>,
+    pub fire_density: Vec<u16>,
+    pub blue_fire_density: Vec<u16>,
+    pub ring_cursor: usize,
     pub px: Vec<f32>,
     pub py: Vec<f32>,
     pub pvx: Vec<f32>,
@@ -92,6 +98,11 @@ impl ElementalFields {
             temp: vec![20.0; n],
             steam: vec![0.0; n],
             water_density: vec![0; n],
+            acid_density: vec![0; n],
+            lava_density: vec![0; n],
+            fire_density: vec![0; n],
+            blue_fire_density: vec![0; n],
+            ring_cursor: 0,
             px: Vec::with_capacity(MAX_PARTICLES),
             py: Vec::with_capacity(MAX_PARTICLES),
             pvx: Vec::with_capacity(MAX_PARTICLES),
@@ -213,7 +224,19 @@ impl ElementalFields {
         owner: i8,
     ) {
         if self.px.len() >= MAX_PARTICLES {
-            let slot = (x as usize ^ y as usize) % MAX_PARTICLES;
+            // Soft ring overwrite: prefer evicting decorative Spark/Steam/Ember before combat fluids!
+            let mut slot = self.ring_cursor % MAX_PARTICLES;
+            for probe in 0..16 {
+                let cand = (self.ring_cursor + probe * 37) % MAX_PARTICLES;
+                if matches!(
+                    self.pkind[cand],
+                    ParticleKind::Spark | ParticleKind::Steam | ParticleKind::Ember | ParticleKind::Debris
+                ) {
+                    slot = cand;
+                    break;
+                }
+            }
+            self.ring_cursor = (slot + 1) % MAX_PARTICLES;
             self.px[slot] = x;
             self.py[slot] = y;
             self.pvx[slot] = vx;
@@ -241,7 +264,7 @@ impl ElementalFields {
             _ => 0.0,
         };
 
-        let damp_w = f32x8::splat((1.0 - 1.6 * dt).max(0.0));
+        let damp_w = f32x8::splat((1.0 - 1.05 * dt).max(0.0));
         let damp_p = f32x8::splat((1.0 - 4.0 * dt).max(0.0));
         let damp_s = f32x8::splat((1.0 - 0.55 * dt).max(0.0));
         let w_add = f32x8::splat(weather_wind_x * dt * 1.5);
@@ -329,12 +352,16 @@ impl ElementalFields {
         const F_ICE: u8 = 8;
         const F_LAVA: u8 = 16;
 
-        // Branchless physics LUT indexed by ParticleKind as usize
-        const GRAV_LUT: [f32; 9] = [680.0, 650.0, 620.0, -130.0, -180.0, -160.0, 520.0, -40.0, 200.0];
-        const WIND_LUT: [f32; 9] = [0.35, 0.30, 0.15, 0.95, 1.05, 1.10, 0.45, 1.00, 0.60];
-        const DRAG_LUT: [f32; 9] = [0.985, 0.985, 0.97, 0.96, 0.97, 0.95, 0.99, 0.97, 0.95];
+        // Branchless physics LUT indexed by ParticleKind as usize (includes Debris = 9)
+        const GRAV_LUT: [f32; 10] = [720.0, 680.0, 640.0, -120.0, -165.0, -160.0, 520.0, -40.0, 200.0, 820.0];
+        const WIND_LUT: [f32; 10] = [0.42, 0.36, 0.20, 1.10, 1.15, 1.25, 0.55, 1.05, 0.65, 0.35];
+        const DRAG_LUT: [f32; 10] = [0.986, 0.986, 0.972, 0.965, 0.972, 0.955, 0.990, 0.970, 0.950, 0.992];
 
         self.water_density.fill(0);
+        self.acid_density.fill(0);
+        self.lava_density.fill(0);
+        self.fire_density.fill(0);
+        self.blue_fire_density.fill(0);
         self.cell_flags.fill(0);
         self.spawn_scratch.clear();
 
@@ -347,10 +374,22 @@ impl ElementalFields {
                     self.cell_flags[fidx] |= F_WATER;
                     self.water_density[fidx] = self.water_density[fidx].saturating_add(1);
                 }
-                ParticleKind::Fire => self.cell_flags[fidx] |= F_FIRE,
-                ParticleKind::BlueFire => self.cell_flags[fidx] |= F_BLUE,
+                ParticleKind::Acid => {
+                    self.acid_density[fidx] = self.acid_density[fidx].saturating_add(1);
+                }
+                ParticleKind::Lava => {
+                    self.cell_flags[fidx] |= F_LAVA;
+                    self.lava_density[fidx] = self.lava_density[fidx].saturating_add(1);
+                }
+                ParticleKind::Fire => {
+                    self.cell_flags[fidx] |= F_FIRE;
+                    self.fire_density[fidx] = self.fire_density[fidx].saturating_add(1);
+                }
+                ParticleKind::BlueFire => {
+                    self.cell_flags[fidx] |= F_BLUE;
+                    self.blue_fire_density[fidx] = self.blue_fire_density[fidx].saturating_add(1);
+                }
                 ParticleKind::IceShard => self.cell_flags[fidx] |= F_ICE,
-                ParticleKind::Lava => self.cell_flags[fidx] |= F_LAVA,
                 _ => {}
             }
         }
@@ -378,7 +417,7 @@ impl ElementalFields {
             match kind {
                 ParticleKind::Fire => {
                     if self.temp[fidx] < 420.0 { self.temp[fidx] = 420.0; }
-                    if wx_f * wx_f + wy_f * wy_f > 48400.0 {
+                    if wx_f * wx_f + wy_f * wy_f > 18225.0 {
                         kind = ParticleKind::BlueFire;
                         life = life.max(0.55);
                     }
@@ -406,11 +445,17 @@ impl ElementalFields {
                         life = 1.8;
                         self.steam[fidx] = (self.steam[fidx] + 0.8).min(3.0);
                     } else if (cflags & F_ICE) != 0 || self.temp[fidx] < -5.0 {
-                        let gx = (x / CELL_SIZE) as usize;
-                        let gy = (y / CELL_SIZE) as usize;
-                        if gx < GRID_W && gy < GRID_H && terrain.get(gx, gy) == Material::Empty {
-                            terrain.set(gx, gy, Material::Ice);
-                            if gx + 1 < GRID_W { terrain.set(gx + 1, gy, Material::Ice); }
+                        // Freeze connected 3x2 Ice block to form real walkable ice bridges & barriers!
+                        let gx0 = (x / CELL_SIZE) as usize;
+                        let gy0 = (y / CELL_SIZE) as usize;
+                        for dy_i in 0..2 {
+                            for dx_i in 0..3 {
+                                let gx = gx0 + dx_i;
+                                let gy = gy0 + dy_i;
+                                if gx < GRID_W && gy < GRID_H && terrain.get(gx, gy) == Material::Empty {
+                                    terrain.set(gx, gy, Material::Ice);
+                                }
+                            }
                         }
                         self.swap_remove_particle(i);
                         continue;
@@ -446,13 +491,28 @@ impl ElementalFields {
             vx = (vx + wx_f * wind_k * dt) * drag;
             vy = (vy + (grav + wy_f * wind_k) * dt) * drag;
 
-            if ki <= 2 && self.water_density[fidx] > 3 {
-                let left_d = if fx > 0 { self.water_density[fidx - 1] } else { 99 };
-                let right_d = if fx + 1 < FIELD_W { self.water_density[fidx + 1] } else { 99 };
-                if left_d < right_d {
-                    vx -= 140.0 * dt;
-                } else if right_d < left_d {
-                    vx += 140.0 * dt;
+            // True 4-neighbor pressure gradient for ALL 3 fluids (Water, Acid, Lava) -> puddles & flow!
+            if ki <= 2 {
+                let grid: &[u16] = match ki {
+                    0 => &self.water_density,
+                    1 => &self.acid_density,
+                    _ => &self.lava_density,
+                };
+                let cur_d = grid[fidx];
+                if cur_d >= 2 {
+                    let left_d = if fx > 0 { grid[fidx - 1] } else { cur_d + 4 };
+                    let right_d = if fx + 1 < FIELD_W { grid[fidx + 1] } else { cur_d + 4 };
+                    let up_d = if fy > 0 { grid[fidx - FIELD_W] } else { cur_d };
+                    let down_d = if fy + 1 < FIELD_H { grid[fidx + FIELD_W] } else { cur_d + 4 };
+                    let p_strength = if ki == 2 { 190.0 } else { 320.0 };
+                    let grad_x = (left_d as f32 - right_d as f32).clamp(-8.0, 8.0);
+                    vx += grad_x * p_strength * 0.25 * dt;
+                    if left_d == right_d && cur_d >= 3 {
+                        vx += if (i & 1) == 0 { 95.0 } else { -95.0 } * dt;
+                    }
+                    if down_d > cur_d + 2 && up_d < cur_d {
+                        vy -= 120.0 * dt;
+                    }
                 }
             }
 
@@ -463,8 +523,16 @@ impl ElementalFields {
                 match kind {
                     ParticleKind::Acid => {
                         terrain.corrode_area(nx, ny, 8.0);
-                        vy = -vy * 0.15;
-                        vx *= 0.65;
+                        if !terrain.is_solid_world(nx, y) {
+                            x = nx;
+                            vy = 0.0;
+                        } else if !terrain.is_solid_world(x, ny) {
+                            y = ny;
+                            vx = -vx * 0.35;
+                        } else {
+                            vx = if (i & 1) == 0 { 52.0 } else { -52.0 };
+                            vy = 0.0;
+                        }
                     }
                     ParticleKind::Fire | ParticleKind::BlueFire => {
                         terrain.apply_heat(nx, ny, 10.0, kind == ParticleKind::BlueFire);

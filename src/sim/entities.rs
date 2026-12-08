@@ -19,6 +19,8 @@ pub struct StatusEffects {
     pub cleanse_immunity: f32,
     pub shield_hp: f32,
     pub shield_timer: f32,
+    #[serde(default)]
+    pub shield_cd: f32,
     pub reflect_timer: f32,
     #[serde(default)]
     pub reflect_cd: f32,
@@ -37,6 +39,7 @@ impl StatusEffects {
         if self.shield_timer <= 0.0 {
             self.shield_hp = 0.0;
         }
+        self.shield_cd = (self.shield_cd - dt).max(0.0);
         self.reflect_timer = (self.reflect_timer - dt).max(0.0);
         self.reflect_cd = (self.reflect_cd - dt).max(0.0);
     }
@@ -176,6 +179,7 @@ pub struct MageState {
     pub reflects: u32,
     pub weaves: u32,
     pub last_hit_by: Option<usize>,
+    pub last_knockback_time: f32,
     pub stuck_timer: f32,
     pub last_x: f32,
     pub unstuck_dir: i8,
@@ -234,6 +238,7 @@ impl MageState {
             reflects: 0,
             weaves: 0,
             last_hit_by: None,
+            last_knockback_time: -10.0,
             stuck_timer: 0.0,
             last_x: x,
             unstuck_dir: 0,

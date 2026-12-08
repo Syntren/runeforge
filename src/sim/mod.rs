@@ -232,7 +232,7 @@ impl SimState {
         }
         let mut dmg = raw_damage * mult;
         if target.statuses.corroded > 0.0 {
-            dmg *= 1.30;
+            dmg *= 1.35;
         }
         if target.statuses.shield_hp > 0.0 {
             let absorbed = target.statuses.shield_hp.min(dmg);
@@ -389,6 +389,48 @@ impl SimState {
         if self.tick % 2 == 0 {
             self.terrain.step_cellular();
         }
+        if self.tick % 15 == 0 && self.terrain.structure_dirty {
+            let chunks = self.terrain.collapse_unsupported();
+            if !chunks.is_empty() {
+                for ch in chunks {
+                    self.boulders.push(Boulder {
+                        x: ch.x,
+                        y: ch.y,
+                        vx: self.rng.gen_range(-45.0..45.0),
+                        vy: 55.0,
+                        radius: ch.radius,
+                        mass: ch.mass,
+                        angle: 0.0,
+                        ang_vel: self.rng.gen_range(-4.0..4.0),
+                        hp: 75.0 * ch.mass,
+                        life: 5.5,
+                        owner: usize::MAX,
+                        is_magma: false,
+                        is_ice: ch.is_ice,
+                    });
+                    for k in 0..10 {
+                        let ang = (k as f32) * std::f32::consts::TAU / 10.0;
+                        self.fields.spawn_particle(
+                            ch.x,
+                            ch.y,
+                            ang.cos() * 140.0,
+                            ang.sin() * 90.0 - 40.0,
+                            1.8,
+                            if ch.is_ice { ParticleKind::IceShard } else { ParticleKind::Debris },
+                            -1,
+                        );
+                    }
+                    self.clash_flashes.push(ClashFlash {
+                        x: ch.x,
+                        y: ch.y,
+                        radius: ch.radius * 1.4,
+                        color: [0.85, 0.80, 0.72],
+                        life: 0.25,
+                    });
+                }
+                self.push_event("STRUCTURE COLLAPSED!".to_string(), [0.95, 0.78, 0.45]);
+            }
+        }
 
         self.fields.step_fields(FIXED_DT, self.weather, self.time);
         self.fields.step_particles(FIXED_DT, &mut self.terrain);
@@ -478,7 +520,7 @@ impl SimState {
                 let d2 = dx * dx + dy * dy;
                 if d2 < r2 {
                     let d = d2.sqrt().max(1.0);
-                    let f = (gw.strength * 2800.0) / (d2 + eps);
+                    let f = (gw.strength * 3400.0) / (d2 + eps);
                     self.fields.pvx[pi] += ((dx / d) * f - (dy / d) * f * 0.35) * FIXED_DT;
                     self.fields.pvy[pi] += ((dy / d) * f + (dx / d) * f * 0.35) * FIXED_DT;
                 }
@@ -496,6 +538,7 @@ impl SimState {
                 }
             }
 
+            let mut gw_core_hits: Vec<(usize, usize)> = Vec::new();
             for m in &mut self.mages {
                 if !m.alive || m.id == gw.owner {
                     continue;
@@ -505,10 +548,18 @@ impl SimState {
                 let d2 = dx * dx + dy * dy;
                 if d2 < gw.radius * gw.radius {
                     let d = d2.sqrt().max(1.0);
-                    let f = (gw.strength * 2600.0) / (d2 + eps);
+                    let f = (gw.strength * 3800.0) / (d2 + eps);
                     m.vx += (dx / d) * f * FIXED_DT;
                     m.vy += (dy / d) * f * FIXED_DT;
+                    m.last_knockback_time = self.time;
+                    m.last_hit_by = Some(gw.owner);
+                    if d < 75.0 {
+                        gw_core_hits.push((m.id, gw.owner));
+                    }
                 }
+            }
+            for (tid, att) in gw_core_hits {
+                self.apply_damage(tid, Some(att), 14.0 * FIXED_DT);
             }
             i += 1;
         }
@@ -537,14 +588,14 @@ impl SimState {
                     self.terrain
                         .carve_crater(nx, ny, b.radius * 1.4, 45, &mut debris);
                     if b.is_magma {
-                        for k in 0..8 {
-                            let ang = (k as f32) * std::f32::consts::TAU / 8.0;
+                        for k in 0..20 {
+                            let ang = (k as f32) * std::f32::consts::TAU / 20.0;
                             self.fields.spawn_particle(
                                 nx,
                                 ny,
-                                ang.cos() * 180.0,
-                                ang.sin() * 180.0 - 90.0,
-                                3.5,
+                                ang.cos() * 190.0,
+                                ang.sin() * 170.0 - 95.0,
+                                11.0,
                                 ParticleKind::Lava,
                                 b.owner as i8,
                             );
@@ -577,11 +628,13 @@ impl SimState {
                 }
             }
             if let Some((tid, speed)) = hit_mage {
-                let dmg = (speed * 0.08 * b.mass).clamp(8.0, 55.0);
-                self.apply_damage(tid, Some(b.owner), dmg);
+                let dmg = (speed * 0.085 * b.mass).clamp(10.0, 62.0);
+                let att = (b.owner < self.mages.len()).then_some(b.owner);
+                self.apply_damage(tid, att, dmg);
                 if let Some(m) = self.mages.get_mut(tid) {
                     m.vx += b.vx * 0.6;
                     m.vy += b.vy * 0.4 - 120.0;
+                    m.last_knockback_time = self.time;
                 }
                 b.hp -= 35.0;
             }
@@ -592,7 +645,9 @@ impl SimState {
     }
 
     fn step_mages(&mut self, inputs: &[MageInput]) {
-        let mut dot_damage: Vec<(usize, f32)> = Vec::new();
+        let mut dot_damage: Vec<(usize, Option<usize>, f32)> = Vec::new();
+        let mut wall_slams: Vec<(usize, Option<usize>, f32, f32, f32)> = Vec::new();
+        let now = self.time;
         for idx in 0..self.mages.len() {
             if !self.mages[idx].alive {
                 continue;
@@ -601,7 +656,13 @@ impl SimState {
             let (wx, wy) = self.fields.sample_wind(self.mages[idx].x, self.mages[idx].y);
             let local_temp = self.fields.sample_temp(self.mages[idx].x, self.mages[idx].y);
             let (fx, fy) = ElementalFields::field_coords(self.mages[idx].x, self.mages[idx].y);
-            let wet_here = self.fields.water_density[fy * FIELD_W + fx] > 0;
+            let fidx = fy * FIELD_W + fx;
+            let water_d = self.fields.water_density[fidx];
+            let acid_d = self.fields.acid_density[fidx];
+            let lava_d = self.fields.lava_density[fidx];
+            let fire_d = self.fields.fire_density[fidx];
+            let bfire_d = self.fields.blue_fire_density[fidx];
+            let wet_here = water_d > 0;
 
             let m = &mut self.mages[idx];
             m.statuses.tick(FIXED_DT);
@@ -620,26 +681,54 @@ impl SimState {
             m.steer_cursor_toward(inp.aim_target_x, inp.aim_target_y, FIXED_DT);
 
             if wet_here && m.statuses.cleanse_immunity <= 0.0 {
-                m.statuses.wet = m.statuses.wet.max(3.0);
+                m.statuses.wet = m.statuses.wet.max(3.5);
                 m.statuses.burning = 0.0;
             }
-            if local_temp > 260.0 && m.statuses.cleanse_immunity <= 0.0 {
+            if acid_d > 0 {
+                dot_damage.push((idx, m.last_hit_by, 18.0 * FIXED_DT));
+                m.statuses.shield_hp = (m.statuses.shield_hp - 35.0 * FIXED_DT).max(0.0);
+                if m.statuses.cleanse_immunity <= 0.0 {
+                    m.statuses.corroded = m.statuses.corroded.max(3.5);
+                }
+            }
+            if lava_d > 0 {
+                dot_damage.push((idx, m.last_hit_by, 32.0 * FIXED_DT));
+                m.vy -= 140.0 * FIXED_DT;
+                if m.statuses.cleanse_immunity <= 0.0 {
+                    m.statuses.burning = m.statuses.burning.max(3.5);
+                }
+            }
+            if bfire_d > 0 {
+                dot_damage.push((idx, m.last_hit_by, 34.0 * FIXED_DT));
+                m.vy -= 180.0 * FIXED_DT;
+                if m.statuses.cleanse_immunity <= 0.0 {
+                    m.statuses.burning = m.statuses.burning.max(3.5);
+                }
+            } else if fire_d > 0 {
+                dot_damage.push((idx, m.last_hit_by, 16.0 * FIXED_DT));
+                if m.statuses.cleanse_immunity <= 0.0 {
+                    m.statuses.burning = m.statuses.burning.max(3.0);
+                }
+            } else if local_temp > 260.0 && m.statuses.cleanse_immunity <= 0.0 {
                 m.statuses.burning = m.statuses.burning.max(2.0);
             }
             if m.statuses.burning > 0.0 {
-                dot_damage.push((idx, 9.0 * FIXED_DT));
+                dot_damage.push((idx, m.last_hit_by, 14.0 * FIXED_DT));
             }
             if m.y > self.void_level_y {
-                dot_damage.push((idx, 60.0 * FIXED_DT));
+                dot_damage.push((idx, None, 60.0 * FIXED_DT));
             }
 
-            let speed_mult = if m.statuses.frozen > 0.0 {
+            let mut speed_mult = if m.statuses.frozen > 0.0 {
                 0.0
             } else if m.statuses.chilled > 0.0 {
                 0.6
             } else {
                 1.0
             };
+            if water_d >= 3 {
+                speed_mult *= 0.82;
+            }
             let accel = if m.grounded {
                 if m.on_ice { 700.0 } else { 2200.0 }
             } else {
@@ -663,8 +752,9 @@ impl SimState {
                 m.jumps_left -= 1;
             }
 
-            m.vx += wx * 0.35 * FIXED_DT;
-            m.vy += (880.0 + wy * 0.35) * FIXED_DT;
+            let wind_k = if m.grounded { 0.25 } else { 0.85 };
+            m.vx += wx * wind_k * FIXED_DT;
+            m.vy += (880.0 + wy * wind_k) * FIXED_DT;
 
             if inp.move_dir != 0 && (m.x - m.last_x).abs() < 0.8 {
                 m.stuck_timer += FIXED_DT;
@@ -672,15 +762,28 @@ impl SimState {
                 m.stuck_timer = (m.stuck_timer - FIXED_DT * 2.0).max(0.0);
             }
             m.last_x = m.x;
+            let knocked_recently = (now - m.last_knockback_time) <= 2.2;
             let nx = (m.x + m.vx * FIXED_DT).clamp(MAGE_RADIUS, WORLD_W - MAGE_RADIUS);
             if !self.terrain.is_solid_world(nx + m.vx.signum() * MAGE_RADIUS, m.y) {
                 m.x = nx;
             } else {
-                m.vx *= -0.15;
+                let impact = m.vx.abs();
+                if impact > 460.0 && (knocked_recently || impact > 560.0) {
+                    let slam_dmg = ((impact - 460.0) * 0.065).clamp(8.0, 38.0);
+                    wall_slams.push((idx, m.last_hit_by, slam_dmg, m.x + m.vx.signum() * MAGE_RADIUS, m.y));
+                    m.last_knockback_time = -10.0;
+                }
+                m.vx *= -0.18;
             }
 
             let ny = m.y + m.vy * FIXED_DT;
             if m.vy >= 0.0 && self.terrain.is_solid_world(m.x, ny + MAGE_RADIUS) {
+                let impact = m.vy.abs();
+                if impact > 460.0 && knocked_recently {
+                    let slam_dmg = ((impact - 460.0) * 0.065).clamp(8.0, 38.0);
+                    wall_slams.push((idx, m.last_hit_by, slam_dmg, m.x, ny + MAGE_RADIUS));
+                    m.last_knockback_time = -10.0;
+                }
                 let mat = self.terrain.material_at_world(m.x, ny + MAGE_RADIUS);
                 let gy = ((ny + MAGE_RADIUS) / CELL_SIZE).floor();
                 m.y = gy * CELL_SIZE - MAGE_RADIUS - 0.1;
@@ -689,6 +792,12 @@ impl SimState {
                 m.on_ice = mat == Material::Ice;
                 m.jumps_left = 2;
             } else if m.vy < 0.0 && self.terrain.is_solid_world(m.x, ny - MAGE_RADIUS) {
+                let impact = m.vy.abs();
+                if impact > 460.0 && knocked_recently {
+                    let slam_dmg = ((impact - 460.0) * 0.065).clamp(8.0, 38.0);
+                    wall_slams.push((idx, m.last_hit_by, slam_dmg, m.x, ny - MAGE_RADIUS));
+                    m.last_knockback_time = -10.0;
+                }
                 m.vy = 0.0;
                 m.grounded = false;
             } else {
@@ -757,8 +866,36 @@ impl SimState {
             }
         }
 
-        for (tid, dmg) in dot_damage {
-            self.apply_damage(tid, None, dmg);
+        for (tid, att, dmg) in dot_damage {
+            self.apply_damage(tid, att, dmg);
+        }
+        let mut slam_debris = Vec::new();
+        for (tid, att, dmg, sx, sy) in wall_slams {
+            let dealt = self.apply_damage(tid, att, dmg);
+            self.terrain.carve_crater(sx, sy, 20.0, 35, &mut slam_debris);
+            for k in 0..8 {
+                let a = (k as f32) * std::f32::consts::TAU / 8.0;
+                self.fields.spawn_particle(
+                    sx,
+                    sy,
+                    a.cos() * 190.0,
+                    a.sin() * 190.0 - 60.0,
+                    0.9,
+                    if k % 2 == 0 { ParticleKind::Debris } else { ParticleKind::Spark },
+                    -1,
+                );
+            }
+            self.clash_flashes.push(ClashFlash {
+                x: sx,
+                y: sy,
+                radius: 32.0,
+                color: [1.0, 0.72, 0.35],
+                life: 0.25,
+            });
+            if dealt >= 1.0 {
+                let tname = self.mages.get(tid).map(|m| m.name.clone()).unwrap_or_else(|| format!("M{}", tid + 1));
+                self.push_event(format!("{tname} WALL SLAM! (-{dealt:.0} HP)"), [1.0, 0.58, 0.22]);
+            }
         }
     }
 
@@ -1084,5 +1221,218 @@ mod tests {
             !sim.apply_live_rune_action(0, true, 1, OffHandMode::Guard, 6),
             "Reflect cast must be rejected while reflect_cd > 0"
         );
+    }
+
+    #[test]
+    fn test_grand_mage_spire_stone_column_and_structural_collapse() {
+        // 1. Central column on Grand Mage Spire must be destructible Stone (NOT Metal!)
+        let mut sim = SimState::new(230, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+        assert_eq!(sim.terrain.get(400, 210), Material::Stone, "Central column must be Stone");
+        assert_eq!(sim.terrain.get(400, 162), Material::Stone, "Upper platform must exist before collapse");
+
+        // Carve completely through the central column around y=220 (x=390..410)
+        let mut deb = Vec::new();
+        for x in [392, 400, 408] {
+            sim.terrain.carve_crater(x as f32 * CELL_SIZE, 220.0 * CELL_SIZE, 44.0, 200, &mut deb);
+        }
+        assert!(sim.terrain.structure_dirty, "Carving column must mark structure_dirty");
+
+        // Step 15 ticks to trigger structural collapse BFS
+        for _ in 0..16 {
+            sim.step();
+        }
+        assert_eq!(
+            sim.terrain.get(400, 162),
+            Material::Empty,
+            "Upper platform above broken central column must collapse (not float in mid-air!)"
+        );
+        assert!(
+            !sim.boulders.is_empty(),
+            "Collapsed platform must spawn falling physical boulders"
+        );
+
+        // 2. Intentional floating islands on Shattered Sky Islands (anchored by Bedrock) must NOT fall!
+        let mut sky = SimState::new(231, ArenaMode::Duel1v1, Biome::ShatteredSkyIslands);
+        sky.terrain.structure_dirty = true;
+        let collapsed_sky = sky.terrain.collapse_unsupported();
+        assert!(
+            collapsed_sky.is_empty(),
+            "Anchored Shattered Sky Islands must not collapse on their own (got {} chunks)",
+            collapsed_sky.len()
+        );
+        assert_eq!(sky.terrain.get(400, 120), Material::Stone);
+    }
+
+    #[test]
+    fn test_fluid_puddles_and_environmental_hazard_damage() {
+        let mut sim = SimState::new(232, ArenaMode::Sandbox, Biome::GrandMageSpire);
+        // Spawn dense Lava puddle at unshielded mage 0's feet and Acid at shielded mage 1's feet
+        let (x0, y0) = (sim.mages[0].x, sim.mages[0].y);
+        let (x1, y1) = (sim.mages[1].x, sim.mages[1].y);
+        for k in 0..24 {
+            sim.fields.spawn_particle(x0 + (k as f32 - 12.0) * 0.5, y0, 0.0, 0.0, 11.0, ParticleKind::Lava, -1);
+            sim.fields.spawn_particle(x1 + (k as f32 - 12.0) * 0.5, y1, 0.0, 0.0, 10.0, ParticleKind::Acid, 0);
+        }
+        let hp0_before = sim.mages[0].hp;
+        sim.mages[1].statuses.shield_hp = 50.0;
+        sim.mages[1].statuses.shield_timer = 5.0;
+
+        // Spawn dense Water cluster on flat ground to verify lateral spreading via pressure gradient
+        for _ in 0..20 {
+            sim.fields.spawn_particle(1600.0, 1300.0, 0.0, 0.0, 13.0, ParticleKind::Water, -1);
+        }
+        for _ in 0..30 {
+            sim.step();
+        }
+        assert!(sim.mages[0].hp < hp0_before - 5.0, "Standing in Lava must deal direct HP damage");
+        assert!(sim.mages[1].statuses.shield_hp < 40.0, "Standing in Acid must corrode Shield HP");
+        assert!(sim.mages[1].statuses.corroded > 0.0, "Standing in Acid must apply Corroded");
+
+        // Verify water spread horizontally beyond single cell
+        let mut min_wx = f32::MAX;
+        let mut max_wx = f32::MIN;
+        for i in 0..sim.fields.particle_count() {
+            if sim.fields.pkind[i] == ParticleKind::Water {
+                min_wx = min_wx.min(sim.fields.px[i]);
+                max_wx = max_wx.max(sim.fields.px[i]);
+            }
+        }
+        assert!(max_wx - min_wx > 12.0, "Fluid particles must spread laterally via pressure gradient");
+    }
+
+    #[test]
+    fn test_wall_slam_and_shield_knockback_penetration() {
+        let mut sim = SimState::new(233, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+        // 1. Wind / ForcePush must partially knock back even a shielded mage (0.35x)
+        sim.mages[0].x = 900.0;
+        sim.mages[0].y = 940.0;
+        sim.mages[0].aim_x = 1000.0;
+        sim.mages[0].aim_y = 940.0;
+        sim.mages[1].x = 955.0;
+        sim.mages[1].y = 940.0;
+        sim.mages[1].vx = 0.0;
+        sim.mages[1].statuses.shield_hp = 60.0;
+        sim.mages[1].statuses.shield_timer = 3.0;
+        sim.mages[0].grimoire.slots[0] = SpellFormula::new(vec![Rune::Touch, Rune::ForcePush]);
+        sim.cast_spell(0, 0, OffHandMode::Converge);
+        assert!(
+            sim.mages[1].vx > 100.0,
+            "ForcePush must still knock back a shielded mage at 0.35x, got vx={:.1}",
+            sim.mages[1].vx
+        );
+
+        // 2. High-speed knockback into solid wall must trigger WALL SLAM kinetic damage!
+        sim.mages[1].x = 640.0; // right next to left tower wall (x=130..170 -> 520..680)
+        sim.mages[1].y = 940.0;
+        sim.mages[1].statuses.shield_hp = 0.0;
+        sim.mages[1].vx = -650.0;
+        sim.mages[1].last_knockback_time = sim.time;
+        sim.mages[1].last_hit_by = Some(0);
+        let hp_before = sim.mages[1].hp;
+        for _ in 0..5 {
+            sim.step();
+        }
+        assert!(
+            sim.mages[1].hp < hp_before - 5.0,
+            "High-speed wall impact after knockback must deal WALL SLAM damage (before={hp_before}, after={})",
+            sim.mages[1].hp
+        );
+    }
+
+    #[test]
+    fn test_fixed_runes_earth_blink_swap_onexpire_bounce_boulder_clash() {
+        let mut sim = SimState::new(234, ArenaMode::Duel1v1, Biome::ShatteredSkyIslands);
+        sim.terrain.cells.fill(Material::Empty);
+        // Floor under mages
+        sim.terrain.fill_rect(100, 260, 700, 275, Material::Stone);
+
+        // 1. Self -> Earth must NOT trap caster inside solid terrain
+        sim.mages[0].x = 1000.0;
+        sim.mages[0].y = 260.0 * CELL_SIZE - MAGE_RADIUS - 0.5;
+        sim.mages[0].grounded = true;
+        sim.mages[0].aim_x = 1200.0;
+        sim.mages[0].aim_y = sim.mages[0].y;
+        sim.mages[0].grimoire.slots[0] = SpellFormula::new(vec![Rune::SelfCast, Rune::Earth]);
+        assert!(sim.cast_spell(0, 0, OffHandMode::Guard));
+        assert!(
+            !sim.terrain.is_solid_world(sim.mages[0].x, sim.mages[0].y),
+            "Self -> Earth must never trap caster inside stone"
+        );
+        assert!(
+            sim.terrain.is_solid_world(sim.mages[0].x + 52.0, sim.mages[0].y),
+            "Grounded Self -> Earth must raise protective wall ahead of caster"
+        );
+
+        // 2. Self -> Blink toward a solid wall stops safely in air before the wall
+        sim.mages[0].cooldowns[0] = 0.0;
+        sim.mages[0].mana = 150.0;
+        sim.terrain.fill_rect(320, 180, 340, 260, Material::Stone); // wall at x = 1280..1360
+        sim.mages[0].x = 1150.0;
+        sim.mages[0].aim_x = 1500.0;
+        sim.mages[0].aim_y = sim.mages[0].y;
+        sim.mages[0].grimoire.slots[0] = SpellFormula::new(vec![Rune::SelfCast, Rune::Blink]);
+        assert!(sim.cast_spell(0, 0, OffHandMode::Guard));
+        assert!(sim.mages[0].x > 1180.0 && sim.mages[0].x < 1280.0, "Blink must advance and stop safely before wall, got x={}", sim.mages[0].x);
+        assert!(!sim.terrain.is_solid_world(sim.mages[0].x, sim.mages[0].y));
+
+        // 3. AOE Swap via Zone works without direct_target
+        sim.mages[0].x = 800.0;
+        sim.mages[0].y = 950.0;
+        sim.mages[1].x = 1600.0;
+        sim.mages[1].y = 950.0;
+        sim.mages[0].aim_x = 1625.0; // slightly offset from mage 1 (AOE radius catches mage 1!)
+        sim.mages[0].aim_y = 950.0;
+        sim.mages[0].cooldowns[0] = 0.0;
+        sim.mages[0].mana = 150.0;
+        sim.mages[0].grimoire.slots[0] = SpellFormula::new(vec![Rune::Zone, Rune::Aoe, Rune::Swap]);
+        assert!(sim.cast_spell(0, 0, OffHandMode::Converge));
+        for _ in 0..8 {
+            sim.step_spells();
+        }
+        assert!((sim.mages[0].x - 1600.0).abs() < 20.0, "Zone+AOE+Swap must swap caster with nearby enemy, got x={}", sim.mages[0].x);
+
+        // 4. Beam -> Fire -> OnExpire -> Shatter schedules delayed expiration detonation!
+        sim.mages[0].cooldowns[0] = 0.0;
+        sim.mages[0].mana = 150.0;
+        sim.mages[0].grimoire.slots[0] = SpellFormula::new(vec![Rune::Beam, Rune::Fire, Rune::OnExpire, Rune::Shatter]);
+        assert!(sim.cast_spell(0, 0, OffHandMode::Converge));
+        assert!(!sim.delayed.is_empty(), "Beam -> OnExpire must schedule delayed detonation");
+
+        // 5. Bounce + Shatter damages wall on bounce!
+        let wall_hp_before = sim.terrain.hp[220 * GRID_W + 320];
+        sim.mages[0].x = 1220.0;
+        sim.mages[0].y = 220.0 * CELL_SIZE;
+        sim.mages[0].aim_x = 1320.0;
+        sim.mages[0].aim_y = 220.0 * CELL_SIZE;
+        sim.mages[0].cooldowns[0] = 0.0;
+        sim.mages[0].mana = 150.0;
+        sim.mages[0].grimoire.slots[0] = SpellFormula::new(vec![Rune::Bolt, Rune::Bounce, Rune::Shatter]);
+        assert!(sim.cast_spell(0, 0, OffHandMode::Converge));
+        for _ in 0..15 {
+            sim.step_spells();
+        }
+        assert!(
+            sim.terrain.hp[220 * GRID_W + 320] < wall_hp_before,
+            "Bounce + Shatter must chip/crater wall on ricochet"
+        );
+
+        // 6. Boulder vs Projectile clash crushes enemy Bolt
+        sim.boulders.clear();
+        sim.projectiles.clear();
+        let clashes_before = sim.spell_clashes;
+        sim.boulders.push(Boulder {
+            x: 1000.0, y: 700.0, vx: 200.0, vy: 0.0, radius: 18.0, mass: 2.0,
+            angle: 0.0, ang_vel: 1.0, hp: 75.0, life: 4.0, owner: 0, is_magma: false, is_ice: false,
+        });
+        sim.mages[1].x = 1020.0;
+        sim.mages[1].y = 700.0;
+        sim.mages[1].aim_x = 900.0;
+        sim.mages[1].aim_y = 700.0;
+        sim.mages[1].cooldowns[0] = 0.0;
+        sim.mages[1].mana = 150.0;
+        sim.mages[1].grimoire.slots[0] = SpellFormula::new(vec![Rune::Bolt, Rune::Fire]);
+        sim.cast_spell(1, 0, OffHandMode::Converge);
+        sim.step_spells();
+        assert!(sim.spell_clashes > clashes_before, "Boulder vs enemy Bolt must trigger mid-air spell clash");
     }
 }

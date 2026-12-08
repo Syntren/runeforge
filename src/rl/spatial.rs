@@ -83,7 +83,7 @@ pub fn compute_live_action_mask(sim: &SimState, mage_id: usize) -> LiveActionMas
         silenced,
         sim.max_live_buffer_len,
     );
-    // Forbid Reflect weaving or casting while Reflect field is already active or on 2.5s cooldown
+    // Forbid Reflect weaving/casting while active or on 2.5s cooldown
     if m.statuses.reflect_timer > 0.0 || m.statuses.reflect_cd > 0.0 {
         let ref_act = 3 + crate::runes::Rune::Reflect as usize;
         main_rune[ref_act] = false;
@@ -92,6 +92,18 @@ pub fn compute_live_action_mask(sim: &SimState, mage_id: usize) -> LiveActionMas
             main_rune[1] = false;
         }
         if m.off_buf.runes.contains(&crate::runes::Rune::Reflect) {
+            off_rune[1] = false;
+        }
+    }
+    // Forbid Shield spam while on 2.0s shield cooldown
+    if m.statuses.shield_cd > 0.0 {
+        let sh_act = 3 + crate::runes::Rune::Shield as usize;
+        main_rune[sh_act] = false;
+        off_rune[sh_act] = false;
+        if m.main_buf.runes.contains(&crate::runes::Rune::Shield) {
+            main_rune[1] = false;
+        }
+        if m.off_buf.runes.contains(&crate::runes::Rune::Shield) {
             off_rune[1] = false;
         }
     }

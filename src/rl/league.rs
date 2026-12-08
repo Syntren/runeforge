@@ -241,10 +241,13 @@ pub fn sensei_action(sim: &SimState, mage_id: usize) -> DualHandAction {
     }
 
     let dir_sign = (move_dir as f32) - 1.0;
+    let (fx, fy) = crate::sim::ElementalFields::field_coords(me.x, me.y);
+    let fidx = fy * crate::sim::FIELD_W + fx;
+    let in_hazard = sim.fields.acid_density[fidx] > 0 || sim.fields.lava_density[fidx] > 0;
     let wall_ahead = dir_sign != 0.0 && sim.terrain.is_solid_world(me.x + dir_sign * 34.0, me.y);
     let floor_ahead = sim.terrain.is_solid_world(me.x + dir_sign * 52.0, me.y + 42.0);
     let jump = u8::from(
-        (me.stuck_timer > 0.35 || wall_ahead || !floor_ahead || (!has_los && dy < -40.0) || dy < -160.0)
+        (in_hazard || me.stuck_timer > 0.35 || wall_ahead || !floor_ahead || (!has_los && dy < -40.0) || dy < -160.0)
             && me.jumps_left > 0,
     );
 
@@ -255,7 +258,7 @@ pub fn sensei_action(sim: &SimState, mage_id: usize) -> DualHandAction {
     let silenced = me.statuses.silenced > 0.0;
     let max_len = sim.max_live_buffer_len;
     let aim_dx = (dx / dist).clamp(-1.0, 1.0);
-    let mut aim_dy = (dy / dist).clamp(-1.0, 1.0);
+    let aim_dy = (dy / dist).clamp(-1.0, 1.0);
 
     // 1. Rich 2-5 rune dynamic Off-Hand recipes (NEVER spam Shield when shield_hp >= 20 — save mana for MainHand!)
     let phase = ((sim.tick / 90) + (mage_id as u64)) % 5;
@@ -288,12 +291,11 @@ pub fn sensei_action(sim: &SimState, mage_id: usize) -> DualHandAction {
             (None, OffHandMode::Converge) // Conserve mana for offensive Main-Hand combos!
         };
 
-    // 2. Rich 3-5 rune tactical Main-Hand combos (breaks AvgSpell=2.1 plateau & teaches 15+ runes!)
+    // 2. Rich 3-5 rune tactical Main-Hand combos (direct Shatter blasts through stone columns!)
     let main_recipe: Option<&[Rune]> = if !has_los {
-        if dist < 520.0 && me.mana > 25.0 {
-            aim_dy = (aim_dy - 0.30).clamp(-1.0, 1.0);
+        if dist < 560.0 && me.mana > 22.0 {
             if max_len >= 3 {
-                Some(&[Rune::Bolt, Rune::Bounce, Rune::Shatter])
+                Some(&[Rune::Bolt, Rune::Aoe, Rune::Shatter])
             } else {
                 Some(&[Rune::Bolt, Rune::Shatter])
             }

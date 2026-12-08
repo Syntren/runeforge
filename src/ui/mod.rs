@@ -196,7 +196,7 @@ pub fn draw_ui(
     egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
         // ROW 1: Navigation tabs + always-visible Save/Load buttons + Active Trainer Badge
         ui.horizontal_wrapped(|ui| {
-            ui.strong("RuneForge v2.2.2");
+            ui.strong("RuneForge v2.3.0");
             ui.separator();
 
             for (tab, label) in [

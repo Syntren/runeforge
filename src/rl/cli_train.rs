@@ -61,7 +61,7 @@ pub fn run_cli_training(cfg: CliTrainConfig) -> Result<(), String> {
             format!("{} updates", cfg.updates)
         };
         println!(
-            "[CLI] Starting fresh RuneForge v2.2.2 training | pop={} | mode={:?} | envs={} | {} | bc_steps={} | save={}",
+            "[CLI] Starting fresh RuneForge v2.3.0 training | pop={} | mode={:?} | envs={} | {} | bc_steps={} | save={}",
             LEAGUE_SIZE,
             cfg.mode,
             cfg.envs,
@@ -204,7 +204,7 @@ pub fn run_cli_training(cfg: CliTrainConfig) -> Result<(), String> {
         let _ = league.save_best_champion(report.sensei_wr_30);
     }
 
-    println!("\n=== RuneForge v2.2.2 CLI Training Summary ===");
+    println!("\n=== RuneForge v2.3.0 CLI Training Summary ===");
     println!("  Saved checkpoint : {}", cfg.save_path.display());
     println!("  Train Elapsed    : {:.2} s ({} updates)", train_elapsed, done_updates);
     println!(

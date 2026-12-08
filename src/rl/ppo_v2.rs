@@ -197,6 +197,29 @@ pub struct BcSampleV2 {
     pub target_return: f32,
 }
 
+/// Returns true iff `rune_act == 1 (CAST)` and the buffered spell actually uses 2D cursor/aim direction.
+/// Pure `Self` buffs (`Self -> Shield/Heal/Cleanse/Reflect`) and non-cast actions (`Wait`, `RunePush`, `CLEAR`)
+/// return `false` so `head_aim` receives exact zero gradient on non-directional steps.
+#[inline]
+pub fn is_directional_cast(rune_act: u8, buf_runes: &[crate::runes::Rune]) -> bool {
+    if rune_act != 1 || buf_runes.is_empty() {
+        return false;
+    }
+    if buf_runes[0] != crate::runes::Rune::SelfCast {
+        return true;
+    }
+    buf_runes.iter().any(|r| {
+        matches!(
+            r,
+            crate::runes::Rune::Warp
+                | crate::runes::Rune::Hurl
+                | crate::runes::Rune::Gather
+                | crate::runes::Rune::Redirect
+                | crate::runes::Rune::ForcePush
+        )
+    })
+}
+
 #[derive(Debug, Clone)]
 pub struct TransitionV2 {
     pub spatial_pool: [f32; SPATIAL_POOL_DIM],
@@ -208,6 +231,45 @@ pub struct TransitionV2 {
     pub value: f32,
     pub reward: f32,
     pub done: bool,
+    pub terminated: bool,
+    pub truncated: bool,
+    pub bootstrap_value: f32,
+    pub aim_active: bool,
+    pub advantage: f32,
+    pub ret: f32,
+    pub precomputed_gae: bool,
+}
+
+/// Computes exact GAE(gamma, lambda) over a single contiguous `(env, slot)` trajectory segment:
+/// - `terminated == true`: true episode terminal -> `next_val = 0.0`, resets GAE carry.
+/// - `truncated == true && !terminated`: rollout horizon cutoff -> bootstraps `next_val = tr.bootstrap_value`, resets GAE carry.
+/// - intermediate step: `next_val = transitions[t + 1].value`, carries GAE backwards.
+pub fn compute_gae_segment(transitions: &mut [TransitionV2], gamma: f32, gae_lambda: f32) {
+    let n = transitions.len();
+    if n == 0 {
+        return;
+    }
+    let mut gae = 0.0_f32;
+    for t in (0..n).rev() {
+        let is_term = transitions[t].terminated || (transitions[t].done && !transitions[t].truncated);
+        let is_trunc = transitions[t].truncated && !is_term;
+        let boundary = is_term || is_trunc;
+        let next_val = if is_term {
+            0.0
+        } else if is_trunc {
+            transitions[t].bootstrap_value
+        } else if t + 1 < n {
+            transitions[t + 1].value
+        } else {
+            transitions[t].bootstrap_value
+        };
+        let cont = if boundary { 0.0 } else { 1.0 };
+        let delta = transitions[t].reward + gamma * next_val - transitions[t].value;
+        gae = delta + gamma * gae_lambda * cont * gae;
+        transitions[t].advantage = gae;
+        transitions[t].ret = gae + transitions[t].value;
+        transitions[t].precomputed_gae = true;
+    }
 }
 
 #[inline]
@@ -229,7 +291,7 @@ impl SpatialGRUActorCritic {
             fc_fused: LinearLayer::new(FUSED_IN_DIM, MLP_DIM_V2, 1.414, rng),
             gru: MinGruCell::new(rng),
             head_aim: LinearLayer::new(GRU_DIM_V2, 2, 0.08, rng),
-            aim_log_std: [-0.85, -0.85],
+            aim_log_std: [-1.35, -1.35],
             head_move: LinearLayer::new(GRU_DIM_V2, 3, 0.08, rng),
             head_jump: LinearLayer::new(GRU_DIM_V2, 2, 0.08, rng),
             head_rune: LinearLayer::new(GRU_DIM_V2, RUNE_ACTION_COUNT, 0.05, rng),
@@ -321,8 +383,13 @@ impl SpatialGRUActorCritic {
     }
 
 
-    /// Evaluation policy: exact mean aim (zero aim jitter!) + low-temperature (T=0.65) masked discrete sampling
-    /// so the agent never gets stuck in deterministic wall-staring loops while preserving sharp combat precision.
+    /// Fast critic-only value evaluation for exact truncation bootstrapping (`V(s_T, h_T)`).
+    pub fn critic_value(&self, obs: &SpatialObservation, h_prev: &[f32; GRU_DIM_V2]) -> f32 {
+        self.forward(obs, h_prev).value
+    }
+
+    /// Evaluation policy: exact mean aim (zero aim jitter!) + sharp low-temperature (T=0.30) masked discrete sampling
+    /// so the agent never gets stuck in deterministic wall-staring loops while preserving crisp combat precision.
     pub fn act_eval<R: Rng>(
         &self,
         obs: &SpatialObservation,
@@ -331,7 +398,7 @@ impl SpatialGRUActorCritic {
         rng: &mut R,
     ) -> (SingleHandAction, [f32; GRU_DIM_V2]) {
         let out = self.forward(obs, h_prev);
-        let inv_t = 1.0 / 0.65_f32;
+        let inv_t = 1.0 / 0.30_f32;
         let p_move = softmax3(
             [out.logits_move[0] * inv_t, out.logits_move[1] * inv_t, out.logits_move[2] * inv_t],
             &[true, true, true],
@@ -366,8 +433,8 @@ impl SpatialGRUActorCritic {
     ) -> (SingleHandAction, f32, f32, [f32; GRU_DIM_V2], [f32; SPATIAL_POOL_DIM]) {
         let out = self.forward(obs, h_prev);
 
-        let std0 = self.aim_log_std[0].clamp(-2.2, 0.2).exp();
-        let std1 = self.aim_log_std[1].clamp(-2.2, 0.2).exp();
+        let std0 = self.aim_log_std[0].clamp(-2.55, -1.10).exp();
+        let std1 = self.aim_log_std[1].clamp(-2.55, -1.10).exp();
         let (n0, n1) = box_muller(rng);
         let aim_dx = (out.aim_mean[0] + n0 * std0).clamp(-1.0, 1.0);
         let aim_dy = (out.aim_mean[1] + n1 * std1).clamp(-1.0, 1.0);
@@ -395,6 +462,51 @@ impl SpatialGRUActorCritic {
             is_live_rune_act: true,
         };
         (act, lp, out.value, out.gru_cache.h, out.spatial_pool)
+    }
+
+    /// Samples an action and includes Gaussian aim log-prob ONLY when `is_directional_cast(rune_act, buf_runes)` is true.
+    pub fn sample_action_with_aim_mask<R: Rng>(
+        &self,
+        obs: &SpatialObservation,
+        h_prev: &[f32; GRU_DIM_V2],
+        mask: &LiveActionMask,
+        buf_runes: &[crate::runes::Rune],
+        rng: &mut R,
+    ) -> (SingleHandAction, f32, f32, [f32; GRU_DIM_V2], [f32; SPATIAL_POOL_DIM], bool) {
+        let out = self.forward(obs, h_prev);
+
+        let std0 = self.aim_log_std[0].clamp(-2.55, -1.10).exp();
+        let std1 = self.aim_log_std[1].clamp(-2.55, -1.10).exp();
+        let (n0, n1) = box_muller(rng);
+        let aim_dx = (out.aim_mean[0] + n0 * std0).clamp(-1.0, 1.0);
+        let aim_dy = (out.aim_mean[1] + n1 * std1).clamp(-1.0, 1.0);
+
+        let p_move = softmax3(out.logits_move, &[true, true, true]);
+        let p_jump = softmax2(out.logits_jump);
+        let p_rune = softmax_masked_47(&out.logits_rune, &mask.rune);
+
+        let move_dir = sample_cat(&p_move, rng) as u8;
+        let jump = sample_cat(&p_jump, rng) as u8;
+        let rune_act = sample_cat(&p_rune, rng) as u8;
+
+        let aim_active = is_directional_cast(rune_act, buf_runes);
+        let mut lp = p_move[move_dir as usize].max(1e-8).ln()
+            + p_jump[jump as usize].max(1e-8).ln()
+            + p_rune[rune_act as usize].max(1e-8).ln();
+        if aim_active {
+            lp += gaussian_log_prob(aim_dx, out.aim_mean[0], std0)
+                + gaussian_log_prob(aim_dy, out.aim_mean[1], std1);
+        }
+
+        let act = SingleHandAction {
+            aim_dx,
+            aim_dy,
+            move_dir,
+            jump,
+            rune_act,
+            is_live_rune_act: true,
+        };
+        (act, lp, out.value, out.gru_cache.h, out.spatial_pool, aim_active)
     }
 
     pub fn sample_action_batch4<R: Rng>(
@@ -451,8 +563,8 @@ impl SpatialGRUActorCritic {
         self.head_rune.forward_batch4(&feats, &mut logits_rune);
         self.head_value.forward_batch4(&feats, &mut vals);
 
-        let std0 = self.aim_log_std[0].clamp(-2.2, 0.2).exp();
-        let std1 = self.aim_log_std[1].clamp(-2.2, 0.2).exp();
+        let std0 = self.aim_log_std[0].clamp(-2.55, -1.10).exp();
+        let std1 = self.aim_log_std[1].clamp(-2.55, -1.10).exp();
 
         let mut acts = [SingleHandAction::default(); 4];
         let mut lps = [0.0_f32; 4];
@@ -643,8 +755,9 @@ impl SpatialGRUActorCritic {
                         ep_correct += 1;
                     }
 
-                    d_aim[s * 2] = 10.0 * ae0 * (1.0 - m0 * m0) * inv_c;
-                    d_aim[s * 2 + 1] = 10.0 * ae1 * (1.0 - m1 * m1) * inv_c;
+                    let aim_w = if t_rune == 1 { 20.0 } else { 10.0 };
+                    d_aim[s * 2] = aim_w * ae0 * (1.0 - m0 * m0) * inv_c;
+                    d_aim[s * 2 + 1] = aim_w * ae1 * (1.0 - m1 * m1) * inv_c;
                     let jump_w = if t_jump == 1 { 5.0 } else { 1.0 };
                     let rune_w = if t_rune == 1 { 4.5 } else if t_rune > 0 { 3.5 } else { 1.0 };
                     for i in 0..3 { d_move[s * 3 + i] = 1.5 * (p_move[i] - f32::from(i == t_move)) * inv_c; }
@@ -754,21 +867,35 @@ impl SpatialGRUActorCritic {
             self.adam_v = vec![0.0; pc];
         }
 
-        // GAE
+        // GAE: use exact per-(env, slot) precomputed GAE when available, else compute respecting terminated vs truncated
         let mut advantages = vec![0.0_f32; n];
         let mut returns = vec![0.0_f32; n];
-        let mut gae = 0.0_f32;
-        for t in (0..n).rev() {
-            let next_val = if t + 1 < n && !batch[t].done {
-                batch[t + 1].value
-            } else {
-                0.0
-            };
-            let not_done = if batch[t].done { 0.0 } else { 1.0 };
-            let delta = batch[t].reward + cfg.gamma * next_val * not_done - batch[t].value;
-            gae = delta + cfg.gamma * cfg.gae_lambda * not_done * gae;
-            advantages[t] = gae;
-            returns[t] = gae + batch[t].value;
+        if batch.iter().all(|tr| tr.precomputed_gae) {
+            for t in 0..n {
+                advantages[t] = batch[t].advantage;
+                returns[t] = batch[t].ret;
+            }
+        } else {
+            let mut gae = 0.0_f32;
+            for t in (0..n).rev() {
+                let is_term = batch[t].terminated || (batch[t].done && !batch[t].truncated);
+                let is_trunc = batch[t].truncated && !is_term;
+                let boundary = is_term || is_trunc;
+                let next_val = if is_term {
+                    0.0
+                } else if is_trunc {
+                    batch[t].bootstrap_value
+                } else if t + 1 < n {
+                    batch[t + 1].value
+                } else {
+                    batch[t].bootstrap_value
+                };
+                let cont = if boundary { 0.0 } else { 1.0 };
+                let delta = batch[t].reward + cfg.gamma * next_val - batch[t].value;
+                gae = delta + cfg.gamma * cfg.gae_lambda * cont * gae;
+                advantages[t] = gae;
+                returns[t] = gae + batch[t].value;
+            }
         }
         let mean_adv = advantages.iter().sum::<f32>() / (n as f32);
         let var_adv = advantages
@@ -873,7 +1000,10 @@ impl SpatialGRUActorCritic {
                 let mut h_state_prev = [0.0_f32; GRU_DIM_V2];
                 for s in 0..m {
                     let off = s * GRU_DIM_V2;
-                    let use_prev_out = s > 0 && !batch[start + s - 1].done;
+                    let prev_tr = if s > 0 { Some(&batch[start + s - 1]) } else { None };
+                    let use_prev_out = prev_tr
+                        .map(|p| !(p.done || p.terminated || p.truncated))
+                        .unwrap_or(false);
                     if use_prev_out {
                         h_prev[off..off + GRU_DIM_V2].copy_from_slice(&h_state_prev);
                     }
@@ -896,10 +1026,16 @@ impl SpatialGRUActorCritic {
                 gemm_fwd_bias(&h_out, m, GRU_DIM_V2, &self.head_value.w, &self.head_value.b, 1, &mut val_raw);
 
                 // 2. PPO Losses & Output Gradients
-                let std0 = self.aim_log_std[0].clamp(-2.2, 0.2).exp();
-                let std1 = self.aim_log_std[1].clamp(-2.2, 0.2).exp();
+                let std0 = self.aim_log_std[0].clamp(-2.55, -1.10).exp();
+                let std1 = self.aim_log_std[1].clamp(-2.55, -1.10).exp();
                 let ent_w_move = -cfg.entropy_coef / count;
-                let ent_w_rune = -(cfg.entropy_coef * 1.6) / count; // Higher entropy on 43-rune heads!
+                let ent_w_rune = -(cfg.entropy_coef * 1.2) / count; // Balanced entropy on 44-rune head
+                let aim_active_cnt = (0..m).filter(|&s| batch[start + s].aim_active).count();
+                let aim_scale = if aim_active_cnt > 0 {
+                    (count / (aim_active_cnt as f32)).min(12.0)
+                } else {
+                    1.0
+                };
                 let mut d_log_std0 = 0.0_f32;
                 let mut d_log_std1 = 0.0_f32;
                 let mut mb_ploss = 0.0_f32;
@@ -918,11 +1054,13 @@ impl SpatialGRUActorCritic {
                     let lr_arr: &[f32; RUNE_ACTION_COUNT] = l_rune[s * RUNE_ACTION_COUNT..(s + 1) * RUNE_ACTION_COUNT].try_into().unwrap();
                     let p_rune = softmax_masked_47(lr_arr, &tr.mask.rune);
 
-                    let new_lp = gaussian_log_prob(tr.action.aim_dx, m0, std0)
-                        + gaussian_log_prob(tr.action.aim_dy, m1, std1)
-                        + p_move[tr.action.move_dir as usize].max(1e-8).ln()
+                    let mut new_lp = p_move[tr.action.move_dir as usize].max(1e-8).ln()
                         + p_jump[tr.action.jump as usize].max(1e-8).ln()
                         + p_rune[tr.action.rune_act as usize].max(1e-8).ln();
+                    if tr.aim_active {
+                        new_lp += gaussian_log_prob(tr.action.aim_dx, m0, std0)
+                            + gaussian_log_prob(tr.action.aim_dy, m1, std1);
+                    }
 
                     let log_ratio = (new_lp - tr.log_prob).clamp(-10.0, 10.0);
                     let ratio = log_ratio.exp();
@@ -947,12 +1085,20 @@ impl SpatialGRUActorCritic {
                         + entropy_slice(&p_jump)
                         + entropy_slice(&p_rune);
 
-                    let err0 = (tr.action.aim_dx - m0) / (std0 * std0);
-                    let err1 = (tr.action.aim_dy - m1) / (std1 * std1);
-                    d_aim[s * 2] = d_lp * err0 * (1.0 - m0 * m0);
-                    d_aim[s * 2 + 1] = d_lp * err1 * (1.0 - m1 * m1);
-                    d_log_std0 += d_lp * ((tr.action.aim_dx - m0).powi(2) / (std0 * std0) - 1.0);
-                    d_log_std1 += d_lp * ((tr.action.aim_dy - m1).powi(2) / (std1 * std1) - 1.0);
+                    if tr.aim_active {
+                        let d_lp_aim = d_lp * aim_scale;
+                        let err0 = (tr.action.aim_dx - m0) / (std0 * std0);
+                        let err1 = (tr.action.aim_dy - m1) / (std1 * std1);
+                        d_aim[s * 2] = (d_lp_aim * err0 * (1.0 - m0 * m0)).clamp(-0.5, 0.5);
+                        d_aim[s * 2 + 1] = (d_lp_aim * err1 * (1.0 - m1 * m1)).clamp(-0.5, 0.5);
+                        // Policy gradient (normalized by active cast count) + mild Gaussian entropy reg
+                        let inv_aim = 1.0 / (aim_active_cnt.max(1) as f32);
+                        d_log_std0 += d_lp_aim * ((tr.action.aim_dx - m0).powi(2) / (std0 * std0) - 1.0) - 0.0015 * inv_aim;
+                        d_log_std1 += d_lp_aim * ((tr.action.aim_dy - m1).powi(2) / (std1 * std1) - 1.0) - 0.0015 * inv_aim;
+                    } else {
+                        d_aim[s * 2] = 0.0;
+                        d_aim[s * 2 + 1] = 0.0;
+                    }
 
                     cat_logit_grad_slice(&p_move, tr.action.move_dir as usize, d_lp, ent_w_move, &mut d_move[s * 3..(s + 1) * 3]);
                     cat_logit_grad_slice(&p_jump, tr.action.jump as usize, d_lp, ent_w_move, &mut d_jump[s * 2..(s + 1) * 2]);
@@ -986,7 +1132,8 @@ impl SpatialGRUActorCritic {
                 let mut bptt_len = 0usize;
                 for s in (0..m).rev() {
                     let off = s * GRU_DIM_V2;
-                    if batch[start + s].done || bptt_len >= 16 {
+                    let btr = &batch[start + s];
+                    if btr.done || btr.terminated || btr.truncated || bptt_len >= 16 {
                         dh_carry = [0.0_f32; GRU_DIM_V2];
                         bptt_len = 0;
                     }
@@ -1118,8 +1265,8 @@ impl SpatialGRUActorCritic {
         step_lin!(self.gru.w_n);
         step_lin!(self.head_aim);
         apply_slice(&mut self.aim_log_std, false);
-        self.aim_log_std[0] = self.aim_log_std[0].clamp(-2.2, 0.2);
-        self.aim_log_std[1] = self.aim_log_std[1].clamp(-2.2, 0.2);
+        self.aim_log_std[0] = self.aim_log_std[0].clamp(-2.55, -1.10);
+        self.aim_log_std[1] = self.aim_log_std[1].clamp(-2.55, -1.10);
         step_lin!(self.head_move);
         step_lin!(self.head_jump);
         step_lin!(self.head_rune);

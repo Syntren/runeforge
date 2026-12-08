@@ -51,7 +51,7 @@ impl SingleHandAction {
             move_dir: (self.move_dir as i8) - 1,
             jump: self.jump > 0,
             aim_target_x: (mage_x + dx).clamp(24.0, WORLD_W - 24.0),
-            aim_target_y: (mage_y + dy).clamp(24.0, WORLD_H - 96.0),
+            aim_target_y: (mage_y + dy).clamp(24.0, WORLD_H - 24.0),
             hand_cast: if self.is_live_rune_act { 0 } else { self.rune_act },
             rune_action: if self.is_live_rune_act { self.rune_act } else { 0 },
         }

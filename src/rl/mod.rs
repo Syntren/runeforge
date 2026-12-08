@@ -24,7 +24,8 @@ pub use obs::{
     OBS_RAYS_BASE, OBS_RAY_MAX_DIST,
 };
 pub use ppo_v2::{
-    softmax_masked_43, softmax_masked_47, BcSampleV2, Bo3SeriesState, SpatialGRUActorCritic, TransitionV2, CHECKPOINT_VERSION_V2,
+    compute_gae_segment, is_directional_cast, softmax_masked_43, softmax_masked_47, BcSampleV2,
+    Bo3SeriesState, SpatialGRUActorCritic, TransitionV2, CHECKPOINT_VERSION_V2,
     GRU_DIM_V2,
 };
 pub use spatial::{
@@ -154,6 +155,13 @@ mod tests {
                 value: val,
                 reward: if step % 4 == 0 { 0.4 } else { -0.02 },
                 done: step == 31,
+                terminated: step == 31,
+                truncated: false,
+                bootstrap_value: 0.0,
+                aim_active: act.rune_act == 1,
+                advantage: 0.0,
+                ret: 0.0,
+                precomputed_gae: false,
             });
             h = h_next;
         }
@@ -835,5 +843,172 @@ mod tests {
         loaded.load_and_resume_from_path(&tmp, false).unwrap();
         assert_eq!(loaded.sensei_tier, 3, "sensei_tier must persist in .rfv2 checkpoint");
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn test_gae_no_cross_arena_leak_and_bootstraps_truncated() {
+        let gamma = 0.99_f32;
+        let lam = 0.95_f32;
+        let mk = |reward: f32, value: f32, terminated: bool, truncated: bool, boot: f32| TransitionV2 {
+            spatial_pool: [0.0; SPATIAL_POOL_DIM],
+            scalar: [0.0; SCALAR_OBS_DIM],
+            h_prev: [0.0; GRU_DIM_V2],
+            mask: LiveActionMask::default(),
+            action: SingleHandAction::default(),
+            log_prob: -1.0,
+            value,
+            reward,
+            done: terminated,
+            terminated,
+            truncated,
+            bootstrap_value: boot,
+            aim_active: false,
+            advantage: 0.0,
+            ret: 0.0,
+            precomputed_gae: false,
+        };
+
+        // 1. Truncated episode MUST bootstrap from `bootstrap_value` (not 0.0!) and NEVER leak from Arena 2
+        let mut arena1 = vec![
+            mk(0.0, 2.0, false, false, 0.0),
+            mk(1.0, 3.0, false, true, 10.0), // truncated with V_boot = 10.0
+        ];
+        compute_gae_segment(&mut arena1, gamma, lam);
+        let expected_adv1 = 1.0 + gamma * 10.0 - 3.0; // 7.9
+        assert!(
+            (arena1[1].advantage - expected_adv1).abs() < 1e-5,
+            "Truncated step must bootstrap from V_boot=10.0: got {}, expected {}",
+            arena1[1].advantage,
+            expected_adv1
+        );
+
+        // 2. Concatenating Arena 1 (truncated) + Arena 2 (huge reward +500) must NOT leak into Arena 1!
+        let mut combined = vec![
+            mk(0.0, 2.0, false, false, 0.0),
+            mk(1.0, 3.0, false, true, 10.0),
+            mk(500.0, 1.0, true, false, 0.0), // Arena 2 terminal
+        ];
+        compute_gae_segment(&mut combined, gamma, lam);
+        assert!(
+            (combined[1].advantage - arena1[1].advantage).abs() < 1e-5,
+            "Arena 2 reward must NEVER leak across truncated boundary into Arena 1"
+        );
+        assert!(
+            (combined[0].advantage - arena1[0].advantage).abs() < 1e-5,
+            "Arena 1 earlier step must be unaffected by Arena 2"
+        );
+        // Terminal step must bootstrap from 0.0 (not bootstrap_value)
+        let mut term_seg = vec![mk(5.0, 2.0, true, false, 99.0)];
+        compute_gae_segment(&mut term_seg, gamma, lam);
+        assert!(
+            (term_seg[0].advantage - 3.0).abs() < 1e-5,
+            "Terminated step must use next_val=0.0, got {}",
+            term_seg[0].advantage
+        );
+    }
+
+    #[test]
+    fn test_aim_gradient_masked_when_aim_inactive() {
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(3210);
+        let mut net = SpatialGRUActorCritic::new(&mut rng);
+        let aim_w_before = net.head_aim.w.clone();
+        let aim_b_before = net.head_aim.b.clone();
+        let log_std_before = net.aim_log_std;
+        let move_w_before = net.head_move.w.clone();
+
+        // Pure Self->Shield & Wait/RunePush must be non-directional; Bolt->Fire & Self->Warp must be directional
+        assert!(!is_directional_cast(0, &[crate::runes::Rune::Bolt, crate::runes::Rune::Fire]));
+        assert!(!is_directional_cast(1, &[crate::runes::Rune::SelfCast, crate::runes::Rune::Shield]));
+        assert!(!is_directional_cast(1, &[crate::runes::Rune::SelfCast, crate::runes::Rune::Cleanse]));
+        assert!(is_directional_cast(1, &[crate::runes::Rune::Bolt, crate::runes::Rune::Fire]));
+        assert!(is_directional_cast(1, &[crate::runes::Rune::SelfCast, crate::runes::Rune::Warp]));
+        assert!(is_directional_cast(1, &[crate::runes::Rune::SelfCast, crate::runes::Rune::Hurl]));
+
+        // Build a batch where ALL steps have aim_active == false (Wait / RunePush / Self-buff)
+        let mut batch = Vec::new();
+        let mut obs = SpatialObservation::default();
+        obs.scalar[0] = 0.6;
+        obs.scalar[1] = -0.4;
+        obs.scalar[2] = 0.8;
+        let h = [0.0_f32; GRU_DIM_V2];
+        let mut mask = LiveActionMask::default();
+        mask.rune[0] = true;
+        mask.rune[3] = true;
+        for i in 0..32 {
+            let (act, lp, val, _hn, pool, aim_act) =
+                net.sample_action_with_aim_mask(&obs, &h, &mask, &[], &mut rng);
+            assert!(!aim_act);
+            batch.push(TransitionV2 {
+                spatial_pool: pool,
+                scalar: obs.scalar,
+                h_prev: h,
+                mask,
+                action: act,
+                log_prob: lp,
+                value: val,
+                reward: if i % 2 == 0 { 2.0 } else { -1.0 },
+                done: i == 31,
+                terminated: i == 31,
+                truncated: false,
+                bootstrap_value: 0.0,
+                aim_active: false,
+                advantage: if i % 2 == 0 { 1.5 } else { -1.5 },
+                ret: 1.0,
+                precomputed_gae: true,
+            });
+        }
+        let cfg = RlConfig {
+            epochs: 2,
+            minibatch_size: 32,
+            weight_decay: 0.0,
+            ..Default::default()
+        };
+        let _ = net.ppo_update_faer(&batch, &cfg);
+        assert_eq!(net.head_aim.w, aim_w_before, "head_aim.w must receive exact 0 gradient when aim_active==false");
+        assert_eq!(net.head_aim.b, aim_b_before, "head_aim.b must receive exact 0 gradient when aim_active==false");
+        assert_eq!(net.aim_log_std, log_std_before, "aim_log_std must receive exact 0 gradient when aim_active==false");
+        assert_ne!(net.head_move.w, move_w_before, "Discrete heads must still train normally");
+    }
+
+    #[test]
+    fn test_cleanse_masked_without_debuffs_and_clear_cd() {
+        let mut sim = SimState::new(3211, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+        let cleanse_act = 3 + crate::runes::Rune::Cleanse as usize;
+
+        // 1. Push SelfCast first so Effect runes are grammatically valid
+        assert!(sim.apply_live_rune_action(0, 3 + crate::runes::Rune::SelfCast as u8, 4));
+        sim.mages[0].rune_buf.channel_cd = 0;
+
+        // With NO debuffs, Cleanse MUST be masked out!
+        let mask_clean = compute_live_action_mask(&sim, 0);
+        assert!(!mask_clean.rune[cleanse_act], "Cleanse must be blocked when mage has no debuffs");
+
+        // Apply burning debuff -> Cleanse MUST become available!
+        sim.mages[0].statuses.burning = 3.0;
+        let mask_burn = compute_live_action_mask(&sim, 0);
+        assert!(mask_burn.rune[cleanse_act], "Cleanse must be allowed when burning");
+
+        // Push & cast Self -> Cleanse -> clears burning and triggers cleanse_cd = 4.5s
+        assert!(sim.apply_live_rune_action(0, cleanse_act as u8, 4));
+        sim.mages[0].rune_buf.channel_cd = 0;
+        assert!(sim.apply_live_rune_action(0, 1, 4), "Self->Cleanse should cast when burning");
+        assert!(sim.mages[0].statuses.cleanse_cd >= 4.4, "Cleanse must set 4.5s cooldown");
+        // Even if debuffed again immediately, Cleanse stays blocked while cleanse_cd > 0
+        sim.mages[0].statuses.burning = 3.0;
+        sim.mages[0].rune_buf.global_cd = 0.0;
+        assert!(sim.apply_live_rune_action(0, 3 + crate::runes::Rune::SelfCast as u8, 4));
+        sim.mages[0].rune_buf.channel_cd = 0;
+        let mask_cd = compute_live_action_mask(&sim, 0);
+        assert!(!mask_cd.rune[cleanse_act], "Cleanse must stay blocked while cleanse_cd > 0");
+
+        // 2. CLEAR (action 2) works once, then sets clear_cd = 0.55s and is blocked in mask!
+        let mask_before_clear = compute_live_action_mask(&sim, 0);
+        assert!(mask_before_clear.rune[2], "CLEAR should be allowed when buffer non-empty and clear_cd==0");
+        assert!(sim.apply_live_rune_action(0, 2, 4));
+        assert!(sim.mages[0].statuses.clear_cd >= 0.54, "CLEAR must set 0.55s cooldown");
+        assert!(sim.apply_live_rune_action(0, 3 + crate::runes::Rune::Bolt as u8, 4));
+        let mask_after_clear = compute_live_action_mask(&sim, 0);
+        assert!(!mask_after_clear.rune[2], "CLEAR must be masked out while clear_cd > 0");
+        assert!(!sim.apply_live_rune_action(0, 2, 4), "CLEAR must be rejected while clear_cd > 0");
     }
 }

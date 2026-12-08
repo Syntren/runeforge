@@ -872,6 +872,7 @@ impl SimState {
         let mut dot_damage: Vec<(usize, Option<usize>, f32)> = Vec::new();
         let mut wall_slams: Vec<(usize, Option<usize>, f32, f32, f32)> = Vec::new();
         let now = self.time;
+        let max_cursor_y = self.terrain.playable_max_y();
         for idx in 0..self.mages.len() {
             if !self.mages[idx].alive {
                 continue;
@@ -900,7 +901,7 @@ impl SimState {
             }
             m.hand_glow = (m.hand_glow - FIXED_DT * 2.5).max(0.0);
 
-            m.steer_cursor_toward(inp.aim_target_x, inp.aim_target_y, FIXED_DT);
+            m.steer_cursor_toward_clamped(inp.aim_target_x, inp.aim_target_y, FIXED_DT, max_cursor_y);
 
             if wet_here && m.statuses.cleanse_immunity <= 0.0 {
                 m.statuses.wet = m.statuses.wet.max(3.5);
@@ -1854,5 +1855,42 @@ x: 1000.0, y: 700.0, vx: 200.0, vy: 0.0, radius: 18.0, mass: 2.0,
         gui.apply_damage(1, Some(0), 55.0);
         assert!(!gui.visual_events.is_empty(), "GUI mode must record damage popup");
         assert!(gui.pending_shake > 0.0, "GUI mode must trigger shake on crit");
+    }
+
+    #[test]
+    fn test_cursor_never_enters_bedrock_all_5_biomes() {
+        for biome in Biome::ALL {
+            let mut sim = SimState::new(777, ArenaMode::Duel1v1, biome);
+            let max_y = sim.terrain.playable_max_y();
+            assert!(
+                max_y <= WORLD_H - 120.0 + 1e-3,
+                "Biome {:?} playable_max_y={} should stay strictly above bottom bedrock",
+                biome,
+                max_y
+            );
+            // Push mage near the bottom and aim straight down past WORLD_H
+            sim.mages[0].y = max_y - 30.0;
+            let mut inputs = [MageInput::default(); 2];
+            inputs[0].aim_target_x = sim.mages[0].x;
+            inputs[0].aim_target_y = WORLD_H + 500.0;
+            for _ in 0..10 {
+                sim.step_with_inputs(&inputs);
+            }
+            assert!(
+                sim.mages[0].aim_y <= max_y + 1e-3,
+                "Biome {:?}: cursor aim_y={} exceeded playable_max_y={}",
+                biome,
+                sim.mages[0].aim_y,
+                max_y
+            );
+            assert_ne!(
+                sim.terrain.get_world(sim.mages[0].aim_x, sim.mages[0].aim_y),
+                Material::Bedrock,
+                "Biome {:?}: cursor landed inside Material::Bedrock at ({}, {})",
+                biome,
+                sim.mages[0].aim_x,
+                sim.mages[0].aim_y
+            );
+        }
     }
 }

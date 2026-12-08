@@ -98,6 +98,16 @@ pub fn compute_live_action_mask(sim: &SimState, mage_id: usize) -> LiveActionMas
             rune[1] = false;
         }
     }
+    if m.statuses.cleanse_cd > 0.0 || !m.statuses.has_any_debuff() {
+        let cl_act = 3 + crate::runes::Rune::Cleanse as usize;
+        rune[cl_act] = false;
+        if m.rune_buf.runes.contains(&crate::runes::Rune::Cleanse) {
+            rune[1] = false;
+        }
+    }
+    if m.statuses.clear_cd > 0.0 {
+        rune[2] = false;
+    }
     LiveActionMask { rune }
 }
 

@@ -14,7 +14,7 @@ use std::path::PathBuf;
 #[command(
     name = "runeforge",
     version,
-    about = "RuneForge v3.2.0: 2D Deep RL Mage Arena with Single-Hand 44-Rune Physical Weaving, All-Seeing Vision & 3-Layer Physics"
+    about = "RuneForge v3.2.1: 2D Deep RL Mage Arena with Single-Hand 44-Rune Physical Weaving, Persistent Arenas & Masked Aim"
 )]
 struct Cli {
     /// Run reproducible headless benchmarks instead of launching the GUI
@@ -156,7 +156,7 @@ fn main() {
             .minutes
             .map(|m| m.saturating_mul(60))
             .unwrap_or(cli.time_budget);
-        let updates = cli.updates.unwrap_or(0);
+        let updates = cli.updates;
 
         let sensei_setting = match cli.sensei.to_lowercase().as_str() {
             "1" | "t1" | "novice" => SenseiSetting::Fixed(SenseiTier::T1Novice),

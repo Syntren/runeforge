@@ -2083,7 +2083,7 @@ impl RuneForgeApp {
                             move_dir,
                             jump: self.input.jump,
                             aim_target_x: p1_world_x.clamp(24.0, WORLD_W - 24.0),
-                            aim_target_y: p1_world_y.clamp(24.0, WORLD_H - 96.0),
+                            aim_target_y: p1_world_y.clamp(24.0, self.sim.terrain.playable_max_y()),
                             hand_cast: 0,
                             rune_action,
                         }
@@ -2431,7 +2431,7 @@ impl ApplicationHandler for RuneForgeApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gpu.is_none() {
             let attrs = Window::default_attributes()
-                .with_title("RuneForge v3.2.0 — Direct 2D Aim, Physical Terrain Chunks & 4-Tier Sensei")
+                .with_title("RuneForge v3.2.1 — Persistent RL Arenas, Masked Aim & Cleanse/Bedrock Fixes")
                 .with_inner_size(LogicalSize::new(1440.0, 860.0));
             let window = Arc::new(
                 event_loop

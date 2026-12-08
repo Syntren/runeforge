@@ -163,6 +163,13 @@ fn bench_ppo_update_v2(seed: u64) -> f64 {
             value: 0.4,
             reward: if i % 17 == 0 { 0.3 } else { -0.01 },
             done: i % 256 == 255,
+            terminated: i % 256 == 255,
+            truncated: false,
+            bootstrap_value: 0.0,
+            aim_active: i % 8 == 0,
+            advantage: 0.0,
+            ret: 0.0,
+            precomputed_gae: false,
         });
     }
     let cfg = RlConfig {

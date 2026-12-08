@@ -30,6 +30,10 @@ pub struct StatusEffects {
     pub reflect_cd: f32,
     #[serde(default)]
     pub dodge_timer: f32,
+    #[serde(default)]
+    pub cleanse_cd: f32,
+    #[serde(default)]
+    pub clear_cd: f32,
 }
 
 impl StatusEffects {
@@ -49,6 +53,18 @@ impl StatusEffects {
         self.reflect_timer = (self.reflect_timer - dt).max(0.0);
         self.reflect_cd = (self.reflect_cd - dt).max(0.0);
         self.dodge_timer = (self.dodge_timer - dt).max(0.0);
+        self.cleanse_cd = (self.cleanse_cd - dt).max(0.0);
+        self.clear_cd = (self.clear_cd - dt).max(0.0);
+    }
+
+    #[inline]
+    pub fn has_any_debuff(&self) -> bool {
+        self.burning > 0.0
+            || self.wet > 0.0
+            || self.chilled > 0.0
+            || self.frozen > 0.0
+            || self.corroded > 0.0
+            || self.silenced > 0.0
     }
 
     pub fn cleanse(&mut self) {
@@ -254,7 +270,13 @@ impl MageState {
     }
 
     /// Direct bounded 2D cursor positioning (radius 20..=620 px, strictly clamped inside arena above bedrock).
-    pub fn steer_cursor_toward(&mut self, target_x: f32, target_y: f32, _dt: f32) {
+    pub fn steer_cursor_toward(&mut self, target_x: f32, target_y: f32, dt: f32) {
+        self.steer_cursor_toward_clamped(target_x, target_y, dt, WORLD_H - 96.0);
+    }
+
+    /// Direct bounded 2D cursor positioning with exact per-biome `max_y` ceiling above solid Bedrock.
+    pub fn steer_cursor_toward_clamped(&mut self, target_x: f32, target_y: f32, _dt: f32, max_y: f32) {
+        let clamp_max_y = max_y.clamp(24.0, WORLD_H - 24.0);
         let mut dx = target_x - self.x;
         let mut dy = target_y - self.y;
         let dist = (dx * dx + dy * dy).sqrt();
@@ -269,7 +291,7 @@ impl MageState {
             dy *= s;
         }
         let tx = (self.x + dx).clamp(24.0, WORLD_W - 24.0);
-        let ty = (self.y + dy).clamp(24.0, WORLD_H - 96.0);
+        let ty = (self.y + dy).clamp(24.0, clamp_max_y);
 
         let step_dx = tx - self.aim_x;
         let step_dy = ty - self.aim_y;
@@ -280,7 +302,7 @@ impl MageState {
         } else {
             let k = CURSOR_MAX_STEP_PER_TICK / step_d;
             self.aim_x = (self.aim_x + step_dx * k).clamp(24.0, WORLD_W - 24.0);
-            self.aim_y = (self.aim_y + step_dy * k).clamp(24.0, WORLD_H - 96.0);
+            self.aim_y = (self.aim_y + step_dy * k).clamp(24.0, clamp_max_y);
         }
 
         // Enforce radius & arena bounds after step
@@ -290,7 +312,7 @@ impl MageState {
         if rd > CURSOR_MAX_RADIUS {
             let s = CURSOR_MAX_RADIUS / rd;
             self.aim_x = (self.x + rx * s).clamp(24.0, WORLD_W - 24.0);
-            self.aim_y = (self.y + ry * s).clamp(24.0, WORLD_H - 96.0);
+            self.aim_y = (self.y + ry * s).clamp(24.0, clamp_max_y);
         }
         let fx = self.aim_x - self.x;
         let fy = self.aim_y - self.y;

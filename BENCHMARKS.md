@@ -211,3 +211,24 @@ Measured on the same Intel Core i7-1165G7 (`RUSTFLAGS='-C target-cpu=native' car
   - `TopElo`: `1165.3` (peak `1201.6`) | **`Mean Dmg Dealt/Tk`: `16.9 / 175.7`** (`2.8×` vs v3.1.0 `6.0`)
   - `AvgSpellLen`: `2.46` | `ActiveRunes (>1%)`: `14/44` | **Top-10 Runes**: `Bolt (30.6%), Fire (14.0%), Self (10.0%), Lightning (9.4%), Accelerate (8.8%), Cleanse (5.5%), Wind (5.3%), Ice (3.5%), Shatter (2.6%), Earth (2.3%)` (`Shield` turtle exploit eliminated!)
 - **Unit & GPU WGSL Validation Tests**: **`51/51 passed`**, `0` compiler warnings.
+
+---
+
+## 12. RuneForge v3.2.1 Verification & Direct A/B Proof (BC-Only vs BC + 200 PPO Updates)
+
+Measured on the same Intel Core i7-1165G7 (`RUSTFLAGS='-C target-cpu=native' cargo build --release`, `seed = 42`, `envs = 16`, `--mode all`):
+
+- **Point A (`BC-Only`, 0 PPO updates)**: `--train --fresh --bc-steps 8000 --bc-epochs 10 --updates 0 --envs 16`
+  - BC Pretrain: `2.20 s` | `BC_Loss = 3.5218` | `Rune_Acc = 73.6%` | `WR vs Sensei = 50.0%`
+  - **40-Match Gauntlet (`T1–T4`)**: `SenseiWR_40 = 17.5%` (`Left: 20.0% | Right: 15.0%`) | `T1 30.0% | T2 10.0% | T3 20.0% | T4 10.0%` | **`Mean Dmg Dealt/Tk = 6.5 / 161.1`**
+  - **10-Match Telemetry vs `T1 Novice`**: `Wait = 103.6/match`, `CLEAR = 4.0`, `Cleanse = 0.5`, `CAST_Off = 6.1`, `mean_ang_err = 8.8°`, `aim_y >= WORLD_H - 100: 0.0%`
+- **Point B (`BC + 200 PPO Updates`, Persistent Arenas + Exact Truncated GAE + Masked `head_aim`)**: `--train --resume /tmp/v321_bc0.rfv2 --bc-steps 0 --profile-train --mode all --updates 200 --envs 16`
+  - **200-Update Throughput (profiled)**: **`25,501 arena_steps/s`** | **`76,513 agent_steps/s`** (`45,110.5 ms` active compute; `23,495 arena_steps/s` / `70,497 agent_steps/s` end-to-end in `48.96 s`, `1,158,344 env steps`, `Sim 5h 23m`)
+    - `sim_step`: `11,226.25 ms` (`24.9%`)
+    - `obs_and_spatial_grid`: `2,243.17 ms` (`5.0%`)
+    - `policy_forward_rollout`: `19,197.48 ms` (`42.6%`)
+    - `ppo_backward_and_optim`: `12,011.61 ms` (`26.6%`)
+    - `sensei_eval_overhead`: `431.94 ms` (`1.0%`)
+  - **40-Match Gauntlet (`T1–T4`)**: **`SenseiWR_40 = 22.5%`** (`Left: 25.0% | Right: 20.0%`, `+5.0 pp` over Point A) | `T1 30.0% | T2 30.0% | T3 0.0% | T4 30.0%` | **`Mean Dmg Dealt/Tk = 13.2 / 157.3`** (**`2.03×` damage dealt** vs Point A `6.5`, lower damage taken)
+  - **10-Match Telemetry vs `T1 Novice`**: `Wait = 63.3/match` (`-39%` vs Point A, `-57%` vs v3.2.0 `145.8`), `CLEAR = 4.9`, `Cleanse = 0.6` (`-85%` vs v3.2.0 `4.1`), `CAST_Off = 5.2` (`4.3×` vs v3.2.0 `1.2`), `mean_ang_err = 21.6°` (improved from `31.1°` in v3.2.0), `aim_y >= WORLD_H - 100: 0.0%`
+- **Unit & GPU WGSL Validation Tests**: **`55/55 passed`**, `0` compiler warnings.

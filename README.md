@@ -1,10 +1,16 @@
-# RuneForge (v3.2.0)
+# RuneForge (v3.2.1)
 
 **RuneForge** is a high-performance 2D Deep RL elemental mage combat arena built from scratch in **100% stable Rust**. Mages weave custom spells **live during combat from all 44 physical runes** in a single focused weaving buffer, aim with **direct bounded 2D cursor control**, cancel spells instantaneously with tactical `CLEAR`, shatter platforms into **real material `TerrainChunk`s**, fight across a **4-Tier Sensei Ladder (`T1 Novice` → `T4 Grandmaster`)**, and render inside a **Dark Arcane** custom 4-pass `wgpu` WGSL pipeline.
 
 ---
 
-## Highlights (v2.0.0 – v3.2.0)
+## Highlights (v2.0.0 – v3.2.1)
+
+- **v3.2.1 Persistent RL Arenas, Exact Truncated GAE/T-BPTT, Masked `head_aim`, Anti-Spam `Cleanse`/`CLEAR` & Per-Biome Bedrock Clamp**:
+  - **Persistent Training Arenas (`Vec<PersistentTrainEnv>`) & Exact GAE/T-BPTT**: 16 parallel arenas persist across PPO updates and reset only on true `sim.round_over`. GAE is computed per `(env, slot)` before merging, bootstrapping `V(s_T, h_T)` on rollout truncation (`truncated && !terminated`) and resetting to `0.0` on true termination, with zero cross-arena value or T-BPTT leakage.
+  - **Directional-Cast Masked `head_aim` Gradients & Sharper Eval**: `head_aim` and `aim_log_std` receive gradients strictly on directional casts (`is_directional_cast`) normalized by active cast count, with fresh post-BC AdamW moments and tighter `act_eval` sampling (`T = 0.30`).
+  - **Anti-Spam `Cleanse` (`4.5s` CD, blocked without debuffs) & `CLEAR` (`0.55s` CD)**: prevents empty `Cleanse`/`CLEAR` farming while preserving instant tactical cancels; `Sensei T3/T4` triggers `CLEAR` only on direct incoming threats within `160 px`.
+  - **Exact Per-Biome Bedrock Clamp (`TerrainGrid::playable_max_y()`)**: clamps AI and `Play P1` cursors `16 px` above each biome's solid `Material::Bedrock` floor (`WORLD_H - 120` on *Shattered Sky Islands*).
 
 - **v3.2.0 Direct 2D Cursor, Instant `CLEAR`, Fracturing `TerrainChunk`s, Anti-Turtle Balance & 4-Tier Sensei Ladder**:
   - **Direct Bounded 2D Cursor (`620 px` radius)**: replaces sluggish angular inertia with direct `(dx, dy)` targeting (`260 px/tick` max step) strictly clamped inside the arena above bedrock (`x ∈ [24, W-24], y ∈ [24, H-96]`).
@@ -52,7 +58,7 @@ cargo run --release -- --train --fresh --minutes 10 --sensei auto --save pro_v3
 cargo run --release -- --train --resume pro_v3 --updates 300 --profile-train --save pro_v3_cont
 cargo run --release -- --eval pro_v3
 
-# Run all 51 unit & GPU WGSL validation tests
+# Run all 55 unit & GPU WGSL validation tests
 cargo test --release
 
 # Build with native AVX2/FMA/AVX-512 optimizations & run benchmarks

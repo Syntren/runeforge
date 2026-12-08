@@ -7,7 +7,7 @@ use std::time::Instant;
 
 #[derive(Debug, Clone)]
 pub struct CliTrainConfig {
-    pub updates: usize,
+    pub updates: Option<usize>,
     pub time_budget_secs: u64,
     pub profile_train: bool,
     pub save_path: PathBuf,
@@ -64,15 +64,15 @@ pub fn run_cli_training(cfg: CliTrainConfig) -> Result<(), String> {
             cfg.reset_optimizer
         );
     } else {
-        let upd_str = if cfg.updates == 0 && cfg.time_budget_secs == 0 {
+        let upd_str = if cfg.updates.is_none() && cfg.time_budget_secs == 0 {
             "unlimited (Ctrl+C)".to_string()
         } else if cfg.time_budget_secs > 0 {
             format!("{}s budget", cfg.time_budget_secs)
         } else {
-            format!("{} updates", cfg.updates)
+            format!("{} updates", cfg.updates.unwrap_or(0))
         };
         println!(
-            "[CLI] Starting fresh RuneForge v3.2.0 training | pop={} | mode={:?} | envs={} | {} | bc_steps={} | save={}",
+            "[CLI] Starting fresh RuneForge v3.2.1 training | pop={} | mode={:?} | envs={} | {} | bc_steps={} | save={}",
             LEAGUE_SIZE,
             cfg.mode,
             cfg.envs,
@@ -112,10 +112,9 @@ pub fn run_cli_training(cfg: CliTrainConfig) -> Result<(), String> {
     let envs = cfg.envs.max(1);
     let steps_per_arena = 360usize;
     let mut agg_prof = TrainStepProfile::default();
-    let max_updates = if cfg.time_budget_secs > 0 || cfg.updates == 0 {
-        usize::MAX
-    } else {
-        cfg.updates
+    let max_updates = match cfg.updates {
+        Some(n) => n,
+        None => usize::MAX,
     };
     let mut done_updates = 0usize;
 
@@ -217,7 +216,7 @@ pub fn run_cli_training(cfg: CliTrainConfig) -> Result<(), String> {
         let _ = league.save_best_champion(report.sensei_wr_30);
     }
 
-    println!("\n=== RuneForge v3.2.0 CLI Training Summary ===");
+    println!("\n=== RuneForge v3.2.1 CLI Training Summary ===");
     println!("  Saved checkpoint : {}", cfg.save_path.display());
     println!("  Train Elapsed    : {:.2} s ({} updates)", train_elapsed, done_updates);
     println!(

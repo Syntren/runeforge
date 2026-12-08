@@ -123,6 +123,7 @@ pub struct TerrainGrid {
     pub global_solid: [f32; 128],
     pub global_metal: [f32; 128],
     pub global_cache_dirty: bool,
+    pub playable_max_y: f32,
     collapse_solid: Vec<u8>,
     collapse_stamp: Vec<u32>,
     collapse_cur_stamp: u32,
@@ -141,6 +142,7 @@ impl TerrainGrid {
             global_solid: [0.0; 128],
             global_metal: [0.0; 128],
             global_cache_dirty: true,
+            playable_max_y: WORLD_H - 96.0,
             collapse_solid: vec![0; mn],
             collapse_stamp: vec![0; mn],
             collapse_cur_stamp: 1,
@@ -181,6 +183,12 @@ impl TerrainGrid {
             }
         }
         self.global_cache_dirty = false;
+    }
+
+    /// Exact maximum playable cursor Y (16 px above the continuous solid Bedrock floor, or WORLD_H - 120 on Shattered Sky Islands).
+    #[inline]
+    pub fn playable_max_y(&self) -> f32 {
+        self.playable_max_y
     }
 
     #[inline]
@@ -995,6 +1003,28 @@ impl TerrainGrid {
                     (1260.0, 660.0),
                     (1940.0, 660.0),
                 ]
+            }
+        };
+        self.playable_max_y = if biome == Biome::ShatteredSkyIslands {
+            WORLD_H - 120.0
+        } else {
+            let mut floor_gy: Option<usize> = None;
+            for gy in 200..GRID_H {
+                let row = gy * GRID_W;
+                let mut bedrock_cnt = 0usize;
+                for gx in 100..700 {
+                    if self.cells[row + gx] == Material::Bedrock {
+                        bedrock_cnt += 1;
+                    }
+                }
+                if bedrock_cnt >= 200 {
+                    floor_gy = Some(gy);
+                    break;
+                }
+            }
+            match floor_gy {
+                Some(gy) => (gy as f32) * CELL_SIZE - 16.0,
+                None => WORLD_H - 120.0,
             }
         };
         self.structure_dirty = false;

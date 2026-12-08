@@ -127,10 +127,14 @@ impl SimState {
             return false;
         }
         if action == 2 {
+            if self.mages[mage_id].statuses.clear_cd > 0.0 {
+                return false;
+            }
             let was_len = self.mages[mage_id].rune_buf.runes.len();
             let (mx, my) = (self.mages[mage_id].x, self.mages[mage_id].y);
             self.mages[mage_id].rune_buf.clear();
             self.mages[mage_id].rune_buf.channel_cd = 0;
+            self.mages[mage_id].statuses.clear_cd = 0.55;
             if was_len >= 2 && self.record_visual_events {
                 self.clash_flashes.push(ClashFlash {
                     x: mx,
@@ -173,6 +177,9 @@ impl SimState {
             if comp.runes.contains(&Rune::Shield) && (m.statuses.shield_cd > 0.0 || m.statuses.shield_hp > 10.0) {
                 return false;
             }
+            if comp.runes.contains(&Rune::Cleanse) && (m.statuses.cleanse_cd > 0.0 || !m.statuses.has_any_debuff()) {
+                return false;
+            }
             let mut dx = m.aim_x - m.x;
             let mut dy = m.aim_y - m.y;
             let len = (dx * dx + dy * dy).sqrt().max(1.0);
@@ -210,6 +217,9 @@ impl SimState {
             if has_shield {
                 gcd = gcd.max(2.0);
                 m.statuses.shield_cd = 5.5;
+            }
+            if compiled.runes.contains(&Rune::Cleanse) {
+                m.statuses.cleanse_cd = 4.5;
             }
             m.rune_buf.clear();
             m.rune_buf.global_cd = gcd;

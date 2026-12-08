@@ -57,6 +57,9 @@ pub struct UiState {
     pub selected_mode: ArenaMode,
     pub run_training_gen: bool,
     pub run_sensei_warmup: bool,
+    pub continue_train_req: bool,
+    pub start_fresh_train_req: bool,
+    pub diversify_clones_req: bool,
     pub status_msg: String,
     pub p1_off_mode: OffHandMode,
     pub p1_weave_off_hand: bool,
@@ -117,6 +120,9 @@ impl Default for UiState {
             selected_mode: ArenaMode::Duel1v1, // Default startup mode: 1v1 Duel!
             run_training_gen: false,
             run_sensei_warmup: false,
+            continue_train_req: false,
+            start_fresh_train_req: false,
+            diversify_clones_req: false,
             status_msg: String::new(),
             p1_off_mode: OffHandMode::Converge,
             p1_weave_off_hand: false,
@@ -129,7 +135,7 @@ impl Default for UiState {
                 FighterController::NeuralNet(2),
                 FighterController::NeuralNet(3),
             ],
-            save_model_name: "my_mage_v1".to_string(),
+            save_model_name: String::new(),
             save_model_desc: "Live 40-rune mage".to_string(),
             save_agent_idx: 0,
             manual_load_path: String::new(),
@@ -190,7 +196,7 @@ pub fn draw_ui(
     egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
         // ROW 1: Navigation tabs + always-visible Save/Load buttons + Active Trainer Badge
         ui.horizontal_wrapped(|ui| {
-            ui.strong("RuneForge v2.2.1");
+            ui.strong("RuneForge v2.2.2");
             ui.separator();
 
             for (tab, label) in [
@@ -416,6 +422,28 @@ pub fn draw_ui(
         });
     }
 
+    // Legacy Clone Warning Banner (e.g. old checkpoints with Kaelen 526 / 543 / 547)
+    if league.clones_detected_warning {
+        egui::TopBottomPanel::top("clone_warning_banner").show(ctx, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(
+                    egui::Color32::from_rgb(255, 195, 75),
+                    "Legacy cloned checkpoint detected — restored unique names (Vaelor / Nyxis / Kaelen / Sorin). Click to diversify weights before further training:",
+                );
+                if ui
+                    .button(
+                        egui::RichText::new("Diversify Clones")
+                            .strong()
+                            .color(egui::Color32::from_rgb(120, 245, 165)),
+                    )
+                    .clicked()
+                {
+                    ui_state.diversify_clones_req = true;
+                }
+            });
+        });
+    }
+
     // Prominent Toast Notification Banner
     if ui_state.toast_timer > 0.0 && !ui_state.toast_msg.is_empty() {
         egui::TopBottomPanel::top("toast_banner").show(ctx, |ui| {
@@ -488,6 +516,112 @@ pub fn draw_ui(
     }
 }
 
+fn fighter_short_label(
+    ctrl: &FighterController,
+    league: &LeagueManager,
+    loaded: &[ModelSnapshot],
+) -> String {
+    match ctrl {
+        FighterController::NeuralNet(idx) => {
+            if let Some(a) = league.agents.get(*idx) {
+                format!("{} (Elo {:.0})", a.name, a.elo)
+            } else {
+                format!("Agent {}", idx + 1)
+            }
+        }
+        FighterController::LoadedModel(idx) => {
+            if let Some(m) = loaded.get(*idx) {
+                format!("* {} (Elo {:.0})", m.name, m.elo)
+            } else {
+                "Loaded Model".to_string()
+            }
+        }
+        FighterController::SenseiScript => "Sensei v2 [Script]".to_string(),
+        FighterController::HumanP1 => "Human [Play P1]".to_string(),
+    }
+}
+
+fn draw_fighter_picker_combo(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    slot: usize,
+    width: f32,
+    league: &LeagueManager,
+    ui_state: &mut UiState,
+) {
+    let cur_label = fighter_short_label(
+        &ui_state.fighter_controllers[slot],
+        league,
+        &ui_state.loaded_models,
+    );
+    let mut changed = false;
+    egui::ComboBox::from_id_salt(id_salt)
+        .width(width)
+        .selected_text(cur_label)
+        .show_ui(ui, |ui| {
+            for (ai, ag) in league.agents.iter().enumerate() {
+                let col = egui::Color32::from_rgb(
+                    (ag.color[0] * 255.0) as u8,
+                    (ag.color[1] * 255.0) as u8,
+                    (ag.color[2] * 255.0) as u8,
+                );
+                let txt = egui::RichText::new(format!("{} (Elo {:.0})", ag.name, ag.elo)).color(col);
+                if ui
+                    .selectable_label(
+                        ui_state.fighter_controllers[slot] == FighterController::NeuralNet(ai),
+                        txt,
+                    )
+                    .clicked()
+                {
+                    ui_state.fighter_controllers[slot] = FighterController::NeuralNet(ai);
+                    changed = true;
+                }
+            }
+            if !ui_state.loaded_models.is_empty() {
+                ui.separator();
+                for (mi, md) in ui_state.loaded_models.iter().enumerate() {
+                    let lbl = format!("* {} (Elo {:.0})", md.name, md.elo);
+                    if ui
+                        .selectable_label(
+                            ui_state.fighter_controllers[slot] == FighterController::LoadedModel(mi),
+                            egui::RichText::new(lbl).color(egui::Color32::from_rgb(255, 210, 115)),
+                        )
+                        .clicked()
+                    {
+                        ui_state.fighter_controllers[slot] = FighterController::LoadedModel(mi);
+                        changed = true;
+                    }
+                }
+            }
+            ui.separator();
+            if ui
+                .selectable_label(
+                    ui_state.fighter_controllers[slot] == FighterController::SenseiScript,
+                    "Sensei v2 [Script]",
+                )
+                .clicked()
+            {
+                ui_state.fighter_controllers[slot] = FighterController::SenseiScript;
+                changed = true;
+            }
+            if slot == 0
+                && ui
+                    .selectable_label(
+                        ui_state.fighter_controllers[slot] == FighterController::HumanP1,
+                        "Human [Play P1]",
+                    )
+                    .clicked()
+            {
+                ui_state.fighter_controllers[slot] = FighterController::HumanP1;
+                ui_state.selected_mode = ArenaMode::PlayP1;
+                changed = true;
+            }
+        });
+    if changed {
+        ui_state.reset_requested = true;
+    }
+}
+
 fn draw_arena_overlay(
     ctx: &egui::Context,
     sim: &SimState,
@@ -495,6 +629,53 @@ fn draw_arena_overlay(
     ui_state: &mut UiState,
     cam_rect_world: [f32; 4],
 ) {
+    // Inline Matchup Picker Bar right at the top of Arena tab (elementa-rl style)
+    let is_tourney_active = ui_state.tournament.as_ref().map(|t| t.active).unwrap_or(false);
+    if !is_tourney_active {
+        egui::TopBottomPanel::top("arena_matchup_bar").show(ctx, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                match ui_state.selected_mode {
+                    ArenaMode::Team2v2 | ArenaMode::Ffa4 => {
+                        for slot in 0..4 {
+                            ui.small(format!("F{}:", slot + 1));
+                            draw_fighter_picker_combo(
+                                ui,
+                                &format!("inline_f_{slot}"),
+                                slot,
+                                132.0,
+                                league,
+                                ui_state,
+                            );
+                            if ui_state.selected_mode == ArenaMode::Team2v2 && slot == 1 {
+                                ui.strong("VS");
+                            }
+                        }
+                        if ui.button("Fight!").clicked() {
+                            ui_state.reset_requested = true;
+                        }
+                    }
+                    _ => {
+                        ui.small("Fighter 1:");
+                        draw_fighter_picker_combo(ui, "inline_f_0", 0, 158.0, league, ui_state);
+                        ui.strong("VS");
+                        ui.small("Fighter 2:");
+                        draw_fighter_picker_combo(ui, "inline_f_1", 1, 158.0, league, ui_state);
+                        if ui.button("Swap").clicked() {
+                            ui_state.fighter_controllers.swap(0, 1);
+                            ui_state.reset_requested = true;
+                        }
+                        if ui
+                            .button(egui::RichText::new("Fight!").strong().color(egui::Color32::from_rgb(130, 240, 165)))
+                            .clicked()
+                        {
+                            ui_state.reset_requested = true;
+                        }
+                    }
+                }
+            });
+        });
+    }
+
     let show_live_bar = ui_state.selected_mode == ArenaMode::PlayP1
         || ui_state.selected_mode == ArenaMode::Sandbox
         || ui_state.fighter_controllers[0] == FighterController::HumanP1;
@@ -1009,7 +1190,45 @@ fn draw_league_tab(ctx: &egui::Context, league: &mut LeagueManager, ui_state: &m
 
 fn draw_models_tab(ctx: &egui::Context, league: &mut LeagueManager, ui_state: &mut UiState) {
     egui::CentralPanel::default().show(ctx, |ui| {
-        ui.heading("Models & Train — Save, Resume Training & Fine-Tune Controls");
+        ui.horizontal_wrapped(|ui| {
+            ui.heading("Models & Train");
+            ui.separator();
+            if ui
+                .button(
+                    egui::RichText::new("Continue Training")
+                        .strong()
+                        .color(egui::Color32::from_rgb(110, 245, 160)),
+                )
+                .on_hover_text("Resume current/latest league and start TURBO TRAIN with auto-save")
+                .clicked()
+            {
+                ui_state.continue_train_req = true;
+            }
+            if ui
+                .button(
+                    egui::RichText::new("Start Fresh (4 New Mages)")
+                        .strong()
+                        .color(egui::Color32::from_rgb(130, 210, 255)),
+                )
+                .on_hover_text("Start 4 fresh independent agents (Vaelor, Nyxis, Kaelen, Sorin) with BC warmup + TURBO TRAIN")
+                .clicked()
+            {
+                ui_state.start_fresh_train_req = true;
+            }
+            if league.clones_detected_warning {
+                if ui
+                    .button(
+                        egui::RichText::new("Diversify Clones")
+                            .strong()
+                            .color(egui::Color32::GOLD),
+                    )
+                    .clicked()
+                {
+                    ui_state.diversify_clones_req = true;
+                }
+            }
+        });
+        ui.separator();
         ui.columns(2, |cols| {
             // LEFT COLUMN: Save / Auto-Save + Fine-Tune Controls + Live Training Curves + Fighter Assignment
             egui::ScrollArea::vertical()
@@ -1019,8 +1238,11 @@ fn draw_models_tab(ctx: &egui::Context, league: &mut LeagueManager, ui_state: &m
                     ui.group(|ui| {
                         ui.strong("1. Save Checkpoints (models/*.rfv2)");
                         ui.horizontal(|ui| {
-                            ui.label("Name:");
-                            ui.text_edit_singleline(&mut ui_state.save_model_name);
+                            ui.label("Name (auto .rfv2):");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut ui_state.save_model_name)
+                                    .hint_text("e.g. pro1 (blank = auto gen/elo)"),
+                            );
                         });
                         ui.horizontal(|ui| {
                             ui.label("Note:");

@@ -53,13 +53,19 @@ pub fn run_cli_training(cfg: CliTrainConfig) -> Result<(), String> {
             cfg.reset_optimizer
         );
     } else {
+        let upd_str = if cfg.updates == 0 && cfg.time_budget_secs == 0 {
+            "unlimited (Ctrl+C)".to_string()
+        } else if cfg.time_budget_secs > 0 {
+            format!("{}s budget", cfg.time_budget_secs)
+        } else {
+            format!("{} updates", cfg.updates)
+        };
         println!(
-            "[CLI] Starting fresh RuneForge v2.2.1 training | pop={} | mode={:?} | envs={} | updates={} | budget={}s | bc_steps={} | save={}",
+            "[CLI] Starting fresh RuneForge v2.2.2 training | pop={} | mode={:?} | envs={} | {} | bc_steps={} | save={}",
             LEAGUE_SIZE,
             cfg.mode,
             cfg.envs,
-            cfg.updates,
-            cfg.time_budget_secs,
+            upd_str,
             cfg.bc_steps,
             cfg.save_path.display()
         );
@@ -95,7 +101,7 @@ pub fn run_cli_training(cfg: CliTrainConfig) -> Result<(), String> {
     let envs = cfg.envs.max(1);
     let steps_per_arena = 360usize;
     let mut agg_prof = TrainStepProfile::default();
-    let max_updates = if cfg.time_budget_secs > 0 {
+    let max_updates = if cfg.time_budget_secs > 0 || cfg.updates == 0 {
         usize::MAX
     } else {
         cfg.updates
@@ -198,7 +204,7 @@ pub fn run_cli_training(cfg: CliTrainConfig) -> Result<(), String> {
         let _ = league.save_best_champion(report.sensei_wr_30);
     }
 
-    println!("\n=== RuneForge v2.2.1 CLI Training Summary ===");
+    println!("\n=== RuneForge v2.2.2 CLI Training Summary ===");
     println!("  Saved checkpoint : {}", cfg.save_path.display());
     println!("  Train Elapsed    : {:.2} s ({} updates)", train_elapsed, done_updates);
     println!(

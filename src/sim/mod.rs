@@ -1048,4 +1048,41 @@ mod tests {
             dist
         );
     }
+
+    #[test]
+    fn test_reflect_cooldown_prevents_mana_starvation() {
+        let mut sim = SimState::new(88, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+        sim.mages[0].mana = 150.0;
+        // Weave Self -> Reflect on Off Hand and CAST
+        assert!(sim.mages[0].off_buf.push_rune(Rune::SelfCast, 6));
+        sim.mages[0].off_buf.channel_cd = 0;
+        assert!(sim.mages[0].off_buf.push_rune(Rune::Reflect, 6));
+        assert!(sim.apply_live_rune_action(0, true, 1, OffHandMode::Guard, 6));
+        assert!(
+            sim.mages[0].statuses.reflect_cd >= 2.0,
+            "Reflect cooldown must be >= 2.0s, got {:.2}",
+            sim.mages[0].statuses.reflect_cd
+        );
+        assert!(
+            sim.mages[0].off_buf.global_cd >= 2.0,
+            "Reflect hand global_cd must be >= 2.0s, got {:.2}",
+            sim.mages[0].off_buf.global_cd
+        );
+
+        // Advance 1.0s (60 ticks): Reflect must STILL be blocked from re-casting!
+        for _ in 0..60 {
+            sim.step();
+        }
+        let mask = crate::rl::compute_live_action_mask(&sim, 0);
+        assert!(
+            !mask.off_rune[3 + Rune::Reflect as usize],
+            "Reflect must stay masked out at 1.0s (cooldown >= 2.0s)"
+        );
+        sim.mages[0].off_buf.runes = vec![Rune::SelfCast, Rune::Reflect];
+        sim.mages[0].off_buf.global_cd = 0.0;
+        assert!(
+            !sim.apply_live_rune_action(0, true, 1, OffHandMode::Guard, 6),
+            "Reflect cast must be rejected while reflect_cd > 0"
+        );
+    }
 }

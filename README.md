@@ -1,10 +1,10 @@
-# RuneForge (v2.2.1)
+# RuneForge (v2.2.2)
 
 **RuneForge** is a high-performance 2D Deep RL elemental mage combat arena built from scratch in **100% stable Rust**. Inspired by the physical dual-hand combat of *ElementaRL* and the sequential spellcrafting of *Noita / Ars Nouveau / Magicka*, mages weave custom spells **live during combat from all 40 runes**, perceive the entire arena through **2D Spatial Vision**, read their opponent's live hand telegraphs & cast history, and adapt across **Best-of-3** rounds using a persistent **`minGRU`** hidden state.
 
 ---
 
-## Highlights (v2.0.0 – v2.2.1)
+## Highlights (v2.0.0 – v2.2.2)
 
 - **Real-Time 40-Rune Live Weaving**: Both Main Hand and Off Hand maintain independent `LiveRuneBuffer` states (`4 ticks/rune`, `43` discrete actions: `Wait`, `Cast`, `Clear`, + all `40` runes) enforced by strict step-wise `-1e9` grammar & mana masking.
 - **Ultra-Fast v2.2.0 RL Engine (`96,733 agent_steps/s` / `32,242 arena_steps/s` end-to-end on CPU, `13.4×` over v2.1.0)**:

@@ -636,6 +636,7 @@ pub struct LeagueManager {
     pub best_elo: f32,
     pub best_guard_policies: Vec<Option<SpatialGRUActorCritic>>,
     pub best_agent_elos: Vec<f32>,
+    pub clones_detected_warning: bool,
     pub last_profile: TrainStepProfile,
     pub name_gen: UniqueNameGen,
     pub rng: Xoshiro256PlusPlus,
@@ -710,6 +711,7 @@ impl LeagueManager {
             best_elo: 1000.0,
             best_guard_policies: vec![None; pop],
             best_agent_elos: vec![1000.0; pop],
+            clones_detected_warning: false,
             last_profile: TrainStepProfile::default(),
             name_gen,
             rng,
@@ -755,6 +757,90 @@ impl LeagueManager {
             .max_by(|(_, a), (_, b)| a.elo.total_cmp(&b.elo))
             .map(|(i, _)| i)
             .unwrap_or(0)
+    }
+
+    /// Returns agent indices sorted from highest Elo to lowest Elo.
+    pub fn sorted_agent_indices(&self) -> Vec<usize> {
+        let mut order: Vec<usize> = (0..self.agents.len()).collect();
+        order.sort_by(|&a, &b| self.agents[b].elo.total_cmp(&self.agents[a].elo));
+        order
+    }
+
+    /// Inspects loaded league for legacy clone monoculture (duplicate base names like
+    /// "Kaelen 526 / 543 / 547" or near-identical weights). Immediately restores the 4
+    /// permanent unique names & contrasting colors, and flags `clones_detected_warning`.
+    pub fn detect_and_clean_clones(&mut self) -> bool {
+        let mut base_names = std::collections::HashSet::new();
+        let mut dup_names = false;
+        for a in &self.agents {
+            let base = a.name.split_whitespace().next().unwrap_or("").to_lowercase();
+            if !base_names.insert(base) {
+                dup_names = true;
+            }
+        }
+        let mut similar_weights = false;
+        'outer: for i in 0..self.agents.len() {
+            for j in (i + 1)..self.agents.len() {
+                let wa = &self.agents[i].policy.fc_fused.w;
+                let wb = &self.agents[j].policy.fc_fused.w;
+                if wa.len() >= 4 && wb.len() >= 4 {
+                    let diff: f32 = (0..4).map(|k| (wa[k] - wb[k]).abs()).sum();
+                    if diff < 1e-4 {
+                        similar_weights = true;
+                        break 'outer;
+                    }
+                }
+            }
+        }
+        if dup_names || similar_weights {
+            for (i, a) in self.agents.iter_mut().enumerate() {
+                a.id = i;
+                if i < PERMANENT_AGENT_NAMES.len() {
+                    a.name = PERMANENT_AGENT_NAMES[i].to_string();
+                    a.color = PERMANENT_AGENT_COLORS[i];
+                }
+            }
+            self.clones_detected_warning = true;
+            true
+        } else {
+            self.clones_detected_warning = false;
+            false
+        }
+    }
+
+    /// Diversifies legacy cloned slots 1..N with gentle orthogonal weight perturbation,
+    /// distinct lr/entropy profiles, and fresh AdamW moments while preserving Slot 0 intact.
+    pub fn diversify_clones(&mut self) {
+        for i in 1..self.agents.len() {
+            let mut rng = Xoshiro256PlusPlus::seed_from_u64(
+                self.rng.gen::<u64>() ^ ((i as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+            );
+            let scale = 0.035_f32;
+            let perturb = |slice: &mut [f32], r: &mut Xoshiro256PlusPlus| {
+                for v in slice.iter_mut() {
+                    let n: f32 = r.gen_range(-1.0..1.0);
+                    *v += n * scale;
+                }
+            };
+            let pol = &mut self.agents[i].policy;
+            perturb(&mut pol.spatial_fc.w, &mut rng);
+            perturb(&mut pol.fc_fused.w, &mut rng);
+            perturb(&mut pol.gru.w_z.w, &mut rng);
+            perturb(&mut pol.gru.w_n.w, &mut rng);
+            perturb(&mut pol.head_main_rune.w, &mut rng);
+            perturb(&mut pol.head_off_rune.w, &mut rng);
+            let pc = pol.param_count();
+            pol.adam_m = vec![0.0; pc];
+            pol.adam_v = vec![0.0; pc];
+            pol.adam_t = 0;
+
+            self.agents[i].rl_cfg.lr = AGENT_INIT_LRS[i % AGENT_INIT_LRS.len()];
+            self.agents[i].rl_cfg.entropy_coef = AGENT_INIT_ENTROPIES[i % AGENT_INIT_ENTROPIES.len()];
+            if i < self.best_guard_policies.len() {
+                self.best_guard_policies[i] = Some(self.agents[i].policy.clone());
+            }
+        }
+        self.clones_detected_warning = false;
     }
 
     pub fn apply_global_hyperparams(&mut self) {
@@ -1168,6 +1254,7 @@ impl LeagueManager {
                     });
                 }
                 self.agents = new_agents;
+                self.clones_detected_warning = false;
                 self.best_guard_policies = self.agents.iter().map(|a| Some(a.policy.clone())).collect();
                 self.best_agent_elos = self.agents.iter().map(|a| a.elo).collect();
                 self.hall_of_fame.push(HallOfFameEntry {
@@ -1200,6 +1287,7 @@ impl LeagueManager {
                     }
                 }
                 self.agents = lp.agents;
+                self.detect_and_clean_clones();
                 self.best_guard_policies = self.agents.iter().map(|a| Some(a.policy.clone())).collect();
                 self.best_agent_elos = self.agents.iter().map(|a| a.elo).collect();
                 self.hall_of_fame = lp.hall_of_fame;

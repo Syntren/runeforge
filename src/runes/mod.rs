@@ -288,7 +288,7 @@ impl Rune {
             Rune::GravityWell => 1.40,
             Rune::Heal => 1.30,
             Rune::Shield => 1.20,
-            Rune::Reflect => 1.15,
+            Rune::Reflect => 2.60,
             Rune::Blink | Rune::Swap => 1.25,
             _ => 0.12,
         }
@@ -1013,6 +1013,8 @@ pub struct LiveRuneBuffer {
     pub channel_cd: u8,
     pub global_cd: f32,
     #[serde(skip)]
+    pub stale_timer: f32,
+    #[serde(skip)]
     pub queued_recipe: Vec<Rune>,
     #[serde(skip)]
     pub queued_cast_when_done: bool,
@@ -1021,6 +1023,7 @@ pub struct LiveRuneBuffer {
 impl LiveRuneBuffer {
     pub fn clear(&mut self) {
         self.runes.clear();
+        self.stale_timer = 0.0;
         self.queued_recipe.clear();
         self.queued_cast_when_done = false;
     }
@@ -1030,14 +1033,25 @@ impl LiveRuneBuffer {
             self.channel_cd -= 1;
         }
         self.global_cd = (self.global_cd - dt).max(0.0);
+        if !self.runes.is_empty() {
+            self.stale_timer += dt;
+            if self.stale_timer >= 4.0 {
+                // Soft auto-dissipation of stuck uncast buffer after 4.0s
+                self.clear();
+            }
+        } else {
+            self.stale_timer = 0.0;
+        }
     }
 
     pub fn push_rune(&mut self, r: Rune, max_len: usize) -> bool {
-        if self.channel_cd > 0 || self.runes.len() >= max_len.min(MAX_SPELL_RUNES) {
+        let cap = max_len.clamp(MIN_SPELL_RUNES, MAX_SPELL_RUNES);
+        if self.channel_cd > 0 || self.runes.len() >= cap {
             return false;
         }
         self.runes.push(r);
         self.channel_cd = RUNE_CHANNEL_TICKS;
+        self.stale_timer = 0.0;
         true
     }
 
@@ -1134,9 +1148,11 @@ pub fn valid_rune_mask(
         return mask;
     }
 
-    // Analyze current segment state (strict anti-spam & no dangling tail)
+    // Analyze current segment state (strict anti-spam for modifiers & effects, no dangling tail)
     let mut seg_has_delivery = true; // rune 0 is always Delivery
     let mut seg_has_effect = false;
+    let mut seg_effect_count = 0usize;
+    let mut seg_used_effects: u32 = 0;
     let mut seg_mod_count = 0usize;
     let mut seg_used_mods: u16 = 0;
     let mut trigger_count = 0usize;
@@ -1145,15 +1161,25 @@ pub fn valid_rune_mask(
         let idx = (r as usize).saturating_sub(13);
         if idx < 16 { 1u16 << idx } else { 0 }
     };
+    let eff_bit = |r: Rune| -> u32 {
+        let idx = (r as usize).saturating_sub(22);
+        if idx < 32 { 1u32 << idx } else { 0 }
+    };
 
     for &r in &buf.runes[1..] {
         match r.category() {
             RuneCategory::Delivery => seg_has_delivery = true,
-            RuneCategory::Elemental | RuneCategory::Arcane => seg_has_effect = true,
+            RuneCategory::Elemental | RuneCategory::Arcane => {
+                seg_has_effect = true;
+                seg_effect_count += 1;
+                seg_used_effects |= eff_bit(r);
+            }
             RuneCategory::Trigger => {
                 trigger_count += 1;
                 seg_has_delivery = false;
                 seg_has_effect = false;
+                seg_effect_count = 0;
+                seg_used_effects = 0;
                 seg_mod_count = 0;
                 seg_used_mods = 0;
             }
@@ -1164,16 +1190,19 @@ pub fn valid_rune_mask(
         }
     }
 
+    let cur_cost = estimate_partial_mana(&buf.runes).clamp(6.0, 120.0);
+
     // CAST (index 1): valid iff last segment is complete (>= 1 Effect), cooldown == 0, and enough mana
-    if seg_has_effect && buf.global_cd <= 0.0 {
-        let cost = estimate_partial_mana(&buf.runes).clamp(6.0, 120.0);
-        if current_mana >= cost {
-            mask[1] = true;
-        }
+    if seg_has_effect && buf.global_cd <= 0.0 && current_mana >= cur_cost {
+        mask[1] = true;
     }
 
-    // Appending next rune (indices 3..43)
-    if buf.channel_cd == 0 && cur_len < max_len {
+    // Prevent mana deadlock: if buffer is already valid to CAST but exceeds current_mana + 35.0,
+    // do not allow piling even more expensive runes on top (agent must wait to CAST or CLEAR).
+    let block_more_runes = seg_has_effect && cur_cost > current_mana + 35.0;
+
+    // Appending next rune (indices 3..43): strictly enforce cur_len < max_len!
+    if !block_more_runes && buf.channel_cd == 0 && cur_len < max_len {
         let base_mana = {
             let mut m = 0.0_f32;
             let mut amps = 0i32;
@@ -1187,6 +1216,7 @@ pub fn valid_rune_mask(
             (m, amps)
         };
         let remaining_after = max_len - cur_len - 1;
+        let mana_cap = max_mana.min(90.0);
 
         for (i, &r) in Rune::ALL.iter().enumerate() {
             let allowed_cat = match r.category() {
@@ -1199,8 +1229,10 @@ pub fn valid_rune_mask(
                         && (seg_used_mods & mod_bit(r)) == 0
                         && (seg_has_effect || remaining_after >= 1)
                 }
-                // Effect always valid to complete or enrich the current segment
-                RuneCategory::Elemental | RuneCategory::Arcane => true,
+                // Effect: max 1 of each Effect per segment, max 2 distinct Effects per segment (NO Shatter x5!)
+                RuneCategory::Elemental | RuneCategory::Arcane => {
+                    seg_effect_count < 2 && (seg_used_effects & eff_bit(r)) == 0
+                }
                 // Trigger only after an Effect, max 3 triggers, and >= 1 slot remains for next Effect
                 RuneCategory::Trigger => seg_has_effect && trigger_count < 3 && remaining_after >= 1,
             };
@@ -1212,7 +1244,7 @@ pub fn valid_rune_mask(
             } else {
                 (base_mana.0 + r.base_mana()) * 1.60_f32.powi(base_mana.1)
             };
-            if new_mana <= max_mana {
+            if new_mana <= mana_cap {
                 mask[3 + i] = true;
             }
         }
@@ -1307,6 +1339,56 @@ mod tests {
         let mask_new_seg = valid_rune_mask(&buf, 150.0, 150.0, false, 8);
         assert!(mask_new_seg[3 + Rune::Bounce as usize], "Modifier set resets in new segment after Trigger");
         assert!(!mask_new_seg[1], "CAST must be forbidden on unfinished segment after Trigger");
+    }
+
+    #[test]
+    fn test_grammar_mask_no_effect_spam_and_exact_max_len() {
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(2222);
+        let max_len = 6usize;
+        for _ in 0..2000 {
+            let mut buf = LiveRuneBuffer::default();
+            for _step in 0..24 {
+                buf.channel_cd = 0;
+                buf.global_cd = 0.0;
+                let mask = valid_rune_mask(&buf, 150.0, 150.0, false, max_len);
+                let allowed: Vec<usize> = mask
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, &ok)| ok && i != 0 && i != 2)
+                    .map(|(i, _)| i)
+                    .collect();
+                if allowed.is_empty() {
+                    break;
+                }
+                let pick = allowed[rng.gen_range(0..allowed.len())];
+                if pick == 1 {
+                    assert!(buf.runes.len() <= max_len, "Buffer exceeded max_len {max_len}: {:?}", buf.runes);
+                    assert!(compile_spell(&buf.runes).is_ok());
+                    break;
+                } else {
+                    assert!(buf.push_rune(Rune::ALL[pick - 3], max_len));
+                    assert!(buf.runes.len() <= max_len, "Buffer exceeded max_len {max_len}: {:?}", buf.runes);
+                }
+            }
+            // Verify ZERO duplicate effects and <= 2 effects per segment
+            let mut seg_effs: Vec<Rune> = Vec::new();
+            for &r in &buf.runes {
+                if r.category() == RuneCategory::Trigger {
+                    seg_effs.clear();
+                } else if r.is_effect() {
+                    assert!(!seg_effs.contains(&r), "Duplicate effect {:?} in same segment: {:?}", r, buf.runes);
+                    seg_effs.push(r);
+                    assert!(seg_effs.len() <= 2, "More than 2 effects in same segment: {:?}", buf.runes);
+                }
+            }
+        }
+        // Verify stale buffer auto-dissipates after 4.0s
+        let mut stuck = LiveRuneBuffer::default();
+        stuck.push_rune(Rune::Bolt, 6);
+        for _ in 0..245 {
+            stuck.tick(1.0 / 60.0);
+        }
+        assert!(stuck.runes.is_empty(), "Stuck uncast buffer must auto-dissipate after 4.0s");
     }
 
     #[test]

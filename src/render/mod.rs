@@ -1,7 +1,8 @@
 use crate::rl::{
-    build_spatial_observation_into, compute_live_action_mask, load_playable_snapshot,
-    read_checkpoint_meta, scan_checkpoints_dir, sensei_action, FighterController, LeagueManager,
-    LiveTournament, SpatialObservation, GRU_DIM_V2,
+    build_spatial_observation_into, compute_live_action_mask, find_best_checkpoint_in_dir,
+    load_playable_snapshot, resolve_model_path, scan_checkpoints_dir, sensei_action,
+    CheckpointKind, FighterController, LeagueManager, LiveTournament, SpatialObservation,
+    GRU_DIM_V2, LEAGUE_SIZE,
 };
 use crate::runes::OffHandMode;
 use crate::sim::{
@@ -12,7 +13,6 @@ use crate::ui::{draw_ui, SimSpeed, UiState, UiTab};
 use bytemuck::{Pod, Zeroable};
 use rand::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 use winit::application::ApplicationHandler;
@@ -1276,15 +1276,47 @@ struct RuneForgeApp {
 }
 
 impl RuneForgeApp {
-    fn new(seed: u64) -> Self {
-        let league = LeagueManager::new(crate::rl::LEAGUE_SIZE, seed);
-        let mut ui_state = UiState::default();
-        let autosave_path = if PathBuf::from("models/autosave_latest.rfv2").is_file() { PathBuf::from("models/autosave_latest.rfv2") } else { PathBuf::from("models/autosave_league.rfv2") };
-        if autosave_path.is_file() {
-            if let Ok(meta) = read_checkpoint_meta(&autosave_path) {
-                ui_state.resume_banner_meta = Some(meta);
+    fn refresh_single_champions(&mut self) {
+        self.ui_state.checkpoint_metas = scan_checkpoints_dir("models");
+        let mut singles = Vec::new();
+        for meta in &self.ui_state.checkpoint_metas {
+            if meta.kind == CheckpointKind::SingleModel {
+                if let Some(ref p) = meta.file_path {
+                    if let Ok(snap) = load_playable_snapshot(p) {
+                        singles.push(snap);
+                    }
+                }
             }
         }
+        self.ui_state.loaded_models = singles;
+    }
+
+    fn new(seed: u64) -> Self {
+        let mut league = LeagueManager::new(LEAGUE_SIZE, seed);
+        let mut ui_state = UiState::default();
+
+        // Auto-scan models/ and auto-load best available checkpoint at GUI startup!
+        if let Some(best) = find_best_checkpoint_in_dir("models") {
+            if let Some(ref best_path) = best.file_path {
+                if let Ok(meta) = league.load_and_resume_from_path(best_path, false) {
+                    let order = league.sorted_agent_indices();
+                    for slot in 0..4 {
+                        ui_state.fighter_controllers[slot] =
+                            FighterController::NeuralNet(order[slot % order.len()]);
+                    }
+                    ui_state.toast_msg = format!(
+                        "Auto-loaded '{}' (Gen {}, Elo {:.0}) — Top-2 NN agents live on Arena!",
+                        meta.name, meta.generation, meta.elo
+                    );
+                    ui_state.toast_timer = 6.0;
+                }
+            }
+        } else {
+            ui_state.toast_msg =
+                "No saved models in models/ yet — watching Sensei v2 (Models & Train -> Start Fresh)".to_string();
+            ui_state.toast_timer = 6.0;
+        }
+
         let sim = SimState::new(seed, ui_state.selected_mode, ui_state.selected_biome);
         let mut app = Self {
             seed,
@@ -1301,12 +1333,14 @@ impl RuneForgeApp {
             fps_smooth: 60.0,
             accum: 0.0,
         };
+        app.refresh_single_champions();
         app.sync_sim_fighters();
         app
     }
 
     fn sync_sim_fighters(&mut self) {
         self.gru_h = [[0.0; GRU_DIM_V2]; 4];
+        self.sim.max_live_buffer_len = self.league.curriculum_max_runes();
         for i in 0..self.sim.mages.len() {
             let ctrl = self.ui_state.fighter_controllers[i % 4].clone();
             let badge = ctrl.badge(&self.league, &self.ui_state.loaded_models);
@@ -1364,22 +1398,84 @@ impl RuneForgeApp {
         }
         if self.ui_state.refresh_models_req {
             self.ui_state.refresh_models_req = false;
-            self.ui_state.checkpoint_metas = scan_checkpoints_dir("models");
+            self.refresh_single_champions();
+        }
+        if self.ui_state.diversify_clones_req {
+            self.ui_state.diversify_clones_req = false;
+            self.league.diversify_clones();
+            self.sync_sim_fighters();
+            self.show_toast(
+                "Diversified slots 1-3 (orthogonal perturbation + distinct lr/entropy) — ready to train!".to_string(),
+            );
+        }
+        if self.ui_state.continue_train_req {
+            self.ui_state.continue_train_req = false;
+            if self.league.generation == 0 && !self.league.sensei_pretrained {
+                if let Some(best) = find_best_checkpoint_in_dir("models") {
+                    if let Some(ref p) = best.file_path {
+                        let _ = self.league.load_and_resume_from_path(p, false);
+                    }
+                }
+            }
+            let order = self.league.sorted_agent_indices();
+            for slot in 0..4 {
+                self.ui_state.fighter_controllers[slot] =
+                    FighterController::NeuralNet(order[slot % order.len()]);
+            }
+            self.ui_state.auto_save_enabled = true;
+            self.ui_state.speed = SimSpeed::TurboTrain;
+            self.sync_sim_fighters();
+            self.show_toast(format!(
+                "Continuing training '{}' (Gen {}) with TURBO TRAIN + auto-save!",
+                self.league.active_checkpoint_name, self.league.generation
+            ));
+        }
+        if self.ui_state.start_fresh_train_req {
+            self.ui_state.start_fresh_train_req = false;
+            self.seed = self.seed.wrapping_add(1337);
+            self.league = LeagueManager::new(LEAGUE_SIZE, self.seed);
+            let (bc_loss, bc_acc, wr_tot, _, _) = self.league.run_sensei_bc_pretrain(2400, 5);
+            self.ui_state.fighter_controllers = [
+                FighterController::NeuralNet(0),
+                FighterController::NeuralNet(1),
+                FighterController::NeuralNet(2),
+                FighterController::NeuralNet(3),
+            ];
+            self.ui_state.auto_save_enabled = true;
+            self.ui_state.speed = SimSpeed::TurboTrain;
+            self.sync_sim_fighters();
+            self.show_toast(format!(
+                "Started fresh 4-mage league (Vaelor/Nyxis/Kaelen/Sorin)! BC Loss {:.3} | Acc {:.0}% | WR {:.0}%",
+                bc_loss,
+                bc_acc * 100.0,
+                wr_tot * 100.0
+            ));
         }
         if self.ui_state.save_snapshot_req {
             self.ui_state.save_snapshot_req = false;
             let idx = self.ui_state.save_agent_idx.min(self.league.agents.len().saturating_sub(1));
-            let safe_name = self.ui_state.save_model_name.trim().replace(['/', '\\', ' '], "_");
-            let file_name = if safe_name.is_empty() { "model_v2".to_string() } else { safe_name };
-            let path = PathBuf::from("models").join(format!("{file_name}.rfv2"));
+            let raw = self.ui_state.save_model_name.trim().replace(' ', "_");
+            let path = if raw.is_empty() {
+                let ag = &self.league.agents[idx];
+                resolve_model_path(&format!(
+                    "{}_gen{}_elo{:.0}",
+                    ag.name.to_lowercase(),
+                    self.league.generation,
+                    ag.elo
+                ))
+            } else {
+                resolve_model_path(&raw)
+            };
+            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("model").to_string();
+            let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("model.rfv2").to_string();
             let desc = self.ui_state.save_model_desc.clone();
-            match self.league.save_single_model_rfv2(idx, &file_name, &desc, &path) {
+            match self.league.save_single_model_rfv2(idx, &stem, &desc, &path) {
                 Ok(_) => {
-                    self.league.active_checkpoint_name = format!("{file_name}.rfv2");
-                    self.ui_state.checkpoint_metas = scan_checkpoints_dir("models");
+                    self.league.active_checkpoint_name = fname.clone();
+                    self.refresh_single_champions();
                     self.show_toast(format!(
-                        "Saved Single Model '{}.rfv2' (Gen {}, {:.1}k steps, AdamW preserved)",
-                        file_name,
+                        "Saved Single Model '{}' (Gen {}, {:.1}k steps, AdamW preserved)",
+                        fname,
                         self.league.generation,
                         self.league.total_env_steps as f64 / 1000.0
                     ));
@@ -1389,21 +1485,26 @@ impl RuneForgeApp {
         }
         if self.ui_state.save_league_req {
             self.ui_state.save_league_req = false;
-            let safe_name = self.ui_state.save_model_name.trim().replace(['/', '\\', ' '], "_");
-            let file_name = if safe_name.is_empty() {
-                "league_v2".to_string()
+            let raw = self.ui_state.save_model_name.trim().replace(' ', "_");
+            let top_elo = self.league.agents[self.league.top_agent_index()].elo;
+            let path = if raw.is_empty() {
+                resolve_model_path(&format!(
+                    "league_gen{}_elo{:.0}",
+                    self.league.generation, top_elo
+                ))
             } else {
-                format!("{safe_name}_league")
+                resolve_model_path(&raw)
             };
-            let path = PathBuf::from("models").join(format!("{file_name}.rfv2"));
+            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("league").to_string();
+            let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("league.rfv2").to_string();
             let desc = self.ui_state.save_model_desc.clone();
-            match self.league.save_full_league_rfv2(&file_name, &desc, &path) {
+            match self.league.save_full_league_rfv2(&stem, &desc, &path) {
                 Ok(_) => {
-                    self.league.active_checkpoint_name = format!("{file_name}.rfv2");
-                    self.ui_state.checkpoint_metas = scan_checkpoints_dir("models");
+                    self.league.active_checkpoint_name = fname.clone();
+                    self.refresh_single_champions();
                     self.show_toast(format!(
-                        "Saved Full League '{}.rfv2' ({} agents + HoF, Gen {})",
-                        file_name,
+                        "Saved Full League '{}' ({} agents + HoF, Gen {})",
+                        fname,
                         self.league.agents.len(),
                         self.league.generation
                     ));
@@ -1476,7 +1577,7 @@ impl RuneForgeApp {
             self.ui_state.load_manual_req = false;
             let p = self.ui_state.manual_load_path.trim().to_string();
             if !p.is_empty() {
-                self.ui_state.resume_checkpoint_req = Some(PathBuf::from(p));
+                self.ui_state.resume_checkpoint_req = Some(resolve_model_path(&p));
             }
         }
         if let Some(del_path) = self.ui_state.delete_checkpoint_req.take() {
@@ -2080,7 +2181,7 @@ impl ApplicationHandler for RuneForgeApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gpu.is_none() {
             let attrs = Window::default_attributes()
-                .with_title("RuneForge v2.2.1 — 40-Rune Live Weaving, 4 Independent Agents & Spatial Deep RL")
+                .with_title("RuneForge v2.2.2 — 40-Rune Live Weaving, 4 Independent Agents & Zero-Friction RL")
                 .with_inner_size(LogicalSize::new(1440.0, 860.0));
             let window = Arc::new(
                 event_loop

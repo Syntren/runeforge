@@ -20,6 +20,8 @@ pub struct StatusEffects {
     pub shield_hp: f32,
     pub shield_timer: f32,
     pub reflect_timer: f32,
+    #[serde(default)]
+    pub reflect_cd: f32,
 }
 
 impl StatusEffects {
@@ -36,6 +38,7 @@ impl StatusEffects {
             self.shield_hp = 0.0;
         }
         self.reflect_timer = (self.reflect_timer - dt).max(0.0);
+        self.reflect_cd = (self.reflect_cd - dt).max(0.0);
     }
 
     pub fn cleanse(&mut self) {

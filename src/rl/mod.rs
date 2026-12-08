@@ -7,9 +7,10 @@ pub mod ppo_v2;
 pub mod spatial;
 
 pub use checkpoint::{
-    load_checkpoint_any, load_playable_snapshot, read_checkpoint_meta, save_checkpoint_rfv2,
-    scan_checkpoints_dir, AdamStateData, CheckpointKind, CheckpointMeta, CheckpointPayload,
-    FullLeaguePayload, SingleModelPayload, CHECKPOINT_VERSION_V21,
+    find_best_checkpoint_in_dir, load_checkpoint_any, load_playable_snapshot, read_checkpoint_meta,
+    resolve_model_path, save_checkpoint_rfv2, scan_checkpoints_dir, AdamStateData, CheckpointKind,
+    CheckpointMeta, CheckpointPayload, FullLeaguePayload, SingleModelPayload,
+    CHECKPOINT_VERSION_V21,
 };
 pub use cli_train::{run_cli_eval, run_cli_training, CliTrainConfig};
 pub use league::{
@@ -568,5 +569,65 @@ mod tests {
             tourney_ids.insert(m.b_id);
         }
         assert_eq!(tourney_ids.len(), 4, "4-Mage Tournament must field all 4 distinct agents");
+    }
+
+    #[test]
+    fn test_autoload_best_checkpoint_and_declone_names() {
+        // 1. Verify resolve_model_path
+        assert_eq!(resolve_model_path("pro1"), std::path::PathBuf::from("models/pro1.rfv2"));
+        assert_eq!(resolve_model_path("pro1.rfv2"), std::path::PathBuf::from("models/pro1.rfv2"));
+        assert_eq!(resolve_model_path("/tmp/exp1"), std::path::PathBuf::from("/tmp/exp1.rfv2"));
+        assert_eq!(resolve_model_path(""), std::path::PathBuf::from("models/autosave_latest.rfv2"));
+
+        // 2. Create temp dir with a legacy cloned league ("Kaelen 526 / 543 / 547") and a weaker single model
+        let dir = std::env::temp_dir().join("rf_test_v222_autoload");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut single_l = LeagueManager::new(LEAGUE_SIZE, 10);
+        single_l.agents[0].elo = 1050.0;
+        single_l
+            .save_single_model_rfv2(0, "weak_single", "test", dir.join("weak_single.rfv2"))
+            .unwrap();
+
+        let mut cloned_l = LeagueManager::new(LEAGUE_SIZE, 20);
+        let clone_pol = cloned_l.agents[0].policy.clone();
+        cloned_l.agents[0].name = "Kaelen 526".into();
+        cloned_l.agents[1].name = "Kaelen 543".into();
+        cloned_l.agents[2].name = "Kaelen 547".into();
+        cloned_l.agents[3].name = "Kaelen 550".into();
+        for a in &mut cloned_l.agents {
+            a.policy = clone_pol.clone();
+            a.elo = 1220.0;
+        }
+        cloned_l.generation = 80;
+        cloned_l
+            .save_full_league_rfv2("legacy_main", "old cloned league", dir.join("legacy_main.rfv2"))
+            .unwrap();
+
+        // 3. Auto-load must pick the FullLeague with highest Elo
+        let best = find_best_checkpoint_in_dir(&dir).expect("must find best checkpoint");
+        assert_eq!(best.kind, CheckpointKind::FullLeague);
+        assert_eq!(best.name, "legacy_main");
+
+        // 4. Loading it must automatically detect clones & restore Vaelor / Nyxis / Kaelen / Sorin
+        let mut loaded = LeagueManager::new(LEAGUE_SIZE, 99);
+        loaded
+            .load_and_resume_from_path(best.file_path.unwrap(), false)
+            .unwrap();
+        assert!(loaded.clones_detected_warning, "Must flag legacy clone warning");
+        let names: Vec<&str> = loaded.agents.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, vec!["Vaelor", "Nyxis", "Kaelen", "Sorin"]);
+
+        // 5. diversify_clones must break identical weights and clear warning
+        loaded.diversify_clones();
+        assert!(!loaded.clones_detected_warning);
+        for i in 1..4 {
+            assert!(
+                (loaded.agents[0].policy.fc_fused.w[0] - loaded.agents[i].policy.fc_fused.w[0]).abs() > 1e-6,
+                "Diversified agent {i} must have distinct weights from slot 0"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

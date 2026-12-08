@@ -361,3 +361,50 @@ pub fn load_playable_snapshot<P: AsRef<Path>>(path: P) -> Result<ModelSnapshot, 
         }
     }
 }
+
+/// Zero-friction path resolver:
+/// - `"pro1"` -> `"models/pro1.rfv2"`
+/// - `"pro1.rfv2"` -> `"models/pro1.rfv2"`
+/// - `"/tmp/exp1"` -> `"/tmp/exp1.rfv2"`
+/// - `""` -> `"models/autosave_latest.rfv2"`
+pub fn resolve_model_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return PathBuf::from("models/autosave_latest.rfv2");
+    }
+    let has_sep = trimmed.contains('/') || trimmed.contains('\\');
+    let mut s = if has_sep {
+        trimmed.to_string()
+    } else {
+        format!("models/{trimmed}")
+    };
+    if !s.ends_with(".rfv2") && !s.ends_with(".rfmodel") && !s.ends_with(".json") {
+        s.push_str(".rfv2");
+    }
+    PathBuf::from(s)
+}
+
+/// Scans `dir` (lightweight JSON headers only) and picks the best available checkpoint:
+/// 1. Prefers `FullLeague` checkpoints (highest Elo / Generation; prefers `autosave_latest.rfv2` on tie).
+/// 2. Falls back to the highest-Elo `SingleModel` checkpoint if no league exists.
+pub fn find_best_checkpoint_in_dir<P: AsRef<Path>>(dir: P) -> Option<CheckpointMeta> {
+    let metas = scan_checkpoints_dir(dir);
+    if metas.is_empty() {
+        return None;
+    }
+    let score = |m: &CheckpointMeta| -> (u8, i64, u32, u8) {
+        let kind_rank = match m.kind {
+            CheckpointKind::FullLeague => 2,
+            CheckpointKind::SingleModel => 1,
+        };
+        let is_autosave = m
+            .file_path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .map(|n| u8::from(n == "autosave_latest.rfv2"))
+            .unwrap_or(0);
+        (kind_rank, (m.elo * 10.0).round() as i64, m.generation, is_autosave)
+    };
+    metas.into_iter().max_by_key(score)
+}

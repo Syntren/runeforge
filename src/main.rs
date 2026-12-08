@@ -4,14 +4,17 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 use clap::Parser;
 use runeforge::bench::{run_benchmarks, BenchConfig};
 use runeforge::render::run_app;
-use runeforge::rl::{run_cli_eval, run_cli_training, CliTrainConfig, TrainMode};
+use runeforge::rl::{
+    find_best_checkpoint_in_dir, resolve_model_path, run_cli_eval, run_cli_training,
+    CliTrainConfig, TrainMode,
+};
 use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
 #[command(
     name = "runeforge",
     version,
-    about = "RuneForge v2.2.0: 2D Deep RL Mage Arena with Live 40-Rune Weaving, 2D Spatial Vision & Experimental RL Lab"
+    about = "RuneForge v2.2.2: 2D Deep RL Mage Arena with Live 40-Rune Weaving, 4 Independent Agents & Zero-Friction CLI"
 )]
 struct Cli {
     /// Run reproducible headless benchmarks instead of launching the GUI
@@ -22,41 +25,49 @@ struct Cli {
     #[arg(long, default_value_t = 5)]
     runs: usize,
 
-    /// Run deterministic 30-Match Eval Suite (15 Left + 15 Right across all 5 biomes vs Sensei v2)
-    #[arg(long)]
-    eval_model: Option<PathBuf>,
+    /// Run 30-Match Eval Suite. Optional model name (e.g. `--eval pro1` or bare `--eval` for latest/best)
+    #[arg(long, alias = "eval-model", num_args = 0..=1, default_missing_value = "")]
+    eval: Option<String>,
 
-    /// Run headless CLI training / resuming on 100% CPU without launching the GUI
+    /// Run headless CLI training on 100% CPU (auto-resumes models/autosave_latest.rfv2 unless --fresh)
     #[arg(long)]
     train: bool,
+
+    /// Force a brand-new 4-agent session with automatic Sensei BC warmup (10k steps)
+    #[arg(long)]
+    fresh: bool,
 
     /// Print detailed end-to-end per-phase timing breakdown (ms & %) during CLI training
     #[arg(long)]
     profile_train: bool,
 
-    /// Optional wall-clock training time budget in seconds (0 = use --updates)
+    /// Wall-clock training budget in minutes (e.g. `--minutes 10`)
+    #[arg(long)]
+    minutes: Option<u64>,
+
+    /// Optional wall-clock training time budget in seconds (0 = unlimited until Ctrl+C unless --updates)
     #[arg(long, default_value_t = 0)]
     time_budget: u64,
 
-    /// Number of PPO updates to execute in CLI training mode
-    #[arg(long, default_value_t = 100)]
-    updates: usize,
-
-    /// Output checkpoint path (.rfv2) for CLI training
-    #[arg(long, default_value = "models/cli_trained.rfv2")]
-    save: PathBuf,
-
-    /// Existing checkpoint path (.rfv2 or .rfmodel.json) to resume training from
+    /// Optional number of PPO updates (omit to run continuously until Ctrl+C)
     #[arg(long)]
-    resume: Option<PathBuf>,
+    updates: Option<usize>,
+
+    /// Output model name or path (e.g. `pro1` -> `models/pro1.rfv2`)
+    #[arg(long)]
+    save: Option<String>,
+
+    /// Existing checkpoint name or path to resume from (e.g. `pro1` -> `models/pro1.rfv2`)
+    #[arg(long)]
+    resume: Option<String>,
 
     /// Reset AdamW optimizer state when resuming (useful for fine-tuning with a new LR)
     #[arg(long)]
     reset_optimizer: bool,
 
     /// Supervised Behavioral Cloning (BC) samples from Sighted Sensei v2 before PPO
-    #[arg(long, alias = "sensei-warmup", default_value_t = 0)]
-    bc_steps: usize,
+    #[arg(long, alias = "sensei-warmup")]
+    bc_steps: Option<usize>,
 
     /// Supervised BC training epochs
     #[arg(long, default_value_t = 6)]
@@ -71,7 +82,7 @@ struct Cli {
     envs: usize,
 
     /// Auto-save models/autosave_latest.rfv2 every N updates (0 disables)
-    #[arg(long, default_value_t = 25)]
+    #[arg(long, default_value_t = 100)]
     autosave_every: usize,
 
     /// Deterministic PRNG seed
@@ -86,7 +97,20 @@ fn main() {
             runs: cli.runs.max(1),
             seed: cli.seed,
         });
-    } else if let Some(eval_path) = cli.eval_model {
+    } else if let Some(eval_arg) = cli.eval {
+        let eval_path = if eval_arg.trim().is_empty() {
+            let auto = PathBuf::from("models/autosave_latest.rfv2");
+            if auto.is_file() {
+                auto
+            } else if let Some(best) = find_best_checkpoint_in_dir("models") {
+                best.file_path.unwrap_or(auto)
+            } else {
+                eprintln!("RuneForge eval error: no checkpoints found in models/");
+                std::process::exit(1);
+            }
+        } else {
+            resolve_model_path(&eval_arg)
+        };
         if let Err(err) = run_cli_eval(&eval_path) {
             eprintln!("RuneForge eval error: {err}");
             std::process::exit(1);
@@ -98,14 +122,46 @@ fn main() {
             "sensei" | "vs-sensei" | "vssensei" => TrainMode::VsSensei,
             _ => TrainMode::All,
         };
+        let auto_latest = PathBuf::from("models/autosave_latest.rfv2");
+        let resume_path = if cli.fresh {
+            None
+        } else if let Some(ref r) = cli.resume {
+            Some(resolve_model_path(r))
+        } else if auto_latest.is_file() {
+            println!("[CLI] Auto-resuming from models/autosave_latest.rfv2 (pass --fresh to start anew)");
+            Some(auto_latest.clone())
+        } else {
+            None
+        };
+        let save_path = match cli.save {
+            Some(ref s) => resolve_model_path(s),
+            None => auto_latest,
+        };
+        // Smart default BC warmup: 10,000 steps on fresh start unless explicitly overridden
+        let bc_steps = match cli.bc_steps {
+            Some(n) => n,
+            None => {
+                if resume_path.is_none() {
+                    10_000
+                } else {
+                    0
+                }
+            }
+        };
+        let time_budget_secs = cli
+            .minutes
+            .map(|m| m.saturating_mul(60))
+            .unwrap_or(cli.time_budget);
+        let updates = cli.updates.unwrap_or(0);
+
         let cfg = CliTrainConfig {
-            updates: cli.updates.max(1),
-            time_budget_secs: cli.time_budget,
+            updates,
+            time_budget_secs,
             profile_train: cli.profile_train,
-            save_path: cli.save,
-            resume_path: cli.resume,
+            save_path,
+            resume_path,
             reset_optimizer: cli.reset_optimizer,
-            bc_steps: cli.bc_steps,
+            bc_steps,
             bc_epochs: cli.bc_epochs.max(1),
             mode,
             envs: cli.envs.max(1),

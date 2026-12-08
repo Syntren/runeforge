@@ -169,6 +169,11 @@ impl SimState {
             if m.mana < comp.mana_cost {
                 return false;
             }
+            if comp.runes.contains(&Rune::Reflect)
+                && (m.statuses.reflect_timer > 0.0 || m.statuses.reflect_cd > 0.0)
+            {
+                return false;
+            }
             let mut dx = m.aim_x - m.x;
             let mut dy = m.aim_y - m.y;
             let len = (dx * dx + dy * dy).sqrt().max(1.0);
@@ -230,13 +235,19 @@ impl SimState {
             m.vx -= dir_x * compiled.recoil * 0.45;
             m.vy -= dir_y * compiled.recoil * 0.45;
 
+            let has_reflect = compiled.runes.contains(&Rune::Reflect);
+            let mut gcd = (compiled.cooldown * 0.65).clamp(0.18, 3.0);
+            if has_reflect {
+                gcd = gcd.max(2.5);
+                m.statuses.reflect_cd = 2.5;
+            }
             if is_off_hand {
                 m.off_buf.clear();
-                m.off_buf.global_cd = (compiled.cooldown * 0.65).clamp(0.18, 2.2);
+                m.off_buf.global_cd = gcd;
                 m.off_hand_glow = 1.0;
             } else {
                 m.main_buf.clear();
-                m.main_buf.global_cd = (compiled.cooldown * 0.65).clamp(0.18, 2.2);
+                m.main_buf.global_cd = gcd;
                 m.main_hand_glow = 1.0;
             }
 

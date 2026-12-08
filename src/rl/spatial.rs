@@ -69,21 +69,35 @@ pub fn compute_live_action_mask(sim: &SimState, mage_id: usize) -> LiveActionMas
         return LiveActionMask::default();
     };
     let silenced = !m.alive || m.statuses.silenced > 0.0 || m.statuses.frozen > 0.0;
+    let mut main_rune = valid_rune_mask(
+        &m.main_buf,
+        m.mana,
+        MAGE_MAX_MANA,
+        silenced,
+        sim.max_live_buffer_len,
+    );
+    let mut off_rune = valid_rune_mask(
+        &m.off_buf,
+        m.mana,
+        MAGE_MAX_MANA,
+        silenced,
+        sim.max_live_buffer_len,
+    );
+    // Forbid Reflect weaving or casting while Reflect field is already active or on 2.5s cooldown
+    if m.statuses.reflect_timer > 0.0 || m.statuses.reflect_cd > 0.0 {
+        let ref_act = 3 + crate::runes::Rune::Reflect as usize;
+        main_rune[ref_act] = false;
+        off_rune[ref_act] = false;
+        if m.main_buf.runes.contains(&crate::runes::Rune::Reflect) {
+            main_rune[1] = false;
+        }
+        if m.off_buf.runes.contains(&crate::runes::Rune::Reflect) {
+            off_rune[1] = false;
+        }
+    }
     LiveActionMask {
-        main_rune: valid_rune_mask(
-            &m.main_buf,
-            m.mana,
-            MAGE_MAX_MANA,
-            silenced,
-            sim.max_live_buffer_len,
-        ),
-        off_rune: valid_rune_mask(
-            &m.off_buf,
-            m.mana,
-            MAGE_MAX_MANA,
-            silenced,
-            sim.max_live_buffer_len,
-        ),
+        main_rune,
+        off_rune,
     }
 }
 

@@ -77,10 +77,78 @@ impl TrainStepProfile {
     }
 }
 
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum SenseiTier {
+    T1Novice = 1,
+    T2Adept = 2,
+    T3Master = 3,
+    T4Grandmaster = 4,
+}
+
+impl SenseiTier {
+    pub const ALL: [SenseiTier; 4] = [
+        SenseiTier::T1Novice,
+        SenseiTier::T2Adept,
+        SenseiTier::T3Master,
+        SenseiTier::T4Grandmaster,
+    ];
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => SenseiTier::T1Novice,
+            2 => SenseiTier::T2Adept,
+            3 => SenseiTier::T3Master,
+            _ => SenseiTier::T4Grandmaster,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            SenseiTier::T1Novice => "Sensei T1 (Novice)",
+            SenseiTier::T2Adept => "Sensei T2 (Adept)",
+            SenseiTier::T3Master => "Sensei T3 (Master)",
+            SenseiTier::T4Grandmaster => "Sensei T4 (Grandmaster)",
+        }
+    }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            SenseiTier::T1Novice => "T1",
+            SenseiTier::T2Adept => "T2",
+            SenseiTier::T3Master => "T3",
+            SenseiTier::T4Grandmaster => "T4",
+        }
+    }
+
+    pub const fn ref_elo(self) -> f32 {
+        match self {
+            SenseiTier::T1Novice => 950.0,
+            SenseiTier::T2Adept => 1080.0,
+            SenseiTier::T3Master => 1220.0,
+            SenseiTier::T4Grandmaster => 1380.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SenseiSetting {
+    Auto,
+    Fixed(SenseiTier),
+}
+
+impl Default for SenseiSetting {
+    fn default() -> Self {
+        SenseiSetting::Auto
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct EvalReport {
     pub matches: usize,
     pub sensei_wr_30: f32,
+    pub tier_wrs: [f32; 4],
     pub left_wr: f32,
     pub right_wr: f32,
     pub avg_spell_len: f32,
@@ -98,12 +166,19 @@ impl EvalReport {
             .iter()
             .map(|(r, c, pct)| format!("{}({}:{:.1}%)", r.name(), c, pct * 100.0))
             .collect();
-        println!("\n=== RuneForge 30-Match Deterministic Eval Suite ({label}) ===");
+        println!("\n=== RuneForge 40-Match Gauntlet Eval Suite (T1–T4) ({label}) ===");
         println!(
-            "  SenseiWR_30      : {:.1}%  (Left: {:.1}% | Right: {:.1}%)",
+            "  SenseiWR_40      : {:.1}%  (Left: {:.1}% | Right: {:.1}%)",
             self.sensei_wr_30 * 100.0,
             self.left_wr * 100.0,
             self.right_wr * 100.0
+        );
+        println!(
+            "  Gauntlet Tiers   : T1 {:.1}% | T2 {:.1}% | T3 {:.1}% | T4 {:.1}%",
+            self.tier_wrs[0] * 100.0,
+            self.tier_wrs[1] * 100.0,
+            self.tier_wrs[2] * 100.0,
+            self.tier_wrs[3] * 100.0
         );
         println!("  Elo              : {:.1}", self.elo);
         println!(
@@ -127,6 +202,7 @@ pub enum FighterController {
     NeuralNet(usize),
     LoadedModel(usize),
     SenseiScript,
+    SenseiTier(SenseiTier),
     HumanP1,
 }
 
@@ -151,7 +227,8 @@ impl FighterController {
                     "[NN · Model]".to_string()
                 }
             }
-            FighterController::SenseiScript => "[Sensei Script]".to_string(),
+            FighterController::SenseiScript => "[Sensei T3 (Master)]".to_string(),
+            FighterController::SenseiTier(t) => format!("[{}]", t.name()),
             FighterController::HumanP1 => "[Human P1]".to_string(),
         }
     }
@@ -185,10 +262,8 @@ fn step_live_recipe(
     }
 }
 
-/// Sighted Dynamic Sensei v3 (Single-Hand 44-Rune Weaver + Warp + Manipulators):
-/// Dynamically weaves counter-spells on the fly using all 44 runes, single-spell elemental fusions,
-/// dual-role Warp (escape or spell-origin behind cover), and physical Gather/Transmute/Hurl!
-pub fn sensei_action(sim: &SimState, mage_id: usize) -> SingleHandAction {
+/// 4-Tier Sighted Dynamic Sensei (T1 Novice -> T4 Grandmaster, zero hidden cheats, full grammar & mana rules):
+pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> SingleHandAction {
     let Some(me) = sim.mages.get(mage_id) else {
         return SingleHandAction::default();
     };
@@ -209,20 +284,33 @@ pub fn sensei_action(sim: &SimState, mage_id: usize) -> SingleHandAction {
         }
     }
 
-    let (tx, ty, enemy_wet, enemy_telegraph_beam) = if let Some(tid) = target_id {
+    let (mut tx, mut ty, tvx, tvy, enemy_wet, enemy_telegraph_beam) = if let Some(tid) = target_id {
         let e = &sim.mages[tid];
         let beam_tel = e.rune_buf.runes.contains(&Rune::Beam);
-        (e.x, e.y, e.statuses.wet > 0.0, beam_tel)
+        (e.x, e.y, e.vx, e.vy, e.statuses.wet > 0.0, beam_tel)
     } else {
-        (WORLD_W * 0.5, 800.0, false, false)
+        (WORLD_W * 0.5, 800.0, 0.0, 0.0, false, false)
     };
+
+    // Tier-specific aim: T1 has ±45px inaccuracy; T4 leads target velocity!
+    if tier == SenseiTier::T1Novice {
+        let wob = ((sim.tick as f32) * 0.17 + (mage_id as f32) * 1.9).sin() * 45.0;
+        let wob_y = ((sim.tick as f32) * 0.13 + (mage_id as f32) * 2.7).cos() * 35.0;
+        tx += wob;
+        ty += wob_y;
+    } else if tier == SenseiTier::T4Grandmaster {
+        let dist_raw = ((tx - me.x).powi(2) + (ty - me.y).powi(2)).sqrt();
+        let lead_t = (dist_raw / 760.0).clamp(0.05, 0.45);
+        tx = (tx + tvx * lead_t).clamp(40.0, WORLD_W - 40.0);
+        ty = (ty + tvy * lead_t * 0.65).clamp(40.0, crate::sim::WORLD_H - 110.0);
+    }
 
     let dx = tx - me.x;
     let dy = ty - me.y;
     let dist = (dx * dx + dy * dy).sqrt().max(1.0);
     let has_los = sim.terrain.has_line_of_sight(me.x, me.y, tx, ty);
 
-    // Anti-stuck + obstacle navigation
+    // Movement & hazard avoidance
     let mut move_dir = 1u8;
     if me.x < 360.0 {
         move_dir = 2;
@@ -243,7 +331,8 @@ pub fn sensei_action(sim: &SimState, mage_id: usize) -> SingleHandAction {
     let dir_sign = (move_dir as f32) - 1.0;
     let (fx, fy) = crate::sim::ElementalFields::field_coords(me.x, me.y);
     let fidx = fy * crate::sim::FIELD_W + fx;
-    let in_hazard = sim.fields.acid_density[fidx] > 0 || sim.fields.lava_density[fidx] > 0;
+    let in_hazard = tier != SenseiTier::T1Novice
+        && (sim.fields.acid_density[fidx] > 0 || sim.fields.lava_density[fidx] > 0);
     let wall_ahead = dir_sign != 0.0 && sim.terrain.is_solid_world(me.x + dir_sign * 34.0, me.y);
     let floor_ahead = sim.terrain.is_solid_world(me.x + dir_sign * 52.0, me.y + 42.0);
     let jump = u8::from(
@@ -251,48 +340,107 @@ pub fn sensei_action(sim: &SimState, mage_id: usize) -> SingleHandAction {
             && me.jumps_left > 0,
     );
 
-    let threatened = sim.projectiles.iter().any(|p| {
-        p.owner != mage_id && (p.x - me.x).powi(2) + (p.y - me.y).powi(2) < 250.0 * 250.0
-    }) || enemy_telegraph_beam;
+    let incoming_proj = sim.projectiles.iter().any(|p| {
+        p.owner != mage_id && (p.x - me.x).powi(2) + (p.y - me.y).powi(2) < 260.0 * 260.0
+    });
+    let incoming_chunk = sim.boulders.iter().any(|b| {
+        (b.owner != mage_id || b.vy > 110.0)
+            && (b.x - me.x).powi(2) + (b.y - me.y).powi(2) < 220.0 * 220.0
+            && (b.vx * b.vx + b.vy * b.vy) > 130.0 * 130.0
+    });
+    let threatened = incoming_proj || incoming_chunk || enemy_telegraph_beam;
 
     let silenced = me.statuses.silenced > 0.0;
     let max_len = sim.max_live_buffer_len;
-    let mut aim_dx = (dx / 640.0).clamp(-1.0, 1.0);
-    let mut aim_dy = (dy / 640.0).clamp(-1.0, 1.0);
+    let mut aim_dx = (dx / crate::sim::CURSOR_MAX_RADIUS).clamp(-1.0, 1.0);
+    let mut aim_dy = (dy / crate::sim::CURSOR_MAX_RADIUS).clamp(-1.0, 1.0);
 
-    // Check nearby loose particles for physical manipulators (Gather / Transmute / Hurl)
-    let nearby_matter = (0..sim.fields.particle_count()).filter(|&i| {
-        (sim.fields.px[i] - me.x).powi(2) + (sim.fields.py[i] - me.y).powi(2) < 190.0 * 190.0
+    // Count nearby loose particles & TerrainChunks for manipulators
+    let mut near_water = 0usize;
+    let mut near_matter = 0usize;
+    for i in 0..sim.fields.particle_count() {
+        let d2 = (sim.fields.px[i] - me.x).powi(2) + (sim.fields.py[i] - me.y).powi(2);
+        if d2 < 210.0 * 210.0 {
+            near_matter += 1;
+            if sim.fields.pkind[i] == crate::sim::ParticleKind::Water {
+                near_water += 1;
+            }
+        }
+    }
+    let near_chunks = sim.boulders.iter().filter(|b| {
+        (b.x - me.x).powi(2) + (b.y - me.y).powi(2) < 220.0 * 220.0
     }).count();
 
-    let phase = ((sim.tick / 90) + (mage_id as u64)) % 6;
-    let need_warp_escape = (in_hazard || (threatened && me.hp < MAGE_MAX_HP * 0.45)) && me.mana > 25.0;
+    let phase = ((sim.tick / 75) + (mage_id as u64)) % 6;
+
+    // T1 Novice: simple 2-rune attacks, mild reaction delay, no Reflect/Warp/Manipulators
+    if tier == SenseiTier::T1Novice {
+        let recipe: Option<&[Rune]> = if !has_los {
+            if dist < 480.0 && me.mana > 25.0 {
+                Some(&[Rune::Bolt, Rune::Shatter])
+            } else {
+                None
+            }
+        } else if (sim.tick / 8 + mage_id as u64) % 5 == 0 {
+            None // Slight reaction hesitation
+        } else if phase % 3 == 0 {
+            Some(&[Rune::Bolt, Rune::Fire])
+        } else if phase % 3 == 1 {
+            Some(&[Rune::Bolt, Rune::Ice])
+        } else {
+            Some(&[Rune::Bolt, Rune::Lightning])
+        };
+        let rune_act = match recipe {
+            Some(rec) => step_live_recipe(&me.rune_buf, rec, me.mana, silenced, max_len),
+            None => 0,
+        };
+        return SingleHandAction { aim_dx, aim_dy, move_dir, jump, rune_act, is_live_rune_act: true };
+    }
+
+    // T3/T4 Tactical CLEAR: cancel offensive weave immediately if sudden danger appears!
+    if matches!(tier, SenseiTier::T3Master | SenseiTier::T4Grandmaster)
+        && !me.rune_buf.runes.is_empty()
+        && me.rune_buf.runes[0] != Rune::SelfCast
+        && (threatened || in_hazard || !has_los)
+    {
+        return SingleHandAction {
+            aim_dx,
+            aim_dy,
+            move_dir,
+            jump,
+            rune_act: 2, // Instant CLEAR!
+            is_live_rune_act: true,
+        };
+    }
+
+    let can_shield = me.statuses.shield_hp <= 10.0 && me.statuses.shield_cd <= 0.0;
+    let can_reflect = me.statuses.reflect_timer <= 0.05 && me.statuses.reflect_cd <= 0.0;
 
     let recipe: Option<&[Rune]> = if me.statuses.burning > 0.0 || me.statuses.corroded > 0.0 {
         Some(&[Rune::SelfCast, Rune::Cleanse])
-    } else if threatened && me.statuses.reflect_timer <= 0.05 && me.statuses.reflect_cd <= 0.0 {
+    } else if tier == SenseiTier::T4Grandmaster && (incoming_proj || incoming_chunk) && me.mana > 15.0 {
+        // Grandmaster redirects incoming projectiles & chunks straight back at enemy!
+        Some(&[Rune::SelfCast, Rune::Redirect])
+    } else if matches!(tier, SenseiTier::T3Master | SenseiTier::T4Grandmaster) && threatened && can_reflect {
         Some(&[Rune::SelfCast, Rune::Reflect])
-    } else if need_warp_escape {
-        // Warp self upward & away from danger
+    } else if matches!(tier, SenseiTier::T3Master | SenseiTier::T4Grandmaster)
+        && (in_hazard || (threatened && me.hp < MAGE_MAX_HP * 0.45))
+        && me.mana > 22.0
+    {
         aim_dx = if me.x > WORLD_W * 0.5 { -0.45 } else { 0.45 };
-        aim_dy = -0.35;
+        aim_dy = -0.38;
         Some(&[Rune::SelfCast, Rune::Warp])
-    } else if me.hp < MAGE_MAX_HP * 0.48 && !has_los {
-        if max_len >= 3 {
-            Some(&[Rune::SelfCast, Rune::Duration, Rune::Heal])
-        } else {
-            Some(&[Rune::SelfCast, Rune::Heal])
-        }
-    } else if me.statuses.shield_hp < 20.0 && me.statuses.shield_cd <= 0.0 && me.mana > 45.0 {
-        if max_len >= 3 {
-            Some(&[Rune::SelfCast, Rune::Duration, Rune::Shield])
-        } else {
-            Some(&[Rune::SelfCast, Rune::Shield])
-        }
+    } else if me.hp < MAGE_MAX_HP * 0.45 && !has_los {
+        Some(&[Rune::SelfCast, Rune::Heal])
+    } else if can_shield && me.hp < MAGE_MAX_HP * 0.72 && me.mana > 42.0 {
+        Some(&[Rune::SelfCast, Rune::Shield])
     } else if !has_los {
-        if dist < 580.0 && me.mana > 26.0 {
-            if max_len >= 3 && phase % 2 == 0 && me.mana > 40.0 {
-                // Warp spell origin behind cover at enemy cursor!
+        if dist < 580.0 && me.mana > 22.0 {
+            if matches!(tier, SenseiTier::T3Master | SenseiTier::T4Grandmaster)
+                && max_len >= 3
+                && phase % 2 == 0
+                && me.mana > 38.0
+            {
                 Some(&[Rune::Bolt, Rune::Warp, Rune::Fire])
             } else if max_len >= 3 {
                 Some(&[Rune::Bolt, Rune::Aoe, Rune::Shatter])
@@ -302,18 +450,35 @@ pub fn sensei_action(sim: &SimState, mage_id: usize) -> SingleHandAction {
         } else {
             None
         }
+    } else if tier == SenseiTier::T4Grandmaster && near_water >= 6 && max_len >= 4 && me.mana > 26.0 {
+        // Grandmaster: Water -> Gather -> Transmute (IceShard) -> Hurl at enemy!
+        Some(&[Rune::SelfCast, Rune::Gather, Rune::Transmute, Rune::Hurl])
+    } else if matches!(tier, SenseiTier::T3Master | SenseiTier::T4Grandmaster)
+        && (near_matter >= 8 || near_chunks >= 1)
+        && (phase == 1 || phase == 4)
+        && me.mana > 18.0
+    {
+        if max_len >= 3 {
+            Some(&[Rune::SelfCast, Rune::Gather, Rune::Hurl])
+        } else {
+            Some(&[Rune::SelfCast, Rune::Hurl])
+        }
+    } else if matches!(tier, SenseiTier::T3Master | SenseiTier::T4Grandmaster)
+        && me.mana < 32.0
+        && me.mana > 16.0
+        && max_len >= 3
+    {
+        // Low mana? Rip a chunk from the floor and Hurl it for ~20 MP!
+        Some(&[Rune::SelfCast, Rune::Gather, Rune::Hurl])
     } else if enemy_wet {
         if max_len >= 3 {
             Some(&[Rune::Beam, Rune::Amplify, Rune::Lightning])
         } else {
             Some(&[Rune::Bolt, Rune::Lightning])
         }
-    } else if nearby_matter >= 10 && phase == 2 && me.mana > 30.0 {
-        if max_len >= 3 {
-            Some(&[Rune::Gather, Rune::Transmute, Rune::Hurl])
-        } else {
-            Some(&[Rune::Gather, Rune::Hurl])
-        }
+    } else if tier == SenseiTier::T4Grandmaster && dist < 240.0 && me.mana > 30.0 && phase == 5 {
+        // Knockback into WALL SLAM! / void
+        Some(&[Rune::Bolt, Rune::Amplify, Rune::ForcePush])
     } else if me.hp < MAGE_MAX_HP * 0.55 {
         if max_len >= 3 {
             Some(&[Rune::Bolt, Rune::Homing, Rune::Siphon])
@@ -321,16 +486,11 @@ pub fn sensei_action(sim: &SimState, mage_id: usize) -> SingleHandAction {
             Some(&[Rune::Bolt, Rune::Siphon])
         }
     } else if max_len >= 3 && phase == 0 {
-        // Single-spell fusion: Fire + Wind -> Blue Fire Jet!
         Some(&[Rune::Bolt, Rune::Fire, Rune::Wind])
-    } else if max_len >= 3 && phase == 1 {
-        // Single-spell fusion: Earth + Fire -> Magma Boulder!
+    } else if max_len >= 3 && phase == 2 {
         Some(&[Rune::Bolt, Rune::Earth, Rune::Fire])
     } else if max_len >= 3 && phase == 3 {
-        // Single-spell fusion: Water + Ice -> Cryo Wall!
         Some(&[Rune::Bolt, Rune::Water, Rune::Ice])
-    } else if max_len >= 3 && phase == 4 {
-        Some(&[Rune::Bolt, Rune::Split, Rune::Fire])
     } else if max_len >= 3 {
         Some(&[Rune::Bolt, Rune::Accelerate, Rune::Lightning])
     } else {
@@ -350,6 +510,11 @@ pub fn sensei_action(sim: &SimState, mage_id: usize) -> SingleHandAction {
         rune_act,
         is_live_rune_act: true,
     }
+}
+
+/// Default Sensei helper (T3 Master).
+pub fn sensei_action(sim: &SimState, mage_id: usize) -> SingleHandAction {
+    sensei_action_tier(sim, mage_id, SenseiTier::T3Master)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -643,6 +808,8 @@ pub struct LeagueManager {
     pub global_entropy_coef: f32,
     pub train_history: Vec<TrainMetricPoint>,
     pub last_sensei_winrate: f32,
+    pub sensei_tier: u8,
+    pub sensei_setting: SenseiSetting,
     pub last_sensei_wr_left: f32,
     pub last_sensei_wr_right: f32,
     pub best_sensei_winrate: f32,
@@ -719,6 +886,8 @@ impl LeagueManager {
             global_entropy_coef: 0.015,
             train_history: Vec::new(),
             last_sensei_winrate: 0.0,
+            sensei_tier: 1,
+            sensei_setting: SenseiSetting::Auto,
             last_sensei_wr_left: 0.0,
             last_sensei_wr_right: 0.0,
             best_sensei_winrate: 0.0,
@@ -944,7 +1113,7 @@ impl LeagueManager {
                         let (act0, hn) = policy.act_eval(&obs, &h, &mask, &mut rng);
                         h = hn;
                         inputs[0] = act0.to_mage_input(sim.mages[0].x, sim.mages[0].y);
-                        let act1 = sensei_action(&sim, 1);
+                        let act1 = sensei_action_tier(&sim, 1, SenseiTier::from_u8(self.sensei_tier));
                         inputs[1] = act1.to_mage_input(sim.mages[1].x, sim.mages[1].y);
                     } else {
                         for s in 0..2 {
@@ -987,19 +1156,23 @@ impl LeagueManager {
     pub fn evaluate_vs_sensei(&mut self, matches: usize) -> f32 {
         self.evaluate_vs_sensei_split(matches).0
     }
-    /// Deterministic 30-Match Eval Suite: 15 Left + 15 Right (3L + 3R across all 5 biomes) vs Sensei v2.
+    /// Deterministic 40-Match Gauntlet Eval Suite: 10 matches per tier (T1, T2, T3, T4; 5L + 5R across all 5 biomes).
     pub fn evaluate_policy_30_matches(
         policy: &SpatialGRUActorCritic,
         max_runes: usize,
         elo: f32,
     ) -> EvalReport {
-        let tasks: Vec<(usize, Biome, bool)> = (0..30)
-            .map(|m| (m, Biome::ALL[m % Biome::ALL.len()], m >= 15))
-            .collect();
+        let mut tasks: Vec<(usize, SenseiTier, Biome, bool)> = Vec::with_capacity(40);
+        for (ti, &tier) in SenseiTier::ALL.iter().enumerate() {
+            for m in 0..10 {
+                let idx = ti * 10 + m;
+                tasks.push((idx, tier, Biome::ALL[m % Biome::ALL.len()], m >= 5));
+            }
+        }
 
-        let results: Vec<(bool, bool, f32, f32, [u32; 44], u64, u64)> = tasks
+        let results: Vec<(usize, bool, bool, f32, f32, [u32; 44], u64, u64)> = tasks
             .into_par_iter()
-            .map(|(m, biome, spawn_right)| {
+            .map(|(m, tier, biome, spawn_right)| {
                 let seed = 0xE7A1_0000_u64.wrapping_add(m as u64 * 7919);
                 let mut sim = SimState::new(seed, ArenaMode::Duel1v1, biome);
                 sim.max_live_buffer_len = max_runes;
@@ -1020,7 +1193,7 @@ impl LeagueManager {
                         let (act0, hn) = policy.act_eval(&obs, &h, &mask, &mut rng);
                         h = hn;
                         inputs[0] = act0.to_mage_input(sim.mages[0].x, sim.mages[0].y);
-                        let act1 = sensei_action(&sim, 1);
+                        let act1 = sensei_action_tier(&sim, 1, tier);
                         inputs[1] = act1.to_mage_input(sim.mages[1].x, sim.mages[1].y);
                     } else {
                         for s in 0..2 {
@@ -1038,6 +1211,7 @@ impl LeagueManager {
                             && sim.mages[0].damage_dealt > sim.mages[1].damage_dealt)
                 };
                 (
+                    (tier as usize) - 1,
                     spawn_right,
                     won,
                     sim.mages[0].damage_dealt,
@@ -1050,14 +1224,14 @@ impl LeagueManager {
             .collect();
 
         let (mut l_w, mut r_w) = (0usize, 0usize);
+        let mut tier_wins = [0usize; 4];
         let (mut dmg_dealt, mut dmg_taken) = (0.0_f32, 0.0_f32);
         let mut rune_totals = [0u32; 44];
         let (mut slen, mut scasts) = (0u64, 0u64);
-        for (is_r, won, dd, dt, ru, sl, sc) in results {
-            if is_r {
-                if won { r_w += 1; }
-            } else if won {
-                l_w += 1;
+        for (ti, is_r, won, dd, dt, ru, sl, sc) in results {
+            if won {
+                tier_wins[ti] += 1;
+                if is_r { r_w += 1; } else { l_w += 1; }
             }
             dmg_dealt += dd;
             dmg_taken += dt;
@@ -1083,15 +1257,21 @@ impl LeagueManager {
         rune_list.truncate(10);
 
         EvalReport {
-            matches: 30,
-            sensei_wr_30: (l_w + r_w) as f32 / 30.0,
-            left_wr: l_w as f32 / 15.0,
-            right_wr: r_w as f32 / 15.0,
+            matches: 40,
+            sensei_wr_30: (l_w + r_w) as f32 / 40.0,
+            tier_wrs: [
+                tier_wins[0] as f32 / 10.0,
+                tier_wins[1] as f32 / 10.0,
+                tier_wins[2] as f32 / 10.0,
+                tier_wins[3] as f32 / 10.0,
+            ],
+            left_wr: l_w as f32 / 20.0,
+            right_wr: r_w as f32 / 20.0,
             avg_spell_len: if scasts > 0 { slen as f32 / scasts as f32 } else { 0.0 },
             active_runes_count,
             top_10_runes: rune_list,
-            mean_damage_dealt: dmg_dealt / 30.0,
-            mean_damage_taken: dmg_taken / 30.0,
+            mean_damage_dealt: dmg_dealt / 40.0,
+            mean_damage_taken: dmg_taken / 40.0,
             elo,
         }
     }
@@ -1124,6 +1304,7 @@ impl LeagueManager {
             generation: self.generation,
             total_env_steps: self.total_env_steps,
             total_sim_ticks: self.total_sim_ticks,
+            sensei_tier: self.sensei_tier,
             ppo_updates: self.ppo_updates,
             elo: ag.elo,
             curriculum_max_runes: self.curriculum_max_runes(),
@@ -1164,6 +1345,7 @@ impl LeagueManager {
             generation: self.generation,
             total_env_steps: self.total_env_steps,
             total_sim_ticks: self.total_sim_ticks,
+            sensei_tier: self.sensei_tier,
             ppo_updates: self.ppo_updates,
             elo: top_ag.elo,
             curriculum_max_runes: self.curriculum_max_runes(),
@@ -1202,6 +1384,7 @@ impl LeagueManager {
             global_lr: self.global_lr,
             global_entropy_coef: self.global_entropy_coef,
             last_sensei_winrate: self.last_sensei_winrate,
+            sensei_tier: self.sensei_tier,
         });
         save_checkpoint_rfv2(path, &meta, &payload)?;
         Ok(meta)
@@ -1280,6 +1463,7 @@ impl LeagueManager {
                 self.generation = sp.meta.generation;
                 self.total_env_steps = sp.meta.total_env_steps;
                 self.total_sim_ticks = sp.meta.total_sim_ticks;
+                self.sensei_tier = sp.meta.sensei_tier.clamp(1, 4);
                 self.ppo_updates = sp.meta.ppo_updates;
                 self.sensei_pretrained = sp.meta.sensei_pretrained;
                 self.active_checkpoint_name = fname;
@@ -1308,6 +1492,7 @@ impl LeagueManager {
                 self.generation = lp.meta.generation;
                 self.total_env_steps = lp.meta.total_env_steps;
                 self.total_sim_ticks = lp.meta.total_sim_ticks;
+                self.sensei_tier = lp.sensei_tier.clamp(1, 4);
                 self.ppo_updates = lp.meta.ppo_updates;
                 self.sensei_pretrained = lp.meta.sensei_pretrained;
                 self.elo_history = lp.elo_history;
@@ -1403,10 +1588,11 @@ impl LeagueManager {
                         build_spatial_observation_into(&sim, 0, false, 0, 0, &mut obs);
                         crate::rl::pool_spatial_features(&obs, &mut pooled);
                         let mask0 = compute_live_action_mask(&sim, 0);
-                        let act0 = sensei_action(&sim, 0);
+                        let bc_tier = if ep_idx % 2 == 0 { SenseiTier::T2Adept } else { SenseiTier::T3Master };
+                        let act0 = sensei_action_tier(&sim, 0, bc_tier);
                         inputs[0] = act0.to_mage_input(sim.mages[0].x, sim.mages[0].y);
                         for s in 1..n_slots {
-                            let a = sensei_action(&sim, s);
+                            let a = sensei_action_tier(&sim, s, bc_tier);
                             inputs[s] = a.to_mage_input(sim.mages[s].x, sim.mages[s].y);
                         }
                         for rep in 0..ACTION_REPEAT {
@@ -1591,8 +1777,25 @@ impl LeagueManager {
         enum OppPool {
             LiveSelfPlay,
             HallOfFame(usize),
-            Sensei,
+            Sensei(SenseiTier),
         }
+        let _cur_tier = match self.sensei_setting {
+            SenseiSetting::Auto => SenseiTier::from_u8(self.sensei_tier),
+            SenseiSetting::Fixed(t) => t,
+        };
+        let pick_sensei = |rng: &mut Xoshiro256PlusPlus| -> OppPool {
+            match self.sensei_setting {
+                SenseiSetting::Fixed(t) => OppPool::Sensei(t),
+                SenseiSetting::Auto => {
+                    let cur_u8 = self.sensei_tier.clamp(1, 4);
+                    if cur_u8 > 1 && rng.gen_bool(0.20) {
+                        OppPool::Sensei(SenseiTier::from_u8(rng.gen_range(1..cur_u8)))
+                    } else {
+                        OppPool::Sensei(SenseiTier::from_u8(cur_u8))
+                    }
+                }
+            }
+        };
 
         let hof_policies: Vec<(f32, SpatialGRUActorCritic)> = self
             .hall_of_fame
@@ -1634,9 +1837,9 @@ impl LeagueManager {
                     };
                     let roll: f32 = self.rng.gen();
                     let o = if m == ArenaMode::Ffa4 {
-                        if roll < 0.30 { OppPool::Sensei } else { OppPool::LiveSelfPlay }
+                        if roll < 0.30 { pick_sensei(&mut self.rng) } else { OppPool::LiveSelfPlay }
                     } else if roll < 0.30 {
-                        OppPool::Sensei
+                        pick_sensei(&mut self.rng)
                     } else if roll < 0.65 && has_hof {
                         OppPool::HallOfFame(self.rng.gen_range(0..hof_policies.len()))
                     } else {
@@ -1647,7 +1850,7 @@ impl LeagueManager {
                 TrainMode::Bo3_1v1 => {
                     let roll: f32 = self.rng.gen();
                     let o = if roll < 0.25 {
-                        OppPool::Sensei
+                        pick_sensei(&mut self.rng)
                     } else if roll < 0.55 && has_hof {
                         OppPool::HallOfFame(self.rng.gen_range(0..hof_policies.len()))
                     } else {
@@ -1656,7 +1859,7 @@ impl LeagueManager {
                     (ArenaMode::Duel1v1, o)
                 }
                 TrainMode::Ffa4 => (ArenaMode::Ffa4, OppPool::LiveSelfPlay),
-                TrainMode::VsSensei => (ArenaMode::Duel1v1, OppPool::Sensei),
+                TrainMode::VsSensei => (ArenaMode::Duel1v1, pick_sensei(&mut self.rng)),
             };
 
             tasks.push(ArenaTask {
@@ -1727,7 +1930,7 @@ impl LeagueManager {
                     match task.mode {
                         ArenaMode::Duel1v1 => slot == 1 && !matches!(task.opp, OppPool::LiveSelfPlay),
                         ArenaMode::Team2v2 => slot >= 2 && !matches!(task.opp, OppPool::LiveSelfPlay),
-                        ArenaMode::Ffa4 => slot == 3 && matches!(task.opp, OppPool::Sensei),
+                        ArenaMode::Ffa4 => slot == 3 && matches!(task.opp, OppPool::Sensei(_)),
                         _ => false,
                     }
                 };
@@ -1746,7 +1949,7 @@ impl LeagueManager {
                         snaps[slot] = RewardSnapshot::from_sim(&sim, slot);
                         if is_ext_opp(slot) {
                             match task.opp {
-                                OppPool::Sensei => {
+                                OppPool::Sensei(_tier) => {
                                     let tf = std::time::Instant::now();
                                     let act = sensei_action(&sim, slot);
                                     inputs[slot] = act.to_mage_input(sim.mages[slot].x, sim.mages[slot].y);
@@ -1868,7 +2071,7 @@ impl LeagueManager {
                                 (hp0 - hp1) + (dmg0 - dmg1) * 0.5 > 0.0
                             };
                             match task.opp {
-                                OppPool::Sensei => {
+                                OppPool::Sensei(_tier) => {
                                     sensei_games += 1;
                                     if team0_won {
                                         sensei_wins += 1;

@@ -6,7 +6,7 @@ use runeforge::bench::{run_benchmarks, BenchConfig};
 use runeforge::render::run_app;
 use runeforge::rl::{
     find_best_checkpoint_in_dir, resolve_model_path, run_cli_eval, run_cli_training,
-    CliTrainConfig, TrainMode,
+    CliTrainConfig, SenseiSetting, SenseiTier, TrainMode,
 };
 use std::path::PathBuf;
 
@@ -14,7 +14,7 @@ use std::path::PathBuf;
 #[command(
     name = "runeforge",
     version,
-    about = "RuneForge v3.1.0: 2D Deep RL Mage Arena with Single-Hand 44-Rune Physical Weaving, All-Seeing Vision & 3-Layer Physics"
+    about = "RuneForge v3.2.0: 2D Deep RL Mage Arena with Single-Hand 44-Rune Physical Weaving, All-Seeing Vision & 3-Layer Physics"
 )]
 struct Cli {
     /// Run reproducible headless benchmarks instead of launching the GUI
@@ -85,6 +85,10 @@ struct Cli {
     #[arg(long, default_value_t = 100)]
     autosave_every: usize,
 
+    /// Sensei difficulty ladder: auto (default 1->2->3->4), 1 (Novice), 2 (Adept), 3 (Master), 4 (Grandmaster)
+    #[arg(long, alias = "sensei-tier", default_value = "auto")]
+    sensei: String,
+
     /// Deterministic PRNG seed
     #[arg(long, default_value_t = 42)]
     seed: u64,
@@ -154,6 +158,13 @@ fn main() {
             .unwrap_or(cli.time_budget);
         let updates = cli.updates.unwrap_or(0);
 
+        let sensei_setting = match cli.sensei.to_lowercase().as_str() {
+            "1" | "t1" | "novice" => SenseiSetting::Fixed(SenseiTier::T1Novice),
+            "2" | "t2" | "adept" => SenseiSetting::Fixed(SenseiTier::T2Adept),
+            "3" | "t3" | "master" => SenseiSetting::Fixed(SenseiTier::T3Master),
+            "4" | "t4" | "grandmaster" => SenseiSetting::Fixed(SenseiTier::T4Grandmaster),
+            _ => SenseiSetting::Auto,
+        };
         let cfg = CliTrainConfig {
             updates,
             time_budget_secs,
@@ -167,6 +178,7 @@ fn main() {
             envs: cli.envs.max(1),
             autosave_every: cli.autosave_every,
             seed: cli.seed,
+            sensei: sensei_setting,
         };
         if let Err(err) = run_cli_training(cfg) {
             eprintln!("RuneForge CLI training error: {err}");

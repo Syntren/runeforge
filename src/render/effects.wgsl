@@ -247,22 +247,52 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(col * (1.0 + in.aux * 0.5), in.color_a.a);
     }
 
-    // kind 10: Cracked Stone / Ice / Magma Boulder (aux > 0.8 -> glowing lava cracks)
+    // kind 10: Fractured Physical TerrainChunk (Stone / Wood / Ice / Metal / Soil / Magma)
+    // aux = mat_id (1..7) + (10.0 if magma)
     if (in.kind == 10u) {
-        let poly_r = 0.86 + 0.10 * cos(ang * 5.0 + 0.6) + 0.05 * sin(ang * 7.0);
-        if (r > poly_r) { discard; }
-        let light_dot = clamp(0.62 - in.uv.x * 0.32 - in.uv.y * 0.42, 0.25, 1.25);
-        let crack_v = abs(sin(in.uv.x * 7.5 + sin(in.uv.y * 5.0)) * cos(in.uv.y * 6.5 - in.uv.x * 3.0));
-        let crack = smoothstep(0.12, 0.02, crack_v);
+        let raw_aux = u32(round(in.aux));
+        let is_magma = raw_aux >= 10u;
+        let mat_id = raw_aux % 10u;
+        // Chipped rectangular-polygonal slab SDF (not a round cartoon blob!)
+        let jag = 0.07 * sin(in.uv.x * 5.5 + 0.9) * cos(in.uv.y * 4.5) + 0.05 * cos((in.uv.x - in.uv.y) * 7.0);
+        let box_d = max(abs(in.uv.x), abs(in.uv.y)) + jag;
+        if (box_d > 0.94) { discard; }
+
+        let light_dot = clamp(0.76 - in.uv.x * 0.24 - in.uv.y * 0.36, 0.35, 1.25);
         var col = in.color_a.rgb * light_dot;
-        if (in.aux > 0.8) {
-            // Magma Boulder: glowing molten cracks!
-            col = mix(col * 0.55, vec3<f32>(1.0, 0.42, 0.06) * 2.4, crack);
+
+        if (mat_id == 6u) {
+            // Wood plank chunk: horizontal wood grain + dark plank splits
+            let plank = select(1.0, 0.62, fract((in.uv.y + 1.0) * 1.5) < 0.14);
+            let grain = 0.90 + 0.12 * sin(in.uv.x * 14.0 + sin(in.uv.y * 8.0) * 2.0);
+            col = vec3<f32>(0.50, 0.32, 0.16) * plank * grain * light_dot;
+        } else if (mat_id == 4u) {
+            // Ice chunk: translucent faceted crystal slab
+            let glint = smoothstep(0.68, 0.96, sin((in.uv.x + in.uv.y) * 7.5)) * 0.42;
+            col = vec3<f32>(0.52, 0.88, 1.0) * light_dot + vec3<f32>(0.32, 0.40, 0.48) * glint;
+        } else if (mat_id == 5u) {
+            // Metal beam chunk: riveted steel sheen
+            let rivet = smoothstep(0.14, 0.06, length(abs(in.uv) - vec2<f32>(0.62, 0.48)));
+            col = vec3<f32>(0.52, 0.58, 0.68) * light_dot + vec3<f32>(0.22, 0.25, 0.30) * rivet;
         } else {
-            col = mix(col, col * 0.32, crack * 0.75);
+            // Stone / Soil / CorrodedStone / Magma slab with chiseled cracks
+            let seam = select(1.0, 0.74, abs(in.uv.y) < 0.08 || abs(in.uv.x - 0.15) < 0.06);
+            let crack_v = abs(sin(in.uv.x * 6.5 + sin(in.uv.y * 4.5)) * cos(in.uv.y * 6.0 - in.uv.x * 3.0));
+            let crack = smoothstep(0.13, 0.02, crack_v);
+            col = col * seam;
+            if (is_magma) {
+                col = mix(col * 0.55, vec3<f32>(1.0, 0.42, 0.06) * 2.4, crack);
+            } else if (mat_id == 7u) {
+                col = mix(col, vec3<f32>(0.32, 0.92, 0.26) * 1.4, crack * 0.75);
+            } else {
+                col = mix(col, col * 0.35, crack * 0.70);
+            }
         }
-        let rim = smoothstep(poly_r - 0.10, poly_r, r);
-        col = mix(col, vec3<f32>(0.06, 0.06, 0.09), rim * 0.7);
+        // Crisp beveled top highlight & dark chipped outline
+        let top_bevel = smoothstep(-0.62, -0.90, in.uv.y) * 0.25;
+        let rim = smoothstep(0.80, 0.94, box_d);
+        col = col * (1.0 + top_bevel);
+        col = mix(col, vec3<f32>(0.05, 0.06, 0.09), rim * 0.82);
         return vec4<f32>(col, in.color_a.a);
     }
 

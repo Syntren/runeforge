@@ -1,6 +1,6 @@
 use crate::rl::{
     build_spatial_observation_into, compute_live_action_mask, find_best_checkpoint_in_dir,
-    load_playable_snapshot, resolve_model_path, scan_checkpoints_dir, sensei_action,
+    load_playable_snapshot, resolve_model_path, scan_checkpoints_dir, sensei_action, sensei_action_tier,
     CheckpointKind, FighterController, LeagueManager, LiveTournament, SpatialObservation,
     GRU_DIM_V2, LEAGUE_SIZE,
 };
@@ -969,23 +969,26 @@ impl GpuState {
             }
         }
 
-        // Boulders: faceted cracked rock / ice / molten Magma Boulder (kind 10)
+        // Physical Fractured TerrainChunks with exact material textures & aspect ratios (kind 10)
         for b in &sim.boulders {
-            let col = if b.is_magma {
-                [0.42, 0.22, 0.16, 1.0]
-            } else if b.is_ice {
-                [0.54, 0.92, 1.0, 1.0]
-            } else {
-                [0.58, 0.54, 0.48, 1.0]
+            let col = match b.material {
+                Material::Soil => [0.46, 0.33, 0.22, 1.0],
+                Material::Stone => [0.54, 0.57, 0.64, 1.0],
+                Material::Ice => [0.54, 0.92, 1.0, 0.92],
+                Material::Metal => [0.60, 0.66, 0.76, 1.0],
+                Material::Wood => [0.56, 0.36, 0.18, 1.0],
+                Material::CorrodedStone => [0.36, 0.48, 0.30, 1.0],
+                _ => [0.52, 0.52, 0.56, 1.0],
             };
+            let mat_code = (b.material as u8 as f32) + if b.is_magma { 10.0 } else { 0.0 };
             self.instances.push(InstanceGpu {
                 pos: [b.x, b.y],
-                size: [b.radius * 2.35, b.radius * 2.35],
+                size: [b.half_w * 2.25, b.half_h * 2.25],
                 color_a: col,
                 color_b: [1.0, 0.85, 0.5, 1.0],
                 rot: b.angle,
                 kind: 10,
-                aux: if b.is_magma { 1.0 } else { 0.2 },
+                aux: mat_code,
                 _pad: 0.0,
             });
             if b.is_magma {
@@ -1584,7 +1587,7 @@ impl RuneForgeApp {
                 FighterController::HumanP1 => {
                     self.sim.mages[i].name = "Player 1".to_string();
                 }
-                FighterController::SenseiScript => {}
+                FighterController::SenseiScript | FighterController::SenseiTier(_) => {}
             }
         }
     }
@@ -2079,14 +2082,18 @@ impl RuneForgeApp {
                         MageInput {
                             move_dir,
                             jump: self.input.jump,
-                            aim_target_x: p1_world_x.clamp(0.0, WORLD_W),
-                            aim_target_y: p1_world_y.clamp(0.0, WORLD_H),
+                            aim_target_x: p1_world_x.clamp(24.0, WORLD_W - 24.0),
+                            aim_target_y: p1_world_y.clamp(24.0, WORLD_H - 96.0),
                             hand_cast: 0,
                             rune_action,
                         }
                     }
                     FighterController::SenseiScript => {
                         let act = sensei_action(&self.sim, i);
+                        act.to_mage_input(self.sim.mages[i].x, self.sim.mages[i].y)
+                    }
+                    FighterController::SenseiTier(tier) => {
+                        let act = sensei_action_tier(&self.sim, i, tier);
                         act.to_mage_input(self.sim.mages[i].x, self.sim.mages[i].y)
                     }
                     FighterController::NeuralNet(aid) => {
@@ -2424,7 +2431,7 @@ impl ApplicationHandler for RuneForgeApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gpu.is_none() {
             let attrs = Window::default_attributes()
-                .with_title("RuneForge v3.1.0 — Dark Arcane Visuals, 44 Physical Runes & All-Seeing AI")
+                .with_title("RuneForge v3.2.0 — Direct 2D Aim, Physical Terrain Chunks & 4-Tier Sensei")
                 .with_inner_size(LogicalSize::new(1440.0, 860.0));
             let window = Arc::new(
                 event_loop

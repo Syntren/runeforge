@@ -4,6 +4,7 @@ pub mod spells;
 pub mod terrain;
 
 pub use entities::{
+    TerrainChunk, CURSOR_MAX_RADIUS, MAX_CHUNKS,
     Boulder, GravityWell, MageState, OpponentStyleCounters, StatusEffects, CURSOR_MAX_ANGULAR_SPEED, MAGE_MAX_HP,
     MAGE_MAX_MANA, MAGE_RADIUS, MANA_REGEN_AIR, MANA_REGEN_GROUND,
 };
@@ -512,20 +513,27 @@ impl SimState {
             let chunks = self.terrain.collapse_unsupported();
             if !chunks.is_empty() {
                 for ch in chunks {
-                    self.boulders.push(Boulder {
+                    let c_hp = (ch.material.base_hp() as f32 * 1.4 + ch.mass * 15.0).clamp(35.0, 160.0);
+                    self.boulders.push(TerrainChunk {
                         x: ch.x,
                         y: ch.y,
                         vx: self.rng.gen_range(-45.0..45.0),
                         vy: 55.0,
+                        half_w: ch.half_w,
+                        half_h: ch.half_h,
                         radius: ch.radius,
                         mass: ch.mass,
-                        angle: 0.0,
+                        material: ch.material,
+                        angle: self.rng.gen_range(-0.25..0.25),
                         ang_vel: self.rng.gen_range(-4.0..4.0),
-                        hp: 75.0 * ch.mass,
-                        life: 5.5,
+                        hp: c_hp,
+                        max_hp: c_hp,
+                        life: 9.0,
+                        on_ground_time: 0.0,
                         owner: usize::MAX,
                         is_magma: false,
                         is_ice: ch.is_ice,
+                        is_hurled: false,
                     });
                     for k in 0..10 {
                         let ang = (k as f32) * std::f32::consts::TAU / 10.0;
@@ -644,14 +652,61 @@ impl SimState {
 
     fn step_boulders(&mut self) {
         let mut debris = Vec::new();
+        let mut spawned_shards: Vec<TerrainChunk> = Vec::new();
+        let n_cur = self.boulders.len();
+
+        for a in 0..n_cur {
+            for b_idx in (a + 1)..n_cur {
+                let dx = self.boulders[b_idx].x - self.boulders[a].x;
+                let dy = self.boulders[b_idx].y - self.boulders[a].y;
+                let min_d = (self.boulders[a].radius + self.boulders[b_idx].radius) * 0.85;
+                let d2 = dx * dx + dy * dy;
+                if d2 > 0.01 && d2 < min_d * min_d {
+                    let d = d2.sqrt();
+                    let nx = dx / d;
+                    let ny = dy / d;
+                    let overlap = (min_d - d) * 0.5;
+                    self.boulders[a].x -= nx * overlap;
+                    self.boulders[a].y -= ny * overlap;
+                    self.boulders[b_idx].x += nx * overlap;
+                    self.boulders[b_idx].y += ny * overlap;
+                    let rvx = self.boulders[b_idx].vx - self.boulders[a].vx;
+                    let rvy = self.boulders[b_idx].vy - self.boulders[a].vy;
+                    let rel_n = rvx * nx + rvy * ny;
+                    if rel_n < 0.0 {
+                        let imp = -0.65 * rel_n;
+                        self.boulders[a].vx -= nx * imp;
+                        self.boulders[a].vy -= ny * imp;
+                        self.boulders[b_idx].vx += nx * imp;
+                        self.boulders[b_idx].vy += ny * imp;
+                    }
+                }
+            }
+        }
+
         let mut i = 0;
         while i < self.boulders.len() {
             let mut b = self.boulders[i].clone();
             b.life -= FIXED_DT;
-            if b.life <= 0.0 || b.hp <= 0.0 || b.y > WORLD_H + 100.0 {
+            if b.hp <= 0.0 || b.y > WORLD_H + 100.0 {
                 self.boulders.swap_remove(i);
                 continue;
             }
+            let speed_now = (b.vx * b.vx + b.vy * b.vy).sqrt();
+            let should_settle = (b.on_ground_time > 0.65 && speed_now < 38.0 && (self.boulders.len() >= MAX_CHUNKS || b.life <= 0.0))
+                || (b.life <= 0.0 && b.on_ground_time > 0.35);
+            if should_settle {
+                if matches!(b.material, Material::Stone | Material::Soil | Material::Ice | Material::Wood | Material::CorrodedStone) {
+                    self.terrain.fill_circle(b.x, b.y, b.radius * 0.78, b.material);
+                }
+                self.boulders.swap_remove(i);
+                continue;
+            }
+            if b.life <= 0.0 {
+                self.boulders.swap_remove(i);
+                continue;
+            }
+
             let (wx, wy) = self.fields.sample_wind(b.x, b.y);
             b.vx += (wx * 0.12 / b.mass.max(0.5)) * FIXED_DT;
             b.vy += (760.0 + wy * 0.12 / b.mass.max(0.5)) * FIXED_DT;
@@ -659,33 +714,108 @@ impl SimState {
             let ny = b.y + b.vy * FIXED_DT;
             b.angle += b.ang_vel * FIXED_DT;
 
-            if self.terrain.is_solid_world(nx, ny + b.radius * 0.7) {
-                let speed = (b.vx * b.vx + b.vy * b.vy).sqrt();
-                if speed > 320.0 {
-                    self.terrain
-                        .carve_crater(nx, ny, b.radius * 1.4, 45, &mut debris);
-                    if b.is_magma {
-                        for k in 0..20 {
-                            let ang = (k as f32) * std::f32::consts::TAU / 20.0;
-                            self.fields.spawn_particle(
-                                nx,
-                                ny,
-                                ang.cos() * 190.0,
-                                ang.sin() * 170.0 - 95.0,
-                                11.0,
-                                ParticleKind::Lava,
-                                b.owner as i8,
-                            );
-                        }
+            if b.material == Material::Wood {
+                let (fx, fy) = ElementalFields::field_coords(b.x, b.y);
+                let fidx = fy * FIELD_W + fx;
+                if self.fields.fire_density[fidx] > 0 || self.fields.blue_fire_density[fidx] > 0 || self.fields.lava_density[fidx] > 0 {
+                    b.hp -= 18.0 * FIXED_DT;
+                    if self.tick % 4 == 0 {
+                        self.fields.spawn_particle(b.x, b.y - 6.0, b.vx * 0.2, -90.0, 1.4, ParticleKind::Fire, b.owner as i8);
                     }
-                    b.hp -= speed * 0.09;
                 }
-                b.vy = -b.vy * 0.35;
-                b.vx *= 0.72;
-                b.ang_vel = b.vx / b.radius.max(4.0);
+            }
+
+            let probe_y = ny + b.radius * 0.72;
+            let hit_mat = self.terrain.get_world(nx, probe_y);
+            if hit_mat.is_solid() {
+                let speed = (b.vx * b.vx + b.vy * b.vy).sqrt();
+                let crushes_weaker = matches!(b.material, Material::Stone | Material::Metal)
+                    && matches!(hit_mat, Material::Wood | Material::Ice)
+                    && speed > 170.0;
+                if crushes_weaker {
+                    self.terrain.carve_crater(nx, probe_y, b.radius * 1.15, 65, &mut debris);
+                    b.vy *= 0.78;
+                    b.vx *= 0.85;
+                    b.x = nx;
+                    b.y = ny;
+                } else {
+                    if speed > 320.0 {
+                        self.terrain.carve_crater(nx, ny, b.radius * 1.35, 48, &mut debris);
+                        if b.is_magma {
+                            for k in 0..16 {
+                                let ang = (k as f32) * std::f32::consts::TAU / 16.0;
+                                self.fields.spawn_particle(
+                                    nx, ny, ang.cos() * 190.0, ang.sin() * 170.0 - 95.0,
+                                    10.0, ParticleKind::Lava, b.owner as i8,
+                                );
+                            }
+                        } else if b.material == Material::Ice || b.is_ice {
+                            for k in 0..14 {
+                                let ang = (k as f32) * std::f32::consts::TAU / 14.0;
+                                self.fields.spawn_particle(
+                                    nx, ny, ang.cos() * 290.0, ang.sin() * 240.0 - 80.0,
+                                    2.4, ParticleKind::IceShard, b.owner as i8,
+                                );
+                            }
+                            b.hp = 0.0;
+                        } else if b.material == Material::Metal {
+                            for k in 0..10 {
+                                let ang = (k as f32) * std::f32::consts::TAU / 10.0;
+                                self.fields.spawn_particle(
+                                    nx, ny, ang.cos() * 240.0, ang.sin() * 220.0 - 60.0,
+                                    0.45, ParticleKind::Spark, b.owner as i8,
+                                );
+                            }
+                        } else if b.material == Material::Wood {
+                            for k in 0..8 {
+                                let ang = (k as f32) * std::f32::consts::TAU / 8.0;
+                                self.fields.spawn_particle(
+                                    nx, ny, ang.cos() * 180.0, ang.sin() * 160.0 - 60.0,
+                                    1.8, ParticleKind::Debris, b.owner as i8,
+                                );
+                            }
+                            b.hp -= speed * 0.16;
+                        } else if b.half_w > 13.0 && self.boulders.len() + spawned_shards.len() + 2 <= MAX_CHUNKS {
+                            let sub_hw = (b.half_w * 0.62).max(8.0);
+                            let sub_hh = (b.half_h * 0.68).max(6.0);
+                            let sub_r = ((sub_hw * sub_hw + sub_hh * sub_hh).sqrt() * 0.78).max(9.0);
+                            for side in [-1.0_f32, 1.0_f32] {
+                                spawned_shards.push(TerrainChunk {
+                                    x: nx + side * sub_hw * 0.8,
+                                    y: ny - 6.0,
+                                    vx: b.vx * 0.45 + side * 145.0,
+                                    vy: -b.vy.abs() * 0.35 - 70.0,
+                                    half_w: sub_hw,
+                                    half_h: sub_hh,
+                                    radius: sub_r,
+                                    mass: (b.mass * 0.52).max(0.8),
+                                    material: b.material,
+                                    angle: b.angle + side * 0.4,
+                                    ang_vel: side * 5.0,
+                                    hp: b.max_hp * 0.48,
+                                    max_hp: b.max_hp * 0.48,
+                                    life: 6.5,
+                                    on_ground_time: 0.0,
+                                    owner: b.owner,
+                                    is_magma: b.is_magma,
+                                    is_ice: b.is_ice,
+                                    is_hurled: false,
+                                });
+                            }
+                            b.hp = 0.0;
+                        }
+                        b.hp -= speed * 0.09;
+                    }
+                    b.vy = -b.vy * 0.30;
+                    b.vx *= 0.72;
+                    b.ang_vel = b.vx / b.radius.max(4.0);
+                    b.on_ground_time += FIXED_DT;
+                    b.is_hurled = false;
+                }
             } else {
                 b.x = nx;
                 b.y = ny;
+                b.on_ground_time = 0.0;
             }
 
             let mut hit_mage = None;
@@ -698,26 +828,43 @@ impl SimState {
                 let rad = MAGE_RADIUS + b.radius;
                 if dx * dx + dy * dy < rad * rad {
                     let speed = (b.vx * b.vx + b.vy * b.vy).sqrt();
-                    if speed > 110.0 {
+                    if speed > 105.0 {
                         hit_mage = Some((m.id, speed));
                         break;
                     }
                 }
             }
             if let Some((tid, speed)) = hit_mage {
-                let dmg = (speed * 0.085 * b.mass).clamp(10.0, 62.0);
+                let mult = if b.is_hurled { 1.25 } else { 1.0 };
+                let dmg = (speed * 0.09 * b.mass * mult).clamp(12.0, 62.0);
                 let att = (b.owner < self.mages.len()).then_some(b.owner);
-                self.apply_damage(tid, att, dmg);
+                let dealt = self.apply_damage(tid, att, dmg);
+                if b.is_hurled && dealt > 0.0 {
+                    if let Some(a_id) = att {
+                        self.mages[a_id].manip_hits += 1;
+                    }
+                }
                 if let Some(m) = self.mages.get_mut(tid) {
-                    m.vx += b.vx * 0.6;
-                    m.vy += b.vy * 0.4 - 120.0;
+                    m.vx += b.vx * 0.65;
+                    m.vy += b.vy * 0.42 - 125.0;
                     m.last_knockback_time = self.time;
+                    if b.material == Material::Ice || b.is_ice {
+                        m.statuses.frozen = m.statuses.frozen.max(0.8);
+                    } else if b.is_magma {
+                        m.statuses.burning = m.statuses.burning.max(3.5);
+                    }
                 }
                 b.hp -= 35.0;
+                b.is_hurled = false;
             }
 
             self.boulders[i] = b;
             i += 1;
+        }
+        for sh in spawned_shards {
+            if self.boulders.len() < MAX_CHUNKS {
+                self.boulders.push(sh);
+            }
         }
     }
 
@@ -1002,33 +1149,43 @@ impl SimState {
                 }
                 let dx = m.x - px;
                 let dy = m.y - py;
-                if dx * dx + dy * dy <= (MAGE_RADIUS + 8.0).powi(2) {
+                if dx * dx + dy * dy <= (MAGE_RADIUS + 14.0).powi(2) {
                     hits.push((m.id, oid, self.fields.pkind[pi], vx, vy));
                     self.fields.plife[pi] = 0.0;
                     break;
                 }
             }
         }
+        let mut manip_credited = [false; 4];
         for (tid, oid, kind, vx, vy) in hits {
             let dmg = match kind {
-                ParticleKind::BlueFire | ParticleKind::Lava => 11.0,
-                ParticleKind::IceShard | ParticleKind::Acid => 9.0,
-                ParticleKind::Debris => 8.0,
-                ParticleKind::Fire => 7.0,
-                ParticleKind::Water => 5.5,
-                _ => 4.0,
+                ParticleKind::BlueFire => 14.0,
+                ParticleKind::Lava | ParticleKind::IceShard => 11.5,
+                ParticleKind::Fire | ParticleKind::Acid => 10.0,
+                ParticleKind::Debris => 9.0,
+                ParticleKind::Water => 7.5,
+                _ => 5.0,
             };
-            self.apply_damage(tid, Some(oid), dmg);
+            let dealt = self.apply_damage(tid, Some(oid), dmg);
+            if dealt > 0.0 && oid < self.mages.len() && oid < 4 && !manip_credited[oid] {
+                self.mages[oid].manip_hits += 1;
+                manip_credited[oid] = true;
+            }
             if let Some(m) = self.mages.get_mut(tid) {
-                m.vx += vx * 0.14;
-                m.vy += vy * 0.10 - 30.0;
+                let push = if kind == ParticleKind::Water { 0.24 } else { 0.16 };
+                m.vx += vx * push;
+                m.vy += vy * (push * 0.7) - 35.0;
+                m.last_knockback_time = self.time;
                 match kind {
-                    ParticleKind::Water => m.statuses.wet = m.statuses.wet.max(3.5),
-                    ParticleKind::IceShard => m.statuses.chilled = m.statuses.chilled.max(2.5),
-                    ParticleKind::Fire | ParticleKind::BlueFire | ParticleKind::Lava => {
-                        m.statuses.burning = m.statuses.burning.max(2.5)
+                    ParticleKind::Water => m.statuses.wet = m.statuses.wet.max(4.0),
+                    ParticleKind::IceShard => {
+                        m.statuses.chilled = m.statuses.chilled.max(3.0);
+                        m.statuses.frozen = m.statuses.frozen.max(0.45);
                     }
-                    ParticleKind::Acid => m.statuses.corroded = m.statuses.corroded.max(3.5),
+                    ParticleKind::Fire | ParticleKind::BlueFire | ParticleKind::Lava => {
+                        m.statuses.burning = m.statuses.burning.max(3.2)
+                    }
+                    ParticleKind::Acid => m.statuses.corroded = m.statuses.corroded.max(4.0),
                     _ => {}
                 }
             }
@@ -1120,9 +1277,49 @@ mod tests {
     #[test]
     fn cursor_inertia_prevents_instant_180_flip() {
         let mut m = MageState::new(0, 0, 500.0, 500.0, [1.0, 0.0, 0.0]);
+        m.aim_x = 800.0;
+        m.aim_y = 500.0;
         m.aim_angle = 0.0;
         m.steer_cursor_toward(200.0, 500.0, FIXED_DT);
-        assert!(m.aim_angle.abs() <= CURSOR_MAX_ANGULAR_SPEED * FIXED_DT + 1e-4);
+        assert!(m.aim_x > 500.0, "Single tick step must be bounded to 260px");
+        for _ in 0..3 {
+            m.steer_cursor_toward(200.0, 500.0, FIXED_DT);
+        }
+        assert!((m.aim_x - 200.0).abs() < 1.0 && (m.aim_y - 500.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn test_direct_cursor_clamped_inside_arena() {
+        let mut m = MageState::new(0, 0, 500.0, WORLD_H - 120.0, [1.0, 0.5, 0.2]);
+        m.aim_x = 500.0;
+        m.aim_y = WORLD_H - 120.0;
+        for _ in 0..4 {
+            m.steer_cursor_toward(m.x, m.y + 620.0, FIXED_DT);
+        }
+        assert!(m.aim_y <= WORLD_H - 96.0 + 1e-3, "Cursor must NEVER drop below bedrock: aim_y={}", m.aim_y);
+        assert!(m.aim_x >= 24.0 && m.aim_x <= WORLD_W - 24.0);
+        let mut m2 = MageState::new(1, 1, 1500.0, 700.0, [0.2, 0.7, 1.0]);
+        m2.aim_x = 1500.0;
+        m2.aim_y = 700.0;
+        for _ in 0..4 {
+            m2.steer_cursor_toward(2900.0, 700.0, FIXED_DT);
+        }
+        let dist = ((m2.aim_x - m2.x).powi(2) + (m2.aim_y - m2.y).powi(2)).sqrt();
+        assert!(dist <= CURSOR_MAX_RADIUS + 1.0, "Cursor must obey 620px radius limit, got {dist}");
+    }
+
+    #[test]
+    fn test_instant_spell_cancel_clear_resets_channel_cd() {
+        let mut sim = SimState::new(320, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+        let mana_before = sim.mages[0].mana;
+        assert!(sim.apply_live_rune_action(0, 3 + crate::runes::Rune::Bolt as u8, 8));
+        assert!(sim.mages[0].rune_buf.channel_cd > 0);
+        assert!(sim.apply_live_rune_action(0, 2, 8));
+        assert!(sim.mages[0].rune_buf.runes.is_empty());
+        assert_eq!(sim.mages[0].rune_buf.channel_cd, 0, "CLEAR must reset channel_cd to 0 immediately");
+        assert_eq!(sim.mages[0].rune_buf.global_cd, 0.0, "CLEAR must NOT incur global_cd");
+        assert_eq!(sim.mages[0].mana, mana_before, "CLEAR must NOT cost mana");
+        assert!(sim.apply_live_rune_action(0, 3 + crate::runes::Rune::SelfCast as u8, 8));
     }
 
     #[test]
@@ -1539,14 +1736,16 @@ mod tests {
         sim.boulders.clear();
         sim.projectiles.clear();
         let clashes_before = sim.spell_clashes;
-        sim.boulders.push(Boulder {
-            x: 1000.0, y: 700.0, vx: 200.0, vy: 0.0, radius: 18.0, mass: 2.0,
+        sim.boulders.push(TerrainChunk {
+x: 1000.0, y: 700.0, vx: 200.0, vy: 0.0, radius: 18.0, mass: 2.0,
             angle: 0.0, ang_vel: 1.0, hp: 75.0, life: 4.0, owner: 0, is_magma: false, is_ice: false,
+            half_w: 20.0, half_h: 16.0, material: Material::Stone, max_hp: 100.0, on_ground_time: 0.0, is_hurled: false,
         });
         sim.mages[1].x = 1020.0;
         sim.mages[1].y = 700.0;
         sim.mages[1].aim_x = 900.0;
         sim.mages[1].aim_y = 700.0;
+        sim.mages[1].statuses.frozen = 0.0;
         sim.mages[1].cooldowns[0] = 0.0;
         sim.mages[1].mana = 150.0;
         sim.mages[1].grimoire.slots[0] = SpellFormula::new(vec![Rune::Bolt, Rune::Fire]);
@@ -1622,6 +1821,7 @@ mod tests {
         sim.mages[1].y = 1000.0;
         sim.mages[1].aim_x = 1000.0;
         sim.mages[1].aim_y = 1000.0;
+        sim.mages[1].statuses.frozen = 0.0;
         sim.mages[1].cooldowns[0] = 0.0;
         sim.mages[1].mana = 150.0;
         sim.mages[1].grimoire.slots[0] = SpellFormula::new(vec![Rune::Bolt, Rune::Fire]);

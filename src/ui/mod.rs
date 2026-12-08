@@ -1,7 +1,7 @@
 use crate::rl::{
     build_spatial_observation_into, format_sim_time, format_sim_time_long, local_idx,
     CheckpointKind, CheckpointMeta, CurriculumOverride, FighterController, LeagueManager,
-    LiveTournament, ModelSnapshot, SpatialObservation, TrainMode, LOCAL_H, LOCAL_W, OPP_BASE,
+    LiveTournament, ModelSnapshot, SenseiTier, SpatialObservation, TrainMode, LOCAL_H, LOCAL_W, OPP_BASE,
     PROJ_BASE,
 };
 use std::path::PathBuf;
@@ -304,7 +304,7 @@ pub fn draw_ui(
     egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
         // ROW 1: Navigation tabs + always-visible Save/Load buttons + Active Trainer Badge
         ui.horizontal_wrapped(|ui| {
-            ui.strong(egui::RichText::new("RuneForge v3.1.0").color(egui::Color32::from_rgb(235, 224, 255)));
+            ui.strong(egui::RichText::new("RuneForge v3.2.0").color(egui::Color32::from_rgb(235, 224, 255)));
             ui.separator();
 
             for (tab, label) in [
@@ -343,11 +343,12 @@ pub fn draw_ui(
 
             ui.separator();
             let active_badge = format!(
-                "Active: {} · Gen {} · {:.1}k steps · Sim: {} · MaxRunes {}",
+                "Active: {} · Gen {} · {:.1}k steps · Sim: {} · Tier T{} · MaxRunes {}",
                 league.active_checkpoint_name,
                 league.generation,
                 league.total_env_steps as f64 / 1000.0,
                 format_sim_time(league.total_sim_ticks),
+                league.sensei_tier,
                 league.curriculum_max_runes()
             );
             let badge_col = if league.generation == 0 && !league.sensei_pretrained {
@@ -646,7 +647,8 @@ fn fighter_short_label(
                 "Loaded Model".to_string()
             }
         }
-        FighterController::SenseiScript => "Sensei v2 [Script]".to_string(),
+        FighterController::SenseiScript => "Sensei T3 (Master)".to_string(),
+        FighterController::SenseiTier(t) => t.name().to_string(),
         FighterController::HumanP1 => "Human [Play P1]".to_string(),
     }
 }
@@ -704,15 +706,17 @@ fn draw_fighter_picker_combo(
                 }
             }
             ui.separator();
-            if ui
-                .selectable_label(
-                    ui_state.fighter_controllers[slot] == FighterController::SenseiScript,
-                    "Sensei v2 [Script]",
-                )
-                .clicked()
-            {
-                ui_state.fighter_controllers[slot] = FighterController::SenseiScript;
-                changed = true;
+            for tier in SenseiTier::ALL {
+                if ui
+                    .selectable_label(
+                        ui_state.fighter_controllers[slot] == FighterController::SenseiTier(tier),
+                        tier.name(),
+                    )
+                    .clicked()
+                {
+                    ui_state.fighter_controllers[slot] = FighterController::SenseiTier(tier);
+                    changed = true;
+                }
             }
             if slot == 0
                 && ui
@@ -1563,16 +1567,18 @@ fn draw_models_tab(ctx: &egui::Context, league: &mut LeagueManager, ui_state: &m
                                 egui::ComboBox::from_id_salt(format!("fighter_ctrl_{slot}"))
                                     .selected_text(current_label)
                                     .show_ui(ui, |ui| {
-                                        if ui
-                                            .selectable_label(
-                                                ui_state.fighter_controllers[slot]
-                                                    == FighterController::SenseiScript,
-                                                "Sensei Script (Live 44-Rune)",
-                                            )
-                                            .clicked()
-                                        {
-                                            ui_state.fighter_controllers[slot] =
-                                                FighterController::SenseiScript;
+                                        for tier in SenseiTier::ALL {
+                                            if ui
+                                                .selectable_label(
+                                                    ui_state.fighter_controllers[slot]
+                                                        == FighterController::SenseiTier(tier),
+                                                    tier.name(),
+                                                )
+                                                .clicked()
+                                            {
+                                                ui_state.fighter_controllers[slot] =
+                                                    FighterController::SenseiTier(tier);
+                                            }
                                         }
                                         if slot == 0
                                             && ui

@@ -91,7 +91,7 @@ pub fn compute_live_action_mask(sim: &SimState, mage_id: usize) -> LiveActionMas
             rune[1] = false;
         }
     }
-    if m.statuses.shield_cd > 0.0 {
+    if m.statuses.shield_cd > 0.0 || m.statuses.shield_hp > 10.0 {
         let sh_act = 3 + crate::runes::Rune::Shield as usize;
         rune[sh_act] = false;
         if m.rune_buf.runes.contains(&crate::runes::Rune::Shield) {
@@ -528,7 +528,7 @@ pub fn build_spatial_observation_into(
             (bl.vy / 700.0).clamp(-2.0, 2.0),
             (bl.radius / 200.0).clamp(0.0, 2.0),
             0.75, // Boulder
-            if bl.owner == mage_id { -1.0 } else { 1.0 },
+            if bl.owner != mage_id || bl.vy > 80.0 { 1.0 } else { -1.0 },
         ]);
     }
     for gw in &sim.gravity_wells {

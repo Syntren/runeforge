@@ -104,8 +104,11 @@ pub struct DebrisSpawn {
 pub struct CollapsedChunk {
     pub x: f32,
     pub y: f32,
+    pub half_w: f32,
+    pub half_h: f32,
     pub radius: f32,
     pub mass: f32,
+    pub material: Material,
     pub is_ice: bool,
     pub macro_cells: usize,
 }
@@ -197,6 +200,16 @@ impl TerrainGrid {
         } else {
             Material::Empty
         }
+    }
+
+    #[inline(always)]
+    pub fn get_world(&self, wx: f32, wy: f32) -> Material {
+        let gx = (wx * 0.25) as isize;
+        let gy = (wy * 0.25) as isize;
+        if gx < 0 || gy < 0 || gx >= GRID_W as isize || gy >= GRID_H as isize {
+            return Material::Empty;
+        }
+        self.cells[gy as usize * GRID_W + gx as usize]
     }
 
     #[inline(always)]
@@ -686,6 +699,9 @@ impl TerrainGrid {
             let mut min_mx = MACRO_W;
             let mut max_mx = 0usize;
             let mut ice_cnt = 0usize;
+            let mut mat_counts = [0usize; 8];
+            let mut min_my = MACRO_H;
+            let mut max_my = 0usize;
 
             while qh < self.collapse_queue.len() {
                 let cur = self.collapse_queue[qh] as usize;
@@ -695,6 +711,8 @@ impl TerrainGrid {
                 let my = cur / MACRO_W;
                 min_mx = min_mx.min(mx);
                 max_mx = max_mx.max(mx);
+                min_my = min_my.min(my);
+                max_my = max_my.max(my);
                 sum_x += (mx as f32 + 0.5) * (CELL_SIZE * 4.0);
                 sum_y += (my as f32 + 0.5) * (CELL_SIZE * 4.0);
 
@@ -705,6 +723,9 @@ impl TerrainGrid {
                     let row = (gy0 + dy) * GRID_W + gx0;
                     for dx in 0..4 {
                         let mat = self.cells[row + dx];
+                        if mat != Material::Empty {
+                            mat_counts[mat as usize] += 1;
+                        }
                         if mat == Material::Ice {
                             ice_cnt += 1;
                         }
@@ -741,30 +762,54 @@ impl TerrainGrid {
             }
             let cx = sum_x / count as f32;
             let cy = sum_y / count as f32;
-            let is_ice = ice_cnt > count * 4;
+            let dom_id = (1..8usize).max_by_key(|&k| mat_counts[k]).unwrap_or(2);
+            let dom_mat = match dom_id {
+                1 => Material::Soil,
+                2 => Material::Stone,
+                3 => Material::Bedrock,
+                4 => Material::Ice,
+                5 => Material::Metal,
+                6 => Material::Wood,
+                7 => Material::CorrodedStone,
+                _ => Material::Stone,
+            };
+            let is_ice = dom_mat == Material::Ice || ice_cnt > count * 4;
+            let span_w = ((max_mx.saturating_sub(min_mx) + 1) as f32) * (CELL_SIZE * 4.0);
+            let span_h = ((max_my.saturating_sub(min_my) + 1) as f32) * (CELL_SIZE * 4.0);
 
             if count <= 12 {
+                let hw = (span_w * 0.45).clamp(10.0, 24.0);
+                let hh = (span_h * 0.45).clamp(7.0, 18.0);
                 collapsed.push(CollapsedChunk {
                     x: cx,
                     y: cy,
-                    radius: (12.0 + (count as f32).sqrt() * 3.0).clamp(14.0, 24.0),
+                    half_w: hw,
+                    half_h: hh,
+                    radius: ((hw * hw + hh * hh).sqrt() * 0.78).clamp(12.0, 24.0),
                     mass: (1.5 + count as f32 * 0.18).clamp(1.6, 3.8),
+                    material: dom_mat,
                     is_ice,
                     macro_cells: count,
                 });
             } else {
-                // Large platform splits into 2..=4 heavy falling boulders across its width
-                let pieces = if count > 50 { 4 } else if count > 26 { 3 } else { 2 };
+                // Large platform fractures into 2..=5 realistic polygonal chunks preserving material & aspect!
+                let pieces = if count > 50 { 5 } else if count > 26 { 4 } else { 2 };
                 let x_lo = (min_mx as f32 + 0.5) * (CELL_SIZE * 4.0);
                 let x_hi = (max_mx as f32 + 0.5) * (CELL_SIZE * 4.0);
+                let piece_hw = ((span_w / pieces as f32) * 0.46).clamp(12.0, 26.0);
+                let piece_hh = (span_h * 0.42).clamp(8.0, 18.0);
                 for p in 0..pieces {
                     let t = (p as f32 + 0.5) / pieces as f32;
                     let px = x_lo + (x_hi - x_lo) * t;
+                    let rad = ((piece_hw * piece_hw + piece_hh * piece_hh).sqrt() * 0.78).clamp(15.0, 28.0);
                     collapsed.push(CollapsedChunk {
                         x: px,
                         y: cy,
-                        radius: (18.0 + (count as f32 / pieces as f32).sqrt() * 2.2).clamp(18.0, 28.0),
-                        mass: (2.4 + (count as f32 / pieces as f32) * 0.08).clamp(2.4, 4.5),
+                        half_w: piece_hw,
+                        half_h: piece_hh,
+                        radius: rad,
+                        mass: (2.2 + (count as f32 / pieces as f32) * 0.08).clamp(2.2, 4.6),
+                        material: dom_mat,
                         is_ice,
                         macro_cells: count / pieces,
                     });

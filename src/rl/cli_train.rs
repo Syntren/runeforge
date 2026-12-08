@@ -1,5 +1,5 @@
 use crate::rl::checkpoint::{format_sim_time, format_sim_time_long};
-use crate::rl::{LeagueManager, TrainMode, TrainStepProfile, LEAGUE_SIZE};
+use crate::rl::{LeagueManager, SenseiSetting, TrainMode, TrainStepProfile, LEAGUE_SIZE};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -19,6 +19,7 @@ pub struct CliTrainConfig {
     pub envs: usize,
     pub autosave_every: usize,
     pub seed: u64,
+    pub sensei: SenseiSetting,
 }
 
 pub fn run_cli_eval(path: &Path) -> Result<(), String> {
@@ -40,10 +41,18 @@ pub fn run_cli_eval(path: &Path) -> Result<(), String> {
 pub fn run_cli_training(cfg: CliTrainConfig) -> Result<(), String> {
     let mut league = LeagueManager::new(LEAGUE_SIZE, cfg.seed);
     league.train_mode = cfg.mode;
+    league.sensei_setting = cfg.sensei;
+    if let SenseiSetting::Fixed(t) = cfg.sensei {
+        league.sensei_tier = t as u8;
+    }
 
     if let Some(ref resume_p) = cfg.resume_path {
         let meta = league.load_and_resume_from_path(resume_p, cfg.reset_optimizer)?;
         league.train_mode = cfg.mode;
+    league.sensei_setting = cfg.sensei;
+    if let SenseiSetting::Fixed(t) = cfg.sensei {
+        league.sensei_tier = t as u8;
+    }
         println!(
             "[CLI] Resumed '{}' ({:?}) | Gen {} | {} steps | {} updates | Elo {:.0} | reset_opt={}",
             meta.name,
@@ -63,7 +72,7 @@ pub fn run_cli_training(cfg: CliTrainConfig) -> Result<(), String> {
             format!("{} updates", cfg.updates)
         };
         println!(
-            "[CLI] Starting fresh RuneForge v3.1.0 training | pop={} | mode={:?} | envs={} | {} | bc_steps={} | save={}",
+            "[CLI] Starting fresh RuneForge v3.2.0 training | pop={} | mode={:?} | envs={} | {} | bc_steps={} | save={}",
             LEAGUE_SIZE,
             cfg.mode,
             cfg.envs,
@@ -153,10 +162,11 @@ pub fn run_cli_training(cfg: CliTrainConfig) -> Result<(), String> {
             || (cfg.time_budget_secs > 0 && t_start.elapsed().as_secs() >= cfg.time_budget_secs)
         {
             println!(
-                "[Upd {:>4}] Gen {:>3} | Sim {:>7} | {:>6.0} arena_st/s ({:>6.0} agent_st/s) | TopElo {:>6.1} | PLoss {:>7.4} | VLoss {:>7.4} | MaxRunes {} | AvgSpell {:.2}",
+                "[Upd {:>4}] Gen {:>3} | Sim {:>7} | T{} | {:>6.0} arena_st/s ({:>6.0} agent_st/s) | TopElo {:>6.1} | PLoss {:>7.4} | VLoss {:>7.4} | MaxRunes {} | AvgSpell {:.2}",
                 u,
                 league.generation,
                 format_sim_time(league.total_sim_ticks),
+                league.sensei_tier,
                 arena_sps,
                 agent_sps,
                 top_elo,
@@ -207,7 +217,7 @@ pub fn run_cli_training(cfg: CliTrainConfig) -> Result<(), String> {
         let _ = league.save_best_champion(report.sensei_wr_30);
     }
 
-    println!("\n=== RuneForge v3.1.0 CLI Training Summary ===");
+    println!("\n=== RuneForge v3.2.0 CLI Training Summary ===");
     println!("  Saved checkpoint : {}", cfg.save_path.display());
     println!("  Train Elapsed    : {:.2} s ({} updates)", train_elapsed, done_updates);
     println!(

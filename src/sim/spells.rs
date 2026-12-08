@@ -1,7 +1,8 @@
 use crate::runes::{
     detect_spell_fusion, CompiledSpell, Rune, SpellSegment, WeaveType,
 };
-use crate::sim::entities::{Boulder, GravityWell, MAGE_RADIUS};
+use crate::sim::entities::{GravityWell, TerrainChunk, MAGE_RADIUS};
+use crate::sim::fields::{ElementalFields, FIELD_W};
 use crate::sim::fields::ParticleKind;
 use crate::sim::terrain::{Material, CELL_SIZE, WORLD_H, WORLD_W};
 use crate::sim::{SimState, FIXED_DT};
@@ -126,7 +127,20 @@ impl SimState {
             return false;
         }
         if action == 2 {
+            let was_len = self.mages[mage_id].rune_buf.runes.len();
+            let (mx, my) = (self.mages[mage_id].x, self.mages[mage_id].y);
             self.mages[mage_id].rune_buf.clear();
+            self.mages[mage_id].rune_buf.channel_cd = 0;
+            if was_len >= 2 && self.record_visual_events {
+                self.clash_flashes.push(ClashFlash {
+                    x: mx,
+                    y: my - 12.0,
+                    radius: 20.0,
+                    color: [0.65, 0.72, 0.95],
+                    life: 0.16,
+                });
+                self.push_popup(mx, my - 40.0, "CANCEL", [0.72, 0.78, 0.96], 0.92);
+            }
             return true;
         }
         if self.mages[mage_id].statuses.silenced > 0.0 || self.mages[mage_id].statuses.frozen > 0.0 {
@@ -156,7 +170,7 @@ impl SimState {
             {
                 return false;
             }
-            if comp.runes.contains(&Rune::Shield) && m.statuses.shield_cd > 0.0 {
+            if comp.runes.contains(&Rune::Shield) && (m.statuses.shield_cd > 0.0 || m.statuses.shield_hp > 10.0) {
                 return false;
             }
             let mut dx = m.aim_x - m.x;
@@ -195,7 +209,7 @@ impl SimState {
             }
             if has_shield {
                 gcd = gcd.max(2.0);
-                m.statuses.shield_cd = 2.0;
+                m.statuses.shield_cd = 5.5;
             }
             m.rune_buf.clear();
             m.rune_buf.global_cd = gcd;
@@ -411,8 +425,8 @@ impl SimState {
                 }
             }
             WeaveType::MagmaBoulder => {
-                self.boulders.push(Boulder {
-                    x: ox + dx * 32.0,
+                self.boulders.push(TerrainChunk {
+x: ox + dx * 32.0,
                     y: oy + dy * 32.0,
                     vx: dx * 580.0,
                     vy: dy * 580.0 - 90.0,
@@ -425,7 +439,8 @@ impl SimState {
                     owner,
                     is_magma: true,
                     is_ice: false,
-                });
+            half_w: 20.0, half_h: 16.0, material: Material::Stone, max_hp: 100.0, on_ground_time: 0.0, is_hurled: false,
+        });
             }
             WeaveType::CryoWall => {
                 // Instant frozen ice wall / barrier at target
@@ -1064,6 +1079,17 @@ impl SimState {
                     }
                 }
                 Rune::Lightning => {
+                    let metal_arcs: Vec<(f32, f32, usize)> = self.boulders.iter()
+                        .filter(|b| b.material == Material::Metal && (b.x - x).powi(2) + (b.y - y).powi(2) <= (rad + 140.0).powi(2))
+                        .flat_map(|b| {
+                            self.mages.iter().filter(move |m| m.alive && m.id != owner && (m.x - b.x).powi(2) + (m.y - b.y).powi(2) <= 180.0 * 180.0)
+                                .map(move |m| (b.x, b.y, m.id))
+                        }).collect();
+                    for (mx, my, tid) in metal_arcs {
+                        let (tx, ty) = (self.mages[tid].x, self.mages[tid].y);
+                        self.fields.lightning_arcs.push(crate::sim::LightningArc { x0: mx, y0: my, x1: tx, y1: ty, life: 0.22, intensity: 1.0 });
+                        self.apply_damage(tid, Some(owner), 16.0 * pwr);
+                    }
                     self.trigger_lightning_strike(x, y, 30.0 * pwr, Some(owner));
                 }
                 Rune::Earth => {
@@ -1090,8 +1116,8 @@ impl SimState {
                     } else if seg.delivery == Some(Rune::Zone) {
                         self.terrain.fill_circle(x, y, 26.0 * seg.aoe_mult(), Material::Stone);
                     } else {
-                        self.boulders.push(Boulder {
-                            x,
+                        self.boulders.push(TerrainChunk {
+x,
                             y,
                             vx: dx * 440.0 * seg.speed_mult(),
                             vy: dy * 440.0 * seg.speed_mult() - 80.0,
@@ -1104,7 +1130,8 @@ impl SimState {
                             owner,
                             is_magma: false,
                             is_ice: false,
-                        });
+            half_w: 20.0, half_h: 16.0, material: Material::Stone, max_hp: 100.0, on_ground_time: 0.0, is_hurled: false,
+        });
                     }
                 }
                 Rune::Wind => {
@@ -1252,9 +1279,10 @@ impl SimState {
                 }
                 Rune::Shield => {
                     if let Some(m) = self.mages.get_mut(owner) {
-                        m.statuses.shield_hp = (m.statuses.shield_hp + 40.0 * pwr).min(85.0);
-                        m.statuses.shield_timer = m.statuses.shield_timer.max(2.8 * dur);
-                        m.statuses.shield_cd = m.statuses.shield_cd.max(2.0);
+                        let dur_cap = dur.min(1.35);
+                        m.statuses.shield_hp = (45.0 * pwr).min(85.0);
+                        m.statuses.shield_timer = (2.5 * dur_cap).min(3.4);
+                        m.statuses.shield_cd = m.statuses.shield_cd.max(5.5);
                     }
                 }
                 Rune::Reflect => {
@@ -1364,7 +1392,7 @@ impl SimState {
                     }
                 }
                 Rune::Gather => {
-                    let g_rad = if seg.aoe_count > 0 { 280.0 } else { 180.0 };
+                    let g_rad = if seg.aoe_count > 0 { 320.0 } else { 220.0 };
                     let g_rad2 = g_rad * g_rad;
                     let (cx, cy) = if seg.delivery == Some(Rune::SelfCast) && !seg.warp_origin {
                         self.mages.get(owner).map(|m| (m.x, m.y)).unwrap_or((x, y))
@@ -1389,57 +1417,77 @@ impl SimState {
                         let d2 = pdx * pdx + pdy * pdy;
                         if d2 <= g_rad2 {
                             let d = d2.sqrt().max(1.0);
-                            self.fields.pvx[pi] = (pdx / d) * 260.0 - (pdy / d) * 110.0;
-                            self.fields.pvy[pi] = (pdy / d) * 260.0 + (pdx / d) * 110.0;
-                            self.fields.plife[pi] = (self.fields.plife[pi] + 4.0).min(18.0);
+                            self.fields.pvx[pi] = (pdx / d) * 290.0 - (pdy / d) * 120.0;
+                            self.fields.pvy[pi] = (pdy / d) * 290.0 + (pdx / d) * 120.0 - 40.0;
+                            self.fields.plife[pi] = (self.fields.plife[pi] + 5.0).min(18.0);
                             self.fields.powner[pi] = owner as i8;
                             gathered += 1;
                         }
                     }
+                    let mut chunks_lifted = 0usize;
                     for b in &mut self.boulders {
+                        if chunks_lifted >= 3 {
+                            break;
+                        }
                         let bdx = cx - b.x;
-                        let bdy = cy - b.y;
+                        let bdy = (cy - 36.0) - b.y;
                         let d2 = bdx * bdx + bdy * bdy;
                         if d2 <= g_rad2 {
                             let d = d2.sqrt().max(1.0);
-                            b.vx = (bdx / d) * 240.0;
-                            b.vy = (bdy / d) * 240.0 - 60.0;
+                            b.vx = (bdx / d) * 280.0;
+                            b.vy = (bdy / d) * 280.0 - 110.0;
                             b.owner = owner;
-                            gathered += 1;
+                            b.on_ground_time = 0.0;
+                            b.life = b.life.max(6.0);
+                            chunks_lifted += 1;
+                            gathered += 3;
                         }
                     }
-                    for p in &mut self.projectiles {
-                        if p.owner == owner {
-                            continue;
-                        }
-                        let pdx = cx - p.x;
-                        let pdy = cy - p.y;
-                        if pdx * pdx + pdy * pdy <= g_rad2 {
-                            p.vx = pdx * 2.2;
-                            p.vy = pdy * 2.2;
-                        }
-                    }
-                    if gathered < 4 {
+                    if gathered < 4 && self.boulders.len() < crate::sim::MAX_CHUNKS {
                         let mut rip_deb = Vec::new();
-                        let destroyed = self.terrain.carve_crater(cx, cy + 28.0, 36.0, 70, &mut rip_deb);
+                        let rip_y = (cy + 36.0).min(WORLD_H - 40.0);
+                        let rip_mat = self.terrain.get_world(cx, rip_y);
+                        let destroyed = self.terrain.carve_crater(cx, rip_y, 34.0, 75, &mut rip_deb);
                         if destroyed > 0 {
-                            for k in 0..12 {
-                                let a = (k as f32) * std::f32::consts::TAU / 12.0;
+                            let mat = if rip_mat.is_solid() && rip_mat != Material::Bedrock {
+                                rip_mat
+                            } else {
+                                Material::Stone
+                            };
+                            self.boulders.push(crate::sim::TerrainChunk {
+                                x: cx,
+                                y: cy - 28.0,
+                                vx: 0.0,
+                                vy: -140.0,
+                                half_w: 18.0,
+                                half_h: 13.0,
+                                radius: 17.0,
+                                mass: 2.1,
+                                material: mat,
+                                angle: 0.0,
+                                ang_vel: 3.2,
+                                hp: 85.0,
+                                max_hp: 85.0,
+                                life: 7.0,
+                                on_ground_time: 0.0,
+                                owner,
+                                is_magma: false,
+                                is_ice: mat == Material::Ice,
+                                is_hurled: false,
+                            });
+                            for k in 0..8 {
+                                let a = (k as f32) * std::f32::consts::TAU / 8.0;
                                 self.fields.spawn_particle(
-                                    cx + a.cos() * 24.0,
-                                    cy + a.sin() * 24.0,
-                                    -a.cos() * 140.0,
-                                    -a.sin() * 140.0 - 40.0,
-                                    5.0,
-                                    ParticleKind::Debris,
-                                    owner as i8,
+                                    cx + a.cos() * 20.0, cy + a.sin() * 20.0,
+                                    -a.cos() * 140.0, -a.sin() * 140.0 - 50.0,
+                                    5.0, ParticleKind::Debris, owner as i8,
                                 );
                             }
                         }
                     }
                 }
                 Rune::Hurl => {
-                    let h_rad2 = (190.0 * seg.aoe_mult()).powi(2);
+                    let h_rad2 = (240.0 * seg.aoe_mult()).powi(2);
                     let (cx, cy, aim_x, aim_y) = self
                         .mages
                         .get(owner)
@@ -1451,12 +1499,12 @@ impl SimState {
                             };
                             (base.0, base.1, m.aim_x, m.aim_y)
                         })
-                        .unwrap_or((x, y, x + dx * 200.0, y + dy * 200.0));
+                        .unwrap_or((x, y, x + dx * 240.0, y + dy * 240.0));
                     self.push_vfx(crate::sim::VisualEvent::ManipVfx {
-                        kind: 1, x0: cx, y0: cy, x1: aim_x, y1: aim_y, radius: 86.0,
+                        kind: 1, x0: cx, y0: cy, x1: aim_x, y1: aim_y, radius: 92.0,
                         color: [1.0, 0.76, 0.28], life: 0.28, max_life: 0.28,
                     });
-                    let h_spd = 780.0 * seg.speed_mult();
+                    let h_spd = (940.0 * seg.speed_mult()).clamp(820.0, 1080.0);
                     for pi in 0..self.fields.px.len() {
                         if !matches!(
                             self.fields.pkind[pi],
@@ -1474,7 +1522,7 @@ impl SimState {
                             self.fields.pvx[pi] = (tdx / td) * h_spd;
                             self.fields.pvy[pi] = (tdy / td) * h_spd;
                             self.fields.powner[pi] = owner as i8;
-                            self.fields.plife[pi] = self.fields.plife[pi].max(3.5);
+                            self.fields.plife[pi] = self.fields.plife[pi].max(4.0);
                         }
                     }
                     for b in &mut self.boulders {
@@ -1482,14 +1530,17 @@ impl SimState {
                             let tdx = aim_x - b.x;
                             let tdy = aim_y - b.y;
                             let td = (tdx * tdx + tdy * tdy).sqrt().max(1.0);
-                            b.vx = (tdx / td) * 680.0;
-                            b.vy = (tdy / td) * 680.0 - 50.0;
+                            b.vx = (tdx / td) * 860.0;
+                            b.vy = (tdy / td) * 860.0 - 40.0;
                             b.owner = owner;
+                            b.is_hurled = true;
+                            b.on_ground_time = 0.0;
+                            b.life = b.life.max(5.5);
                         }
                     }
                 }
                 Rune::Transmute => {
-                    let t_rad = 150.0 * seg.aoe_mult();
+                    let t_rad = 180.0 * seg.aoe_mult();
                     let t_rad2 = t_rad * t_rad;
                     let (cx, cy) = if seg.delivery == Some(Rune::SelfCast) && !seg.warp_origin {
                         self.mages.get(owner).map(|m| (m.x, m.y)).unwrap_or((x, y))
@@ -1500,10 +1551,13 @@ impl SimState {
                         kind: 2, x0: cx, y0: cy, x1: cx, y1: cy, radius: t_rad,
                         color: [0.76, 0.38, 1.0], life: 0.34, max_life: 0.34,
                     });
-                    let has_fire_seg = seg.effects.contains(&Rune::Fire);
-                    let has_acid_seg = seg.effects.contains(&Rune::Acid);
-                    let mut debris_to_boulder = 0usize;
-                    let mut boulder_pos = (cx, cy);
+                    let (fx, fy) = ElementalFields::field_coords(cx, cy);
+                    let fidx = fy * FIELD_W + fx;
+                    let fire_nearby = seg.effects.contains(&Rune::Fire)
+                        || self.fields.fire_density[fidx] > 0
+                        || self.fields.lava_density[fidx] > 0;
+                    let mut debris_to_chunk = 0usize;
+                    let mut chunk_pos = (cx, cy);
                     for pi in 0..self.fields.px.len() {
                         let px = self.fields.px[pi];
                         let py = self.fields.py[pi];
@@ -1512,16 +1566,13 @@ impl SimState {
                         }
                         match self.fields.pkind[pi] {
                             ParticleKind::Water => {
-                                if has_acid_seg {
-                                    self.fields.pkind[pi] = ParticleKind::Acid;
-                                    self.fields.plife[pi] = 10.0;
-                                } else if has_fire_seg {
+                                if fire_nearby {
                                     self.fields.pkind[pi] = ParticleKind::Steam;
-                                    self.fields.pvy[pi] = -140.0;
-                                    self.fields.plife[pi] = 2.5;
+                                    self.fields.pvy[pi] = -180.0;
+                                    self.fields.plife[pi] = 2.8;
                                 } else {
                                     self.fields.pkind[pi] = ParticleKind::IceShard;
-                                    self.fields.plife[pi] = 2.6;
+                                    self.fields.plife[pi] = 3.2;
                                 }
                                 self.fields.powner[pi] = owner as i8;
                             }
@@ -1532,43 +1583,72 @@ impl SimState {
                             }
                             ParticleKind::Fire => {
                                 self.fields.pkind[pi] = ParticleKind::BlueFire;
-                                self.fields.plife[pi] = 2.2;
+                                self.fields.plife[pi] = 2.6;
                                 self.fields.powner[pi] = owner as i8;
                             }
                             ParticleKind::Debris => {
-                                if has_fire_seg {
+                                if fire_nearby {
                                     self.fields.pkind[pi] = ParticleKind::Lava;
                                     self.fields.plife[pi] = 11.0;
                                 } else {
-                                    debris_to_boulder += 1;
-                                    boulder_pos = (px, py);
+                                    debris_to_chunk += 1;
+                                    chunk_pos = (px, py);
                                     self.fields.plife[pi] = 0.0;
                                 }
+                                self.fields.powner[pi] = owner as i8;
+                            }
+                            ParticleKind::Acid => {
+                                self.fields.pvx[pi] += (px - cx) * 1.4;
+                                self.fields.pvy[pi] -= 110.0;
+                                self.fields.plife[pi] = 10.0;
                                 self.fields.powner[pi] = owner as i8;
                             }
                             _ => {}
                         }
                     }
-                    if debris_to_boulder >= 3 {
-                        self.boulders.push(Boulder {
-                            x: boulder_pos.0,
-                            y: boulder_pos.1,
-                            vx: dx * 260.0,
-                            vy: dy * 260.0 - 60.0,
+                    for b in &mut self.boulders {
+                        if (b.x - cx).powi(2) + (b.y - cy).powi(2) <= t_rad2 {
+                            if b.material == Material::Ice || b.is_ice {
+                                b.hp = 0.0;
+                                for k in 0..16 {
+                                    let a = (k as f32) * std::f32::consts::TAU / 16.0;
+                                    self.fields.spawn_particle(
+                                        b.x, b.y, a.cos() * 140.0, a.sin() * 120.0,
+                                        12.0, ParticleKind::Water, owner as i8,
+                                    );
+                                }
+                            } else if fire_nearby && matches!(b.material, Material::Stone | Material::Soil) {
+                                b.is_magma = true;
+                                b.owner = owner;
+                            }
+                        }
+                    }
+                    if debris_to_chunk >= 3 && self.boulders.len() < crate::sim::MAX_CHUNKS {
+                        self.boulders.push(crate::sim::TerrainChunk {
+                            x: chunk_pos.0,
+                            y: chunk_pos.1,
+                            vx: dx * 280.0,
+                            vy: dy * 280.0 - 60.0,
+                            half_w: 19.0,
+                            half_h: 14.0,
                             radius: 19.0,
-                            mass: 2.2,
+                            mass: 2.3,
+                            material: Material::Stone,
                             angle: 0.0,
-                            ang_vel: 3.0,
-                            hp: 80.0,
-                            life: 5.0,
+                            ang_vel: 3.5,
+                            hp: 85.0,
+                            max_hp: 85.0,
+                            life: 6.5,
+                            on_ground_time: 0.0,
                             owner,
-                            is_magma: false,
+                            is_magma: fire_nearby,
                             is_ice: false,
+                            is_hurled: true,
                         });
                     }
                 }
                 Rune::Redirect => {
-                    let r_rad2 = (220.0 * seg.aoe_mult()).powi(2);
+                    let r_rad2 = (250.0 * seg.aoe_mult()).powi(2);
                     let (cx, cy, aim_x, aim_y) = self
                         .mages
                         .get(owner)
@@ -1580,14 +1660,14 @@ impl SimState {
                             };
                             (base.0, base.1, m.aim_x, m.aim_y)
                         })
-                        .unwrap_or((x, y, x + dx * 200.0, y + dy * 200.0));
+                        .unwrap_or((x, y, x + dx * 250.0, y + dy * 250.0));
                     self.push_vfx(crate::sim::VisualEvent::ManipVfx {
-                        kind: 3, x0: cx, y0: cy, x1: aim_x, y1: aim_y, radius: 115.0,
+                        kind: 3, x0: cx, y0: cy, x1: aim_x, y1: aim_y, radius: 120.0,
                         color: [0.32, 0.96, 0.84], life: 0.30, max_life: 0.30,
                     });
                     for p in &mut self.projectiles {
                         if (p.x - cx).powi(2) + (p.y - cy).powi(2) <= r_rad2 {
-                            let spd = (p.vx * p.vx + p.vy * p.vy).sqrt().max(420.0);
+                            let spd = ((p.vx * p.vx + p.vy * p.vy).sqrt().max(440.0)) * 1.20;
                             let tdx = aim_x - p.x;
                             let tdy = aim_y - p.y;
                             let td = (tdx * tdx + tdy * tdy).sqrt().max(1.0);
@@ -1598,24 +1678,26 @@ impl SimState {
                     }
                     for b in &mut self.boulders {
                         if (b.x - cx).powi(2) + (b.y - cy).powi(2) <= r_rad2 {
-                            let spd = (b.vx * b.vx + b.vy * b.vy).sqrt().max(450.0);
+                            let spd = ((b.vx * b.vx + b.vy * b.vy).sqrt().max(520.0)) * 1.20;
                             let tdx = aim_x - b.x;
                             let tdy = aim_y - b.y;
                             let td = (tdx * tdx + tdy * tdy).sqrt().max(1.0);
                             b.vx = (tdx / td) * spd;
                             b.vy = (tdy / td) * spd;
                             b.owner = owner;
+                            b.is_hurled = true;
                         }
                     }
                     for pi in 0..self.fields.px.len() {
                         let px = self.fields.px[pi];
                         let py = self.fields.py[pi];
                         if (px - cx).powi(2) + (py - cy).powi(2) <= r_rad2 {
+                            let spd = ((self.fields.pvx[pi].powi(2) + self.fields.pvy[pi].powi(2)).sqrt().max(540.0)) * 1.20;
                             let tdx = aim_x - px;
                             let tdy = aim_y - py;
                             let td = (tdx * tdx + tdy * tdy).sqrt().max(1.0);
-                            self.fields.pvx[pi] = (tdx / td) * 520.0;
-                            self.fields.pvy[pi] = (tdy / td) * 520.0;
+                            self.fields.pvx[pi] = (tdx / td) * spd;
+                            self.fields.pvy[pi] = (tdy / td) * spd;
                             self.fields.powner[pi] = owner as i8;
                         }
                     }

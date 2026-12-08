@@ -1,7 +1,7 @@
 use crate::runes::SPELL_EMBED_DIM;
 use crate::sim::{
-    ArenaMode, MageInput, SimState, MAGE_MAX_HP, MAGE_MAX_MANA, SUDDEN_DEATH_START, WORLD_H,
-    WORLD_W,
+    ArenaMode, MageInput, SimState, CURSOR_MAX_RADIUS, MAGE_MAX_HP, MAGE_MAX_MANA,
+    SUDDEN_DEATH_START, WORLD_H, WORLD_W,
 };
 use serde::{Deserialize, Serialize};
 
@@ -39,11 +39,19 @@ impl Default for SingleHandAction {
 
 impl SingleHandAction {
     pub fn to_mage_input(self, mage_x: f32, mage_y: f32) -> MageInput {
+        let mut dx = self.aim_dx.clamp(-1.0, 1.0) * CURSOR_MAX_RADIUS;
+        let mut dy = self.aim_dy.clamp(-1.0, 1.0) * CURSOR_MAX_RADIUS;
+        let dist = (dx * dx + dy * dy).sqrt();
+        if dist > CURSOR_MAX_RADIUS {
+            let s = CURSOR_MAX_RADIUS / dist;
+            dx *= s;
+            dy *= s;
+        }
         MageInput {
             move_dir: (self.move_dir as i8) - 1,
             jump: self.jump > 0,
-            aim_target_x: (mage_x + self.aim_dx * 640.0).clamp(0.0, WORLD_W),
-            aim_target_y: (mage_y + self.aim_dy * 640.0).clamp(0.0, WORLD_H),
+            aim_target_x: (mage_x + dx).clamp(24.0, WORLD_W - 24.0),
+            aim_target_y: (mage_y + dy).clamp(24.0, WORLD_H - 96.0),
             hand_cast: if self.is_live_rune_act { 0 } else { self.rune_act },
             rune_action: if self.is_live_rune_act { self.rune_act } else { 0 },
         }
@@ -224,6 +232,7 @@ pub struct RewardSnapshot {
     pub kills: u32,
     pub reflects: u32,
     pub weaves: u32,
+    pub manip_hits: u32,
     pub hp: f32,
     pub alive: bool,
     pub nearest_enemy_dist: f32,
@@ -262,6 +271,7 @@ impl RewardSnapshot {
             kills: m.kills,
             reflects: m.reflects,
             weaves: m.weaves,
+            manip_hits: m.manip_hits,
             hp: m.hp,
             alive: m.alive,
             nearest_enemy_dist,
@@ -286,13 +296,15 @@ pub fn compute_step_reward(
     let d_kills = curr.kills.saturating_sub(prev.kills);
     let d_reflects = curr.reflects.saturating_sub(prev.reflects);
     let d_weaves = curr.weaves.saturating_sub(prev.weaves);
+    let d_manip = curr.manip_hits.saturating_sub(prev.manip_hits);
 
-    // Primary combat outcomes (strong offensive incentive: 25 dmg = +2.0, kill = +4.0, win = +5.0)
-    r += d_dealt * 0.080;
+    // Primary combat outcomes (strong anti-turtle offensive gradient: 25 dmg = +2.5, kill = +5.0, win = +5.0)
+    r += d_dealt * 0.100;
     r -= d_taken * 0.040;
-    r += (d_kills as f32) * 4.0;
+    r += (d_kills as f32) * 5.0;
     r += (d_reflects as f32) * 0.60;
     r += (d_weaves as f32) * 0.45;
+    r += (d_manip as f32) * 0.35;
 
     // Effective clutch heal only when genuinely low HP (no self-damage farming)
     if prev.alive && curr.alive && prev.hp < MAGE_MAX_HP * 0.45 && curr.hp > prev.hp + 1.0 && d_taken == 0.0 {
@@ -317,9 +329,9 @@ pub fn compute_step_reward(
     }
     if round_over {
         if won {
-            r += 4.0;
+            r += 5.0;
         } else if draw {
-            r -= 0.8;
+            r -= if curr.damage_dealt < 40.0 { 2.5 } else { 1.5 };
         } else {
             r -= 2.0;
         }

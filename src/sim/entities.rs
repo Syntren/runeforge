@@ -1,4 +1,5 @@
 use crate::runes::{CompiledSpell, Grimoire, LiveRuneBuffer, Rune, SPELL_EMBED_DIM};
+use crate::sim::terrain::{Material, WORLD_H, WORLD_W};
 use serde::{Deserialize, Serialize};
 
 pub const MAGE_MAX_HP: f32 = 250.0;
@@ -6,7 +7,10 @@ pub const MAGE_MAX_MANA: f32 = 150.0;
 pub const MANA_REGEN_GROUND: f32 = 22.0;
 pub const MANA_REGEN_AIR: f32 = 9.0;
 pub const MAGE_RADIUS: f32 = 18.0;
-pub const CURSOR_MAX_ANGULAR_SPEED: f32 = 7.5; // rad/s physical cursor inertia
+pub const CURSOR_MAX_ANGULAR_SPEED: f32 = 7.5;
+pub const CURSOR_MAX_RADIUS: f32 = 620.0;
+pub const CURSOR_MAX_STEP_PER_TICK: f32 = 260.0;
+pub const MAX_CHUNKS: usize = 48; // rad/s physical cursor inertia
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StatusEffects {
@@ -173,6 +177,7 @@ pub struct MageState {
     pub kills: u32,
     pub reflects: u32,
     pub weaves: u32,
+    pub manip_hits: u32,
     pub last_hit_by: Option<usize>,
     pub last_knockback_time: f32,
     pub stuck_timer: f32,
@@ -224,6 +229,7 @@ impl MageState {
             kills: 0,
             reflects: 0,
             weaves: 0,
+            manip_hits: 0,
             last_hit_by: None,
             last_knockback_time: -10.0,
             stuck_timer: 0.0,
@@ -247,25 +253,52 @@ impl MageState {
         }
     }
 
-    /// Updates cursor position with physical angular inertia up to 640px (equal to human mouse!).
-    pub fn steer_cursor_toward(&mut self, target_x: f32, target_y: f32, dt: f32) {
-        let dx = target_x - self.x;
-        let dy = target_y - self.y;
-        let desired_dist = (dx * dx + dy * dy).sqrt().clamp(32.0, 640.0);
-        let desired_angle = dy.atan2(dx);
+    /// Direct bounded 2D cursor positioning (radius 20..=620 px, strictly clamped inside arena above bedrock).
+    pub fn steer_cursor_toward(&mut self, target_x: f32, target_y: f32, _dt: f32) {
+        let mut dx = target_x - self.x;
+        let mut dy = target_y - self.y;
+        let dist = (dx * dx + dy * dy).sqrt();
+        if dist < 20.0 {
+            let ca = self.aim_angle.cos();
+            let sa = self.aim_angle.sin();
+            dx = ca * 20.0;
+            dy = sa * 20.0;
+        } else if dist > CURSOR_MAX_RADIUS {
+            let s = CURSOR_MAX_RADIUS / dist;
+            dx *= s;
+            dy *= s;
+        }
+        let tx = (self.x + dx).clamp(24.0, WORLD_W - 24.0);
+        let ty = (self.y + dy).clamp(24.0, WORLD_H - 96.0);
 
-        let mut diff = desired_angle - self.aim_angle;
-        while diff > std::f32::consts::PI {
-            diff -= std::f32::consts::TAU;
+        let step_dx = tx - self.aim_x;
+        let step_dy = ty - self.aim_y;
+        let step_d = (step_dx * step_dx + step_dy * step_dy).sqrt();
+        if step_d <= CURSOR_MAX_STEP_PER_TICK {
+            self.aim_x = tx;
+            self.aim_y = ty;
+        } else {
+            let k = CURSOR_MAX_STEP_PER_TICK / step_d;
+            self.aim_x = (self.aim_x + step_dx * k).clamp(24.0, WORLD_W - 24.0);
+            self.aim_y = (self.aim_y + step_dy * k).clamp(24.0, WORLD_H - 96.0);
         }
-        while diff < -std::f32::consts::PI {
-            diff += std::f32::consts::TAU;
+
+        // Enforce radius & arena bounds after step
+        let rx = self.aim_x - self.x;
+        let ry = self.aim_y - self.y;
+        let rd = (rx * rx + ry * ry).sqrt();
+        if rd > CURSOR_MAX_RADIUS {
+            let s = CURSOR_MAX_RADIUS / rd;
+            self.aim_x = (self.x + rx * s).clamp(24.0, WORLD_W - 24.0);
+            self.aim_y = (self.y + ry * s).clamp(24.0, WORLD_H - 96.0);
         }
-        let max_step = CURSOR_MAX_ANGULAR_SPEED * dt;
-        self.aim_angle += diff.clamp(-max_step, max_step);
-        self.aim_dist += (desired_dist - self.aim_dist) * (10.0 * dt).min(1.0);
-        self.aim_x = self.x + self.aim_angle.cos() * self.aim_dist;
-        self.aim_y = self.y + self.aim_angle.sin() * self.aim_dist;
+        let fx = self.aim_x - self.x;
+        let fy = self.aim_y - self.y;
+        let fd = (fx * fx + fy * fy).sqrt();
+        if fd >= 1.0 {
+            self.aim_angle = fy.atan2(fx);
+            self.aim_dist = fd;
+        }
     }
 
     /// Updates Verlet cloth cape nodes following the mage's body & wind.
@@ -297,21 +330,29 @@ impl MageState {
 }
 
 #[derive(Debug, Clone)]
-pub struct Boulder {
+pub struct TerrainChunk {
     pub x: f32,
     pub y: f32,
     pub vx: f32,
     pub vy: f32,
+    pub half_w: f32,
+    pub half_h: f32,
     pub radius: f32,
     pub mass: f32,
+    pub material: Material,
     pub angle: f32,
     pub ang_vel: f32,
     pub hp: f32,
+    pub max_hp: f32,
     pub life: f32,
+    pub on_ground_time: f32,
     pub owner: usize,
     pub is_magma: bool,
     pub is_ice: bool,
+    pub is_hurled: bool,
 }
+
+pub type Boulder = TerrainChunk;
 
 #[derive(Debug, Clone)]
 pub struct GravityWell {

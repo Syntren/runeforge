@@ -40,6 +40,8 @@ pub struct CheckpointMeta {
     pub total_env_steps: u64,
     #[serde(default)]
     pub total_sim_ticks: u64,
+    #[serde(default = "default_sensei_tier")]
+    pub sensei_tier: u8,
     pub ppo_updates: u64,
     pub elo: f32,
     pub curriculum_max_runes: usize,
@@ -87,6 +89,12 @@ pub struct FullLeaguePayload {
     pub global_lr: f32,
     pub global_entropy_coef: f32,
     pub last_sensei_winrate: f32,
+    #[serde(default = "default_sensei_tier")]
+    pub sensei_tier: u8,
+}
+
+fn default_sensei_tier() -> u8 {
+    1
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -236,6 +244,7 @@ pub fn read_checkpoint_meta<P: AsRef<Path>>(path: P) -> Result<CheckpointMeta, S
         generation: snap.generation,
         total_env_steps: snap.total_steps,
         total_sim_ticks: snap.total_steps,
+        sensei_tier: 1,
         ppo_updates: snap.generation as u64,
         elo: snap.elo,
         curriculum_max_runes: 5,
@@ -312,6 +321,7 @@ pub fn load_checkpoint_any<P: AsRef<Path>>(path: P) -> Result<CheckpointPayload,
         generation: snap.generation,
         total_env_steps: snap.total_steps,
         total_sim_ticks: snap.total_steps,
+        sensei_tier: 1,
         ppo_updates: snap.generation as u64,
         elo: snap.elo,
         curriculum_max_runes: 5,

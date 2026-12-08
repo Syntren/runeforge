@@ -14,7 +14,7 @@ pub use checkpoint::{
 };
 pub use cli_train::{run_cli_eval, run_cli_training, CliTrainConfig};
 pub use league::{
-    scan_models_dir, sensei_action, CurriculumOverride, EvalReport, FighterController, HallOfFameEntry, LEAGUE_SIZE, TrainStepProfile,
+    scan_models_dir, sensei_action, sensei_action_tier, CurriculumOverride, EvalReport, FighterController, HallOfFameEntry, SenseiSetting, SenseiTier, LEAGUE_SIZE, TrainStepProfile,
     LeagueAgent, LeagueManager, LiveTournament, ModelSnapshot, TournamentMatch, TrainMetricPoint,
     TrainMode,
 };
@@ -708,5 +708,132 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_fracturing_terrain_chunks_preserve_material_and_ai_sees_them() {
+        let mut sim = SimState::new(321, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+        // Cut the central Stone column on Grand Mage Spire so top Stone platform collapses!
+        for y in 205..235 {
+            for x in 385..415 {
+                let idx = y * crate::sim::GRID_W + x;
+                sim.terrain.cells[idx] = crate::sim::Material::Empty;
+                sim.terrain.hp[idx] = 0;
+            }
+        }
+        sim.terrain.structure_dirty = true;
+        sim.tick = 14; // Next step triggers tick % 15 == 0 collapse
+        sim.step_with_inputs(&[crate::sim::MageInput::default(), crate::sim::MageInput::default()]);
+        assert!(!sim.boulders.is_empty(), "Platform collapse must spawn physical TerrainChunks");
+        assert!(
+            sim.boulders.iter().any(|c| c.material == crate::sim::Material::Stone && c.half_w >= 10.0),
+            "Collapsed Stone platform must preserve Material::Stone on TerrainChunk"
+        );
+        // Position mage 0 near the falling chunk and verify AI sees it in FIELD_ENT_BASE and LocalGrid Ch5
+        let c0 = sim.boulders[0].clone();
+        sim.mages[0].x = c0.x - 96.0;
+        sim.mages[0].y = c0.y;
+        let mut obs = SpatialObservation::default();
+        build_spatial_observation_into(&sim, 0, false, 0, 0, &mut obs);
+        let ch5_sum: f32 = (0..LOCAL_H * LOCAL_W)
+            .map(|i| obs.local_grid[5 * LOCAL_H * LOCAL_W + i])
+            .sum();
+        assert!(ch5_sum >= 1.0, "Falling TerrainChunk must appear in LocalGrid Ch5");
+        let sees_chunk_slot = (0..4).any(|k| (obs.scalar[FIELD_ENT_BASE + k * 7 + 5] - 0.75).abs() < 0.05);
+        assert!(sees_chunk_slot, "Falling TerrainChunk must appear in FIELD_ENT_BASE scalar slots");
+    }
+
+    #[test]
+    fn test_shield_cooldown_blocks_infinite_turtle_and_manipulators_work() {
+        let mut sim = SimState::new(322, ArenaMode::Duel1v1, Biome::ShatteredSkyIslands);
+        sim.terrain.cells.fill(crate::sim::Material::Empty);
+        sim.mages[0].x = 800.0;
+        sim.mages[0].y = 600.0;
+        sim.mages[0].aim_x = 1020.0;
+        sim.mages[0].aim_y = 600.0;
+        sim.mages[0].mana = 100.0;
+        sim.mages[1].x = 1020.0;
+        sim.mages[1].y = 600.0;
+
+        // 1. Cast Self -> Shield -> shield_cd must be >= 5.0 and Shield must be masked OUT!
+        sim.mages[0].rune_buf.push_rune(crate::runes::Rune::SelfCast, 8);
+        sim.mages[0].rune_buf.channel_cd = 0;
+        sim.mages[0].rune_buf.push_rune(crate::runes::Rune::Shield, 8);
+        assert!(sim.apply_live_rune_action(0, 1, 8));
+        assert!(sim.mages[0].statuses.shield_cd >= 5.0, "Shield must trigger >= 5s cooldown");
+        sim.mages[0].rune_buf.push_rune(crate::runes::Rune::SelfCast, 8);
+        sim.mages[0].rune_buf.channel_cd = 0;
+        let mask = compute_live_action_mask(&sim, 0);
+        assert!(!mask.rune[3 + crate::runes::Rune::Shield as usize], "Shield must be blocked in action mask during cooldown/active");
+
+        // 2. Water -> Gather -> Transmute (IceShard) -> Hurl deals real damage to enemy at cursor!
+        sim.mages[0].rune_buf.clear();
+        sim.mages[0].rune_buf.channel_cd = 0;
+        sim.mages[0].rune_buf.global_cd = 0.0;
+        sim.mages[0].mana = 100.0;
+        for k in 0..16 {
+            sim.fields.spawn_particle(830.0 + (k % 4) as f32 * 8.0, 595.0 + (k / 4) as f32 * 4.0, 0.0, 0.0, 10.0, crate::sim::ParticleKind::Water, -1);
+        }
+        for r in [crate::runes::Rune::SelfCast, crate::runes::Rune::Gather, crate::runes::Rune::Transmute, crate::runes::Rune::Hurl] {
+            sim.mages[0].rune_buf.channel_cd = 0;
+            assert!(sim.mages[0].rune_buf.push_rune(r, 8));
+        }
+        assert!(sim.apply_live_rune_action(0, 1, 8));
+        let hp_before = sim.mages[1].hp;
+        for _ in 0..25 {
+            sim.step_with_inputs(&[crate::sim::MageInput::default(), crate::sim::MageInput::default()]);
+        }
+        assert!(sim.mages[1].hp < hp_before, "Gather->Transmute->Hurl combo must freeze water & damage enemy at cursor");
+    }
+
+    #[test]
+    fn test_sensei_tiers_ladder_and_progression() {
+        // 1. All 4 tiers produce 100% mask-valid actions
+        for &tier in &SenseiTier::ALL {
+            let mut sim = SimState::new(323 + tier as u64, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+            for _ in 0..40 {
+                let mask = compute_live_action_mask(&sim, 0);
+                let act = sensei_action_tier(&sim, 0, tier);
+                assert!(mask.rune[act.rune_act as usize], "Tier {:?} produced invalid rune action {}", tier, act.rune_act);
+                let i0 = act.to_mage_input(sim.mages[0].x, sim.mages[0].y);
+                let i1 = sensei_action_tier(&sim, 1, SenseiTier::T1Novice).to_mage_input(sim.mages[1].x, sim.mages[1].y);
+                sim.step_with_inputs(&[i0, i1]);
+                if sim.round_over { break; }
+            }
+        }
+        // 2. T4 Grandmaster beats T1 Novice across test matches
+        let mut t4_wins = 0usize;
+        for m in 0..6 {
+            let mut sim = SimState::new(900 + m as u64, ArenaMode::Duel1v1, Biome::ALL[m % 5]);
+            sim.max_live_buffer_len = 6;
+            for tick in 0..1400 {
+                if sim.round_over { break; }
+                let i0 = if tick % 4 == 0 {
+                    sensei_action_tier(&sim, 0, SenseiTier::T4Grandmaster).to_mage_input(sim.mages[0].x, sim.mages[0].y)
+                } else {
+                    crate::sim::MageInput { aim_target_x: sim.mages[0].aim_x, aim_target_y: sim.mages[0].aim_y, ..Default::default() }
+                };
+                let i1 = if tick % 4 == 0 {
+                    sensei_action_tier(&sim, 1, SenseiTier::T1Novice).to_mage_input(sim.mages[1].x, sim.mages[1].y)
+                } else {
+                    crate::sim::MageInput { aim_target_x: sim.mages[1].aim_x, aim_target_y: sim.mages[1].aim_y, ..Default::default() }
+                };
+                sim.step_with_inputs(&[i0, i1]);
+            }
+            if sim.winner_team == Some(0) || sim.mages[0].hp > sim.mages[1].hp {
+                t4_wins += 1;
+            }
+        }
+        assert!(t4_wins >= 4, "T4 Grandmaster must outperform T1 Novice (won {t4_wins}/6)");
+
+        // 3. sensei_tier persists across .rfv2 save/load
+        let mut league = LeagueManager::new(LEAGUE_SIZE, 323);
+        league.sensei_tier = 3;
+        let tmp = std::env::temp_dir().join("runeforge_test_tier_persist.rfv2");
+        league.save_full_league_rfv2("tier_test", "desc", &tmp).unwrap();
+        let mut loaded = LeagueManager::new(LEAGUE_SIZE, 999);
+        loaded.load_and_resume_from_path(&tmp, false).unwrap();
+        assert_eq!(loaded.sensei_tier, 3, "sensei_tier must persist in .rfv2 checkpoint");
+        let _ = std::fs::remove_file(&tmp);
     }
 }

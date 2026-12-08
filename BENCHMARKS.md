@@ -190,3 +190,24 @@ Measured on the same Intel Core i7-1165G7 (`RUSTFLAGS='-C target-cpu=native' car
   - `policy_forward_rollout`: `1,976.90 ms` (`44.2%`)
   - `ppo_backward_and_optim`: `1,267.45 ms` (`28.4%`)
 - **Unit & GPU WGSL Validation Tests**: **`46/46 passed`**, `0` compiler warnings.
+
+---
+
+## 11. RuneForge v3.2.0 Verification & 120-Update Control Run
+
+Measured on the same Intel Core i7-1165G7 (`RUSTFLAGS='-C target-cpu=native' cargo build --release`) using:
+`./target/release/runeforge --train --fresh --bc-steps 8000 --bc-epochs 10 --profile-train --updates 120 --envs 16 --save /tmp/v320_chk`
+
+- **BC Pretrain (`8,000` Sensei T2+T3 samples, `10` epochs, Left+Right symmetric)**: `2.84 s` | `BC_Loss = 0.8622` | `Rune_Acc = 92.2%` | `WR vs Sensei = 25.0% (Left 25.0% / Right 25.0%)`
+- **120-Update PPO Rollout + Update Throughput (profiled)**: **`25,626 arena_steps/s`** | **`76,900 agent_steps/s`** (peak **`83,273 agent_steps/s`**; `24,176 arena_steps/s` / `72,549 agent_steps/s` end-to-end in `28.55 s`)
+  - `sim_step`: `5,994.79 ms` (`22.3%`)
+  - `obs_and_spatial_grid`: `1,352.07 ms` (`5.0%`)
+  - `policy_forward_rollout`: `11,907.36 ms` (`44.2%`)
+  - `ppo_backward_and_optim`: `7,315.66 ms` (`27.2%`)
+  - `sensei_eval_overhead`: `299.52 ms` (`1.1%`)
+  - `checkpoint_compress_io`: `63.07 ms` (`0.2%`)
+- **Post-Train 40-Match Gauntlet Eval (`Gen 120`, `698,181 env steps`, `Sim 3h 16m / 706,181 ticks`)**:
+  - `SenseiWR_40`: `15.0%` (`Left: 10.0% | Right: 20.0%`) | `Gauntlet Tiers`: `T1 20.0% | T2 0.0% | T3 30.0% | T4 10.0%`
+  - `TopElo`: `1165.3` (peak `1201.6`) | **`Mean Dmg Dealt/Tk`: `16.9 / 175.7`** (`2.8×` vs v3.1.0 `6.0`)
+  - `AvgSpellLen`: `2.46` | `ActiveRunes (>1%)`: `14/44` | **Top-10 Runes**: `Bolt (30.6%), Fire (14.0%), Self (10.0%), Lightning (9.4%), Accelerate (8.8%), Cleanse (5.5%), Wind (5.3%), Ice (3.5%), Shatter (2.6%), Earth (2.3%)` (`Shield` turtle exploit eliminated!)
+- **Unit & GPU WGSL Validation Tests**: **`51/51 passed`**, `0` compiler warnings.

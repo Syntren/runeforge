@@ -39,6 +39,7 @@ pub struct Projectile {
     pub tail_segments: Vec<SpellSegment>,
     pub color: [f32; 3],
     pub power_bonus: f32,
+    pub cast_seq: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -67,6 +68,7 @@ pub struct SpellZone {
     pub segment: SpellSegment,
     pub tail_segments: Vec<SpellSegment>,
     pub color: [f32; 3],
+    pub cast_seq: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -81,6 +83,7 @@ pub struct DelayedSegment {
     pub repeat_interval: f32,
     pub segment: SpellSegment,
     pub tail_segments: Vec<SpellSegment>,
+    pub cast_seq: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -201,11 +204,39 @@ impl SimState {
         self.total_live_spell_len += compiled.runes.len() as u64;
         self.total_live_casts += 1;
 
-        let fusion_triggered = {
+        let is_offensive = compiled.primary_delivery != Rune::SelfCast
+            || compiled.runes.iter().any(|r| {
+                matches!(
+                    r,
+                    Rune::Fire
+                        | Rune::Water
+                        | Rune::Ice
+                        | Rune::Lightning
+                        | Rune::Earth
+                        | Rune::Wind
+                        | Rune::GravityWell
+                        | Rune::Acid
+                        | Rune::Shatter
+                        | Rune::ForcePush
+                        | Rune::Siphon
+                        | Rune::Swap
+                        | Rune::ManaDrain
+                        | Rune::Hurl
+                        | Rune::Redirect
+                )
+            });
+
+        let (fusion_triggered, cast_seq) = {
             let m = &mut self.mages[mage_id];
             m.mana -= compiled.mana_cost;
             m.vx -= dir_x * compiled.recoil * 0.45;
             m.vy -= dir_y * compiled.recoil * 0.45;
+            let cseq = if is_offensive {
+                m.offensive_casts += 1;
+                m.offensive_casts
+            } else {
+                0
+            };
 
             let has_reflect = compiled.runes.contains(&Rune::Reflect);
             let has_shield = compiled.runes.contains(&Rune::Shield);
@@ -237,9 +268,10 @@ impl SimState {
             if fusion.is_some() {
                 m.weaves += 1;
             }
-            fusion
+            (fusion, cseq)
         };
 
+        self.active_cast_seq = cast_seq;
         self.emit_fusion_and_execute(
             mage_id,
             &compiled,
@@ -251,6 +283,7 @@ impl SimState {
             target_x,
             target_y,
         );
+        self.active_cast_seq = 0;
         true
     }
 
@@ -641,6 +674,7 @@ x: ox + dx * 32.0,
                         tail_segments: tail.clone(),
                         color,
                         power_bonus: fan_power,
+                        cast_seq: self.active_cast_seq,
                     });
                 }
             }
@@ -671,6 +705,7 @@ x: ox + dx * 32.0,
                         tail_segments: tail.clone(),
                         color,
                         power_bonus: fan_power,
+                        cast_seq: self.active_cast_seq,
                     });
                 }
             }
@@ -687,6 +722,7 @@ x: ox + dx * 32.0,
                     segment: seg,
                     tail_segments: tail,
                     color,
+                    cast_seq: self.active_cast_seq,
                 });
             }
             _ => {}
@@ -909,6 +945,7 @@ x: ox + dx * 32.0,
                         repeat_interval: 0.0,
                         segment: next,
                         tail_segments: rest,
+                        cast_seq: self.active_cast_seq,
                     });
                 }
             }
@@ -924,6 +961,7 @@ x: ox + dx * 32.0,
                     repeat_interval: 0.0,
                     segment: next,
                     tail_segments: rest,
+                    cast_seq: self.active_cast_seq,
                 });
             }
             Some(Rune::Pulse) => {
@@ -938,6 +976,7 @@ x: ox + dx * 32.0,
                     repeat_interval: 0.35,
                     segment: next,
                     tail_segments: rest,
+                    cast_seq: self.active_cast_seq,
                 });
             }
             Some(Rune::Chain) => {
@@ -1811,6 +1850,7 @@ x,
             }
         }
         for d in ready_delayed {
+            self.active_cast_seq = d.cast_seq;
             self.execute_segment(
                 d.owner,
                 d.segment,
@@ -1823,6 +1863,7 @@ x,
                 d.y + d.dir_y * 60.0,
                 1.0,
             );
+            self.active_cast_seq = 0;
         }
 
         // 3. Step stationary Zones
@@ -1844,10 +1885,14 @@ x,
             }
         }
         for z in zone_ticks {
+            self.active_cast_seq = z.cast_seq;
             self.apply_segment_effects(z.owner, &z.segment, z.x, z.y, 0.0, -1.0, None, 0.45);
+            self.active_cast_seq = 0;
         }
         for z in zone_expires {
+            self.active_cast_seq = z.cast_seq;
             self.dispatch_tail_triggers(z.owner, &z.tail_segments, z.x, z.y, 0.0, -1.0, true, 1.0);
+            self.active_cast_seq = 0;
         }
 
         // 4. Mid-Air Projectile-vs-Projectile Clashing!
@@ -1953,6 +1998,7 @@ x,
                         });
                         if has_wall_eff {
                             let spd = (p.vx * p.vx + p.vy * p.vy).sqrt().max(1.0);
+                            self.active_cast_seq = p.cast_seq;
                             self.apply_segment_effects(
                                 p.owner,
                                 &p.segment,
@@ -1963,6 +2009,7 @@ x,
                                 None,
                                 p.power_bonus * 0.45,
                             );
+                            self.active_cast_seq = 0;
                         }
                         if self.terrain.is_solid_world(nx, p.y) {
                             p.vx = -p.vx * 0.88;
@@ -1986,7 +2033,9 @@ x,
                 p.pulse_timer -= FIXED_DT;
                 if p.pulse_timer <= 0.0 {
                     p.pulse_timer = 0.45;
+                    self.active_cast_seq = p.cast_seq;
                     self.apply_segment_effects(p.owner, &p.segment, p.x, p.y, 0.0, 0.0, None, p.power_bonus * 0.4);
+                    self.active_cast_seq = 0;
                 }
             }
 
@@ -2016,6 +2065,7 @@ x,
             if let Some(ref_id) = reflected_by {
                 // Exact mirror reflection with owner flip!
                 p.owner = ref_id;
+                p.cast_seq = 0;
                 p.vx = -p.vx * 1.15;
                 p.vy = -p.vy * 1.15;
                 p.life = p.max_life;
@@ -2070,9 +2120,12 @@ x,
                 bonus *= 1.25; // +25% ambush bonus
             }
             if !expired {
+                self.active_cast_seq = p.cast_seq;
                 self.apply_segment_effects(p.owner, &p.segment, p.x, p.y, dx, dy, target, bonus);
             }
+            self.active_cast_seq = p.cast_seq;
             self.dispatch_tail_triggers(p.owner, &p.tail_segments, p.x, p.y, dx, dy, expired, bonus);
+            self.active_cast_seq = 0;
         }
     }
 

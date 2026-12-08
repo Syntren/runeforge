@@ -161,6 +161,7 @@ pub struct SimState {
     pub record_visual_events: bool,
     pub visual_events: Vec<VisualEvent>,
     pub pending_shake: f32,
+    pub active_cast_seq: u32,
 }
 
 impl SimState {
@@ -200,6 +201,7 @@ impl SimState {
             record_visual_events: false,
             visual_events: Vec::new(),
             pending_shake: 0.0,
+            active_cast_seq: 0,
         };
         let spawns = sim.terrain.build_biome(biome);
         sim.populate_biome_fluids();
@@ -358,8 +360,13 @@ impl SimState {
         }
         if let Some(att) = attacker_id {
             if att != target_id {
+                let seq = self.active_cast_seq;
                 if let Some(attacker) = self.mages.get_mut(att) {
                     attacker.damage_dealt += dmg;
+                    if seq != 0 && attacker.counted_hit_seq != seq && raw_damage > 0.0 {
+                        attacker.counted_hit_seq = seq;
+                        attacker.offensive_hits += 1;
+                    }
                     if died {
                         attacker.kills += 1;
                     }

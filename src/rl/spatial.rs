@@ -1,8 +1,8 @@
 use crate::rl::obs::SingleHandAction;
 use crate::runes::{valid_rune_mask, RUNE_ACTION_COUNT};
 use crate::sim::{
-    ArenaMode, ElementalFields, Material, ParticleKind, SimState, FIELD_W, GRID_H, GRID_W,
-    MAGE_MAX_HP, MAGE_MAX_MANA, SUDDEN_DEATH_START, WORLD_H, WORLD_W,
+    ArenaMode, ElementalFields, Material, ParticleKind, SimState, CURSOR_MAX_RADIUS, FIELD_W,
+    GRID_H, GRID_W, MAGE_MAX_HP, MAGE_MAX_MANA, SUDDEN_DEATH_START, WORLD_H, WORLD_W,
 };
 
 pub const LOCAL_W: usize = 16;
@@ -754,4 +754,97 @@ pub fn mirror_action(mut act: SingleHandAction) -> SingleHandAction {
         other => other,
     };
     act
+}
+
+pub const MAX_REL_AIM_RAD: f32 = std::f32::consts::FRAC_PI_4; // ±45 deg relative aim offset around enemy bearing
+pub const AIM_RADIAL_REL_SPAN: f32 = 0.65_f32;
+
+/// Extracts `(rel_x_px, rel_y_px, has_enemy)` of the nearest alive opponent directly from `obs.scalar`
+/// (honest agent-egocentric observation; zero privileged sim access).
+#[inline]
+pub fn extract_nearest_enemy_rel(scalar: &[f32; SCALAR_OBS_DIM]) -> (f32, f32, bool) {
+    for slot in 0..3 {
+        let base = OPP_BASE + slot * OPP_STRIDE;
+        if scalar[base + 9] < -0.5 {
+            return (scalar[base] * 1000.0, scalar[base + 1] * 800.0, true);
+        }
+    }
+    (0.0, 0.0, false)
+}
+
+#[inline]
+fn wrap_angle_pi(mut a: f32) -> f32 {
+    while a > std::f32::consts::PI {
+        a -= std::f32::consts::TAU;
+    }
+    while a < -std::f32::consts::PI {
+        a += std::f32::consts::TAU;
+    }
+    a
+}
+
+/// Decodes Hybrid Target-Relative Polar (`mode=0`) or Free-Ego (`mode=1`) action `(u0, u1) in [-1, 1]^2`
+/// into world-normalized cursor offset `(aim_dx, aim_dy)` (`[-1, 1]` of `CURSOR_MAX_RADIUS`).
+/// Both modes preserve exact horizontal mirror symmetry: `mirror_spatial_obs(&obs)` + `(mode, -u0, u1)` -> `(-aim_dx, aim_dy)`.
+#[inline]
+pub fn decode_hybrid_aim(
+    scalar: &[f32; SCALAR_OBS_DIM],
+    mode: u8,
+    u0: f32,
+    u1: f32,
+) -> (f32, f32) {
+    let cu0 = u0.clamp(-1.0, 1.0);
+    let cu1 = u1.clamp(-1.0, 1.0);
+    if mode == 0 {
+        let (ex, ey, has_enemy) = extract_nearest_enemy_rel(scalar);
+        if has_enemy {
+            let r_enemy = (ex * ex + ey * ey).sqrt().clamp(36.0, CURSOR_MAX_RADIUS);
+            let base_theta = if ex.abs() + ey.abs() > 1e-4 {
+                ey.atan2(ex)
+            } else {
+                0.0
+            };
+            let theta = base_theta + cu0 * MAX_REL_AIM_RAD;
+            let r = (r_enemy * (1.0 + cu1 * AIM_RADIAL_REL_SPAN)).clamp(36.0, CURSOR_MAX_RADIUS);
+            let dx = (r * theta.cos()) / CURSOR_MAX_RADIUS;
+            let dy = (r * theta.sin()) / CURSOR_MAX_RADIUS;
+            return (dx.clamp(-1.0, 1.0), dy.clamp(-1.0, 1.0));
+        }
+    }
+    let norm2 = cu0 * cu0 + cu1 * cu1;
+    if norm2 > 1.0 {
+        let s = norm2.sqrt().recip();
+        (cu0 * s, cu1 * s)
+    } else {
+        (cu0, cu1)
+    }
+}
+
+/// Converts a Sensei world-ego cursor vector `(aim_dx, aim_dy)` into supervised Hybrid Polar BC targets `(mode, u0, u1)`.
+#[inline]
+pub fn encode_hybrid_aim_target(
+    scalar: &[f32; SCALAR_OBS_DIM],
+    aim_dx: f32,
+    aim_dy: f32,
+) -> (u8, f32, f32) {
+    let tx = aim_dx.clamp(-1.0, 1.0) * CURSOR_MAX_RADIUS;
+    let ty = aim_dy.clamp(-1.0, 1.0) * CURSOR_MAX_RADIUS;
+    let rt = (tx * tx + ty * ty).sqrt();
+    let (ex, ey, has_enemy) = extract_nearest_enemy_rel(scalar);
+    if has_enemy && rt >= 32.0 {
+        let r_enemy = (ex * ex + ey * ey).sqrt().clamp(36.0, CURSOR_MAX_RADIUS);
+        let base_theta = if ex.abs() + ey.abs() > 1e-4 {
+            ey.atan2(ex)
+        } else {
+            0.0
+        };
+        let t_theta = ty.atan2(tx);
+        let dtheta = wrap_angle_pi(t_theta - base_theta);
+        if dtheta.abs() <= MAX_REL_AIM_RAD * 0.98 {
+            let u0 = (dtheta / MAX_REL_AIM_RAD).clamp(-1.0, 1.0);
+            let u1 = (((rt / r_enemy) - 1.0) / AIM_RADIAL_REL_SPAN).clamp(-1.0, 1.0);
+            return (0, u0, u1);
+        }
+    }
+    (1, aim_dx.clamp(-1.0, 1.0), aim_dy.clamp(-1.0, 1.0))
 }

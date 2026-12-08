@@ -19,20 +19,23 @@ pub use league::{
     TrainMode,
 };
 pub use obs::{
-    build_observation, build_observation_into, compute_action_mask, compute_step_reward,
-    ActionMask, DualHandAction, RewardSnapshot, SingleHandAction, OBS_DIM, OBS_MAGE_BASE, OBS_MAGE_LOS_OFFSET,
-    OBS_RAYS_BASE, OBS_RAY_MAX_DIST,
+    build_observation, build_observation_into, compute_action_mask, compute_critic_privileged_features,
+    compute_step_reward, mirror_priv_critic, ActionMask, DualHandAction, RewardSnapshot,
+    SingleHandAction, OBS_DIM, OBS_MAGE_BASE, OBS_MAGE_LOS_OFFSET, OBS_RAYS_BASE,
+    OBS_RAY_MAX_DIST, PRIV_CRITIC_DIM,
 };
 pub use ppo_v2::{
     compute_gae_segment, is_directional_cast, softmax_masked_43, softmax_masked_47, BcSampleV2,
-    Bo3SeriesState, SpatialGRUActorCritic, TransitionV2, CHECKPOINT_VERSION_V2,
+    Bo3SeriesState, SampledStepV2, SpatialGRUActorCritic, TransitionV2, CHECKPOINT_VERSION_V2,
     GRU_DIM_V2,
 };
 pub use spatial::{
-    build_spatial_observation_into, compute_live_action_mask, global_idx, local_idx, mirror_action, mirror_spatial_obs,
-    pool_spatial_features, LiveActionMask, SpatialObservation, GLOBAL_CH, GLOBAL_H, GLOBAL_W,
-    CURSOR_BASE, FIELD_ENT_BASE, LOCAL_CELL_WORLD, LOCAL_CH, LOCAL_H, LOCAL_W, MATTER_BASE, OPP_BASE, OPP_STRIDE, PROJ_BASE, SCALAR_OBS_DIM,
-    SPATIAL_POOL_DIM,
+    build_spatial_observation_into, compute_live_action_mask, decode_hybrid_aim,
+    encode_hybrid_aim_target, extract_nearest_enemy_rel, global_idx, local_idx, mirror_action,
+    mirror_spatial_obs, pool_spatial_features, LiveActionMask, SpatialObservation,
+    AIM_RADIAL_REL_SPAN, CURSOR_BASE, FIELD_ENT_BASE, GLOBAL_CH, GLOBAL_H, GLOBAL_W,
+    LOCAL_CELL_WORLD, LOCAL_CH, LOCAL_H, LOCAL_W, MATTER_BASE, MAX_REL_AIM_RAD, OPP_BASE,
+    OPP_STRIDE, PROJ_BASE, SCALAR_OBS_DIM, SPATIAL_POOL_DIM,
 };
 pub use ppo::{
     fast_tanh, sigmoid, softmax2, softmax3, ForwardOut, GruCache, GruCell, LinearLayer, PolicyNet,
@@ -148,7 +151,9 @@ mod tests {
             batch.push(TransitionV2 {
                 spatial_pool: pool,
                 scalar: obs.scalar,
+                priv_critic: [0.0; PRIV_CRITIC_DIM],
                 h_prev: h,
+                h_prev_critic: h,
                 mask,
                 action: act,
                 log_prob: lp,
@@ -159,6 +164,9 @@ mod tests {
                 truncated: false,
                 bootstrap_value: 0.0,
                 aim_active: act.rune_act == 1,
+                aim_mode: 0,
+                aim_u0: 0.0,
+                aim_u1: 0.0,
                 advantage: 0.0,
                 ret: 0.0,
                 precomputed_gae: false,
@@ -852,7 +860,9 @@ mod tests {
         let mk = |reward: f32, value: f32, terminated: bool, truncated: bool, boot: f32| TransitionV2 {
             spatial_pool: [0.0; SPATIAL_POOL_DIM],
             scalar: [0.0; SCALAR_OBS_DIM],
+            priv_critic: [0.0; PRIV_CRITIC_DIM],
             h_prev: [0.0; GRU_DIM_V2],
+            h_prev_critic: [0.0; GRU_DIM_V2],
             mask: LiveActionMask::default(),
             action: SingleHandAction::default(),
             log_prob: -1.0,
@@ -863,6 +873,9 @@ mod tests {
             truncated,
             bootstrap_value: boot,
             aim_active: false,
+            aim_mode: 0,
+            aim_u0: 0.0,
+            aim_u1: 0.0,
             advantage: 0.0,
             ret: 0.0,
             precomputed_gae: false,
@@ -913,6 +926,9 @@ mod tests {
         let mut net = SpatialGRUActorCritic::new(&mut rng);
         let aim_w_before = net.head_aim.w.clone();
         let aim_b_before = net.head_aim.b.clone();
+        let aim_ctx_before = net.aim_ctx.w.clone();
+        let aim_emb_before = net.aim_rune_emb.clone();
+        let aim_mode_w_before = net.head_aim_mode.w.clone();
         let log_std_before = net.aim_log_std;
         let move_w_before = net.head_move.w.clone();
 
@@ -941,7 +957,9 @@ mod tests {
             batch.push(TransitionV2 {
                 spatial_pool: pool,
                 scalar: obs.scalar,
+                priv_critic: [0.0; PRIV_CRITIC_DIM],
                 h_prev: h,
+                h_prev_critic: h,
                 mask,
                 action: act,
                 log_prob: lp,
@@ -952,6 +970,9 @@ mod tests {
                 truncated: false,
                 bootstrap_value: 0.0,
                 aim_active: false,
+                aim_mode: 0,
+                aim_u0: 0.0,
+                aim_u1: 0.0,
                 advantage: if i % 2 == 0 { 1.5 } else { -1.5 },
                 ret: 1.0,
                 precomputed_gae: true,
@@ -966,6 +987,9 @@ mod tests {
         let _ = net.ppo_update_faer(&batch, &cfg);
         assert_eq!(net.head_aim.w, aim_w_before, "head_aim.w must receive exact 0 gradient when aim_active==false");
         assert_eq!(net.head_aim.b, aim_b_before, "head_aim.b must receive exact 0 gradient when aim_active==false");
+        assert_eq!(net.aim_ctx.w, aim_ctx_before, "aim_ctx.w must receive exact 0 gradient when aim_active==false");
+        assert_eq!(net.aim_rune_emb, aim_emb_before, "aim_rune_emb must receive exact 0 gradient when aim_active==false");
+        assert_eq!(net.head_aim_mode.w, aim_mode_w_before, "head_aim_mode.w must receive exact 0 gradient when aim_active==false");
         assert_eq!(net.aim_log_std, log_std_before, "aim_log_std must receive exact 0 gradient when aim_active==false");
         assert_ne!(net.head_move.w, move_w_before, "Discrete heads must still train normally");
     }
@@ -1010,5 +1034,66 @@ mod tests {
         let mask_after_clear = compute_live_action_mask(&sim, 0);
         assert!(!mask_after_clear.rune[2], "CLEAR must be masked out while clear_cd > 0");
         assert!(!sim.apply_live_rune_action(0, 2, 4), "CLEAR must be rejected while clear_cd > 0");
+    }
+
+    #[test]
+    fn test_hl_gauss_and_priv_critic_symmetry() {
+        let mut q = [0.0_f32; ppo_v2::N_VALUE_BINS];
+        for v in [-25.0_f32, -5.0, 0.0, 7.5, 30.0] {
+            ppo_v2::hl_gauss_target(v, &mut q);
+            let sum: f32 = q.iter().sum();
+            assert!((sum - 1.0).abs() < 1e-4, "HL-Gauss sum={sum} for v={v}");
+            let dec = ppo_v2::hl_gauss_expected_value(&q);
+            assert!((dec - v).abs() < 0.75, "HL-Gauss decode={dec} for v={v}");
+        }
+        let sim = SimState::new(777, ArenaMode::Duel1v1, Biome::ShatteredSkyIslands);
+        let mut sim_m = SimState::new(777, ArenaMode::Duel1v1, Biome::ShatteredSkyIslands);
+        for m in &mut sim_m.mages {
+            m.x = crate::sim::WORLD_W - m.x;
+            m.vx = -m.vx;
+        }
+        let p0 = compute_critic_privileged_features(&sim, 0);
+        let p0_m = compute_critic_privileged_features(&sim_m, 0);
+        let exp_m = mirror_priv_critic(p0);
+        for i in 0..PRIV_CRITIC_DIM {
+            assert!(
+                (p0_m[i] - exp_m[i]).abs() < 1e-4,
+                "priv_critic[{i}] mirror mismatch: {} vs {}",
+                p0_m[i],
+                exp_m[i]
+            );
+        }
+    }
+
+    #[test]
+    fn test_hybrid_polar_aim_mirror_and_roundtrip() {
+        let mut obs = SpatialObservation::default();
+        // Alive opponent in slot 0 at (+340 px, -120 px)
+        obs.scalar[OPP_BASE + 0] = 340.0 / 1000.0;
+        obs.scalar[OPP_BASE + 1] = -120.0 / 800.0;
+        obs.scalar[OPP_BASE + 9] = -1.0;
+
+        let obs_m = mirror_spatial_obs(&obs);
+        for &mode in &[0u8, 1u8] {
+            for &(u0, u1) in &[(-0.45_f32, 0.25_f32), (0.0, 0.0), (0.62, -0.35)] {
+                let (dx, dy) = decode_hybrid_aim(&obs.scalar, mode, u0, u1);
+                let (dx_m, dy_m) = decode_hybrid_aim(&obs_m.scalar, mode, -u0, u1);
+                assert!(
+                    (dx_m + dx).abs() < 1e-4 && (dy_m - dy).abs() < 1e-4,
+                    "Hybrid polar mirror failed mode={mode} ({u0},{u1}): ({dx},{dy}) vs ({dx_m},{dy_m})"
+                );
+            }
+        }
+        // Roundtrip Sensei aim target close to opponent (mode 0) & far away (mode 1)
+        let (dx0, dy0) = (360.0 / crate::sim::CURSOR_MAX_RADIUS, -90.0 / crate::sim::CURSOR_MAX_RADIUS);
+        let (m0, u0, u1) = encode_hybrid_aim_target(&obs.scalar, dx0, dy0);
+        assert_eq!(m0, 0);
+        let (rx0, ry0) = decode_hybrid_aim(&obs.scalar, m0, u0, u1);
+        assert!((rx0 - dx0).abs() < 1e-3 && (ry0 - dy0).abs() < 1e-3);
+
+        let (m1, eu0, eu1) = encode_hybrid_aim_target(&obs.scalar, -0.5, 0.3);
+        assert_eq!(m1, 1);
+        let (rx1, ry1) = decode_hybrid_aim(&obs.scalar, m1, eu0, eu1);
+        assert!((rx1 - (-0.5)).abs() < 1e-4 && (ry1 - 0.3).abs() < 1e-4);
     }
 }

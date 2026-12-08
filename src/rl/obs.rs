@@ -338,3 +338,70 @@ pub fn compute_step_reward(
     }
     r
 }
+
+pub const PRIV_CRITIC_DIM: usize = 16;
+
+/// Privileged ground-truth combat state visible ONLY to the Asymmetric Critic during training/BC
+/// (zero inference/GUI reliance; mirrors cleanly under `mirror_priv_critic`).
+pub fn compute_critic_privileged_features(sim: &SimState, mage_id: usize) -> [f32; PRIV_CRITIC_DIM] {
+    let mut out = [0.0_f32; PRIV_CRITIC_DIM];
+    let Some(me) = sim.mages.get(mage_id) else {
+        return out;
+    };
+    out[0] = (me.statuses.shield_cd / 8.0).clamp(0.0, 1.5);
+    out[1] = (me.statuses.reflect_cd / 8.0).clamp(0.0, 1.5);
+    out[2] = (me.statuses.cleanse_cd / 8.0).clamp(0.0, 1.5);
+    out[3] = (me.statuses.clear_cd / 2.0).clamp(0.0, 1.5);
+
+    let mut best_d2 = f32::MAX;
+    let mut opp: Option<&crate::sim::MageState> = None;
+    let mut ally_hp = 0.0_f32;
+    let mut opp_hp = 0.0_f32;
+    for m in &sim.mages {
+        if !m.alive {
+            continue;
+        }
+        if m.id == mage_id || (sim.mode == ArenaMode::Team2v2 && m.team == me.team) {
+            ally_hp += m.hp;
+        } else {
+            opp_hp += m.hp;
+            let d2 = (m.x - me.x).powi(2) + (m.y - me.y).powi(2);
+            if d2 < best_d2 {
+                best_d2 = d2;
+                opp = Some(m);
+            }
+        }
+    }
+    if let Some(e) = opp {
+        out[4] = (e.hp / MAGE_MAX_HP).clamp(0.0, 1.5);
+        out[5] = (e.mana / MAGE_MAX_MANA).clamp(0.0, 1.5);
+        out[6] = (e.statuses.shield_hp / 80.0).clamp(0.0, 1.5);
+        out[7] = (e.statuses.shield_cd / 8.0).clamp(0.0, 1.5);
+        out[8] = (e.statuses.reflect_cd / 8.0).clamp(0.0, 1.5);
+        out[9] = (e.statuses.reflect_timer / 2.0).clamp(0.0, 1.5);
+        out[10] = ((e.x - me.x) / WORLD_W).clamp(-1.0, 1.0);
+        out[11] = ((e.y - me.y) / WORLD_H).clamp(-1.0, 1.0);
+        out[12] = ((e.vx - me.vx) / 500.0).clamp(-2.0, 2.0);
+        out[13] = ((e.vy - me.vy) / 500.0).clamp(-2.0, 2.0);
+    }
+    out[14] = ((ally_hp - opp_hp) / (MAGE_MAX_HP * 2.0)).clamp(-1.5, 1.5);
+    let threats = sim
+        .projectiles
+        .iter()
+        .filter(|p| p.owner != mage_id)
+        .count()
+        + sim
+            .boulders
+            .iter()
+            .filter(|b| b.owner != mage_id && (b.vx * b.vx + b.vy * b.vy) > 9000.0)
+            .count();
+    out[15] = (threats as f32 / 8.0).clamp(0.0, 2.0);
+    out
+}
+
+#[inline]
+pub fn mirror_priv_critic(mut p: [f32; PRIV_CRITIC_DIM]) -> [f32; PRIV_CRITIC_DIM] {
+    p[10] = -p[10];
+    p[12] = -p[12];
+    p
+}

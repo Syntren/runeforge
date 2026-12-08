@@ -1,4 +1,7 @@
-use crate::rl::obs::{compute_step_reward, SingleHandAction, RewardSnapshot};
+use crate::rl::obs::{
+    compute_critic_privileged_features, compute_step_reward, mirror_priv_critic, RewardSnapshot,
+    SingleHandAction, PRIV_CRITIC_DIM,
+};
 use crate::rl::ppo::{PpoStats, RlConfig};
 use crate::rl::checkpoint::{
     current_timestamp_label, load_checkpoint_any, save_checkpoint_rfv2, AdamStateData,
@@ -145,6 +148,17 @@ impl Default for SenseiSetting {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct TierTelemetry {
+    pub wait_per_match: f32,
+    pub clear_per_match: f32,
+    pub cast_off_per_match: f32,
+    pub mean_ang_err_deg: f32,
+    pub hit_rate: f32,
+    pub warp_casts: u32,
+    pub manip_casts: u32,
+}
+
 #[derive(Debug, Clone)]
 pub struct EvalReport {
     pub matches: usize,
@@ -154,16 +168,27 @@ pub struct EvalReport {
     pub right_wr: f32,
     pub avg_spell_len: f32,
     pub active_runes_count: usize,
+    pub agent_active_runes_count: usize,
     pub top_10_runes: Vec<(Rune, u32, f32)>,
+    pub agent_top_10_runes: Vec<(Rune, u32, f32)>,
     pub mean_damage_dealt: f32,
     pub mean_damage_taken: f32,
     pub elo: f32,
+    pub t1_tel: TierTelemetry,
+    pub t2_tel: TierTelemetry,
+    pub total_warp_casts: u32,
+    pub total_manip_casts: u32,
 }
 
 impl EvalReport {
     pub fn print_report(&self, label: &str) {
         let top_str: Vec<String> = self
             .top_10_runes
+            .iter()
+            .map(|(r, c, pct)| format!("{}({}:{:.1}%)", r.name(), c, pct * 100.0))
+            .collect();
+        let ag_top_str: Vec<String> = self
+            .agent_top_10_runes
             .iter()
             .map(|(r, c, pct)| format!("{}({}:{:.1}%)", r.name(), c, pct * 100.0))
             .collect();
@@ -187,12 +212,40 @@ impl EvalReport {
             self.mean_damage_dealt, self.mean_damage_taken
         );
         println!(
-            "  AvgSpellLen      : {:.2} | ActiveRunes (>1%): {}/44",
-            self.avg_spell_len, self.active_runes_count
+            "  AvgSpellLen      : {:.2} | AgentActiveRunes (>1%): {}/44 (SimTotal {}/44)",
+            self.avg_spell_len, self.agent_active_runes_count, self.active_runes_count
         );
         println!(
-            "  Top-10 Runes     : {}",
+            "  Agent Top-10     : {}",
+            if ag_top_str.is_empty() { "none".to_string() } else { ag_top_str.join(", ") }
+        );
+        println!(
+            "  Sim Top-10       : {}",
             if top_str.is_empty() { "none".to_string() } else { top_str.join(", ") }
+        );
+        println!(
+            "  T1 Telemetry(10m): aim_err={:.1}° | hit_rate={:.1}% | Wait={:.1}/m | CLEAR={:.2}/m | CAST_Off={:.1}/m | Warp={} | Manip={}",
+            self.t1_tel.mean_ang_err_deg,
+            self.t1_tel.hit_rate * 100.0,
+            self.t1_tel.wait_per_match,
+            self.t1_tel.clear_per_match,
+            self.t1_tel.cast_off_per_match,
+            self.t1_tel.warp_casts,
+            self.t1_tel.manip_casts,
+        );
+        println!(
+            "  T2 Telemetry(10m): aim_err={:.1}° | hit_rate={:.1}% | Wait={:.1}/m | CLEAR={:.2}/m | CAST_Off={:.1}/m | Warp={} | Manip={}",
+            self.t2_tel.mean_ang_err_deg,
+            self.t2_tel.hit_rate * 100.0,
+            self.t2_tel.wait_per_match,
+            self.t2_tel.clear_per_match,
+            self.t2_tel.cast_off_per_match,
+            self.t2_tel.warp_casts,
+            self.t2_tel.manip_casts,
+        );
+        println!(
+            "  Specials (40m)   : Warp_Casts={} | Manip_Casts={}",
+            self.total_warp_casts, self.total_manip_casts
         );
     }
 }
@@ -595,9 +648,7 @@ impl ModelSnapshot {
         if snap.format_version != CHECKPOINT_VERSION_V2 {
             return Err(format!("Unsupported model version {} (RuneForge v2.0 requires v2)", snap.format_version));
         }
-        let pc = snap.policy.param_count();
-        snap.policy.adam_m = vec![0.0; pc];
-        snap.policy.adam_v = vec![0.0; pc];
+        snap.policy.reset_adam();
         snap.file_path = Some(path.as_ref().to_path_buf());
         Ok(snap)
     }
@@ -827,6 +878,7 @@ pub struct PersistentTrainEnv {
     pub opp: OppPool,
     pub ids: [usize; 4],
     pub h: [[f32; GRU_DIM_V2]; 4],
+    pub h_critic: [[f32; GRU_DIM_V2]; 4],
     pub rng: Xoshiro256PlusPlus,
     pub round_ticks: usize,
 }
@@ -852,6 +904,7 @@ impl Clone for PersistentTrainEnv {
             opp: self.opp,
             ids: self.ids,
             h: self.h,
+            h_critic: self.h_critic,
             rng: self.rng.clone(),
             round_ticks: 0,
         }
@@ -1091,10 +1144,7 @@ impl LeagueManager {
             perturb(&mut pol.gru.w_z.w, &mut rng);
             perturb(&mut pol.gru.w_n.w, &mut rng);
             perturb(&mut pol.head_rune.w, &mut rng);
-            let pc = pol.param_count();
-            pol.adam_m = vec![0.0; pc];
-            pol.adam_v = vec![0.0; pc];
-            pol.adam_t = 0;
+            pol.reset_adam();
 
             self.agents[i].rl_cfg.lr = AGENT_INIT_LRS[i % AGENT_INIT_LRS.len()];
             self.agents[i].rl_cfg.entropy_coef = AGENT_INIT_ENTROPIES[i % AGENT_INIT_ENTROPIES.len()];
@@ -1250,7 +1300,28 @@ impl LeagueManager {
             }
         }
 
-        let results: Vec<(usize, bool, bool, f32, f32, [u32; 44], u64, u64)> = tasks
+        struct MatchEvalRes {
+            ti: usize,
+            is_r: bool,
+            won: bool,
+            dd: f32,
+            dt: f32,
+            ru: [u32; 44],
+            ag_ru: [u32; 44],
+            sl: u64,
+            sc: u64,
+            wait_cnt: u32,
+            clear_cnt: u32,
+            cast_off_cnt: u32,
+            ang_err_sum: f32,
+            ang_err_cnt: u32,
+            off_casts: u32,
+            off_hits: u32,
+            warp_casts: u32,
+            manip_casts: u32,
+        }
+
+        let results: Vec<MatchEvalRes> = tasks
             .into_par_iter()
             .map(|(m, tier, biome, spawn_right)| {
                 let seed = 0xE7A1_0000_u64.wrapping_add(m as u64 * 7919);
@@ -1263,6 +1334,17 @@ impl LeagueManager {
                 let mut h = [0.0_f32; GRU_DIM_V2];
                 let mut obs = SpatialObservation::default();
                 let mut inputs = [MageInput::default(); 2];
+                let mut ag_ru = [0u32; 44];
+                let mut wait_cnt = 0u32;
+                let mut clear_cnt = 0u32;
+                let mut cast_off_cnt = 0u32;
+                let mut ang_err_sum = 0.0_f32;
+                let mut ang_err_cnt = 0u32;
+                let mut warp_casts = 0u32;
+                let mut manip_casts = 0u32;
+                let mut ag_slen = 0u64;
+                let mut ag_scasts = 0u64;
+
                 for tick in 0..1500 {
                     if sim.round_over {
                         break;
@@ -1272,7 +1354,42 @@ impl LeagueManager {
                         let mask = compute_live_action_mask(&sim, 0);
                         let (act0, hn) = policy.act_eval(&obs, &h, &mask, &mut rng);
                         h = hn;
-                        inputs[0] = act0.to_mage_input(sim.mages[0].x, sim.mages[0].y);
+                        let inp0 = act0.to_mage_input(sim.mages[0].x, sim.mages[0].y);
+                        if act0.rune_act == 0 {
+                            wait_cnt += 1;
+                        } else if act0.rune_act == 2 && !sim.mages[0].rune_buf.runes.is_empty() && sim.mages[0].statuses.clear_cd <= 0.0 {
+                            clear_cnt += 1;
+                        } else if act0.rune_act == 1 && mask.rune[1] {
+                            let buf = &sim.mages[0].rune_buf.runes;
+                            ag_slen += buf.len() as u64;
+                            ag_scasts += 1;
+                            for &r in buf {
+                                ag_ru[r as usize] += 1;
+                            }
+                            if buf.contains(&Rune::Warp) {
+                                warp_casts += 1;
+                            }
+                            if buf.iter().any(|r| matches!(r, Rune::Gather | Rune::Hurl | Rune::Transmute | Rune::Redirect)) {
+                                manip_casts += 1;
+                            }
+                            if crate::rl::is_directional_cast(1, buf) {
+                                cast_off_cnt += 1;
+                                if sim.mages[1].alive {
+                                    let ex = sim.mages[1].x - sim.mages[0].x;
+                                    let ey = sim.mages[1].y - sim.mages[0].y;
+                                    let ax = inp0.aim_target_x - sim.mages[0].x;
+                                    let ay = inp0.aim_target_y - sim.mages[0].y;
+                                    let el = (ex * ex + ey * ey).sqrt();
+                                    let al = (ax * ax + ay * ay).sqrt();
+                                    if el > 1.0 && al > 1.0 {
+                                        let cos_a = ((ex * ax + ey * ay) / (el * al)).clamp(-1.0, 1.0);
+                                        ang_err_sum += cos_a.acos().to_degrees();
+                                        ang_err_cnt += 1;
+                                    }
+                                }
+                            }
+                        }
+                        inputs[0] = inp0;
                         let act1 = sensei_action_tier(&sim, 1, tier);
                         inputs[1] = act1.to_mage_input(sim.mages[1].x, sim.mages[1].y);
                     } else {
@@ -1290,16 +1407,26 @@ impl LeagueManager {
                         || ((sim.mages[0].hp - sim.mages[1].hp).abs() <= 1.0
                             && sim.mages[0].damage_dealt > sim.mages[1].damage_dealt)
                 };
-                (
-                    (tier as usize) - 1,
-                    spawn_right,
+                MatchEvalRes {
+                    ti: (tier as usize) - 1,
+                    is_r: spawn_right,
                     won,
-                    sim.mages[0].damage_dealt,
-                    sim.mages[0].damage_taken,
-                    sim.rune_usage_counts,
-                    sim.total_live_spell_len,
-                    sim.total_live_casts,
-                )
+                    dd: sim.mages[0].damage_dealt,
+                    dt: sim.mages[0].damage_taken,
+                    ru: sim.rune_usage_counts,
+                    ag_ru,
+                    sl: ag_slen,
+                    sc: ag_scasts,
+                    wait_cnt,
+                    clear_cnt,
+                    cast_off_cnt,
+                    ang_err_sum,
+                    ang_err_cnt,
+                    off_casts: sim.mages[0].offensive_casts,
+                    off_hits: sim.mages[0].offensive_hits,
+                    warp_casts,
+                    manip_casts,
+                }
             })
             .collect();
 
@@ -1307,34 +1434,72 @@ impl LeagueManager {
         let mut tier_wins = [0usize; 4];
         let (mut dmg_dealt, mut dmg_taken) = (0.0_f32, 0.0_f32);
         let mut rune_totals = [0u32; 44];
+        let mut ag_rune_totals = [0u32; 44];
         let (mut slen, mut scasts) = (0u64, 0u64);
-        for (ti, is_r, won, dd, dt, ru, sl, sc) in results {
-            if won {
+        let mut wait_by_t = [0u32; 4];
+        let mut clear_by_t = [0u32; 4];
+        let mut cast_off_by_t = [0u32; 4];
+        let mut ang_sum_by_t = [0.0_f32; 4];
+        let mut ang_cnt_by_t = [0u32; 4];
+        let mut ocast_by_t = [0u32; 4];
+        let mut ohit_by_t = [0u32; 4];
+        let mut warp_by_t = [0u32; 4];
+        let mut manip_by_t = [0u32; 4];
+
+        for r in results {
+            let ti = r.ti;
+            if r.won {
                 tier_wins[ti] += 1;
-                if is_r { r_w += 1; } else { l_w += 1; }
+                if r.is_r { r_w += 1; } else { l_w += 1; }
             }
-            dmg_dealt += dd;
-            dmg_taken += dt;
+            dmg_dealt += r.dd;
+            dmg_taken += r.dt;
             for k in 0..44 {
-                rune_totals[k] += ru[k];
+                rune_totals[k] += r.ru[k];
+                ag_rune_totals[k] += r.ag_ru[k];
             }
-            slen += sl;
-            scasts += sc;
+            slen += r.sl;
+            scasts += r.sc;
+            wait_by_t[ti] += r.wait_cnt;
+            clear_by_t[ti] += r.clear_cnt;
+            cast_off_by_t[ti] += r.cast_off_cnt;
+            ang_sum_by_t[ti] += r.ang_err_sum;
+            ang_cnt_by_t[ti] += r.ang_err_cnt;
+            ocast_by_t[ti] += r.off_casts;
+            ohit_by_t[ti] += r.off_hits;
+            warp_by_t[ti] += r.warp_casts;
+            manip_by_t[ti] += r.manip_casts;
         }
-        let tot_rune_uses: u32 = rune_totals.iter().sum();
-        let mut rune_list: Vec<(Rune, u32, f32)> = Rune::ALL
-            .iter()
-            .enumerate()
-            .map(|(i, &r)| {
-                let c = rune_totals[i];
-                let pct = if tot_rune_uses > 0 { c as f32 / tot_rune_uses as f32 } else { 0.0 };
-                (r, c, pct)
-            })
-            .filter(|(_, c, _)| *c > 0)
-            .collect();
-        rune_list.sort_by(|a, b| b.1.cmp(&a.1));
-        let active_runes_count = rune_list.iter().filter(|(_, _, pct)| *pct >= 0.01).count();
-        rune_list.truncate(10);
+        let mk_tel = |ti: usize| -> TierTelemetry {
+            TierTelemetry {
+                wait_per_match: wait_by_t[ti] as f32 / 10.0,
+                clear_per_match: clear_by_t[ti] as f32 / 10.0,
+                cast_off_per_match: cast_off_by_t[ti] as f32 / 10.0,
+                mean_ang_err_deg: if ang_cnt_by_t[ti] > 0 { ang_sum_by_t[ti] / ang_cnt_by_t[ti] as f32 } else { 0.0 },
+                hit_rate: if ocast_by_t[ti] > 0 { ohit_by_t[ti] as f32 / ocast_by_t[ti] as f32 } else { 0.0 },
+                warp_casts: warp_by_t[ti],
+                manip_casts: manip_by_t[ti],
+            }
+        };
+        let build_top = |counts: &[u32; 44]| -> (usize, Vec<(Rune, u32, f32)>) {
+            let tot: u32 = counts.iter().sum();
+            let mut list: Vec<(Rune, u32, f32)> = Rune::ALL
+                .iter()
+                .enumerate()
+                .map(|(i, &r)| {
+                    let c = counts[i];
+                    let pct = if tot > 0 { c as f32 / tot as f32 } else { 0.0 };
+                    (r, c, pct)
+                })
+                .filter(|(_, c, _)| *c > 0)
+                .collect();
+            list.sort_by(|a, b| b.1.cmp(&a.1));
+            let active = list.iter().filter(|(_, _, pct)| *pct >= 0.01).count();
+            list.truncate(10);
+            (active, list)
+        };
+        let (active_runes_count, rune_list) = build_top(&rune_totals);
+        let (agent_active_runes_count, ag_rune_list) = build_top(&ag_rune_totals);
 
         EvalReport {
             matches: 40,
@@ -1349,10 +1514,16 @@ impl LeagueManager {
             right_wr: r_w as f32 / 20.0,
             avg_spell_len: if scasts > 0 { slen as f32 / scasts as f32 } else { 0.0 },
             active_runes_count,
+            agent_active_runes_count,
             top_10_runes: rune_list,
+            agent_top_10_runes: ag_rune_list,
             mean_damage_dealt: dmg_dealt / 40.0,
             mean_damage_taken: dmg_taken / 40.0,
             elo,
+            t1_tel: mk_tel(0),
+            t2_tel: mk_tel(1),
+            total_warp_casts: warp_by_t.iter().sum(),
+            total_manip_casts: manip_by_t.iter().sum(),
         }
     }
 
@@ -1394,11 +1565,7 @@ impl LeagueManager {
             file_path: Some(path.as_ref().to_path_buf()),
             file_size_bytes: 0,
         };
-        let adam = AdamStateData {
-            m: ag.policy.adam_m.clone(),
-            v: ag.policy.adam_v.clone(),
-            t: ag.policy.adam_t,
-        };
+        let adam = ag.policy.pack_adam_state();
         let payload = CheckpointPayload::SingleModel(SingleModelPayload {
             meta: meta.clone(),
             agent: ag.clone(),
@@ -1438,11 +1605,7 @@ impl LeagueManager {
         let adam_states: Vec<AdamStateData> = self
             .agents
             .iter()
-            .map(|a| AdamStateData {
-                m: a.policy.adam_m.clone(),
-                v: a.policy.adam_v.clone(),
-                t: a.policy.adam_t,
-            })
+            .map(|a| a.policy.pack_adam_state())
             .collect();
         let payload = CheckpointPayload::FullLeague(FullLeaguePayload {
             meta: meta.clone(),
@@ -1485,16 +1648,7 @@ impl LeagueManager {
             .to_string();
         match load_checkpoint_any(path_ref)? {
             CheckpointPayload::SingleModel(mut sp) => {
-                let pc = sp.agent.policy.param_count();
-                if !reset_optimizer && sp.adam.m.len() == pc && sp.adam.v.len() == pc {
-                    sp.agent.policy.adam_m = sp.adam.m;
-                    sp.agent.policy.adam_v = sp.adam.v;
-                    sp.agent.policy.adam_t = sp.adam.t;
-                } else {
-                    sp.agent.policy.adam_m = vec![0.0; pc];
-                    sp.agent.policy.adam_v = vec![0.0; pc];
-                    sp.agent.policy.adam_t = 0;
-                }
+                sp.agent.policy.unpack_adam_state(sp.adam, reset_optimizer);
                 // Load SingleModel into Slot 0 and keep Slots 1..3 as independent sparring agents (ZERO clones!)
                 let pop = self.agents.len().max(LEAGUE_SIZE);
                 let mut new_agents = Vec::with_capacity(pop);
@@ -1554,16 +1708,7 @@ impl LeagueManager {
             }
             CheckpointPayload::FullLeague(mut lp) => {
                 for (ag, adam) in lp.agents.iter_mut().zip(lp.adam_states.into_iter()) {
-                    let pc = ag.policy.param_count();
-                    if !reset_optimizer && adam.m.len() == pc && adam.v.len() == pc {
-                        ag.policy.adam_m = adam.m;
-                        ag.policy.adam_v = adam.v;
-                        ag.policy.adam_t = adam.t;
-                    } else {
-                        ag.policy.adam_m = vec![0.0; pc];
-                        ag.policy.adam_v = vec![0.0; pc];
-                        ag.policy.adam_t = 0;
-                    }
+                    ag.policy.unpack_adam_state(adam, reset_optimizer);
                 }
                 self.agents = lp.agents;
                 self.detect_and_clean_clones();
@@ -1660,15 +1805,16 @@ impl LeagueManager {
                     }
                     let n_slots = sim.mages.len();
                     let mut inputs = [MageInput::default(); 4];
-                    let mut ep_buf: Vec<(BcSampleV2, f32)> = Vec::with_capacity(400);
+                    let mut ep_buf: Vec<(BcSampleV2, BcSampleV2, f32)> = Vec::with_capacity(240);
 
                     for _ in 0..240 {
-                        if sim.round_over || out.len() + ep_buf.len() >= per_worker {
+                        if sim.round_over || out.len() + ep_buf.len() * 2 >= per_worker {
                             break;
                         }
                         let snap0 = RewardSnapshot::from_sim(&sim, 0);
                         build_spatial_observation_into(&sim, 0, false, 0, 0, &mut obs);
                         crate::rl::pool_spatial_features(&obs, &mut pooled);
+                        let priv0 = compute_critic_privileged_features(&sim, 0);
                         let mask0 = compute_live_action_mask(&sim, 0);
                         let bc_tier = if ep_idx % 2 == 0 { SenseiTier::T2Adept } else { SenseiTier::T3Master };
                         let act0 = sensei_action_tier(&sim, 0, bc_tier);
@@ -1691,41 +1837,40 @@ impl LeagueManager {
                         let won = sim.winner_team == Some(sim.mages[0].team);
                         let draw = sim.round_over && sim.winner_team.is_none();
                         let r = compute_step_reward(&snap0, &cur0, sim.round_over, won, draw);
-                        ep_buf.push((
-                            BcSampleV2 {
-                                spatial_pool: pooled,
-                                scalar: obs.scalar,
-                                h_prev: [0.0; GRU_DIM_V2],
-                                mask: mask0,
-                                target_action: act0,
-                                target_return: 0.0,
-                            },
-                            r,
-                        ));
+                        let orig = BcSampleV2 {
+                            spatial_pool: pooled,
+                            scalar: obs.scalar,
+                            priv_critic: priv0,
+                            h_prev: [0.0; GRU_DIM_V2],
+                            mask: mask0,
+                            target_action: act0,
+                            target_return: 0.0,
+                        };
                         // RL-Exp 5: Exact Left<->Right mirror augmentation (zero extra sim cost!)
                         let obs_m = crate::rl::mirror_spatial_obs(&obs);
                         let mut pooled_m = [0.0_f32; crate::rl::SPATIAL_POOL_DIM];
                         crate::rl::pool_spatial_features(&obs_m, &mut pooled_m);
-                        ep_buf.push((
-                            BcSampleV2 {
-                                spatial_pool: pooled_m,
-                                scalar: obs_m.scalar,
-                                h_prev: [0.0; GRU_DIM_V2],
-                                mask: mask0,
-                                target_action: crate::rl::mirror_action(act0),
-                                target_return: 0.0,
-                            },
-                            r,
-                        ));
+                        let mirr = BcSampleV2 {
+                            spatial_pool: pooled_m,
+                            scalar: obs_m.scalar,
+                            priv_critic: mirror_priv_critic(priv0),
+                            h_prev: [0.0; GRU_DIM_V2],
+                            mask: mask0,
+                            target_action: crate::rl::mirror_action(act0),
+                            target_return: 0.0,
+                        };
+                        ep_buf.push((orig, mirr, r));
                     }
-                    // Compute discounted returns backwards for value head bootstrapping
+                    // Compute exact 1x discounted returns backwards once per simulation step
                     let mut g = 0.0_f32;
-                    for (sample, r) in ep_buf.iter_mut().rev() {
+                    for (orig, mirr, r) in ep_buf.iter_mut().rev() {
                         g = *r + 0.99 * g;
-                        sample.target_return = g;
+                        orig.target_return = g;
+                        mirr.target_return = g;
                     }
-                    for (sample, _) in ep_buf {
-                        out.push(sample);
+                    for (orig, mirr, _) in ep_buf {
+                        out.push(orig);
+                        out.push(mirr);
                     }
                     ep_idx += 1;
                 }
@@ -1747,11 +1892,9 @@ impl LeagueManager {
                 let mut local_rng = Xoshiro256PlusPlus::seed_from_u64(agent_seeds[i]);
                 let lr_i = 1.5e-3 * [0.90_f32, 1.0, 1.12, 0.82][i % 4];
                 let res = ag.policy.bc_supervised_update(&all_samples, lr_i, ep_cnt, 128, &mut local_rng);
-                ag.policy.aim_log_std = [-2.05, -2.05];
+                ag.policy.aim_log_std = [-2.95, -2.65];
                 // Reset AdamW moments after supervised BC so PPO starts cleanly without stale CE momentum
-                ag.policy.adam_m.fill(0.0);
-                ag.policy.adam_v.fill(0.0);
-                ag.policy.adam_t = 0;
+                ag.policy.reset_adam();
                 res
             })
             .collect();
@@ -1967,6 +2110,7 @@ impl LeagueManager {
                     opp,
                     ids,
                     h: [[0.0_f32; GRU_DIM_V2]; 4],
+                    h_critic: [[0.0_f32; GRU_DIM_V2]; 4],
                     rng: local_rng,
                     round_ticks: 0,
                 });
@@ -2053,14 +2197,25 @@ impl LeagueManager {
                     let n_slots = env.sim.mages.len().min(4);
                     let mut pools = [[0.0_f32; crate::rl::spatial::SPATIAL_POOL_DIM]; 4];
                     let mut scalars = [[0.0_f32; crate::rl::spatial::SCALAR_OBS_DIM]; 4];
+                    let mut privs = [[0.0_f32; PRIV_CRITIC_DIM]; 4];
                     let mut masks = [LiveActionMask::default(); 4];
                     let mut acts = [SingleHandAction::default(); 4];
                     let mut lps = [0.0_f32; 4];
                     let mut vals = [0.0_f32; 4];
                     let mut aim_actives = [false; 4];
+                    let mut aim_modes = [0u8; 4];
+                    let mut aim_u0s = [0.0_f32; 4];
+                    let mut aim_u1s = [0.0_f32; 4];
+                    let mut was_alive = [false; 4];
                     let h_prev = env.h;
+                    let h_prev_critic = env.h_critic;
 
                     for slot in 0..n_slots {
+                        if !env.sim.mages[slot].alive {
+                            inputs[slot] = MageInput::default();
+                            continue;
+                        }
+                        was_alive[slot] = true;
                         snaps[slot] = RewardSnapshot::from_sim(&env.sim, slot);
                         if is_ext_opp_fn(env.mode, env.opp, slot) {
                             match env.opp {
@@ -2092,26 +2247,33 @@ impl LeagueManager {
                         }
                         let to = std::time::Instant::now();
                         build_spatial_observation_into(&env.sim, slot, false, 0, 0, &mut obs);
+                        privs[slot] = compute_critic_privileged_features(&env.sim, slot);
                         masks[slot] = compute_live_action_mask(&env.sim, slot);
                         obs_ms += to.elapsed().as_secs_f64() * 1000.0;
                         let tf = std::time::Instant::now();
-                        let (act, lp, val, h_new, pool, aim_act) = policies[env.ids[slot]]
-                            .sample_action_with_aim_mask(
+                        let step = policies[env.ids[slot]]
+                            .sample_action_decoupled_priv(
                                 &obs,
+                                &privs[slot],
                                 &h_prev[slot],
+                                &h_prev_critic[slot],
                                 &masks[slot],
                                 &env.sim.mages[slot].rune_buf.runes,
                                 &mut env.rng,
                             );
                         fwd_ms += tf.elapsed().as_secs_f64() * 1000.0;
-                        pools[slot] = pool;
+                        pools[slot] = step.spatial_pool;
                         scalars[slot] = obs.scalar;
-                        acts[slot] = act;
-                        lps[slot] = lp;
-                        vals[slot] = val;
-                        aim_actives[slot] = aim_act;
-                        env.h[slot] = h_new;
-                        inputs[slot] = act.to_mage_input(env.sim.mages[slot].x, env.sim.mages[slot].y);
+                        acts[slot] = step.action;
+                        lps[slot] = step.log_prob;
+                        vals[slot] = step.value;
+                        aim_actives[slot] = step.aim_active;
+                        aim_modes[slot] = step.aim_mode;
+                        aim_u0s[slot] = step.aim_u0;
+                        aim_u1s[slot] = step.aim_u1;
+                        env.h[slot] = step.h_actor;
+                        env.h_critic[slot] = step.h_critic;
+                        inputs[slot] = step.action.to_mage_input(env.sim.mages[slot].x, env.sim.mages[slot].y);
                     }
 
                     // Run ACTION_REPEAT=4 full 60Hz physics ticks per RL decision
@@ -2137,7 +2299,7 @@ impl LeagueManager {
                     let round_ended = env.sim.round_over;
 
                     for slot in 0..n_slots {
-                        if is_ext_opp_fn(env.mode, env.opp, slot) {
+                        if !was_alive[slot] || is_ext_opp_fn(env.mode, env.opp, slot) {
                             continue;
                         }
                         let cur = RewardSnapshot::from_sim(&env.sim, slot);
@@ -2149,9 +2311,10 @@ impl LeagueManager {
                         let bootstrap_value = if truncated {
                             let to = std::time::Instant::now();
                             build_spatial_observation_into(&env.sim, slot, false, 0, 0, &mut obs);
+                            let boot_priv = compute_critic_privileged_features(&env.sim, slot);
                             obs_ms += to.elapsed().as_secs_f64() * 1000.0;
                             let tf = std::time::Instant::now();
-                            let bv = policies[env.ids[slot]].critic_value(&obs, &env.h[slot]);
+                            let bv = policies[env.ids[slot]].critic_value_priv(&obs, &boot_priv, &env.h_critic[slot]);
                             fwd_ms += tf.elapsed().as_secs_f64() * 1000.0;
                             bv
                         } else {
@@ -2162,7 +2325,9 @@ impl LeagueManager {
                             TransitionV2 {
                                 spatial_pool: pools[slot],
                                 scalar: scalars[slot],
+                                priv_critic: privs[slot],
                                 h_prev: h_prev[slot],
+                                h_prev_critic: h_prev_critic[slot],
                                 mask: masks[slot],
                                 action: acts[slot],
                                 log_prob: lps[slot],
@@ -2173,6 +2338,9 @@ impl LeagueManager {
                                 truncated,
                                 bootstrap_value,
                                 aim_active: aim_actives[slot],
+                                aim_mode: aim_modes[slot],
+                                aim_u0: aim_u0s[slot],
+                                aim_u1: aim_u1s[slot],
                                 advantage: 0.0,
                                 ret: 0.0,
                                 precomputed_gae: false,
@@ -2242,6 +2410,7 @@ impl LeagueManager {
                             Self::swap_spawn_sides(&mut env.sim);
                         }
                         env.h = [[0.0_f32; GRU_DIM_V2]; 4];
+                        env.h_critic = [[0.0_f32; GRU_DIM_V2]; 4];
                         env.round_ticks = 0;
                     }
                 }
@@ -2434,23 +2603,6 @@ impl LeagueManager {
                 for i in 0..self.agents.len() {
                     self.best_guard_policies[i] = Some(self.agents[i].policy.clone());
                 }
-            } else if self.sensei_pretrained
-                && self.best_sensei_winrate >= 0.35
-                && wr + 0.25 < self.best_sensei_winrate
-                && sensei_games >= 4
-            {
-                // Personal anti-degradation guard: restore weakest agent ONLY from its own best snapshot
-                let worst = self
-                    .agents
-                    .iter()
-                    .enumerate()
-                    .min_by(|(_, a), (_, b)| a.elo.total_cmp(&b.elo))
-                    .map(|(i, _)| i)
-                    .unwrap_or(0);
-                if let Some(ref own_guard) = self.best_guard_policies[worst] {
-                    self.agents[worst].policy = own_guard.clone();
-                    self.agents[worst].rl_cfg.lr = (self.agents[worst].rl_cfg.lr * 0.85).max(5e-5);
-                }
             }
         }
 
@@ -2467,12 +2619,6 @@ impl LeagueManager {
             if wr_tot >= self.best_sensei_winrate {
                 self.best_sensei_winrate = wr_tot;
                 self.best_guard_policies[top_idx] = Some(self.agents[top_idx].policy.clone());
-            } else if wr_tot + 0.25 < self.best_sensei_winrate {
-                // Personal rollback for top agent ONLY to its own best snapshot
-                if let Some(ref own_guard) = self.best_guard_policies[top_idx] {
-                    self.agents[top_idx].policy = own_guard.clone();
-                    self.agents[top_idx].rl_cfg.lr = (self.agents[top_idx].rl_cfg.lr * 0.8).max(5e-5);
-                }
             }
         }
 

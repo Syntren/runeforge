@@ -1137,6 +1137,7 @@ fn draw_arena_overlay(
                         let c4 = obs.local_grid[local_idx(4, ly, lx)];
                         let c5 = obs.local_grid[local_idx(5, ly, lx)];
                         let c7 = obs.local_grid[local_idx(7, ly, lx)];
+                        let c8 = obs.local_grid[local_idx(8, ly, lx)];
                         let col = if (lx == 7 || lx == 8) && (ly == 5 || ly == 6) {
                             egui::Color32::WHITE
                         } else if c7 > 0.5 {
@@ -1151,8 +1152,10 @@ fn draw_arena_overlay(
                             egui::Color32::from_rgb(110, 235, 85)
                         } else if c2 > 0.1 {
                             egui::Color32::from_rgb(255, 120, 35)
-                        } else if c1 > 0.1 {
+                        } else if c8 > 0.1 {
                             egui::Color32::from_rgb(55, 165, 255)
+                        } else if c1 > 0.1 {
+                            egui::Color32::from_rgb(135, 155, 180)
                         } else if c0 > 0.1 {
                             let v = (80.0 + c0 * 110.0) as u8;
                             egui::Color32::from_rgb(v, v, v + 10)

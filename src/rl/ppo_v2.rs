@@ -4,7 +4,7 @@ use crate::rl::ppo::{fast_tanh, sigmoid, softmax2, softmax3, LinearLayer, PpoSta
 use crate::rl::spatial::{
     decode_discrete_polar_aim, encode_discrete_polar_aim_target, pool_spatial_features,
     LiveActionMask, SpatialObservation, N_DIST_BINS, N_EGO_ANG_BINS, N_REL_ANG_BINS,
-    SCALAR_OBS_DIM, SPATIAL_POOL_DIM,
+    RUNE_BUF_SLOTS, RUNE_VOCAB_SIZE, SCALAR_OBS_DIM, SPATIAL_POOL_DIM,
 };
 use crate::runes::RUNE_ACTION_COUNT;
 use faer::linalg::matmul::matmul;
@@ -14,13 +14,46 @@ use rand::Rng;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-pub const CHECKPOINT_VERSION_V2: u32 = 40; // v3.3.0 decoupled Actor/Critic + HL-Gauss + Hybrid Polar Aim
+pub const CHECKPOINT_VERSION_V2: u32 = 40; // v3.3.0 Exp 5: Decoupled Actor/Critic + HL-Gauss + Discrete Polar Aim + RuneBufSeq
 pub const SPATIAL_EMBED_DIM: usize = 48;
-pub const FUSED_IN_DIM: usize = SCALAR_OBS_DIM + SPATIAL_EMBED_DIM; // 320
-pub const CRITIC_FUSED_IN_DIM: usize = FUSED_IN_DIM + PRIV_CRITIC_DIM; // 336
+pub const BUF_TOKEN_DIM: usize = 8;
+pub const BUF_EMBED_DIM: usize = RUNE_BUF_SLOTS * BUF_TOKEN_DIM; // 64
+pub const FUSED_IN_DIM: usize = SCALAR_OBS_DIM + SPATIAL_EMBED_DIM + BUF_EMBED_DIM; // 384
+pub const CRITIC_FUSED_IN_DIM: usize = FUSED_IN_DIM + PRIV_CRITIC_DIM; // 400
 pub const MLP_DIM_V2: usize = 128;
 pub const GRU_DIM_V2: usize = 128;
 pub const AIM_HIDDEN_DIM: usize = 64;
+
+#[inline]
+fn init_buf_emb<R: Rng>(rng: &mut R) -> Vec<f32> {
+    let n = RUNE_VOCAB_SIZE * BUF_TOKEN_DIM;
+    let mut v = Vec::with_capacity(n);
+    for _ in 0..n {
+        v.push(rng.gen_range(-0.15..0.15));
+    }
+    v
+}
+
+#[inline]
+fn encode_buf_tokens(emb: &[f32], ids: &[u8; RUNE_BUF_SLOTS], out: &mut [f32]) {
+    for (slot, &id) in ids.iter().enumerate() {
+        let tok = (id as usize).min(RUNE_VOCAB_SIZE - 1);
+        let src = &emb[tok * BUF_TOKEN_DIM..(tok + 1) * BUF_TOKEN_DIM];
+        out[slot * BUF_TOKEN_DIM..(slot + 1) * BUF_TOKEN_DIM].copy_from_slice(src);
+    }
+}
+
+#[inline]
+fn bwd_buf_tokens(d_buf: &[f32], ids: &[u8; RUNE_BUF_SLOTS], grad_emb: &mut [f32]) {
+    for (slot, &id) in ids.iter().enumerate() {
+        let tok = (id as usize).min(RUNE_VOCAB_SIZE - 1);
+        let src = &d_buf[slot * BUF_TOKEN_DIM..(slot + 1) * BUF_TOKEN_DIM];
+        let dst = &mut grad_emb[tok * BUF_TOKEN_DIM..(tok + 1) * BUF_TOKEN_DIM];
+        for k in 0..BUF_TOKEN_DIM {
+            dst[k] += src[k];
+        }
+    }
+}
 
 pub const N_VALUE_BINS: usize = 31;
 pub const VALUE_BIN_MIN: f32 = -4.2;
@@ -283,6 +316,7 @@ pub struct CriticNet {
     pub fc_fused: LinearLayer,
     pub gru: MinGruCell,
     pub head_value: LinearLayer,
+    pub buf_emb: Vec<f32>, // 45 * 8
     #[serde(skip)]
     pub adam_m: Vec<f32>,
     #[serde(skip)]
@@ -298,6 +332,7 @@ impl CriticNet {
             fc_fused: LinearLayer::new(CRITIC_FUSED_IN_DIM, MLP_DIM_V2, 1.414, rng),
             gru: MinGruCell::new(rng),
             head_value: LinearLayer::new(GRU_DIM_V2, N_VALUE_BINS, 0.05, rng),
+            buf_emb: init_buf_emb(rng),
             adam_m: Vec::new(),
             adam_v: Vec::new(),
             adam_t: 0,
@@ -315,6 +350,7 @@ impl CriticNet {
             + lin(&self.gru.w_z)
             + lin(&self.gru.w_n)
             + lin(&self.head_value)
+            + self.buf_emb.len()
     }
 
     #[inline]
@@ -322,6 +358,7 @@ impl CriticNet {
         &self,
         spatial_pool: &[f32; SPATIAL_POOL_DIM],
         scalar: &[f32; SCALAR_OBS_DIM],
+        rune_buf_ids: &[u8; RUNE_BUF_SLOTS],
         priv_critic: &[f32; PRIV_CRITIC_DIM],
         h_prev: &[f32; GRU_DIM_V2],
     ) -> (f32, [f32; GRU_DIM_V2]) {
@@ -332,7 +369,12 @@ impl CriticNet {
         }
         let mut fused_in = [0.0; CRITIC_FUSED_IN_DIM];
         fused_in[..SCALAR_OBS_DIM].copy_from_slice(scalar);
-        fused_in[SCALAR_OBS_DIM..FUSED_IN_DIM].copy_from_slice(&spatial_emb);
+        fused_in[SCALAR_OBS_DIM..SCALAR_OBS_DIM + SPATIAL_EMBED_DIM].copy_from_slice(&spatial_emb);
+        encode_buf_tokens(
+            &self.buf_emb,
+            rune_buf_ids,
+            &mut fused_in[SCALAR_OBS_DIM + SPATIAL_EMBED_DIM..FUSED_IN_DIM],
+        );
         fused_in[FUSED_IN_DIM..].copy_from_slice(priv_critic);
 
         let mut mlp_out = [0.0; MLP_DIM_V2];
@@ -370,7 +412,13 @@ impl CriticNet {
         let mut fused_ins = [[0.0_f32; CRITIC_FUSED_IN_DIM]; 4];
         for b in 0..4 {
             fused_ins[b][..SCALAR_OBS_DIM].copy_from_slice(&obs[b].scalar);
-            fused_ins[b][SCALAR_OBS_DIM..FUSED_IN_DIM].copy_from_slice(&spatial_embs[b]);
+            fused_ins[b][SCALAR_OBS_DIM..SCALAR_OBS_DIM + SPATIAL_EMBED_DIM]
+                .copy_from_slice(&spatial_embs[b]);
+            encode_buf_tokens(
+                &self.buf_emb,
+                &obs[b].rune_buf_ids,
+                &mut fused_ins[b][SCALAR_OBS_DIM + SPATIAL_EMBED_DIM..FUSED_IN_DIM],
+            );
             fused_ins[b][FUSED_IN_DIM..].copy_from_slice(&privs[b]);
         }
         let mut mlp_outs = [[0.0_f32; MLP_DIM_V2]; 4];
@@ -443,17 +491,18 @@ impl CriticNet {
         step_lin!(self.gru.w_z);
         step_lin!(self.gru.w_n);
         step_lin!(self.head_value);
+        apply_slice(&mut self.buf_emb, true);
     }
 }
 
-/// Decoupled Actor-Critic network (v3.3 Exp 3): separate Actor & Critic minGRU trunks,
-/// autoregressive `rune_act`-conditioned Hybrid Target-Relative Polar Aim (`mode ∈ {EnemyRel, FreeEgo}`),
+/// Decoupled Actor-Critic network (v3.3 Exp 5): separate Actor & Critic minGRU trunks,
+/// positional Rune-Buffer Sequence Encoder (`8 × 8`), autoregressive Discrete Polar Aim,
 /// and HL-Gauss Asymmetric Privileged Critic.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SpatialGRUActorCritic {
     pub version: u32,
-    pub spatial_fc: LinearLayer,      // 512 -> 48
-    pub fc_fused: LinearLayer,        // 320 -> 128
+    pub spatial_fc: LinearLayer,      // 624 -> 48
+    pub fc_fused: LinearLayer,        // 384 -> 128
     pub gru: MinGruCell,              // 128 -> 128
     pub head_move: LinearLayer,       // 128 -> 3
     pub head_jump: LinearLayer,       // 128 -> 2
@@ -464,6 +513,7 @@ pub struct SpatialGRUActorCritic {
     pub head_aim_ang: LinearLayer,    // 64 -> 21 (non-uniform Δθ around enemy)
     pub head_aim_ego_ang: LinearLayer,// 64 -> 16 (uniform 360° Free-Ego)
     pub head_aim_dist: LinearLayer,   // 64 -> 5 (radial multiplier/fraction)
+    pub buf_emb: Vec<f32>,            // 45 * 8 (exact sequential rune buffer encoder)
     pub critic: CriticNet,
     #[serde(skip)]
     pub adam_m: Vec<f32>,
@@ -507,6 +557,7 @@ pub struct SampledStepV2 {
 pub struct BcSampleV2 {
     pub spatial_pool: [f32; SPATIAL_POOL_DIM],
     pub scalar: [f32; SCALAR_OBS_DIM],
+    pub rune_buf_ids: [u8; RUNE_BUF_SLOTS],
     pub priv_critic: [f32; PRIV_CRITIC_DIM],
     pub h_prev: [f32; GRU_DIM_V2],
     pub mask: LiveActionMask,
@@ -541,6 +592,7 @@ pub fn is_directional_cast(rune_act: u8, buf_runes: &[crate::runes::Rune]) -> bo
 pub struct TransitionV2 {
     pub spatial_pool: [f32; SPATIAL_POOL_DIM],
     pub scalar: [f32; SCALAR_OBS_DIM],
+    pub rune_buf_ids: [u8; RUNE_BUF_SLOTS],
     pub priv_critic: [f32; PRIV_CRITIC_DIM],
     pub h_prev: [f32; GRU_DIM_V2],
     pub h_prev_critic: [f32; GRU_DIM_V2],
@@ -626,6 +678,7 @@ impl SpatialGRUActorCritic {
             head_aim_ang: LinearLayer::new(AIM_HIDDEN_DIM, N_REL_ANG_BINS, 0.05, rng),
             head_aim_ego_ang: LinearLayer::new(AIM_HIDDEN_DIM, N_EGO_ANG_BINS, 0.05, rng),
             head_aim_dist: LinearLayer::new(AIM_HIDDEN_DIM, N_DIST_BINS, 0.05, rng),
+            buf_emb: init_buf_emb(rng),
             critic: CriticNet::new(rng),
             adam_m: Vec::new(),
             adam_v: Vec::new(),
@@ -652,6 +705,7 @@ impl SpatialGRUActorCritic {
             + lin(&self.head_aim_ang)
             + lin(&self.head_aim_ego_ang)
             + lin(&self.head_aim_dist)
+            + self.buf_emb.len()
     }
 
     pub fn param_count(&self) -> usize {
@@ -770,6 +824,7 @@ impl SpatialGRUActorCritic {
         &self,
         spatial_pool: &[f32; SPATIAL_POOL_DIM],
         scalar: &[f32; SCALAR_OBS_DIM],
+        rune_buf_ids: &[u8; RUNE_BUF_SLOTS],
         h_prev: &[f32; GRU_DIM_V2],
     ) -> ForwardOutV2 {
         let mut spatial_emb = [0.0; SPATIAL_EMBED_DIM];
@@ -780,7 +835,12 @@ impl SpatialGRUActorCritic {
 
         let mut fused_in = [0.0; FUSED_IN_DIM];
         fused_in[..SCALAR_OBS_DIM].copy_from_slice(scalar);
-        fused_in[SCALAR_OBS_DIM..].copy_from_slice(&spatial_emb);
+        fused_in[SCALAR_OBS_DIM..SCALAR_OBS_DIM + SPATIAL_EMBED_DIM].copy_from_slice(&spatial_emb);
+        encode_buf_tokens(
+            &self.buf_emb,
+            rune_buf_ids,
+            &mut fused_in[SCALAR_OBS_DIM + SPATIAL_EMBED_DIM..FUSED_IN_DIM],
+        );
 
         let mut mlp_out = [0.0; MLP_DIM_V2];
         self.fc_fused.forward(&fused_in, &mut mlp_out);
@@ -835,11 +895,14 @@ impl SpatialGRUActorCritic {
         &self,
         spatial_pool: &[f32; SPATIAL_POOL_DIM],
         scalar: &[f32; SCALAR_OBS_DIM],
+        rune_buf_ids: &[u8; RUNE_BUF_SLOTS],
         h_prev: &[f32; GRU_DIM_V2],
     ) -> ForwardOutV2 {
-        let mut out = self.forward_actor_from_pooled(spatial_pool, scalar, h_prev);
+        let mut out = self.forward_actor_from_pooled(spatial_pool, scalar, rune_buf_ids, h_prev);
         let zeros_priv = [0.0_f32; PRIV_CRITIC_DIM];
-        let (val, _) = self.critic.forward_from_pooled(spatial_pool, scalar, &zeros_priv, h_prev);
+        let (val, _) =
+            self.critic
+                .forward_from_pooled(spatial_pool, scalar, rune_buf_ids, &zeros_priv, h_prev);
         out.value = val;
         out
     }
@@ -847,13 +910,13 @@ impl SpatialGRUActorCritic {
     pub fn forward(&self, obs: &SpatialObservation, h_prev: &[f32; GRU_DIM_V2]) -> ForwardOutV2 {
         let mut pooled = [0.0; SPATIAL_POOL_DIM];
         pool_spatial_features(obs, &mut pooled);
-        self.forward_from_pooled(&pooled, &obs.scalar, h_prev)
+        self.forward_from_pooled(&pooled, &obs.scalar, &obs.rune_buf_ids, h_prev)
     }
 
     pub fn forward_actor(&self, obs: &SpatialObservation, h_prev: &[f32; GRU_DIM_V2]) -> ForwardOutV2 {
         let mut pooled = [0.0; SPATIAL_POOL_DIM];
         pool_spatial_features(obs, &mut pooled);
-        self.forward_actor_from_pooled(&pooled, &obs.scalar, h_prev)
+        self.forward_actor_from_pooled(&pooled, &obs.scalar, &obs.rune_buf_ids, h_prev)
     }
 
     /// Fast critic-only value evaluation with privileged Asymmetric Critic features for exact bootstrapping.
@@ -865,7 +928,9 @@ impl SpatialGRUActorCritic {
     ) -> f32 {
         let mut pooled = [0.0; SPATIAL_POOL_DIM];
         pool_spatial_features(obs, &mut pooled);
-        self.critic.forward_from_pooled(&pooled, &obs.scalar, priv_critic, h_prev).0
+        self.critic
+            .forward_from_pooled(&pooled, &obs.scalar, &obs.rune_buf_ids, priv_critic, h_prev)
+            .0
     }
 
     /// Fast critic-only value evaluation for exact truncation bootstrapping (`V(s_T, h_T)`).
@@ -969,7 +1034,7 @@ impl SpatialGRUActorCritic {
         let out = self.forward_actor(obs, h_prev_actor);
         let (val, h_critic_next) =
             self.critic
-                .forward_from_pooled(&out.spatial_pool, &obs.scalar, priv_critic, h_prev_critic);
+                .forward_from_pooled(&out.spatial_pool, &obs.scalar, &obs.rune_buf_ids, priv_critic, h_prev_critic);
 
         let p_move = softmax3(out.logits_move, &[true, true, true]);
         let p_jump = softmax2(out.logits_jump);
@@ -1066,7 +1131,13 @@ impl SpatialGRUActorCritic {
         let mut fused_ins = [[0.0_f32; FUSED_IN_DIM]; 4];
         for b in 0..4 {
             fused_ins[b][..SCALAR_OBS_DIM].copy_from_slice(&obs[b].scalar);
-            fused_ins[b][SCALAR_OBS_DIM..].copy_from_slice(&spatial_embs[b]);
+            fused_ins[b][SCALAR_OBS_DIM..SCALAR_OBS_DIM + SPATIAL_EMBED_DIM]
+                .copy_from_slice(&spatial_embs[b]);
+            encode_buf_tokens(
+                &self.buf_emb,
+                &obs[b].rune_buf_ids,
+                &mut fused_ins[b][SCALAR_OBS_DIM + SPATIAL_EMBED_DIM..FUSED_IN_DIM],
+            );
         }
 
         let mut mlp_outs = [[0.0_f32; MLP_DIM_V2]; 4];
@@ -1216,6 +1287,7 @@ impl SpatialGRUActorCritic {
         let c_off_wz = c_off_fc + self.critic.fc_fused.w.len() + self.critic.fc_fused.b.len();
         let c_off_wn = c_off_wz + self.critic.gru.w_z.w.len() + self.critic.gru.w_z.b.len();
         let c_off_hv = c_off_wn + self.critic.gru.w_n.w.len() + self.critic.gru.w_n.b.len();
+        let c_off_buf_emb = c_off_hv + self.critic.head_value.w.len() + self.critic.head_value.b.len();
 
         let mut last_loss = 0.0_f32;
         let mut last_acc = 0.0_f32;
@@ -1248,8 +1320,15 @@ impl SpatialGRUActorCritic {
                 }
                 for s in 0..m {
                     let dst = &mut fused[s * FUSED_IN_DIM..(s + 1) * FUSED_IN_DIM];
-                    dst[..SCALAR_OBS_DIM].copy_from_slice(&samples[indices[start + s]].scalar);
-                    dst[SCALAR_OBS_DIM..].copy_from_slice(&sp_emb[s * SPATIAL_EMBED_DIM..(s + 1) * SPATIAL_EMBED_DIM]);
+                    let smp = &samples[indices[start + s]];
+                    dst[..SCALAR_OBS_DIM].copy_from_slice(&smp.scalar);
+                    dst[SCALAR_OBS_DIM..SCALAR_OBS_DIM + SPATIAL_EMBED_DIM]
+                        .copy_from_slice(&sp_emb[s * SPATIAL_EMBED_DIM..(s + 1) * SPATIAL_EMBED_DIM]);
+                    encode_buf_tokens(
+                        &self.buf_emb,
+                        &smp.rune_buf_ids,
+                        &mut dst[SCALAR_OBS_DIM + SPATIAL_EMBED_DIM..FUSED_IN_DIM],
+                    );
                 }
                 gemm_fwd_bias(&fused, m, FUSED_IN_DIM, &self.fc_fused.w, &self.fc_fused.b, MLP_DIM_V2, &mut mlp_pre);
                 for s in 0..m {
@@ -1391,7 +1470,7 @@ impl SpatialGRUActorCritic {
                 bp_aim_sub!(self.head_aim_ang, d_rel_ang, N_REL_ANG_BINS);
                 bp_aim_sub!(self.head_aim_ego_ang, d_ego_ang, N_EGO_ANG_BINS);
                 bp_aim_sub!(self.head_aim_dist, d_dist, N_DIST_BINS);
-                let _ = cursor;
+                let a_off_buf_emb = cursor;
                 for s in 0..m {
                     let ra = (samples[indices[start + s]].target_action.rune_act as usize).min(RUNE_ACTION_COUNT - 1);
                     let off = s * AIM_HIDDEN_DIM;
@@ -1443,6 +1522,13 @@ impl SpatialGRUActorCritic {
                     let (gw, gb) = grads_a[a_off_fc..a_off_fc + wl + bl].split_at_mut(wl);
                     gemm_bwd(&fused, &d_mlp_pre, m, FUSED_IN_DIM, &self.fc_fused.w, MLP_DIM_V2, Some(&mut d_fused), gw, gb);
                 }
+                {
+                    let buf_grad = &mut grads_a[a_off_buf_emb..a_off_buf_emb + RUNE_VOCAB_SIZE * BUF_TOKEN_DIM];
+                    for s in 0..m {
+                        let d_row = &d_fused[s * FUSED_IN_DIM + SCALAR_OBS_DIM + SPATIAL_EMBED_DIM..(s + 1) * FUSED_IN_DIM];
+                        bwd_buf_tokens(d_row, &samples[indices[start + s]].rune_buf_ids, buf_grad);
+                    }
+                }
                 for s in 0..m {
                     for i in 0..SPATIAL_EMBED_DIM {
                         d_sp_pre[s * SPATIAL_EMBED_DIM + i] =
@@ -1468,8 +1554,13 @@ impl SpatialGRUActorCritic {
                     let dst = &mut c_fused[s * CRITIC_FUSED_IN_DIM..(s + 1) * CRITIC_FUSED_IN_DIM];
                     let smp = &samples[indices[start + s]];
                     dst[..SCALAR_OBS_DIM].copy_from_slice(&smp.scalar);
-                    dst[SCALAR_OBS_DIM..FUSED_IN_DIM]
+                    dst[SCALAR_OBS_DIM..SCALAR_OBS_DIM + SPATIAL_EMBED_DIM]
                         .copy_from_slice(&sp_emb[s * SPATIAL_EMBED_DIM..(s + 1) * SPATIAL_EMBED_DIM]);
+                    encode_buf_tokens(
+                        &self.critic.buf_emb,
+                        &smp.rune_buf_ids,
+                        &mut dst[SCALAR_OBS_DIM + SPATIAL_EMBED_DIM..FUSED_IN_DIM],
+                    );
                     dst[FUSED_IN_DIM..].copy_from_slice(&smp.priv_critic);
                 }
                 gemm_fwd_bias(&c_fused, m, CRITIC_FUSED_IN_DIM, &self.critic.fc_fused.w, &self.critic.fc_fused.b, MLP_DIM_V2, &mut mlp_pre);
@@ -1539,6 +1630,13 @@ impl SpatialGRUActorCritic {
                     let bl = self.critic.fc_fused.b.len();
                     let (gw, gb) = grads_c[c_off_fc..c_off_fc + wl + bl].split_at_mut(wl);
                     gemm_bwd(&c_fused, &d_mlp_pre, m, CRITIC_FUSED_IN_DIM, &self.critic.fc_fused.w, MLP_DIM_V2, Some(&mut d_fused), gw, gb);
+                }
+                {
+                    let c_buf_grad = &mut grads_c[c_off_buf_emb..c_off_buf_emb + RUNE_VOCAB_SIZE * BUF_TOKEN_DIM];
+                    for s in 0..m {
+                        let d_row = &d_fused[s * CRITIC_FUSED_IN_DIM + SCALAR_OBS_DIM + SPATIAL_EMBED_DIM..s * CRITIC_FUSED_IN_DIM + FUSED_IN_DIM];
+                        bwd_buf_tokens(d_row, &samples[indices[start + s]].rune_buf_ids, c_buf_grad);
+                    }
                 }
                 for s in 0..m {
                     for i in 0..SPATIAL_EMBED_DIM {
@@ -1689,6 +1787,7 @@ impl SpatialGRUActorCritic {
         let c_off_wz = c_off_fc + self.critic.fc_fused.w.len() + self.critic.fc_fused.b.len();
         let c_off_wn = c_off_wz + self.critic.gru.w_z.w.len() + self.critic.gru.w_z.b.len();
         let c_off_hv = c_off_wn + self.critic.gru.w_n.w.len() + self.critic.gru.w_n.b.len();
+        let c_off_buf_emb = c_off_hv + self.critic.head_value.w.len() + self.critic.head_value.b.len();
 
         let mut total_ploss = 0.0_f32;
         let mut total_vloss = 0.0_f32;
@@ -1721,8 +1820,15 @@ impl SpatialGRUActorCritic {
                 }
                 for s in 0..m {
                     let dst = &mut fused[s * FUSED_IN_DIM..(s + 1) * FUSED_IN_DIM];
-                    dst[..SCALAR_OBS_DIM].copy_from_slice(&batch[start + s].scalar);
-                    dst[SCALAR_OBS_DIM..].copy_from_slice(&sp_emb[s * SPATIAL_EMBED_DIM..(s + 1) * SPATIAL_EMBED_DIM]);
+                    let tr = &batch[start + s];
+                    dst[..SCALAR_OBS_DIM].copy_from_slice(&tr.scalar);
+                    dst[SCALAR_OBS_DIM..SCALAR_OBS_DIM + SPATIAL_EMBED_DIM]
+                        .copy_from_slice(&sp_emb[s * SPATIAL_EMBED_DIM..(s + 1) * SPATIAL_EMBED_DIM]);
+                    encode_buf_tokens(
+                        &self.buf_emb,
+                        &tr.rune_buf_ids,
+                        &mut dst[SCALAR_OBS_DIM + SPATIAL_EMBED_DIM..FUSED_IN_DIM],
+                    );
                 }
                 gemm_fwd_bias(&fused, m, FUSED_IN_DIM, &self.fc_fused.w, &self.fc_fused.b, MLP_DIM_V2, &mut mlp_pre);
                 for s in 0..m {
@@ -1907,7 +2013,7 @@ impl SpatialGRUActorCritic {
                 bp_aim_head!(self.head_aim_ang, d_rel_ang, N_REL_ANG_BINS);
                 bp_aim_head!(self.head_aim_ego_ang, d_ego_ang, N_EGO_ANG_BINS);
                 bp_aim_head!(self.head_aim_dist, d_dist, N_DIST_BINS);
-                let _ = cursor;
+                let a_off_buf_emb = cursor;
                 for s in 0..m {
                     let off = s * AIM_HIDDEN_DIM;
                     if !batch[start + s].aim_active {
@@ -1975,6 +2081,13 @@ impl SpatialGRUActorCritic {
                     let (gw, gb) = grads_a[a_off_fc..a_off_fc + wl + bl].split_at_mut(wl);
                     gemm_bwd(&fused, &d_mlp_pre, m, FUSED_IN_DIM, &self.fc_fused.w, MLP_DIM_V2, Some(&mut d_fused), gw, gb);
                 }
+                {
+                    let buf_grad = &mut grads_a[a_off_buf_emb..a_off_buf_emb + RUNE_VOCAB_SIZE * BUF_TOKEN_DIM];
+                    for s in 0..m {
+                        let d_row = &d_fused[s * FUSED_IN_DIM + SCALAR_OBS_DIM + SPATIAL_EMBED_DIM..(s + 1) * FUSED_IN_DIM];
+                        bwd_buf_tokens(d_row, &batch[start + s].rune_buf_ids, buf_grad);
+                    }
+                }
                 for s in 0..m {
                     for i in 0..SPATIAL_EMBED_DIM {
                         d_sp_pre[s * SPATIAL_EMBED_DIM + i] =
@@ -2008,8 +2121,13 @@ impl SpatialGRUActorCritic {
                     let dst = &mut c_fused[s * CRITIC_FUSED_IN_DIM..(s + 1) * CRITIC_FUSED_IN_DIM];
                     let tr = &batch[start + s];
                     dst[..SCALAR_OBS_DIM].copy_from_slice(&tr.scalar);
-                    dst[SCALAR_OBS_DIM..FUSED_IN_DIM]
+                    dst[SCALAR_OBS_DIM..SCALAR_OBS_DIM + SPATIAL_EMBED_DIM]
                         .copy_from_slice(&sp_emb[s * SPATIAL_EMBED_DIM..(s + 1) * SPATIAL_EMBED_DIM]);
+                    encode_buf_tokens(
+                        &self.critic.buf_emb,
+                        &tr.rune_buf_ids,
+                        &mut dst[SCALAR_OBS_DIM + SPATIAL_EMBED_DIM..FUSED_IN_DIM],
+                    );
                     dst[FUSED_IN_DIM..].copy_from_slice(&tr.priv_critic);
                 }
                 gemm_fwd_bias(&c_fused, m, CRITIC_FUSED_IN_DIM, &self.critic.fc_fused.w, &self.critic.fc_fused.b, MLP_DIM_V2, &mut mlp_pre);
@@ -2104,6 +2222,13 @@ impl SpatialGRUActorCritic {
                     let bl = self.critic.fc_fused.b.len();
                     let (gw, gb) = grads_c[c_off_fc..c_off_fc + wl + bl].split_at_mut(wl);
                     gemm_bwd(&c_fused, &d_mlp_pre, m, CRITIC_FUSED_IN_DIM, &self.critic.fc_fused.w, MLP_DIM_V2, Some(&mut d_fused), gw, gb);
+                }
+                {
+                    let c_buf_grad = &mut grads_c[c_off_buf_emb..c_off_buf_emb + RUNE_VOCAB_SIZE * BUF_TOKEN_DIM];
+                    for s in 0..m {
+                        let d_row = &d_fused[s * CRITIC_FUSED_IN_DIM + SCALAR_OBS_DIM + SPATIAL_EMBED_DIM..s * CRITIC_FUSED_IN_DIM + FUSED_IN_DIM];
+                        bwd_buf_tokens(d_row, &batch[start + s].rune_buf_ids, c_buf_grad);
+                    }
                 }
                 for s in 0..m {
                     for i in 0..SPATIAL_EMBED_DIM {
@@ -2200,6 +2325,7 @@ impl SpatialGRUActorCritic {
         step_lin!(self.head_aim_ang);
         step_lin!(self.head_aim_ego_ang);
         step_lin!(self.head_aim_dist);
+        apply_slice(&mut self.buf_emb, true);
     }
 
     pub fn save_v2<P: AsRef<Path>>(&self, path: P) -> Result<(), String> {

@@ -14,6 +14,7 @@ use crate::rl::ppo_v2::{
 };
 use crate::rl::spatial::{
     build_spatial_observation_into, compute_live_action_mask, LiveActionMask, SpatialObservation,
+    RUNE_BUF_SLOTS,
 };
 use crate::runes::{unique_mage_color, Grimoire, Rune, UniqueNameGen};
 use crate::sim::{ArenaMode, Biome, MageInput, SimState, MAGE_MAX_HP, WORLD_W};
@@ -1840,6 +1841,7 @@ impl LeagueManager {
                         let orig = BcSampleV2 {
                             spatial_pool: pooled,
                             scalar: obs.scalar,
+                            rune_buf_ids: obs.rune_buf_ids,
                             priv_critic: priv0,
                             h_prev: [0.0; GRU_DIM_V2],
                             mask: mask0,
@@ -1853,6 +1855,7 @@ impl LeagueManager {
                         let mirr = BcSampleV2 {
                             spatial_pool: pooled_m,
                             scalar: obs_m.scalar,
+                            rune_buf_ids: obs_m.rune_buf_ids,
                             priv_critic: mirror_priv_critic(priv0),
                             h_prev: [0.0; GRU_DIM_V2],
                             mask: mask0,
@@ -2196,6 +2199,7 @@ impl LeagueManager {
                     let n_slots = env.sim.mages.len().min(4);
                     let mut pools = [[0.0_f32; crate::rl::spatial::SPATIAL_POOL_DIM]; 4];
                     let mut scalars = [[0.0_f32; crate::rl::spatial::SCALAR_OBS_DIM]; 4];
+                    let mut rune_bufs = [[0u8; RUNE_BUF_SLOTS]; 4];
                     let mut privs = [[0.0_f32; PRIV_CRITIC_DIM]; 4];
                     let mut masks = [LiveActionMask::default(); 4];
                     let mut acts = [SingleHandAction::default(); 4];
@@ -2263,6 +2267,7 @@ impl LeagueManager {
                         fwd_ms += tf.elapsed().as_secs_f64() * 1000.0;
                         pools[slot] = step.spatial_pool;
                         scalars[slot] = obs.scalar;
+                        rune_bufs[slot] = obs.rune_buf_ids;
                         acts[slot] = step.action;
                         lps[slot] = step.log_prob;
                         vals[slot] = step.value;
@@ -2324,6 +2329,7 @@ impl LeagueManager {
                             TransitionV2 {
                                 spatial_pool: pools[slot],
                                 scalar: scalars[slot],
+                                rune_buf_ids: rune_bufs[slot],
                                 priv_critic: privs[slot],
                                 h_prev: h_prev[slot],
                                 h_prev_critic: h_prev_critic[slot],

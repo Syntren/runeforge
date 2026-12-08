@@ -156,6 +156,7 @@ fn bench_ppo_update_v2(seed: u64) -> f64 {
         batch.push(TransitionV2 {
             spatial_pool: pool,
             scalar,
+            rune_buf_ids: [0; crate::rl::RUNE_BUF_SLOTS],
             priv_critic: [0.0; crate::rl::PRIV_CRITIC_DIM],
             h_prev: [0.0; GRU_DIM_V2],
             h_prev_critic: [0.0; GRU_DIM_V2],

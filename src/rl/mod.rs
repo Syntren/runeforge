@@ -37,7 +37,7 @@ pub use spatial::{
     AIM_RADIAL_REL_SPAN, CURSOR_BASE, EGO_DIST_FRACS, FIELD_ENT_BASE, GLOBAL_CH, GLOBAL_H,
     GLOBAL_W, LOCAL_CELL_WORLD, LOCAL_CH, LOCAL_H, LOCAL_W, MATTER_BASE, MAX_REL_AIM_RAD,
     N_DIST_BINS, N_EGO_ANG_BINS, N_REL_ANG_BINS, OPP_BASE, OPP_STRIDE, PROJ_BASE, REL_ANG_BINS_DEG,
-    REL_DIST_MULTS, SCALAR_OBS_DIM, SPATIAL_POOL_DIM,
+    REL_DIST_MULTS, RUNE_BUF_SLOTS, SCALAR_OBS_DIM, SPATIAL_POOL_DIM,
 };
 pub use ppo::{
     fast_tanh, sigmoid, softmax2, softmax3, ForwardOut, GruCache, GruCell, LinearLayer, PolicyNet,
@@ -81,7 +81,7 @@ mod tests {
         // Verify exact LocalGrid alignment with ZERO Y-flip!
         assert_eq!(obs.local_grid[local_idx(7, 4, 8)], -1.0, "Enemy above mage must appear at Ch7 (ly=4, lx=8)");
         assert!(obs.local_grid[local_idx(0, 8, 8)] > 0.5, "Stone below mage must appear at ly=8, lx=8");
-        assert!(obs.local_grid[local_idx(1, 6, 10)] > 0.5, "Water right of mage must appear at Ch1 (ly=6, lx=10)");
+        assert!(obs.local_grid[local_idx(8, 6, 10)] > 0.5, "Water right of mage must appear cleanly at Ch8 (ly=6, lx=10)");
         assert!(obs.local_grid[local_idx(3, 6, 6)] > 0.5, "Lava left of mage must appear at Ch3 (ly=6, lx=6)");
         // Verify GlobalGrid alignment (x=1000 -> gx=5, y=704 -> gy=3)
         assert_eq!(obs.global_grid[global_idx(3, 3, 5)], -1.0, "Enemy must appear in GlobalGrid at (gy=3, gx=5)");
@@ -153,6 +153,7 @@ mod tests {
             batch.push(TransitionV2 {
                 spatial_pool: pool,
                 scalar: obs.scalar,
+                rune_buf_ids: obs.rune_buf_ids,
                 priv_critic: [0.0; PRIV_CRITIC_DIM],
                 h_prev: h,
                 h_prev_critic: h,
@@ -862,6 +863,7 @@ mod tests {
         let mk = |reward: f32, value: f32, terminated: bool, truncated: bool, boot: f32| TransitionV2 {
             spatial_pool: [0.0; SPATIAL_POOL_DIM],
             scalar: [0.0; SCALAR_OBS_DIM],
+            rune_buf_ids: [0; RUNE_BUF_SLOTS],
             priv_critic: [0.0; PRIV_CRITIC_DIM],
             h_prev: [0.0; GRU_DIM_V2],
             h_prev_critic: [0.0; GRU_DIM_V2],
@@ -959,6 +961,7 @@ mod tests {
             batch.push(TransitionV2 {
                 spatial_pool: pool,
                 scalar: obs.scalar,
+                rune_buf_ids: obs.rune_buf_ids,
                 priv_critic: [0.0; PRIV_CRITIC_DIM],
                 h_prev: h,
                 h_prev_critic: h,
@@ -1111,5 +1114,93 @@ mod tests {
             let (exm, eym) = decode_discrete_polar_aim(&obs_m.scalar, 1, mirror_discrete_polar_bin(1, e), 2);
             assert!((exm + ex).abs() < 1e-4 && (eym - ey).abs() < 1e-4);
         }
+    }
+
+    #[test]
+    fn test_exp5_rune_buf_and_team2v2_enemy_order() {
+        let mut sim = SimState::new(105, ArenaMode::Team2v2, Biome::GrandMageSpire);
+        sim.terrain.cells.fill(crate::sim::Material::Empty);
+        sim.terrain.global_cache_dirty = true;
+        sim.fields.clear_particles();
+        sim.void_level_y = 1450.0;
+
+        // Place mages: mage 0 at (1000, 800), team 0; mage 1 (ally) very close at +40px;
+        // mage 2 (enemy) at +240px; mage 3 (enemy) at +460px.
+        sim.mages[0].x = 1000.0;
+        sim.mages[0].y = 800.0;
+        sim.mages[0].team = 0;
+        sim.mages[1].x = 1040.0;
+        sim.mages[1].y = 800.0;
+        sim.mages[1].team = 0;
+        sim.mages[2].x = 1240.0;
+        sim.mages[2].y = 800.0;
+        sim.mages[2].team = 1;
+        sim.mages[3].x = 1460.0;
+        sim.mages[3].y = 800.0;
+        sim.mages[3].team = 1;
+
+        // Push a 4-rune combo onto mage 0's live buffer
+        sim.mages[0].rune_buf.clear();
+        for &r in &[
+            crate::runes::Rune::Fire,
+            crate::runes::Rune::Bolt,
+            crate::runes::Rune::Homing,
+            crate::runes::Rune::Amplify,
+        ] {
+            sim.mages[0].rune_buf.channel_cd = 0;
+            assert!(sim.mages[0].rune_buf.push_rune(r, 8));
+        }
+
+        // Put Metal at (-96px, 0) in LocalGrid (ly=6, lx=6) + at global (100, 100),
+        // Water at (+96px, 0) in LocalGrid (ly=6, lx=10), and Fire at global (500, 300).
+        sim.terrain.fill_circle(1000.0 - 96.0, 800.0, 48.0, crate::sim::Material::Metal);
+        sim.terrain.fill_circle(100.0, 100.0, 90.0, crate::sim::Material::Metal);
+        sim.terrain.refresh_global_cache();
+        for _ in 0..5 {
+            sim.fields.spawn_particle(1000.0 + 96.0, 800.0, 0.0, 0.0, 5.0, crate::sim::ParticleKind::Water, -1);
+            sim.fields.spawn_particle(500.0, 300.0, 0.0, 0.0, 5.0, crate::sim::ParticleKind::Fire, -1);
+        }
+
+        let mut obs = SpatialObservation::default();
+        build_spatial_observation_into(&sim, 0, false, 0, 0, &mut obs);
+        let obs_m = mirror_spatial_obs(&obs);
+
+        // 1. Exact ordered rune_buf_ids (+1 offset, 0 = empty) & mirror invariance
+        let expected_ids = [
+            crate::runes::Rune::Fire as u8 + 1,
+            crate::runes::Rune::Bolt as u8 + 1,
+            crate::runes::Rune::Homing as u8 + 1,
+            crate::runes::Rune::Amplify as u8 + 1,
+            0,
+            0,
+            0,
+            0,
+        ];
+        assert_eq!(obs.rune_buf_ids, expected_ids);
+        assert_eq!(obs_m.rune_buf_ids, expected_ids);
+
+        // 2. Team2v2 OPP_BASE ordering: enemies ALWAYS precede allies even when ally is closer
+        assert_eq!(obs.scalar[OPP_BASE + 9], -1.0, "Slot 0 must be nearest enemy");
+        assert!((obs.scalar[OPP_BASE] - 0.24).abs() < 1e-4, "Slot 0 dx must be mage 2 (+240/1000)");
+        assert_eq!(obs.scalar[OPP_BASE + OPP_STRIDE + 9], -1.0, "Slot 1 must be second enemy");
+        assert!((obs.scalar[OPP_BASE + OPP_STRIDE] - 0.46).abs() < 1e-4);
+        assert_eq!(obs.scalar[OPP_BASE + 2 * OPP_STRIDE + 9], 1.0, "Slot 2 must be closer ally");
+        assert!((obs.scalar[OPP_BASE + 2 * OPP_STRIDE] - 0.04).abs() < 1e-4);
+        // Verify mirror keeps allegiance tags intact while flipping relative X
+        assert_eq!(obs_m.scalar[OPP_BASE + 9], -1.0);
+        assert_eq!(obs_m.scalar[OPP_BASE + 2 * OPP_STRIDE + 9], 1.0);
+        assert!((obs_m.scalar[OPP_BASE] + 0.24).abs() < 1e-4);
+
+        // 3. Channel separation: Metal (Local Ch1, Global Ch1), Water (Local Ch8, Global Ch4), Fire (Global Ch2), Void (Global Ch5)
+        assert!(obs.local_grid[local_idx(1, 6, 6)] > 0.5, "Metal must appear in LocalGrid Ch1");
+        assert_eq!(obs.local_grid[local_idx(8, 6, 6)], 0.0, "Metal cell must NOT bleed into Water LocalGrid Ch8");
+        assert!(obs.local_grid[local_idx(8, 6, 10)] > 0.5, "Water must appear in LocalGrid Ch8");
+        assert_eq!(obs.local_grid[local_idx(1, 6, 10)], 0.0, "Water cell must NOT bleed into Metal LocalGrid Ch1");
+
+        assert!(obs.global_grid[global_idx(1, 0, 0)] > 0.5, "Metal must appear in GlobalGrid Ch1");
+        assert!(obs.global_grid[global_idx(2, 1, 2)] > 0.5, "Fire must appear in GlobalGrid Ch2");
+        assert!(obs.global_grid[global_idx(4, 4, 5)] > 0.5, "Water must appear in GlobalGrid Ch4");
+        assert_eq!(obs.global_grid[global_idx(5, 7, 0)], 1.0, "Void below void_level_y must populate GlobalGrid Ch5");
+        assert_eq!(obs.global_grid[global_idx(5, 0, 0)], 0.0, "Air above void_level_y must keep GlobalGrid Ch5 at 0");
     }
 }

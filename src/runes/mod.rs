@@ -1147,10 +1147,10 @@ impl LiveRuneBuffer {
             match r {
                 Rune::Beam => t[2] = 1.0,
                 Rune::Bolt | Rune::Orb | Rune::Zone | Rune::RuneTrap => t[3] = 1.0,
-                Rune::Fire | Rune::Lightning => t[4] = 1.0,
+                Rune::Fire | Rune::Lightning | Rune::Acid | Rune::ManaDrain => t[4] = 1.0,
                 Rune::Water | Rune::Ice => t[5] = 1.0,
-                Rune::Earth | Rune::Shatter | Rune::GravityWell | Rune::Wind | Rune::ForcePush => t[6] = 1.0,
-                Rune::Shield | Rune::Reflect | Rune::Heal | Rune::Siphon | Rune::Cleanse => t[7] = 1.0,
+                Rune::Earth | Rune::Shatter | Rune::GravityWell | Rune::Wind | Rune::ForcePush | Rune::Gather | Rune::Hurl | Rune::Transmute | Rune::Redirect => t[6] = 1.0,
+                Rune::Shield | Rune::Reflect | Rune::Heal | Rune::Siphon | Rune::Cleanse | Rune::Warp | Rune::Swap => t[7] = 1.0,
                 _ => {}
             }
         }

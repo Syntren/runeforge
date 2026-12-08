@@ -7,17 +7,20 @@ use crate::sim::{
 
 pub const LOCAL_W: usize = 16;
 pub const LOCAL_H: usize = 12;
-pub const LOCAL_CH: usize = 8;
+pub const LOCAL_CH: usize = 9; // Ch0=Solid, Ch1=Metal, Ch2=Fire, Ch3=Acid/Lava, Ch4=EnemyProj/Zone/Beam, Ch5=Grav/Boulder, Ch6=Wind, Ch7=Mage, Ch8=Water
 pub const LOCAL_CELL_WORLD: f32 = 48.0; // 768 x 576 px window around mage
-pub const LOCAL_FLAT: usize = LOCAL_CH * LOCAL_H * LOCAL_W; // 1536
+pub const LOCAL_FLAT: usize = LOCAL_CH * LOCAL_H * LOCAL_W; // 1728
 
 pub const GLOBAL_W: usize = 16;
 pub const GLOBAL_H: usize = 8;
-pub const GLOBAL_CH: usize = 4;
-pub const GLOBAL_FLAT: usize = GLOBAL_CH * GLOBAL_H * GLOBAL_W; // 512
+pub const GLOBAL_CH: usize = 6; // Ch0=Solid, Ch1=Metal, Ch2=Fire/Acid/Lava, Ch3=Mages, Ch4=Water, Ch5=VoidLevel
+pub const GLOBAL_FLAT: usize = GLOBAL_CH * GLOBAL_H * GLOBAL_W; // 768
 
-// 2x2 Max+Avg pooling: Local (8 x 6 x 8 = 384) + Global (4 x 4 x 8 = 128) = 512
-pub const SPATIAL_POOL_DIM: usize = 512;
+// 2x2 Max+Avg pooling: Local (9 x 6 x 8 = 432) + Global (6 x 4 x 8 = 192) = 624
+pub const SPATIAL_POOL_DIM: usize = 624;
+
+pub const RUNE_BUF_SLOTS: usize = 8;
+pub const RUNE_VOCAB_SIZE: usize = 45; // 0 = Empty, 1..44 = Rune as u8 + 1
 
 pub const MAX_OBS_PROJ: usize = 8;
 pub const PROJ_STRIDE: usize = 8;
@@ -37,6 +40,7 @@ pub struct SpatialObservation {
     pub local_grid: [f32; LOCAL_FLAT],
     pub global_grid: [f32; GLOBAL_FLAT],
     pub scalar: [f32; SCALAR_OBS_DIM],
+    pub rune_buf_ids: [u8; RUNE_BUF_SLOTS],
 }
 
 impl Default for SpatialObservation {
@@ -45,6 +49,7 @@ impl Default for SpatialObservation {
             local_grid: [0.0; LOCAL_FLAT],
             global_grid: [0.0; GLOBAL_FLAT],
             scalar: [0.0; SCALAR_OBS_DIM],
+            rune_buf_ids: [0; RUNE_BUF_SLOTS],
         }
     }
 }
@@ -127,6 +132,7 @@ pub fn build_spatial_observation_into(
     out.local_grid.fill(0.0);
     out.global_grid.fill(0.0);
     out.scalar.fill(0.0);
+    out.rune_buf_ids.fill(0);
 
     let Some(me) = sim.mages.get(mage_id) else {
         return;
@@ -199,7 +205,7 @@ pub fn build_spatial_observation_into(
     out.global_grid[g_plane..2 * g_plane].copy_from_slice(&sim.terrain.global_metal);
     for gy in 0..GLOBAL_H {
         if ((gy + 1) as f32) * GH_STEP > sim.void_level_y {
-            let row = 2 * g_plane + gy * GLOBAL_W;
+            let row = 5 * g_plane + gy * GLOBAL_W;
             out.global_grid[row..row + GLOBAL_W].fill(1.0);
         }
     }
@@ -265,7 +271,7 @@ pub fn build_spatial_observation_into(
         }
 
         let (lch, gch) = match kind {
-            ParticleKind::Water => (1, 1),
+            ParticleKind::Water => (8, 4),
             ParticleKind::Fire | ParticleKind::BlueFire => (2, 2),
             ParticleKind::Acid | ParticleKind::Lava => (3, 2),
             _ => continue,
@@ -389,6 +395,9 @@ pub fn build_spatial_observation_into(
     s[31] = (me.rune_buf.global_cd / 2.0).min(1.0);
     s[32] = (me.rune_buf.estimated_mana() / MAGE_MAX_MANA).min(1.5);
     s[33] = me.hand_glow;
+    for (slot, &r) in me.rune_buf.runes.iter().take(RUNE_BUF_SLOTS).enumerate() {
+        out.rune_buf_ids[slot] = (r as u8) + 1;
+    }
 
     // 5. 8 Exact DDA Radial Terrain Rays [34..42]
     const RAY_DIST: f32 = 336.0;
@@ -559,22 +568,23 @@ pub fn build_spatial_observation_into(
         s[b..b + FIELD_ENT_STRIDE].copy_from_slice(&feat);
     }
 
-    // 10. Opponent Perception [152..272] (up to 3 nearest mages x 40 floats each)
-    let mut others: [(f32, usize); 4] = [(f32::MAX, 0); 4];
+    // 10. Opponent Perception [152..272] (up to 3 nearest mages x 40 floats each; enemies ALWAYS precede allies!)
+    let mut others: [(u8, f32, usize); 4] = [(2, f32::MAX, 0); 4];
     let mut oc = 0usize;
     for m in &sim.mages {
         if m.id == mage_id || !m.alive {
             continue;
         }
         let d2 = (m.x - me.x).powi(2) + (m.y - me.y).powi(2);
+        let is_ally = u8::from(sim.mode == ArenaMode::Team2v2 && m.team == me.team);
         if oc < 4 {
-            others[oc] = (d2, m.id);
+            others[oc] = (is_ally, d2, m.id);
             oc += 1;
         }
     }
-    others[..oc].sort_by(|a, b| a.0.total_cmp(&b.0));
+    others[..oc].sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
 
-    for (slot, &(_, oid)) in others[..oc.min(3)].iter().enumerate() {
+    for (slot, &(_, _, oid)) in others[..oc.min(3)].iter().enumerate() {
         let o = &sim.mages[oid];
         let base = OPP_BASE + slot * OPP_STRIDE;
         s[base] = ((o.x - me.x) / 1000.0).clamp(-2.0, 2.0);
@@ -678,16 +688,17 @@ pub fn pool_spatial_features(obs: &SpatialObservation, out: &mut [f32; SPATIAL_P
                         }
                     }
                 }
-                out[cursor] = if ch == 3 || ch == 0 { max_val } else { acc * 0.25 };
+                out[cursor] = if matches!(ch, 0 | 3 | 5) { max_val } else { acc * 0.25 };
                 cursor += 1;
             }
         }
     }
 }
 
-/// Exact horizontal (Left <-> Right) mirror of a v3.0 SpatialObservation.
+/// Exact horizontal (Left <-> Right) mirror of a SpatialObservation.
 pub fn mirror_spatial_obs(obs: &SpatialObservation) -> SpatialObservation {
     let mut out = SpatialObservation::default();
+    out.rune_buf_ids = obs.rune_buf_ids;
     for ch in 0..LOCAL_CH {
         for y in 0..LOCAL_H {
             let row = (ch * LOCAL_H + y) * LOCAL_W;

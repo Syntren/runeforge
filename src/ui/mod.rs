@@ -5,10 +5,10 @@ use crate::rl::{
     PROJ_BASE,
 };
 use std::path::PathBuf;
-use crate::runes::{valid_rune_mask, Rune, WeaveType};
+use crate::runes::{valid_rune_mask, Rune, RuneCategory, WeaveType};
 use crate::sim::{
-    ArenaMode, Biome, Material, ParticleKind, SimState, TimeOfDay, Weather, GRID_H, GRID_W,
-    MAGE_MAX_HP, MAGE_MAX_MANA, WORLD_H, WORLD_W,
+    ArenaMode, Biome, Material, ParticleKind, SimState, TimeOfDay, VisualEvent, Weather, GRID_H,
+    GRID_W, MAGE_MAX_HP, MAGE_MAX_MANA, WORLD_H, WORLD_W,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,6 +101,8 @@ pub struct UiState {
     pub tourney_score_b: u8,
     pub tourney_round: u8,
     pub show_ai_vision: bool,
+    pub fx_shake_enabled: bool,
+    pub theme_applied: bool,
 }
 
 impl Default for UiState {
@@ -165,6 +167,8 @@ impl Default for UiState {
             tourney_score_b: 0,
             tourney_round: 1,
             show_ai_vision: false,
+            fx_shake_enabled: true,
+            theme_applied: false,
         }
     }
 }
@@ -181,6 +185,105 @@ fn mode_name(m: ArenaMode) -> &'static str {
     }
 }
 
+
+fn apply_dark_arcane_theme(ctx: &egui::Context) {
+    let mut visuals = egui::Visuals::dark();
+    let bg_deep = egui::Color32::from_rgb(14, 16, 24);      // #0E1018
+    let bg_panel = egui::Color32::from_rgb(21, 24, 36);     // #151824
+    let bg_widget = egui::Color32::from_rgb(28, 32, 48);
+    let bg_hover = egui::Color32::from_rgb(40, 44, 68);
+    let accent = egui::Color32::from_rgb(124, 92, 255);     // #7C5CFF
+    let border_soft = egui::Color32::from_rgba_unmultiplied(124, 92, 255, 68);
+
+    visuals.panel_fill = bg_panel;
+    visuals.window_fill = bg_deep;
+    visuals.extreme_bg_color = bg_deep;
+    visuals.faint_bg_color = bg_widget;
+    visuals.window_rounding = egui::Rounding::same(6.0);
+    visuals.window_stroke = egui::Stroke::new(1.0_f32, border_soft);
+    visuals.selection.bg_fill = egui::Color32::from_rgba_unmultiplied(124, 92, 255, 95);
+    visuals.selection.stroke = egui::Stroke::new(1.0_f32, accent);
+
+    visuals.widgets.noninteractive.bg_fill = bg_panel;
+    visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(124, 92, 255, 42));
+    visuals.widgets.noninteractive.rounding = egui::Rounding::same(4.0);
+    visuals.widgets.inactive.bg_fill = bg_widget;
+    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(124, 92, 255, 48));
+    visuals.widgets.inactive.rounding = egui::Rounding::same(4.0);
+    visuals.widgets.hovered.bg_fill = bg_hover;
+    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, accent);
+    visuals.widgets.hovered.rounding = egui::Rounding::same(4.0);
+    visuals.widgets.active.bg_fill = egui::Color32::from_rgb(56, 48, 102);
+    visuals.widgets.active.bg_stroke = egui::Stroke::new(1.2_f32, accent);
+    visuals.widgets.active.rounding = egui::Rounding::same(4.0);
+    ctx.set_visuals(visuals);
+}
+
+fn rune_cat_border(cat: RuneCategory) -> egui::Color32 {
+    match cat {
+        RuneCategory::Delivery => egui::Color32::from_rgb(90, 175, 255),
+        RuneCategory::Trigger => egui::Color32::from_rgb(240, 180, 75),
+        RuneCategory::Modifier => egui::Color32::from_rgb(175, 130, 255),
+        RuneCategory::Elemental => egui::Color32::from_rgb(255, 125, 70),
+        RuneCategory::Arcane => egui::Color32::from_rgb(115, 240, 180),
+        RuneCategory::Manipulation => egui::Color32::from_rgb(75, 235, 245),
+    }
+}
+
+fn draw_floating_combat_popups(ctx: &egui::Context, sim: &SimState, cam_rect_world: [f32; 4]) {
+    if sim.visual_events.is_empty() {
+        return;
+    }
+    let screen_rect = ctx.screen_rect();
+    if screen_rect.width() <= 1.0 || screen_rect.height() <= 1.0 {
+        return;
+    }
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Background,
+        egui::Id::new("combat_popups"),
+    ));
+    let [cx0, cy0, cw, ch] = cam_rect_world;
+    if cw <= 1.0 || ch <= 1.0 {
+        return;
+    }
+    for ev in &sim.visual_events {
+        if let VisualEvent::Popup { text, x, y, color, scale, life, max_life } = ev {
+            let nx = (*x - cx0) / cw;
+            let ny = (*y - cy0) / ch;
+            if !(-0.05..=1.05).contains(&nx) || !(-0.05..=1.05).contains(&ny) {
+                continue;
+            }
+            let sx = screen_rect.left() + nx * screen_rect.width();
+            let sy = screen_rect.top() + ny * screen_rect.height();
+            let frac = (*life / max_life.max(0.01)).clamp(0.0, 1.0);
+            let alpha = (frac * 1.4).clamp(0.0, 1.0);
+            let a_u8 = (alpha * 255.0) as u8;
+            let font = egui::FontId::proportional((15.0 * scale).clamp(12.0, 24.0));
+            let col = egui::Color32::from_rgba_unmultiplied(
+                (color[0] * 255.0) as u8,
+                (color[1] * 255.0) as u8,
+                (color[2] * 255.0) as u8,
+                a_u8,
+            );
+            let shadow = egui::Color32::from_rgba_unmultiplied(8, 10, 16, (alpha * 210.0) as u8);
+            painter.text(
+                egui::pos2(sx + 1.5, sy + 1.5),
+                egui::Align2::CENTER_CENTER,
+                text,
+                font.clone(),
+                shadow,
+            );
+            painter.text(
+                egui::pos2(sx, sy),
+                egui::Align2::CENTER_CENTER,
+                text,
+                font,
+                col,
+            );
+        }
+    }
+}
+
 pub fn draw_ui(
     ctx: &egui::Context,
     sim: &mut SimState,
@@ -189,11 +292,19 @@ pub fn draw_ui(
     cam_rect_world: [f32; 4], // [x0, y0, w, h]
     fps: f32,
 ) {
+    if !ui_state.theme_applied {
+        apply_dark_arcane_theme(ctx);
+        ui_state.theme_applied = true;
+    }
+    if ui_state.tab == UiTab::Arena {
+        draw_floating_combat_popups(ctx, sim, cam_rect_world);
+    }
+
     // 1. Clean 2-Row Top Control Bar (zero clipping on 1280x720, 1366x768 & 1920x1080)
     egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
         // ROW 1: Navigation tabs + always-visible Save/Load buttons + Active Trainer Badge
         ui.horizontal_wrapped(|ui| {
-            ui.strong("RuneForge v3.0.0");
+            ui.strong(egui::RichText::new("RuneForge v3.1.0").color(egui::Color32::from_rgb(235, 224, 255)));
             ui.separator();
 
             for (tab, label) in [
@@ -379,6 +490,7 @@ pub fn draw_ui(
                 ui_state.reset_cam_req = true;
             }
             ui.checkbox(&mut ui_state.show_ai_vision, "Vision(V)");
+            ui.checkbox(&mut ui_state.fx_shake_enabled, "FX Shake");
             if ui.button("Reset").on_hover_text("Reset Match").clicked() {
                 ui_state.reset_requested = true;
             }
@@ -720,8 +832,16 @@ fn draw_arena_overlay(
                     } else {
                         egui::Color32::from_gray(85)
                     };
+                    let border_col = if allowed {
+                        rune_cat_border(r.category())
+                    } else {
+                        egui::Color32::from_gray(45)
+                    };
                     let btn = egui::Button::new(egui::RichText::new(r.name()).size(11.0).color(col))
-                        .min_size(egui::vec2(0.0, 18.0));
+                        .fill(egui::Color32::from_rgb(20, 23, 35))
+                        .stroke(egui::Stroke::new(1.0_f32, border_col))
+                        .rounding(egui::Rounding::same(4.0))
+                        .min_size(egui::vec2(0.0, 19.0));
                     if ui.add_enabled(allowed, btn).clicked() {
                         ui_state.p1_pending_rune_act = Some((i as u8) + 3);
                     }
@@ -828,16 +948,40 @@ fn draw_arena_overlay(
                                 );
                             }
 
-                            // Compact Live 44-Rune Buffer + Recent Cast
-                            ui.small(
-                                egui::RichText::new(format!("Weave: {}", m.rune_buf.display_live()))
-                                    .color(egui::Color32::from_rgb(255, 200, 110)),
-                            );
-                            if let Some(last_spell) = m.cast_history.last() {
-                                ui.small(
-                                    egui::RichText::new(format!("Last: {last_spell}"))
-                                        .color(egui::Color32::from_rgb(165, 170, 185)),
-                                );
+                            // Compact Color-Coded Rune Pills + Last 2 Cast Formulas
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(3.0, 2.0);
+                                if m.rune_buf.runes.is_empty() {
+                                    ui.small(
+                                        egui::RichText::new("Weave: (idle)")
+                                            .color(egui::Color32::from_rgb(115, 120, 140)),
+                                    );
+                                } else {
+                                    for &r in &m.rune_buf.runes {
+                                        let rc = r.color();
+                                        let tc = egui::Color32::from_rgb(
+                                            (rc[0] * 255.0) as u8,
+                                            (rc[1] * 255.0) as u8,
+                                            (rc[2] * 255.0) as u8,
+                                        );
+                                        egui::Frame::none()
+                                            .fill(egui::Color32::from_rgb(26, 30, 44))
+                                            .stroke(egui::Stroke::new(0.8_f32, rune_cat_border(r.category())))
+                                            .rounding(egui::Rounding::same(3.0))
+                                            .inner_margin(egui::Margin::symmetric(4.0, 1.0))
+                                            .show(ui, |ui| {
+                                                ui.label(egui::RichText::new(r.name()).size(10.5).color(tc));
+                                            });
+                                    }
+                                }
+                            });
+                            for (ci, spell) in m.cast_history.iter().rev().take(2).enumerate() {
+                                let c = if ci == 0 {
+                                    egui::Color32::from_rgb(175, 182, 202)
+                                } else {
+                                    egui::Color32::from_rgb(120, 126, 145)
+                                };
+                                ui.small(egui::RichText::new(format!("{} {}", if ci == 0 { "›" } else { "·" }, spell)).color(c));
                             }
                         });
                     }

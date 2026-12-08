@@ -4,9 +4,10 @@ use crate::rl::{
     CheckpointKind, FighterController, LeagueManager, LiveTournament, SpatialObservation,
     GRU_DIM_V2, LEAGUE_SIZE,
 };
+use crate::runes::Rune;
 use crate::sim::{
-    ArenaMode, MageInput, Material, ParticleKind, SimState, TimeOfDay, GRID_H, GRID_W, MAGE_MAX_HP,
-    MAGE_MAX_MANA, WORLD_H, WORLD_W,
+    ArenaMode, Biome, MageInput, Material, ParticleKind, ProjectileKind, SimState, TerrainGrid,
+    TimeOfDay, VisualEvent, Weather, GRID_H, GRID_W, MAGE_MAX_HP, MAGE_MAX_MANA, WORLD_H, WORLD_W,
 };
 use crate::ui::{draw_ui, SimSpeed, UiState, UiTab};
 use bytemuck::{Pod, Zeroable};
@@ -43,6 +44,10 @@ struct CameraUniform {
     light_count: u32,
     shake_x: f32,
     shake_y: f32,
+    biome_id: u32,
+    weather_id: u32,
+    _pad0: u32,
+    _pad1: u32,
 }
 
 #[repr(C)]
@@ -185,6 +190,57 @@ struct GpuState {
     instances: Vec<InstanceGpu>,
     lights: Vec<LightGpu>,
     window: Arc<Window>,
+}
+
+
+/// Encodes the 800x400 terrain grid into Rgba8Unorm GPU metadata:
+/// R = material_id (0..7), G = hp_ratio (0..255 for damage cracks),
+/// B = neighbor air bitmask (bit0=top, bit1=bottom, bit2=left, bit3=right),
+/// A = cell variation (0 = Empty, 1..=255 = Solid).
+pub fn encode_terrain_rgba(terrain: &TerrainGrid, out: &mut [u8]) {
+    let cells = &terrain.cells;
+    let hps = &terrain.hp;
+    for y in 0..GRID_H {
+        let row = y * GRID_W;
+        for x in 0..GRID_W {
+            let i = row + x;
+            let off = i * 4;
+            let mat = cells[i];
+            if mat == Material::Empty {
+                out[off] = 0;
+                out[off + 1] = 0;
+                out[off + 2] = 0;
+                out[off + 3] = 0;
+                continue;
+            }
+            let r = mat as u8;
+            let base = mat.base_hp().max(1) as u32;
+            let g = if mat == Material::Bedrock {
+                255u8
+            } else {
+                ((hps[i] as u32 * 255) / base).min(255) as u8
+            };
+            let mut air_mask = 0u8;
+            if y == 0 || cells[(y - 1) * GRID_W + x] == Material::Empty {
+                air_mask |= 1;
+            }
+            if y + 1 >= GRID_H || cells[(y + 1) * GRID_W + x] == Material::Empty {
+                air_mask |= 2;
+            }
+            if x == 0 || cells[row + x - 1] == Material::Empty {
+                air_mask |= 4;
+            }
+            if x + 1 >= GRID_W || cells[row + x + 1] == Material::Empty {
+                air_mask |= 8;
+            }
+            let hash = ((x as u32).wrapping_mul(374_761_393) ^ (y as u32).wrapping_mul(668_265_263)) >> 24;
+            let a = (hash as u8).max(1);
+            out[off] = r;
+            out[off + 1] = g;
+            out[off + 2] = air_mask;
+            out[off + 3] = a;
+        }
+    }
 }
 
 impl GpuState {
@@ -392,7 +448,7 @@ impl GpuState {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
@@ -814,20 +870,7 @@ impl GpuState {
             return;
         }
         sim.terrain.visual_dirty = false;
-        for (i, &mat) in sim.terrain.cells.iter().enumerate() {
-            let off = i * 4;
-            let rgba: [u8; 4] = match mat {
-                Material::Empty => [0, 0, 0, 0],
-                Material::Soil => [118, 86, 62, 255],
-                Material::Stone => [102, 108, 122, 255],
-                Material::Bedrock => [46, 50, 62, 255],
-                Material::Ice => [145, 222, 250, 255],
-                Material::Metal => [162, 174, 192, 255],
-                Material::Wood => [142, 92, 46, 255],
-                Material::CorrodedStone => [86, 138, 66, 255],
-            };
-            self.terrain_rgba[off..off + 4].copy_from_slice(&rgba);
-        }
+        encode_terrain_rgba(&sim.terrain, &mut self.terrain_rgba);
         self.queue.write_texture(
             wgpu::ImageCopyTexture {
                 texture: &self.terrain_tex,
@@ -866,7 +909,7 @@ impl GpuState {
             self.instances.push(InstanceGpu {
                 pos: [z.x, z.y],
                 size: [z.radius * 2.0, z.radius * 2.0],
-                color_a: [z.color[0], z.color[1], z.color[2], 0.42],
+                color_a: [z.color[0], z.color[1], z.color[2], 0.44],
                 color_b: [1.0; 4],
                 rot: sim.time,
                 kind: 4,
@@ -876,46 +919,48 @@ impl GpuState {
             push_light(z.x, z.y, z.radius * 2.0, 0.75, z.color);
         }
 
+        // GravityWells: dark singularity core + bright accretion ring (kind 13, aux = 1.0)
         for g in &sim.gravity_wells {
             self.instances.push(InstanceGpu {
                 pos: [g.x, g.y],
-                size: [g.radius * 1.15, g.radius * 1.15],
-                color_a: [0.62, 0.28, 1.0, 0.30],
-                color_b: [0.1, 0.0, 0.25, 0.4],
-                rot: sim.time * 2.5,
-                kind: 4,
-                aux: 0.06,
+                size: [g.radius * 1.18, g.radius * 1.18],
+                color_a: [0.66, 0.30, 1.0, 0.62],
+                color_b: [0.10, 0.0, 0.25, 0.4],
+                rot: sim.time * 2.2,
+                kind: 13,
+                aux: 1.0,
                 _pad: 0.0,
             });
-            push_light(g.x, g.y, g.radius * 1.5, 0.9, [0.55, 0.22, 1.0]);
+            push_light(g.x, g.y, g.radius * 1.5, 0.95, [0.55, 0.22, 1.0]);
         }
 
+        // Specialized particle SDF shaders: Fluids(12), Flames(11), Crystals/Debris(9), Soft(0)
         for pi in 0..sim.fields.particle_count() {
-            if self.instances.len() + 96 >= MAX_INSTANCES {
+            if self.instances.len() + 140 >= MAX_INSTANCES {
                 break;
             }
             let pkind = sim.fields.pkind[pi];
             let px = sim.fields.px[pi];
             let py = sim.fields.py[pi];
-            let (sz, ca, cb, glow) = match pkind {
-                ParticleKind::Water => (26.0, [0.14, 0.60, 1.0, 0.82], [0.76, 0.96, 1.0, 0.96], 0.30),
-                ParticleKind::Acid => (24.0, [0.34, 0.96, 0.16, 0.86], [0.82, 1.0, 0.45, 0.98], 0.85),
-                ParticleKind::Lava => (26.0, [1.0, 0.26, 0.04, 0.94], [1.0, 0.88, 0.30, 1.0], 1.5),
-                ParticleKind::Fire => (22.0, [1.0, 0.42, 0.08, 0.86], [1.0, 0.92, 0.45, 1.0], 1.35),
-                ParticleKind::BlueFire => (26.0, [0.10, 0.58, 1.0, 0.94], [0.70, 0.98, 1.0, 1.0], 2.3),
-                ParticleKind::Steam => (30.0, [0.82, 0.88, 0.94, 0.28], [0.95, 0.98, 1.0, 0.36], 0.0),
-                ParticleKind::IceShard => (14.0, [0.52, 0.92, 1.0, 0.94], [0.95, 1.0, 1.0, 1.0], 0.65),
-                ParticleKind::Ember => (9.0, [1.0, 0.52, 0.15, 0.85], [1.0, 0.90, 0.50, 1.0], 1.0),
-                ParticleKind::Spark => (10.0, [1.0, 0.96, 0.55, 0.95], [1.0, 1.0, 1.0, 1.0], 2.0),
-                ParticleKind::Debris => (12.0, [0.58, 0.54, 0.48, 0.95], [0.82, 0.78, 0.72, 1.0], 0.10),
+            let (sx, sy, ca, cb, kind, rot, glow) = match pkind {
+                ParticleKind::Water => (28.0, 24.0, [0.12, 0.56, 0.98, 0.84], [0.78, 0.96, 1.0, 1.0], 12u32, 0.0, 0.35),
+                ParticleKind::Acid => (26.0, 23.0, [0.30, 0.94, 0.16, 0.88], [0.84, 1.0, 0.45, 1.0], 12u32, 0.0, 0.95),
+                ParticleKind::Lava => (28.0, 24.0, [1.0, 0.24, 0.04, 0.95], [1.0, 0.86, 0.28, 1.0], 12u32, 0.0, 1.55),
+                ParticleKind::Fire => (19.0, 32.0, [1.0, 0.38, 0.06, 0.88], [1.0, 0.94, 0.52, 1.0], 11u32, 0.0, 1.45),
+                ParticleKind::BlueFire => (22.0, 36.0, [0.08, 0.56, 1.0, 0.95], [0.76, 0.98, 1.0, 1.0], 11u32, 0.0, 2.35),
+                ParticleKind::Steam => (30.0, 30.0, [0.82, 0.88, 0.94, 0.26], [0.95, 0.98, 1.0, 0.34], 0u32, 0.0, 0.0),
+                ParticleKind::IceShard => (16.0, 16.0, [0.46, 0.88, 1.0, 0.96], [0.96, 1.0, 1.0, 1.0], 9u32, sim.time * 4.0 + (pi as f32), 0.75),
+                ParticleKind::Ember => (9.0, 9.0, [1.0, 0.52, 0.15, 0.85], [1.0, 0.90, 0.50, 1.0], 0u32, 0.0, 1.1),
+                ParticleKind::Spark => (10.0, 10.0, [1.0, 0.96, 0.55, 0.95], [1.0, 1.0, 1.0, 1.0], 0u32, 0.0, 2.0),
+                ParticleKind::Debris => (13.0, 13.0, [0.54, 0.50, 0.45, 0.96], [0.80, 0.76, 0.70, 1.0], 9u32, sim.time * 3.0 + (pi as f32) * 1.7, 0.10),
             };
             self.instances.push(InstanceGpu {
                 pos: [px, py],
-                size: [sz, sz],
+                size: [sx, sy],
                 color_a: ca,
                 color_b: cb,
-                rot: 0.0,
-                kind: 0,
+                rot,
+                kind,
                 aux: glow,
                 _pad: 0.0,
             });
@@ -924,40 +969,75 @@ impl GpuState {
             }
         }
 
+        // Boulders: faceted cracked rock / ice / molten Magma Boulder (kind 10)
         for b in &sim.boulders {
             let col = if b.is_magma {
-                [1.0, 0.35, 0.08, 1.0]
+                [0.42, 0.22, 0.16, 1.0]
             } else if b.is_ice {
-                [0.58, 0.94, 1.0, 1.0]
+                [0.54, 0.92, 1.0, 1.0]
             } else {
-                [0.62, 0.56, 0.48, 1.0]
+                [0.58, 0.54, 0.48, 1.0]
             };
             self.instances.push(InstanceGpu {
                 pos: [b.x, b.y],
-                size: [b.radius * 2.2, b.radius * 2.2],
+                size: [b.radius * 2.35, b.radius * 2.35],
                 color_a: col,
                 color_b: [1.0, 0.85, 0.5, 1.0],
                 rot: b.angle,
-                kind: 0,
-                aux: if b.is_magma { 1.5 } else { 0.15 },
+                kind: 10,
+                aux: if b.is_magma { 1.0 } else { 0.2 },
                 _pad: 0.0,
             });
+            if b.is_magma {
+                push_light(b.x, b.y, 170.0, 1.1, [1.0, 0.40, 0.10]);
+            }
         }
 
+        // Projectiles: Bolt(7 comet), Orb(8 pulsing), RuneTrap(14 sub=6)
         for p in &sim.projectiles {
-            self.instances.push(InstanceGpu {
-                pos: [p.x, p.y],
-                size: [p.radius * 3.0, p.radius * 3.0],
-                color_a: [p.color[0], p.color[1], p.color[2], 0.96],
-                color_b: [1.0, 1.0, 1.0, 1.0],
-                rot: p.vy.atan2(p.vx),
-                kind: 0,
-                aux: 1.8,
-                _pad: 0.0,
-            });
+            match p.kind {
+                ProjectileKind::RuneTrap => {
+                    self.instances.push(InstanceGpu {
+                        pos: [p.x, p.y],
+                        size: [92.0, 92.0],
+                        color_a: [p.color[0], p.color[1], p.color[2], 0.72],
+                        color_b: [1.0; 4],
+                        rot: 0.0,
+                        kind: 14,
+                        aux: 6.0,
+                        _pad: 0.0,
+                    });
+                }
+                ProjectileKind::Orb => {
+                    self.instances.push(InstanceGpu {
+                        pos: [p.x, p.y],
+                        size: [p.radius * 3.2, p.radius * 3.2],
+                        color_a: [p.color[0], p.color[1], p.color[2], 0.96],
+                        color_b: [1.0, 1.0, 1.0, 1.0],
+                        rot: sim.time * 2.0,
+                        kind: 8,
+                        aux: 1.6,
+                        _pad: 0.0,
+                    });
+                }
+                _ => {
+                    let ang = p.vy.atan2(p.vx);
+                    self.instances.push(InstanceGpu {
+                        pos: [p.x, p.y],
+                        size: [p.radius * 4.4, p.radius * 2.3],
+                        color_a: [p.color[0], p.color[1], p.color[2], 0.98],
+                        color_b: [1.0, 1.0, 1.0, 1.0],
+                        rot: ang,
+                        kind: 7,
+                        aux: 1.9,
+                        _pad: 0.0,
+                    });
+                }
+            }
             push_light(p.x, p.y, 190.0, 1.0, p.color);
         }
 
+        // Beams: wavy plasma core + impact flash at endpoint
         for b in &sim.beams {
             let dx = b.x1 - b.x0;
             let dy = b.y1 - b.y0;
@@ -965,7 +1045,7 @@ impl GpuState {
             let alpha = (b.life / b.max_life).clamp(0.0, 1.0);
             self.instances.push(InstanceGpu {
                 pos: [(b.x0 + b.x1) * 0.5, (b.y0 + b.y1) * 0.5],
-                size: [len, 18.0 * alpha + 6.0],
+                size: [len, 22.0 * alpha + 7.0],
                 color_a: [b.color[0], b.color[1], b.color[2], alpha],
                 color_b: [1.0; 4],
                 rot: dy.atan2(dx),
@@ -973,8 +1053,20 @@ impl GpuState {
                 aux: 1.8,
                 _pad: 0.0,
             });
+            self.instances.push(InstanceGpu {
+                pos: [b.x1, b.y1],
+                size: [34.0 * alpha + 12.0; 2],
+                color_a: [b.color[0], b.color[1], b.color[2], alpha],
+                color_b: [1.0; 4],
+                rot: 0.0,
+                kind: 0,
+                aux: 2.5,
+                _pad: 0.0,
+            });
             push_light((b.x0 + b.x1) * 0.5, (b.y0 + b.y1) * 0.5, 260.0, 1.2 * alpha, b.color);
         }
+
+        // Jagged Lightning Arcs (kind 3, aux = 2.5)
         for arc in &sim.fields.lightning_arcs {
             let dx = arc.x1 - arc.x0;
             let dy = arc.y1 - arc.y0;
@@ -982,12 +1074,12 @@ impl GpuState {
             let alpha = (arc.life / 0.24).clamp(0.0, 1.0);
             self.instances.push(InstanceGpu {
                 pos: [(arc.x0 + arc.x1) * 0.5, (arc.y0 + arc.y1) * 0.5],
-                size: [len, 9.0],
-                color_a: [0.85, 0.95, 1.0, alpha],
+                size: [len, 14.0],
+                color_a: [0.82, 0.94, 1.0, alpha],
                 color_b: [1.0; 4],
                 rot: dy.atan2(dx),
                 kind: 3,
-                aux: 2.4,
+                aux: 2.5,
                 _pad: 0.0,
             });
             push_light(arc.x1, arc.y1, 200.0, 1.1 * alpha, [0.8, 0.92, 1.0]);
@@ -1023,6 +1115,62 @@ impl GpuState {
             push_light(fl.x, fl.y, 300.0, 1.6 * a, fl.color);
         }
 
+        // GUI-only visual events: Warp afterimages, spatial portals, 4 manipulator VFX
+        for ev in &sim.visual_events {
+            match ev {
+                VisualEvent::WarpAfterimage { x, y, facing, color, life, max_life } => {
+                    let frac = (*life / max_life.max(0.01)).clamp(0.0, 1.0);
+                    self.instances.push(InstanceGpu {
+                        pos: [*x, *y - 4.0],
+                        size: [48.0, 58.0],
+                        color_a: [color[0] * 0.7 + 0.3, color[1] * 0.5 + 0.25, 1.0, 0.58 * frac],
+                        color_b: [0.85, 0.72, 1.0, 0.0],
+                        rot: 0.0,
+                        kind: 6,
+                        aux: *facing,
+                        _pad: 0.0,
+                    });
+                }
+                VisualEvent::PortalFlash { x, y, radius, color, life, max_life } => {
+                    let frac = (*life / max_life.max(0.01)).clamp(0.0, 1.0);
+                    let grow = 0.75 + (1.0 - frac) * 0.55;
+                    self.instances.push(InstanceGpu {
+                        pos: [*x, *y],
+                        size: [radius * 2.0 * grow, radius * 2.0 * grow],
+                        color_a: [color[0], color[1], color[2], frac],
+                        color_b: [0.95, 0.98, 1.0, frac],
+                        rot: sim.time * 4.0,
+                        kind: 13,
+                        aux: 0.0,
+                        _pad: 0.0,
+                    });
+                    push_light(*x, *y, 200.0, 1.3 * frac, *color);
+                }
+                VisualEvent::ManipVfx { kind, x0, y0, x1, y1, radius, color, life, max_life } => {
+                    let frac = (*life / max_life.max(0.01)).clamp(0.0, 1.0);
+                    let rot = if *kind == 1 || *kind == 3 {
+                        (y1 - y0).atan2(x1 - x0)
+                    } else {
+                        sim.time * 2.5
+                    };
+                    let grow = if *kind == 2 { 0.5 + (1.0 - frac) * 0.8 } else { 1.0 };
+                    self.instances.push(InstanceGpu {
+                        pos: [*x0, *y0],
+                        size: [radius * 2.0 * grow, radius * 2.0 * grow],
+                        color_a: [color[0], color[1], color[2], frac * 0.92],
+                        color_b: [1.0, 0.96, 0.85, frac],
+                        rot,
+                        kind: 14,
+                        aux: *kind as f32,
+                        _pad: 0.0,
+                    });
+                    push_light(*x0, *y0, radius * 1.4, 0.9 * frac, *color);
+                }
+                VisualEvent::Popup { .. } => {}
+            }
+        }
+
+        // Detailed Animated Mages + Status Effects + Arcane Staff + Informative 2D Cursor
         for m in &sim.mages {
             if !m.alive {
                 continue;
@@ -1035,9 +1183,9 @@ impl GpuState {
                 let len = (dx * dx + dy * dy).sqrt().max(1.0);
                 self.instances.push(InstanceGpu {
                     pos: [(p0[0] + p1[0]) * 0.5, (p0[1] + p1[1]) * 0.5],
-                    size: [len + 5.0, 17.0 - (k as f32) * 1.4],
-                    color_a: [m.color[0] * 0.72, m.color[1] * 0.72, m.color[2] * 0.72, 0.96],
-                    color_b: [m.color[0], m.color[1], m.color[2], 1.0],
+                    size: [len + 6.0, 19.0 - (k as f32) * 1.7],
+                    color_a: [m.color[0] * 0.65, m.color[1] * 0.65, m.color[2] * 0.65, 0.96],
+                    color_b: [m.color[0] * 1.05, m.color[1] * 1.05, m.color[2] * 1.05, 1.0],
                     rot: dy.atan2(dx),
                     kind: 3,
                     aux: 0.0,
@@ -1046,111 +1194,200 @@ impl GpuState {
             }
 
             let facing = if m.aim_angle.cos() >= 0.0 { 1.0 } else { -1.0 };
+            let tilt = (m.vx / 480.0).clamp(-0.22, 0.22);
+            let stretch_y = if !m.grounded {
+                1.0 + (-m.vy / 850.0).clamp(-0.10, 0.14)
+            } else {
+                1.0
+            };
+            let stretch_x = 1.0 / stretch_y.sqrt();
+            let run_bob = if m.grounded && m.vx.abs() > 25.0 {
+                (sim.time * 14.0 + m.id as f32).sin().abs() * -3.5
+            } else {
+                (sim.time * 2.8 + m.id as f32).sin() * 1.0
+            };
+
             self.instances.push(InstanceGpu {
-                pos: [m.x, m.y - 4.0],
-                size: [48.0, 58.0],
+                pos: [m.x, m.y - 4.0 + run_bob],
+                size: [50.0 * stretch_x, 60.0 * stretch_y],
                 color_a: [m.color[0], m.color[1], m.color[2], 1.0],
-                color_b: [1.0, 0.96, 0.65, 1.0],
-                rot: 0.0,
+                color_b: [1.0, 0.96, 0.65, m.aim_angle.sin()],
+                rot: tilt,
                 kind: 6,
                 aux: facing,
                 _pad: 0.0,
             });
 
+            // Animated Arcane Staff with cast recoil & buffer-colored crystal tip
             let ca = m.aim_angle.cos();
             let sa = m.aim_angle.sin();
-            let staff_cx = m.x + ca * 24.0 - sa * 8.0;
-            let staff_cy = m.y + sa * 24.0 + ca * 8.0;
+            let recoil_kick = m.hand_glow * 7.0;
+            let staff_cx = m.x + ca * (24.0 - recoil_kick) - sa * 8.0;
+            let staff_cy = m.y + sa * (24.0 - recoil_kick) + ca * 8.0 + run_bob * 0.6;
             self.instances.push(InstanceGpu {
                 pos: [staff_cx, staff_cy],
-                size: [36.0, 5.0],
-                color_a: [0.58, 0.40, 0.22, 1.0],
-                color_b: [0.85, 0.72, 0.45, 1.0],
+                size: [38.0, 5.5],
+                color_a: [0.46, 0.30, 0.18, 1.0],
+                color_b: [0.92, 0.78, 0.44, 1.0],
                 rot: m.aim_angle,
                 kind: 3,
-                aux: 0.1,
+                aux: 0.12,
                 _pad: 0.0,
             });
-            let staff_tip_x = m.x + ca * 40.0 - sa * 8.0;
-            let staff_tip_y = m.y + sa * 40.0 + ca * 8.0;
+            let staff_tip_x = m.x + ca * (42.0 - recoil_kick) - sa * 8.0;
+            let staff_tip_y = m.y + sa * (42.0 - recoil_kick) + ca * 8.0 + run_bob * 0.6;
+            let tip_col = m
+                .rune_buf
+                .runes
+                .last()
+                .map(|r| r.color())
+                .unwrap_or([1.0, 0.78, 0.32]);
             self.instances.push(InstanceGpu {
                 pos: [staff_tip_x, staff_tip_y],
                 size: [15.0 + m.hand_glow * 14.0; 2],
-                color_a: [1.0, 0.74, 0.28, 0.98],
+                color_a: [tip_col[0], tip_col[1], tip_col[2], 0.98],
                 color_b: [1.0; 4],
-                rot: 0.0,
-                kind: 0,
-                aux: 1.2 + m.hand_glow * 2.2,
+                rot: sim.time * 2.5,
+                kind: 9,
+                aux: 1.4 + m.hand_glow * 2.0,
                 _pad: 0.0,
             });
 
-            // Stage 11: Real-time orbiting rune glyphs around Single Hand!
-            for (buf, hx, hy) in [(&m.rune_buf, staff_tip_x, staff_tip_y)] {
-                let n_r = buf.runes.len();
-                if n_r > 0 {
-                    let orbit_r = 16.0 + (n_r as f32) * 3.0;
-                    // Growing pre-cast runic mandala ring signaling impending CAST!
-                    let col0 = buf.runes[n_r - 1].color();
+            // Orbiting live rune glyphs around Staff Tip
+            let n_r = m.rune_buf.runes.len();
+            if n_r > 0 {
+                let orbit_r = 16.0 + (n_r as f32) * 3.0;
+                self.instances.push(InstanceGpu {
+                    pos: [staff_tip_x, staff_tip_y],
+                    size: [orbit_r * 2.2, orbit_r * 2.2],
+                    color_a: [tip_col[0], tip_col[1], tip_col[2], 0.55],
+                    color_b: [1.0; 4],
+                    rot: 0.0,
+                    kind: 1,
+                    aux: 1.0,
+                    _pad: 0.0,
+                });
+                for (k, &rune) in m.rune_buf.runes.iter().enumerate() {
+                    let ang = sim.time * 4.2 + (k as f32) * std::f32::consts::TAU / (n_r as f32);
+                    let rc = rune.color();
                     self.instances.push(InstanceGpu {
-                        pos: [hx, hy],
-                        size: [orbit_r * 2.2, orbit_r * 2.2],
-                        color_a: [col0[0], col0[1], col0[2], 0.55],
+                        pos: [staff_tip_x + ang.cos() * orbit_r, staff_tip_y + ang.sin() * orbit_r],
+                        size: [11.0, 11.0],
+                        color_a: [rc[0], rc[1], rc[2], 0.96],
                         color_b: [1.0; 4],
-                        rot: 0.0,
-                        kind: 1,
-                        aux: 1.0,
+                        rot: ang,
+                        kind: 9,
+                        aux: 1.8,
                         _pad: 0.0,
                     });
-                    for (k, &rune) in buf.runes.iter().enumerate() {
-                        let ang = sim.time * 4.2 + (k as f32) * std::f32::consts::TAU / (n_r as f32);
-                        let rc = rune.color();
-                        self.instances.push(InstanceGpu {
-                            pos: [hx + ang.cos() * orbit_r, hy + ang.sin() * orbit_r],
-                            size: [11.0, 11.0],
-                            color_a: [rc[0], rc[1], rc[2], 0.96],
-                            color_b: [1.0, 1.0, 1.0, 1.0],
-                            rot: ang,
-                            kind: 0,
-                            aux: 2.0,
-                            _pad: 0.0,
-                        });
-                    }
                 }
             }
 
-            if m.statuses.shield_hp > 0.0 {
+            // Status effects directly on mage body
+            if m.statuses.burning > 0.0 {
+                for fi in 0..2 {
+                    let ox = if fi == 0 { -10.0 } else { 10.0 };
+                    let oy = -14.0 - ((sim.time * 7.0 + fi as f32 * 2.0).sin().abs() * 8.0);
+                    self.instances.push(InstanceGpu {
+                        pos: [m.x + ox, m.y + oy],
+                        size: [18.0, 28.0],
+                        color_a: [1.0, 0.36, 0.06, 0.88],
+                        color_b: [1.0, 0.94, 0.48, 1.0],
+                        rot: 0.0,
+                        kind: 11,
+                        aux: 1.6,
+                        _pad: 0.0,
+                    });
+                }
+            }
+            if m.statuses.wet > 0.0 {
                 self.instances.push(InstanceGpu {
-                    pos: [m.x, m.y],
-                    size: [74.0, 74.0],
-                    color_a: [0.95, 0.88, 0.45, 0.65],
-                    color_b: [1.0; 4],
+                    pos: [m.x, m.y - 2.0],
+                    size: [58.0, 66.0],
+                    color_a: [0.22, 0.72, 1.0, 0.42],
+                    color_b: [0.82, 0.98, 1.0, 0.9],
                     rot: 0.0,
                     kind: 4,
-                    aux: 0.10,
+                    aux: 0.09,
+                    _pad: 0.0,
+                });
+            }
+            if m.statuses.corroded > 0.0 {
+                let bx = (sim.time * 4.5 + m.id as f32).cos() * 14.0;
+                let by = -8.0 - (sim.time * 18.0 + m.id as f32 * 7.0) % 24.0;
+                self.instances.push(InstanceGpu {
+                    pos: [m.x + bx, m.y + by],
+                    size: [12.0, 12.0],
+                    color_a: [0.36, 0.98, 0.22, 0.85],
+                    color_b: [0.88, 1.0, 0.55, 1.0],
+                    rot: 0.0,
+                    kind: 12,
+                    aux: 1.1,
+                    _pad: 0.0,
+                });
+            }
+            if m.statuses.frozen > 0.0 {
+                self.instances.push(InstanceGpu {
+                    pos: [m.x, m.y - 3.0],
+                    size: [62.0, 74.0],
+                    color_a: [0.55, 0.92, 1.0, 0.88],
+                    color_b: [1.0; 4],
+                    rot: 0.0,
+                    kind: 14,
+                    aux: 7.0,
+                    _pad: 0.0,
+                });
+            }
+            if m.statuses.shield_hp > 0.0 {
+                let sh_alpha = 0.30 + (m.statuses.shield_hp / 85.0).clamp(0.0, 1.0) * 0.55;
+                self.instances.push(InstanceGpu {
+                    pos: [m.x, m.y - 2.0],
+                    size: [78.0, 78.0],
+                    color_a: [0.96, 0.86, 0.42, sh_alpha],
+                    color_b: [1.0; 4],
+                    rot: 0.0,
+                    kind: 14,
+                    aux: 4.0,
                     _pad: 0.0,
                 });
             }
             if m.statuses.reflect_timer > 0.0 {
                 self.instances.push(InstanceGpu {
-                    pos: [m.x, m.y],
-                    size: [82.0, 82.0],
-                    color_a: [0.96, 0.98, 1.0, 0.88],
+                    pos: [m.x, m.y - 2.0],
+                    size: [86.0, 86.0],
+                    color_a: [0.96, 0.98, 1.0, 0.92],
                     color_b: [1.0; 4],
-                    rot: 0.0,
-                    kind: 4,
-                    aux: 0.12,
+                    rot: m.aim_angle,
+                    kind: 14,
+                    aux: 5.0,
                     _pad: 0.0,
                 });
             }
 
+            // Informative 2D Runic Cursor: pulses purple when Warp is queued, gold when matter is under cursor!
+            let has_warp = m.rune_buf.runes.contains(&Rune::Warp);
+            let matter_under_cursor = !has_warp
+                && (0..sim.fields.particle_count()).step_by(4).any(|pi| {
+                    let dx = sim.fields.px[pi] - m.aim_x;
+                    let dy = sim.fields.py[pi] - m.aim_y;
+                    dx * dx + dy * dy <= 70.0 * 70.0
+                });
+            let (cur_col, cur_sz) = if has_warp {
+                let p = 24.0 + (sim.time * 9.0).sin() * 4.0;
+                ([0.74, 0.42, 1.0, 0.95], p)
+            } else if matter_under_cursor {
+                ([1.0, 0.84, 0.30, 0.92], 24.0)
+            } else {
+                ([m.color[0], m.color[1], m.color[2], 0.82], 20.0)
+            };
             self.instances.push(InstanceGpu {
                 pos: [m.aim_x, m.aim_y],
-                size: [20.0, 20.0],
-                color_a: [m.color[0], m.color[1], m.color[2], 0.80],
+                size: [cur_sz, cur_sz],
+                color_a: cur_col,
                 color_b: [1.0; 4],
-                rot: 0.0,
-                kind: 4,
-                aux: 0.20,
+                rot: sim.time * 1.4,
+                kind: 14,
+                aux: 8.0,
                 _pad: 0.0,
             });
 
@@ -1165,9 +1402,9 @@ impl GpuState {
             };
             let bar_w = 54.0;
             self.instances.push(InstanceGpu {
-                pos: [m.x, m.y - 44.0],
-                size: [bar_w + 3.0, 13.0],
-                color_a: [0.06, 0.07, 0.10, 0.88],
+                pos: [m.x, m.y - 46.0],
+                size: [bar_w + 4.0, 14.0],
+                color_a: [0.05, 0.06, 0.10, 0.90],
                 color_b: [0.0; 4],
                 rot: 0.0,
                 kind: 5,
@@ -1175,7 +1412,7 @@ impl GpuState {
                 _pad: 0.0,
             });
             self.instances.push(InstanceGpu {
-                pos: [m.x - bar_w * 0.5 * (1.0 - hp_frac), m.y - 46.5],
+                pos: [m.x - bar_w * 0.5 * (1.0 - hp_frac), m.y - 48.5],
                 size: [bar_w * hp_frac, 5.5],
                 color_a: hp_col,
                 color_b: [0.0; 4],
@@ -1185,7 +1422,7 @@ impl GpuState {
                 _pad: 0.0,
             });
             self.instances.push(InstanceGpu {
-                pos: [m.x - bar_w * 0.5 * (1.0 - mana_frac), m.y - 40.5],
+                pos: [m.x - bar_w * 0.5 * (1.0 - mana_frac), m.y - 42.5],
                 size: [bar_w * mana_frac, 4.0],
                 color_a: [0.22, 0.65, 1.0, 0.96],
                 color_b: [0.0; 4],
@@ -1197,7 +1434,7 @@ impl GpuState {
             if m.statuses.shield_hp > 0.5 {
                 let sh_f = (m.statuses.shield_hp / 130.0).clamp(0.0, 1.0);
                 self.instances.push(InstanceGpu {
-                    pos: [m.x - bar_w * 0.5 * (1.0 - sh_f), m.y - 51.0],
+                    pos: [m.x - bar_w * 0.5 * (1.0 - sh_f), m.y - 53.0],
                     size: [bar_w * sh_f, 3.0],
                     color_a: [0.98, 0.90, 0.45, 0.96],
                     color_b: [0.0; 4],
@@ -1301,7 +1538,8 @@ impl RuneForgeApp {
             ui_state.toast_timer = 6.0;
         }
 
-        let sim = SimState::new(seed, ui_state.selected_mode, ui_state.selected_biome);
+        let mut sim = SimState::new(seed, ui_state.selected_mode, ui_state.selected_biome);
+        sim.record_visual_events = true;
         let mut app = Self {
             seed,
             sim,
@@ -1366,6 +1604,7 @@ impl RuneForgeApp {
         self.ui_state.tourney_score_b = 0;
         self.ui_state.tourney_round = 1;
         self.sim = SimState::new(self.seed, ArenaMode::Tournament, self.ui_state.selected_biome);
+        self.sim.record_visual_events = true;
         self.sync_sim_fighters();
         self.ui_state.auto_camera = true;
     }
@@ -1713,6 +1952,8 @@ impl RuneForgeApp {
                         self.seed = self.seed.wrapping_add(1);
                         let saved_h = self.gru_h;
                         self.sim = SimState::new(self.seed, ArenaMode::Tournament, self.ui_state.selected_biome);
+                        self.sim.record_visual_events = true;
+        self.sim.record_visual_events = true;
                         self.sync_sim_fighters();
                         self.gru_h = saved_h;
                     }
@@ -1749,6 +1990,7 @@ impl RuneForgeApp {
                 self.ui_state.selected_mode,
                 self.ui_state.selected_biome,
             );
+            self.sim.record_visual_events = true;
             self.sync_sim_fighters();
         }
     }
@@ -1884,12 +2126,21 @@ impl RuneForgeApp {
             steps += 1;
         }
 
-        if self.sim.beam_clashes + self.sim.spell_clashes > prev_clashes
-            && self.ui_state.speed == SimSpeed::Normal
-        {
-            self.cam.shake = (self.cam.shake + 8.0).min(15.0);
+        let allow_shake = self.ui_state.fx_shake_enabled
+            && matches!(
+                self.ui_state.speed,
+                SimSpeed::Quarter | SimSpeed::Half | SimSpeed::Normal | SimSpeed::Double
+            );
+        if allow_shake {
+            if self.sim.pending_shake > 0.0 {
+                self.cam.shake = (self.cam.shake + self.sim.pending_shake).min(16.0);
+            }
+            if self.sim.beam_clashes + self.sim.spell_clashes > prev_clashes {
+                self.cam.shake = (self.cam.shake + 6.5).min(16.0);
+            }
         }
-        self.cam.shake = (self.cam.shake - dt * 32.0).max(0.0);
+        self.sim.pending_shake = 0.0;
+        self.cam.shake = (self.cam.shake - dt * 38.0).max(0.0);
 
         if let Some(fid) = self.ui_state.follow_mage {
             if let Some(m) = self.sim.mages.get(fid) {
@@ -1926,6 +2177,19 @@ impl RuneForgeApp {
         let shake_x = (self.sim.time * 47.0).sin() * self.cam.shake;
         let shake_y = (self.sim.time * 53.0).cos() * self.cam.shake;
 
+        let biome_id = match self.sim.biome {
+            Biome::GrandMageSpire => 0,
+            Biome::ObsidianMagmaRift => 1,
+            Biome::SunkenFloodedTemple => 2,
+            Biome::ShatteredSkyIslands => 3,
+            Biome::AlchemicalVault => 4,
+        };
+        let weather_id = match self.sim.weather {
+            Weather::Clear => 0,
+            Weather::Rain => 1,
+            Weather::Windstorm => 2,
+            Weather::Ashfall => 3,
+        };
         let cam_u = CameraUniform {
             cam_pos: [self.cam.x, self.cam.y],
             cam_size,
@@ -1936,6 +2200,10 @@ impl RuneForgeApp {
             light_count: gpu.lights.len() as u32,
             shake_x,
             shake_y,
+            biome_id,
+            weather_id,
+            _pad0: 0,
+            _pad1: 0,
         };
         gpu.queue
             .write_buffer(&gpu.camera_buf, 0, bytemuck::bytes_of(&cam_u));
@@ -2156,7 +2424,7 @@ impl ApplicationHandler for RuneForgeApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gpu.is_none() {
             let attrs = Window::default_attributes()
-                .with_title("RuneForge v3.0.0 — Single-Hand 44 Physical Runes, All-Seeing Vision & SimTime")
+                .with_title("RuneForge v3.1.0 — Dark Arcane Visuals, 44 Physical Runes & All-Seeing AI")
                 .with_inner_size(LogicalSize::new(1440.0, 860.0));
             let window = Arc::new(
                 event_loop
@@ -2403,5 +2671,45 @@ mod tests {
                 },
             ],
         });
+    }
+
+    #[test]
+    fn test_terrain_tex_encoding_and_cracks() {
+        use super::*;
+        let mut grid = TerrainGrid::new();
+        grid.cells.fill(Material::Empty);
+        grid.hp.fill(0);
+        // Place a 3x3 Stone block centered at (100, 100)
+        for dy in -1_isize..=1 {
+            for dx in -1_isize..=1 {
+                let x = (100 + dx) as usize;
+                let y = (100 + dy) as usize;
+                let i = y * GRID_W + x;
+                grid.cells[i] = Material::Stone;
+                grid.hp[i] = Material::Stone.base_hp();
+            }
+        }
+        // Damage center cell to ~40% HP
+        let center = 100 * GRID_W + 100;
+        grid.hp[center] = 26;
+
+        let mut rgba = vec![0u8; GRID_W * GRID_H * 4];
+        encode_terrain_rgba(&grid, &mut rgba);
+
+        // Empty cell -> [0, 0, 0, 0]
+        assert_eq!(&rgba[0..4], &[0, 0, 0, 0]);
+        // Top-middle cell (100, 99): Stone(2), full HP(255), top_air bit0=1, bottom_air bit1=0
+        let top_mid = (99 * GRID_W + 100) * 4;
+        assert_eq!(rgba[top_mid], Material::Stone as u8);
+        assert_eq!(rgba[top_mid + 1], 255);
+        assert_eq!(rgba[top_mid + 2] & 1, 1, "Top cell must have top_air bit set");
+        assert_eq!(rgba[top_mid + 2] & 2, 0, "Top cell must NOT have bottom_air bit set");
+        assert!(rgba[top_mid + 3] >= 1, "Solid cell must have non-zero alpha");
+
+        // Damaged center cell (100, 100): Stone(2), hp_ratio ~102, air_mask = 0 (surrounded!)
+        let c_off = center * 4;
+        assert_eq!(rgba[c_off], Material::Stone as u8);
+        assert!(rgba[c_off + 1] > 90 && rgba[c_off + 1] < 120, "Damaged cell G channel must encode ~40% HP, got {}", rgba[c_off + 1]);
+        assert_eq!(rgba[c_off + 2], 0, "Interior cell must have air_mask == 0");
     }
 }

@@ -8,6 +8,10 @@ struct CameraUniform {
     light_count: u32,
     shake_x: f32,
     shake_y: f32,
+    biome_id: u32,
+    weather_id: u32,
+    _pad0: u32,
+    _pad1: u32,
 };
 
 @group(0) @binding(0)
@@ -60,17 +64,22 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: InstanceIn) -> VsOut {
     return out;
 }
 
+fn hex_dist(p_in: vec2<f32>) -> f32 {
+    let p = abs(p_in);
+    return max(dot(p, normalize(vec2<f32>(1.0, 1.73205))), p.x);
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let r = length(in.uv);
     let ang = atan2(in.uv.y, in.uv.x);
 
-    // kind 0: Cohesive fluid metaball droplet / glowing elemental orb / projectile
+    // kind 0: Soft glowing spark / ember / flash
     if (in.kind == 0u) {
         if (r > 1.0) { discard; }
-        let core = pow(1.0 - r, 1.35);
-        let col = mix(in.color_a.rgb, in.color_b.rgb, smoothstep(0.35, 0.95, core));
-        let alpha = smoothstep(1.0, 0.25, r) * in.color_a.a;
+        let core = pow(1.0 - r, 1.45);
+        let col = mix(in.color_a.rgb, in.color_b.rgb, smoothstep(0.32, 0.92, core));
+        let alpha = smoothstep(1.0, 0.20, r) * in.color_a.a;
         return vec4<f32>(col * (1.0 + core * in.aux), alpha);
     }
 
@@ -78,23 +87,23 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (in.kind == 1u) {
         if (r > 1.0) { discard; }
         let a1 = ang + cam.time * 3.2;
-        let ring1 = smoothstep(0.06, 0.0, abs(r - 0.85));
+        let ring1 = smoothstep(0.06, 0.0, abs(r - 0.86));
         let ring2 = smoothstep(0.05, 0.0, abs(r - 0.56));
-        let runes = step(0.35, sin(a1 * 12.0)) * smoothstep(0.11, 0.0, abs(r - 0.71));
+        let runes = step(0.32, sin(a1 * 12.0)) * smoothstep(0.11, 0.0, abs(r - 0.71));
         let star = smoothstep(0.06, 0.0, abs(r - (0.36 + 0.14 * cos(a1 * 6.0))));
         let m = clamp(ring1 + ring2 + runes * 0.9 + star, 0.0, 1.0);
         if (m < 0.05) { discard; }
-        return vec4<f32>(in.color_a.rgb * 1.85, m * in.color_a.a);
+        return vec4<f32>(in.color_a.rgb * 1.9, m * in.color_a.a);
     }
 
-    // kind 2: Dual Counter-Rotating Resonance Mandala (Dual-Cast Weaving!)
+    // kind 2: Dual Counter-Rotating Resonance Mandala (Single-Spell Elemental Fusion!)
     if (in.kind == 2u) {
         if (r > 1.0) { discard; }
         let a_cw = ang + cam.time * 4.5;
         let a_ccw = ang - cam.time * 5.2;
         let outer = smoothstep(0.055, 0.0, abs(r - 0.90)) + step(0.3, sin(a_cw * 16.0)) * smoothstep(0.09, 0.0, abs(r - 0.76));
         let inner = smoothstep(0.055, 0.0, abs(r - 0.52)) + smoothstep(0.06, 0.0, abs(r - (0.36 + 0.14 * cos(a_ccw * 8.0))));
-        let core = pow(max(0.0, 1.0 - r * 2.5), 2.0);
+        let core = pow(max(0.0, 1.0 - r * 2.4), 2.0);
         let grad = 0.5 + 0.5 * sin(ang * 2.0 + cam.time * 3.0);
         let col = mix(in.color_a.rgb, in.color_b.rgb, grad);
         let m = clamp(outer + inner + core, 0.0, 1.0);
@@ -103,62 +112,289 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     // kind 3: Beam / Lightning / Staff / Cape Segment
+    // aux >= 1.5 -> animated wavy/zigzag plasma beam or lightning arc!
     if (in.kind == 3u) {
-        let edge = 1.0 - abs(in.uv.y);
+        var y_off = in.uv.y;
+        if (in.aux >= 2.2) {
+            // Jagged lightning arc
+            let zig = sin(in.uv.x * 22.0 + cam.time * 38.0) * 0.24 + sin(in.uv.x * 47.0 - cam.time * 55.0) * 0.14;
+            y_off = in.uv.y + zig;
+        } else if (in.aux >= 1.5) {
+            // Undulating arcane plasma beam
+            let wave = sin(in.uv.x * 12.0 - cam.time * 24.0) * 0.14;
+            y_off = in.uv.y + wave;
+        }
+        let edge = 1.0 - abs(y_off);
         if (edge <= 0.0) { discard; }
-        let core = pow(edge, 1.8);
-        let col = mix(in.color_a.rgb, in.color_b.rgb, core * 0.55);
-        return vec4<f32>(col * (1.0 + in.aux), core * in.color_a.a);
+        let core = pow(edge, 1.9);
+        let white_core = pow(edge, 5.0);
+        let col = mix(in.color_a.rgb, in.color_b.rgb, core * 0.65) + vec3<f32>(0.85, 0.92, 1.0) * (white_core * step(1.4, in.aux));
+        return vec4<f32>(col * (1.0 + in.aux * 0.85), core * in.color_a.a);
     }
 
-    // kind 4: Subtle Semi-Transparent Ring / Shield Dome / Zone / GravityWell / Reticle
+    // kind 4: Subtle Semi-Transparent Zone / Expanding Ring
     if (in.kind == 4u) {
         if (r > 1.0) { discard; }
         let thickness = max(0.05, in.aux);
         let ring = smoothstep(thickness, 0.0, abs(r - 0.88));
-        let fill = (1.0 - r) * 0.08;
-        let a = clamp(ring * 0.85 + fill, 0.0, 1.0) * in.color_a.a;
-        return vec4<f32>(in.color_a.rgb * (1.0 + ring * 0.9), a);
+        let pulse = 0.5 + 0.5 * sin(r * 10.0 - cam.time * 4.5);
+        let fill = (1.0 - r) * (0.09 + 0.06 * pulse);
+        let a = clamp(ring * 0.88 + fill, 0.0, 1.0) * in.color_a.a;
+        return vec4<f32>(in.color_a.rgb * (1.0 + ring * 0.95), a);
     }
 
-    // kind 5: Solid rect (HP / Mana / Shield bar)
+    // kind 5: Rounded Bar (HP / Mana / Shield)
     if (in.kind == 5u) {
-        return in.color_a;
+        let q = abs(in.uv) - vec2<f32>(0.90, 0.72);
+        let d = length(max(q, vec2<f32>(0.0, 0.0))) - 0.10;
+        if (d > 0.05) { discard; }
+        let sheen = 0.90 + 0.18 * (1.0 - in.uv.y);
+        return vec4<f32>(in.color_a.rgb * sheen, in.color_a.a);
     }
 
-    // kind 6: Detailed Hooded Mage Silhouette with crisp dark outline & glowing eyes!
-    // in.uv.y: -1 = top of hood, +1 = bottom of robe; in.aux = facing (+1 right, -1 left)
-    let x = in.uv.x;
-    let y = in.uv.y;
-    let head_d = length(vec2<f32>(x * 1.15, (y + 0.48) * 1.15));
-    let robe_half_w = mix(0.28, 0.68, clamp((y + 0.25) / 1.25, 0.0, 1.0));
-    let in_robe = y > -0.25 && y < 0.95 && abs(x) < robe_half_w;
-    let in_hood = head_d < 0.44;
-    let in_body = in_robe || in_hood;
-    if (!in_body) {
-        // Soft outer silhouette outline for crystal-clear readability on any background
-        let outline_robe = y > -0.32 && y < 1.0 && abs(x) < robe_half_w + 0.11;
-        let outline_hood = head_d < 0.54;
-        if (outline_robe || outline_hood) {
-            return vec4<f32>(0.05, 0.06, 0.10, 0.92);
+    // kind 6: Detailed Animated Hooded Mage Silhouette + Robe Trim + Directional Eyes
+    // in.aux = facing (+1 right, -1 left), in.color_b.a = eye look_y (-1..1), in.color_a.a = opacity (for Warp afterimage!)
+    if (in.kind == 6u) {
+        let x = in.uv.x;
+        let y = in.uv.y;
+        let facing = select(-1.0, 1.0, in.aux >= 0.0);
+        let look_y = clamp(in.color_b.a, -0.6, 0.6);
+
+        // Pointed arcane hood + draped shoulders + flowing lower robe
+        let hood_tip = vec2<f32>(-facing * 0.14, -0.88);
+        let head_d = length(vec2<f32>(x * 1.12, (y + 0.44) * 1.16));
+        let hood_back = length(vec2<f32>((x - hood_tip.x) * 1.45, (y - hood_tip.y) * 1.35));
+        let shoulder_w = mix(0.30, 0.70, smoothstep(-0.24, 0.92, y)) + 0.08 * sin((y + 0.2) * 3.5);
+        let hem_wave = 0.92 + 0.05 * sin(x * 7.0 + cam.time * 6.0);
+        let in_robe = y > -0.22 && y < hem_wave && abs(x) < shoulder_w;
+        let in_hood = head_d < 0.43 || (hood_back < 0.30 && y < -0.30);
+        let in_body = in_robe || in_hood;
+
+        if (!in_body) {
+            let out_robe = y > -0.30 && y < hem_wave + 0.07 && abs(x) < shoulder_w + 0.10;
+            let out_hood = head_d < 0.52 || (hood_back < 0.38 && y < -0.26);
+            if (out_robe || out_hood) {
+                return vec4<f32>(0.04, 0.05, 0.09, 0.94 * in.color_a.a);
+            }
+            discard;
         }
-        discard;
+
+        // Layered cloth shading & folds
+        let fold = 0.88 + 0.14 * sin(x * 8.5 + facing * 0.6);
+        let rim = smoothstep(0.35, 0.95, abs(x) / max(shoulder_w, 0.2));
+        var col = in.color_a.rgb * (0.72 + 0.30 * (1.0 - abs(x) * 0.8)) * fold;
+        col = col + in.color_a.rgb * (rim * 0.25);
+
+        // Decorative arcane trim along robe hem, collar & vertical stole
+        let on_hem = abs(y - (hem_wave - 0.09)) < 0.055 && abs(x) < shoulder_w - 0.06;
+        let on_sash = abs(y - 0.16) < 0.06 && abs(x) < shoulder_w - 0.05;
+        let on_stole = y > -0.10 && y < hem_wave - 0.06 && abs(x - facing * 0.05) < 0.075;
+        if (on_hem || on_sash || on_stole) {
+            col = mix(col, vec3<f32>(0.98, 0.84, 0.42), 0.72);
+        }
+
+        // Shadowed face recess inside hood + directional glowing eyes
+        let face_d = length(vec2<f32>((x - facing * 0.10) * 1.48, (y + 0.42) * 1.55));
+        if (face_d < 0.33) {
+            col = vec3<f32>(0.04, 0.04, 0.08);
+            let eye_y = -0.44 + look_y * 0.08;
+            let eye1 = length(vec2<f32>((x - facing * 0.18) * 1.15, (y - eye_y) * 1.35));
+            let eye2 = length(vec2<f32>((x - facing * 0.03) * 1.15, (y - eye_y) * 1.35));
+            if (eye1 < 0.068 || eye2 < 0.068) {
+                return vec4<f32>(in.color_b.rgb * 2.4, in.color_a.a);
+            }
+        }
+        return vec4<f32>(col, in.color_a.a);
     }
 
-    var col = in.color_a.rgb * (0.78 + 0.28 * (1.0 - abs(x)));
-    // Dark shadowy face inside hood + glowing arcane eyes
-    let face_d = length(vec2<f32>((x - in.aux * 0.08) * 1.5, (y + 0.44) * 1.6));
-    if (face_d < 0.34) {
-        col = vec3<f32>(0.05, 0.05, 0.09);
-        let eye1 = length(vec2<f32>(x - in.aux * 0.14, y + 0.46));
-        let eye2 = length(vec2<f32>(x - in.aux * 0.02, y + 0.46));
-        if (eye1 < 0.075 || eye2 < 0.075) {
-            return vec4<f32>(in.color_b.rgb * 2.2, 1.0);
+    // kind 7: Directional Comet / Spear Bolt (oriented along velocity)
+    if (in.kind == 7u) {
+        let p = in.uv; // +x = tip, -x = tail
+        let tip_d = length(vec2<f32>((p.x - 0.42) * 1.65, p.y * 2.4));
+        let tail_w = clamp((p.x + 1.0) * 0.36, 0.0, 0.52);
+        let in_tail = smoothstep(tail_w, tail_w * 0.15, abs(p.y)) * smoothstep(-1.0, 0.38, p.x);
+        let flicker = 0.82 + 0.18 * sin(p.x * 16.0 - cam.time * 28.0);
+        let core = smoothstep(0.65, 0.0, tip_d);
+        let shape = clamp(core * 1.2 + in_tail * 0.85 * flicker, 0.0, 1.0);
+        if (shape < 0.04) { discard; }
+        let col = mix(in.color_a.rgb, in.color_b.rgb, smoothstep(0.35, 0.92, core));
+        return vec4<f32>(col * (1.25 + core * in.aux), shape * in.color_a.a);
+    }
+
+    // kind 8: Pulsing Unstable Orb with rotating core & internal arcs
+    if (in.kind == 8u) {
+        if (r > 1.0) { discard; }
+        let pulse = 0.90 + 0.10 * sin(cam.time * 9.0);
+        let core = smoothstep(0.55 * pulse, 0.08, r);
+        let arc1 = smoothstep(0.09, 0.0, abs(r - (0.62 + 0.12 * sin(ang * 3.0 + cam.time * 6.5))));
+        let arc2 = smoothstep(0.08, 0.0, abs(r - (0.48 + 0.10 * cos(ang * 4.0 - cam.time * 7.5))));
+        let shell = smoothstep(1.0, 0.65, r) * 0.45;
+        let m = clamp(core + (arc1 + arc2) * 0.75 + shell, 0.0, 1.0);
+        let col = mix(in.color_a.rgb, in.color_b.rgb, clamp(core + arc1 * 0.5, 0.0, 1.0));
+        return vec4<f32>(col * (1.3 + core * 1.4), m * in.color_a.a);
+    }
+
+    // kind 9: Faceted IceShard Crystal / Sharp Debris Shard
+    if (in.kind == 9u) {
+        let p = in.uv;
+        // Diamond / crystalline polygon SDF
+        let d = abs(p.x) * 0.85 + abs(p.y) * 1.35;
+        if (d > 1.0) { discard; }
+        let facet_hi = select(0.76, 1.22, p.x + p.y < 0.0);
+        let ridge = smoothstep(0.14, 0.0, abs(p.x - p.y * 0.4)) * 0.45;
+        let edge_glow = smoothstep(0.68, 1.0, d) * 0.35;
+        let col = mix(in.color_a.rgb * facet_hi, in.color_b.rgb, clamp(ridge + edge_glow, 0.0, 1.0));
+        return vec4<f32>(col * (1.0 + in.aux * 0.5), in.color_a.a);
+    }
+
+    // kind 10: Cracked Stone / Ice / Magma Boulder (aux > 0.8 -> glowing lava cracks)
+    if (in.kind == 10u) {
+        let poly_r = 0.86 + 0.10 * cos(ang * 5.0 + 0.6) + 0.05 * sin(ang * 7.0);
+        if (r > poly_r) { discard; }
+        let light_dot = clamp(0.62 - in.uv.x * 0.32 - in.uv.y * 0.42, 0.25, 1.25);
+        let crack_v = abs(sin(in.uv.x * 7.5 + sin(in.uv.y * 5.0)) * cos(in.uv.y * 6.5 - in.uv.x * 3.0));
+        let crack = smoothstep(0.12, 0.02, crack_v);
+        var col = in.color_a.rgb * light_dot;
+        if (in.aux > 0.8) {
+            // Magma Boulder: glowing molten cracks!
+            col = mix(col * 0.55, vec3<f32>(1.0, 0.42, 0.06) * 2.4, crack);
+        } else {
+            col = mix(col, col * 0.32, crack * 0.75);
+        }
+        let rim = smoothstep(poly_r - 0.10, poly_r, r);
+        col = mix(col, vec3<f32>(0.06, 0.06, 0.09), rim * 0.7);
+        return vec4<f32>(col, in.color_a.a);
+    }
+
+    // kind 11: Animated Flickering Flame Tongue (Fire / BlueFire)
+    if (in.kind == 11u) {
+        let sway = sin(in.uv.y * 4.5 - cam.time * 16.0) * 0.16 * (1.0 - in.uv.y) * 0.5;
+        let x = in.uv.x + sway;
+        let y = in.uv.y; // -1 = flame tip (up), +1 = flame base
+        let half_w = clamp((y + 1.0) * 0.46 * (1.15 - y * 0.35), 0.0, 0.75);
+        let d = abs(x) / max(half_w, 0.02);
+        if (d > 1.0 || y < -1.0 || y > 1.0) { discard; }
+        let base_fade = smoothstep(1.0, 0.55, y) * smoothstep(-1.0, -0.45, y);
+        let core = (1.0 - d) * smoothstep(-0.7, 0.65, y);
+        let col = mix(in.color_a.rgb, in.color_b.rgb, smoothstep(0.25, 0.85, core));
+        return vec4<f32>(col * (1.2 + core * in.aux), clamp((1.0 - d * d) * base_fade, 0.0, 1.0) * in.color_a.a);
+    }
+
+    // kind 12: Cohesive Metaball Fluid (Water / Acid / Lava) with top surface highlight
+    if (in.kind == 12u) {
+        if (r > 1.0) { discard; }
+        let body = smoothstep(1.0, 0.32, r);
+        let top_spec = smoothstep(0.45, 0.0, length(in.uv - vec2<f32>(-0.18, -0.34))) * 0.72;
+        let surf_rim = smoothstep(-0.15, -0.68, in.uv.y) * smoothstep(1.0, 0.45, r) * 0.42;
+        let col = mix(in.color_a.rgb, in.color_b.rgb, clamp(top_spec + surf_rim, 0.0, 1.0));
+        return vec4<f32>(col * (1.0 + in.aux * 0.45), body * in.color_a.a);
+    }
+
+    // kind 13: Warp Portal Rift (aux < 0.5) / GravityWell Singularity (aux >= 0.5)
+    if (in.kind == 13u) {
+        if (r > 1.0) { discard; }
+        if (in.aux < 0.5) {
+            // Swirling Warp spatial rift
+            let spiral = sin(ang * 4.0 + r * 11.0 - cam.time * 12.0);
+            let ring = smoothstep(0.14, 0.0, abs(r - 0.74));
+            let core = smoothstep(0.55, 0.0, r);
+            let m = clamp(ring + core * (0.65 + 0.35 * spiral), 0.0, 1.0);
+            let col = mix(in.color_a.rgb, in.color_b.rgb, clamp(core + ring * 0.6, 0.0, 1.0));
+            return vec4<f32>(col * 2.2, m * in.color_a.a);
+        } else {
+            // GravityWell: dark singularity core + bright thin accretion ring
+            let dark_core = smoothstep(0.32, 0.16, r);
+            let acc_ring = smoothstep(0.08, 0.0, abs(r - 0.42));
+            let swirl = smoothstep(0.12, 0.0, abs(r - (0.66 + 0.10 * sin(ang * 3.0 - cam.time * 6.0))));
+            let col = mix(in.color_a.rgb * 1.9, vec3<f32>(0.02, 0.0, 0.06), dark_core);
+            let a = clamp(dark_core * 0.85 + acc_ring * 0.95 + swirl * 0.45, 0.0, 1.0) * in.color_a.a;
+            return vec4<f32>(col, a);
         }
     }
-    // Golden robe trim sash
-    if (abs(y - 0.18) < 0.07 && abs(x) < robe_half_w - 0.05) {
-        col = mix(col, vec3<f32>(0.98, 0.85, 0.45), 0.7);
+
+    // kind 14: Multi-VFX (Manipulators, HexShield, ReflectArc, RuneTrap, FrozenCrystal, RunicCursor)
+    let sub = u32(round(in.aux));
+    if (sub == 0u) {
+        // Gather: inward spiraling tendrils
+        if (r > 1.0) { discard; }
+        let tendrils = smoothstep(0.45, 0.95, sin(ang * 6.0 + r * 9.0 + cam.time * 10.0));
+        let mask = tendrils * smoothstep(1.0, 0.15, r) * smoothstep(0.05, 0.3, r);
+        if (mask < 0.04) { discard; }
+        return vec4<f32>(in.color_a.rgb * 2.0, mask * in.color_a.a);
     }
-    return vec4<f32>(col, 1.0);
+    if (sub == 1u) {
+        // Hurl: directional kinetic shock cone (+x forward)
+        let cone = smoothstep(0.12, 0.0, abs(abs(in.uv.y) - clamp((0.85 - in.uv.x) * 0.55, 0.0, 0.95))) * step(-0.7, in.uv.x) * step(in.uv.x, 0.88);
+        let speed_lines = smoothstep(0.06, 0.0, abs(fract(in.uv.y * 3.5) - 0.5)) * smoothstep(1.0, 0.2, abs(in.uv.x)) * 0.45;
+        let m = clamp(cone + speed_lines, 0.0, 1.0);
+        if (m < 0.04) { discard; }
+        return vec4<f32>(in.color_a.rgb * 2.1, m * in.color_a.a);
+    }
+    if (sub == 2u) {
+        // Transmute: alchemical hexagonal flash ring
+        let hd = hex_dist(in.uv);
+        let ring = smoothstep(0.09, 0.0, abs(hd - 0.78)) + smoothstep(0.07, 0.0, abs(r - 0.52));
+        if (ring < 0.05) { discard; }
+        let col = mix(in.color_a.rgb, in.color_b.rgb, 0.5 + 0.5 * sin(ang * 3.0 + cam.time * 8.0));
+        return vec4<f32>(col * 2.2, clamp(ring, 0.0, 1.0) * in.color_a.a);
+    }
+    if (sub == 3u) {
+        // Redirect: curved telekinetic deflection arc (+x forward)
+        if (r > 1.0 || in.uv.x < -0.15) { discard; }
+        let arc = smoothstep(0.11, 0.0, abs(r - 0.78)) * smoothstep(-0.15, 0.35, in.uv.x);
+        let inner = smoothstep(0.08, 0.0, abs(r - 0.56)) * smoothstep(0.0, 0.45, in.uv.x) * 0.6;
+        let m = clamp(arc + inner, 0.0, 1.0);
+        if (m < 0.04) { discard; }
+        return vec4<f32>(in.color_a.rgb * 2.2, m * in.color_a.a);
+    }
+    if (sub == 4u) {
+        // HexShield: hexagonal arcane dome with bright rim
+        if (r > 1.0) { discard; }
+        let rim = smoothstep(0.10, 0.0, abs(r - 0.90));
+        let gp = in.uv * 4.2;
+        let hex_line = smoothstep(0.42, 0.49, hex_dist(fract(gp) - vec2<f32>(0.5, 0.5)));
+        let fill = (0.14 + hex_line * 0.28) * smoothstep(1.0, 0.65, r);
+        let a = clamp(rim * 0.92 + fill, 0.0, 1.0) * in.color_a.a;
+        return vec4<f32>(in.color_a.rgb * (1.2 + rim * 1.1), a);
+    }
+    if (sub == 5u) {
+        // ReflectArc: prismatic mirror shield ahead of mage (+x)
+        if (r > 1.0 || in.uv.x < 0.05) { discard; }
+        let arc = smoothstep(0.12, 0.0, abs(r - 0.84)) * smoothstep(0.05, 0.45, in.uv.x);
+        if (arc < 0.04) { discard; }
+        let prism = vec3<f32>(
+            0.7 + 0.3 * sin(ang * 4.0 + cam.time * 8.0),
+            0.7 + 0.3 * sin(ang * 4.0 + cam.time * 8.0 + 2.1),
+            0.7 + 0.3 * sin(ang * 4.0 + cam.time * 8.0 + 4.2)
+        );
+        return vec4<f32>(prism * 2.2, arc * in.color_a.a);
+    }
+    if (sub == 6u) {
+        // RuneTrap: pulsing center glyph + dashed trigger radius ring
+        if (r > 1.0) { discard; }
+        let dash = step(0.15, sin(ang * 14.0 + cam.time * 2.0));
+        let ring = smoothstep(0.055, 0.0, abs(r - 0.88)) * dash;
+        let glyph = smoothstep(0.24, 0.06, r) * (0.65 + 0.35 * sin(cam.time * 6.0));
+        let m = clamp(ring * 0.75 + glyph, 0.0, 1.0);
+        if (m < 0.04) { discard; }
+        return vec4<f32>(in.color_a.rgb * 1.75, m * in.color_a.a);
+    }
+    if (sub == 7u) {
+        // FrozenCrystal: translucent faceted ice block around frozen mage
+        let d = max(abs(in.uv.x) * 1.15, abs(in.uv.y) * 0.95) + abs(in.uv.x) * 0.25;
+        if (d > 1.0) { discard; }
+        let edge = smoothstep(0.75, 1.0, d);
+        let glint = smoothstep(0.12, 0.0, abs(in.uv.x - in.uv.y * 0.7)) * 0.55;
+        let col = mix(vec3<f32>(0.42, 0.84, 1.0), vec3<f32>(0.94, 0.99, 1.0), clamp(edge + glint, 0.0, 1.0));
+        return vec4<f32>(col * 1.25, (0.34 + edge * 0.52 + glint * 0.35) * in.color_a.a);
+    }
+
+    // sub == 8: Informative Runic 2D Cursor Reticle
+    if (r > 1.0) { discard; }
+    let ring = smoothstep(0.11, 0.0, abs(r - 0.74));
+    let ticks = (smoothstep(0.07, 0.0, abs(in.uv.x)) + smoothstep(0.07, 0.0, abs(in.uv.y))) * step(0.32, r) * step(r, 0.96);
+    let dot_c = smoothstep(0.16, 0.06, r);
+    let m = clamp(ring * 0.9 + ticks * 0.75 + dot_c, 0.0, 1.0);
+    if (m < 0.04) { discard; }
+    return vec4<f32>(in.color_a.rgb * 1.85, m * in.color_a.a);
 }

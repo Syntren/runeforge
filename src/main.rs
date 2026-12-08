@@ -14,7 +14,7 @@ use std::path::PathBuf;
 #[command(
     name = "runeforge",
     version,
-    about = "RuneForge v3.0.0: 2D Deep RL Mage Arena with Single-Hand 44-Rune Physical Weaving, All-Seeing Vision & 3-Layer Physics"
+    about = "RuneForge v3.1.0: 2D Deep RL Mage Arena with Single-Hand 44-Rune Physical Weaving, All-Seeing Vision & 3-Layer Physics"
 )]
 struct Cli {
     /// Run reproducible headless benchmarks instead of launching the GUI

@@ -150,7 +150,7 @@ See **[RESEARCH_EXPERIMENTS.md](RESEARCH_EXPERIMENTS.md)** for the full 16-exper
 
 ---
 
-## 6. Real End-to-End `--train --profile-train` Progression (v2.2.2 → v2.3.0)
+## 8. Real End-to-End `--train --profile-train` Progression (v2.2.2 → v2.3.0)
 
 Measured on the same Intel Core i7-1165G7 (`RUSTFLAGS='-C target-cpu=native' cargo build --release`, `--train --fresh --bc-steps 0 --profile-train --updates 20 --envs 16`):
 
@@ -161,7 +161,7 @@ Measured on the same Intel Core i7-1165G7 (`RUSTFLAGS='-C target-cpu=native' car
 
 ---
 
-## 7. RuneForge v3.0.0 Benchmarks (Single-Hand 44 Runes & All-Seeing Vision)
+## 9. RuneForge v3.0.0 Benchmarks (Single-Hand 44 Runes & All-Seeing Vision)
 
 Measured on the target workstation (`i7-1165G7`, `RUSTFLAGS='-C target-cpu=native' cargo build --release`) using:
 `./target/release/runeforge --train --fresh --bc-steps 6000 --bc-epochs 8 --profile-train --updates 40 --envs 16 --save /tmp/v300_chk`
@@ -176,3 +176,17 @@ Measured on the target workstation (`i7-1165G7`, `RUSTFLAGS='-C target-cpu=nativ
 - **Post-Train 30-Match Deterministic Eval (`Gen 40`, `235,971 env steps`, `Sim 1h 7m / 241,971 ticks`)**:
   - `SenseiWR_30`: **`40.0%`** (`Left: 46.7% | Right: 33.3%`) | `TopElo`: **`1176.0`**
   - `AvgSpellLen`: **`2.73`** | `ActiveRunes (>1%)`: **`14/44`** (including `Warp` at `2.3%`)
+
+---
+
+## 10. RuneForge v3.1.0 Headless Regression Check (Dark Arcane Visual Overhaul)
+
+Measured on the same Intel Core i7-1165G7 (`RUSTFLAGS='-C target-cpu=native' cargo build --release`) using:
+`./target/release/runeforge --train --fresh --bc-steps 0 --profile-train --updates 20 --envs 16 --save /tmp/v310_chk`
+
+- **20-Update PPO Rollout + Update Throughput (profiled)**: **`25,754 arena_steps/s`** | **`77,279 agent_steps/s`** (`4,467.7 ms` active compute; `24,645 arena_steps/s` / `73,952 agent_steps/s` end-to-end in `4.67 s`) — **0% regression vs v3.0.0 (`76,380 agent_steps/s`)**!
+  - `sim_step`: `991.97 ms` (`22.2%`)
+  - `obs_and_spatial_grid`: `231.34 ms` (`5.2%`)
+  - `policy_forward_rollout`: `1,976.90 ms` (`44.2%`)
+  - `ppo_backward_and_optim`: `1,267.45 ms` (`28.4%`)
+- **Unit & GPU WGSL Validation Tests**: **`46/46 passed`**, `0` compiler warnings.

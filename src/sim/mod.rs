@@ -63,6 +63,68 @@ impl Default for MageInput {
     }
 }
 
+
+pub const MAX_VISUAL_EVENTS: usize = 64;
+
+#[derive(Debug, Clone)]
+pub enum VisualEvent {
+    Popup {
+        text: String,
+        x: f32,
+        y: f32,
+        color: [f32; 3],
+        scale: f32,
+        life: f32,
+        max_life: f32,
+    },
+    WarpAfterimage {
+        x: f32,
+        y: f32,
+        facing: f32,
+        color: [f32; 3],
+        life: f32,
+        max_life: f32,
+    },
+    PortalFlash {
+        x: f32,
+        y: f32,
+        radius: f32,
+        color: [f32; 3],
+        life: f32,
+        max_life: f32,
+    },
+    ManipVfx {
+        kind: u8, // 0=Gather, 1=Hurl, 2=Transmute, 3=Redirect
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        radius: f32,
+        color: [f32; 3],
+        life: f32,
+        max_life: f32,
+    },
+}
+
+impl VisualEvent {
+    #[inline]
+    pub fn tick(&mut self, dt: f32) -> bool {
+        match self {
+            VisualEvent::Popup { life, y, .. } => {
+                *life -= dt;
+                *y -= 34.0 * dt;
+                *life > 0.0
+            }
+            VisualEvent::WarpAfterimage { life, .. }
+            | VisualEvent::PortalFlash { life, .. }
+            | VisualEvent::ManipVfx { life, .. } => {
+                *life -= dt;
+                *life > 0.0
+            }
+        }
+    }
+}
+
 pub struct SimState {
     pub seed: u64,
     pub rng: Xoshiro256PlusPlus,
@@ -95,6 +157,9 @@ pub struct SimState {
     pub void_level_y: f32,
     pub round_over: bool,
     pub winner_team: Option<u8>,
+    pub record_visual_events: bool,
+    pub visual_events: Vec<VisualEvent>,
+    pub pending_shake: f32,
 }
 
 impl SimState {
@@ -131,6 +196,9 @@ impl SimState {
             void_level_y: WORLD_H + 100.0,
             round_over: false,
             winner_team: None,
+            record_visual_events: false,
+            visual_events: Vec::new(),
+            pending_shake: 0.0,
         };
         let spawns = sim.terrain.build_biome(biome);
         sim.populate_biome_fluids();
@@ -211,6 +279,48 @@ impl SimState {
         }
     }
 
+
+    #[inline]
+    pub fn push_vfx(&mut self, ev: VisualEvent) {
+        if !self.record_visual_events {
+            return;
+        }
+        if self.visual_events.len() >= MAX_VISUAL_EVENTS {
+            self.visual_events.remove(0);
+        }
+        self.visual_events.push(ev);
+    }
+
+    #[inline]
+    pub fn push_popup(
+        &mut self,
+        x: f32,
+        y: f32,
+        text: impl Into<String>,
+        color: [f32; 3],
+        scale: f32,
+    ) {
+        if !self.record_visual_events {
+            return;
+        }
+        self.push_vfx(VisualEvent::Popup {
+            text: text.into(),
+            x,
+            y,
+            color,
+            scale,
+            life: 0.85,
+            max_life: 0.85,
+        });
+    }
+
+    #[inline]
+    pub fn add_shake(&mut self, amount: f32) {
+        if self.record_visual_events {
+            self.pending_shake = (self.pending_shake + amount).min(24.0);
+        }
+    }
+
     pub fn apply_damage(
         &mut self,
         target_id: usize,
@@ -235,6 +345,7 @@ impl SimState {
         }
         target.hp = (target.hp - dmg).max(0.0);
         target.damage_taken += dmg;
+        let (tx, ty) = (target.x, target.y - 34.0);
         if let Some(att) = attacker_id {
             if att != target_id {
                 target.last_hit_by = Some(att);
@@ -251,6 +362,17 @@ impl SimState {
                     if died {
                         attacker.kills += 1;
                     }
+                }
+            }
+        }
+        if self.record_visual_events && dmg >= 2.0 {
+            if dmg >= 45.0 {
+                self.push_popup(tx, ty, format!("CRIT {:.0}!", dmg), [1.0, 0.86, 0.24], 1.38);
+                self.add_shake(8.5);
+            } else {
+                self.push_popup(tx, ty, format!("-{:.0}", dmg), [1.0, 0.42, 0.36], 1.0);
+                if dmg >= 28.0 {
+                    self.add_shake(4.5);
                 }
             }
         }
@@ -358,6 +480,9 @@ impl SimState {
     pub fn step_with_inputs(&mut self, inputs: &[MageInput]) {
         self.tick += 1;
         self.time += FIXED_DT;
+        if self.record_visual_events && !self.visual_events.is_empty() {
+            self.visual_events.retain_mut(|ev| ev.tick(FIXED_DT));
+        }
 
         if self.time > SUDDEN_DEATH_START {
             let elapsed = self.time - SUDDEN_DEATH_START;
@@ -423,6 +548,10 @@ impl SimState {
                     });
                 }
                 self.push_event("STRUCTURE COLLAPSED!".to_string(), [0.95, 0.78, 0.45]);
+                if let Some(first) = self.boulders.last() {
+                    self.push_popup(first.x, first.y - 24.0, "COLLAPSE!", [1.0, 0.80, 0.35], 1.35);
+                    self.add_shake(13.0);
+                }
             }
         }
 
@@ -841,6 +970,9 @@ impl SimState {
             if dealt >= 1.0 {
                 let tname = self.mages.get(tid).map(|m| m.name.clone()).unwrap_or_else(|| format!("M{}", tid + 1));
                 self.push_event(format!("{tname} WALL SLAM! (-{dealt:.0} HP)"), [1.0, 0.58, 0.22]);
+                let (wx, wy) = (self.mages[tid].x, self.mages[tid].y - 44.0);
+                self.push_popup(wx, wy, "WALL SLAM!", [1.0, 0.62, 0.18], 1.28);
+                self.add_shake(10.0);
             }
         }
     }
@@ -1505,5 +1637,22 @@ mod tests {
         assert!(sim.cast_spell(0, 1));
         assert_eq!(sim.projectiles[0].owner, 0, "Redirect must flip projectile owner to caster");
         assert!(sim.projectiles[0].vx > 200.0, "Redirect must bend velocity toward caster's cursor");
+    }
+
+    #[test]
+    fn test_headless_visual_events_zero_alloc_and_gui_recording() {
+        let mut headless = SimState::new(901, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+        assert!(!headless.record_visual_events, "Headless SimState must default record_visual_events = false");
+        headless.apply_damage(1, Some(0), 55.0);
+        headless.push_popup(500.0, 500.0, "TEST", [1.0, 1.0, 1.0], 1.0);
+        headless.add_shake(12.0);
+        assert!(headless.visual_events.is_empty(), "Headless mode must record ZERO visual events");
+        assert_eq!(headless.pending_shake, 0.0, "Headless mode must accumulate ZERO shake");
+
+        let mut gui = SimState::new(901, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+        gui.record_visual_events = true;
+        gui.apply_damage(1, Some(0), 55.0);
+        assert!(!gui.visual_events.is_empty(), "GUI mode must record damage popup");
+        assert!(gui.pending_shake > 0.0, "GUI mode must trigger shake on crit");
     }
 }

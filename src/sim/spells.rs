@@ -323,6 +323,8 @@ impl SimState {
                 col_b,
             );
             self.weave_counts[(wt as usize).min(5)] += 1;
+            self.push_popup(origin_x, origin_y - 52.0, format!("{}!", wt.name().to_uppercase()), col_b, 1.32);
+            self.add_shake(6.0);
         } else {
             self.mandalas.push(MandalaEvent {
                 x: origin_x + dir_x * 18.0,
@@ -763,6 +765,8 @@ impl SimState {
                 }
                 self.beam_clashes += 1;
                 self.push_event("BEAM CLASH!".to_string(), [1.0, 0.92, 0.45]);
+                self.push_popup(ix, iy - 26.0, "BEAM CLASH!", [1.0, 0.94, 0.42], 1.35);
+                self.add_shake(11.0);
                 break;
             }
         }
@@ -1282,6 +1286,19 @@ impl SimState {
                             color_a: [0.56, 0.44, 1.0], color_b: [0.95, 0.85, 1.0],
                             dual_weave: true, life: 0.30, max_life: 0.30,
                         });
+                        let (facing, m_col) = self.mages.get(owner)
+                            .map(|mm| (if mm.aim_angle.cos() >= 0.0 { 1.0 } else { -1.0 }, mm.color))
+                            .unwrap_or((1.0, [0.6, 0.5, 1.0]));
+                        self.push_vfx(crate::sim::VisualEvent::WarpAfterimage {
+                            x: ox, y: oy, facing, color: m_col, life: 0.26, max_life: 0.26,
+                        });
+                        self.push_vfx(crate::sim::VisualEvent::PortalFlash {
+                            x: ox, y: oy, radius: 44.0, color: [0.62, 0.35, 1.0], life: 0.32, max_life: 0.32,
+                        });
+                        self.push_vfx(crate::sim::VisualEvent::PortalFlash {
+                            x: bx, y: by, radius: 52.0, color: [0.35, 0.92, 1.0], life: 0.36, max_life: 0.36,
+                        });
+                        self.push_popup(bx, by - 42.0, "WARP!", [0.76, 0.52, 1.0], 1.15);
                         if let Some(m_mut) = self.mages.get_mut(owner) {
                             m_mut.x = bx;
                             m_mut.y = by;
@@ -1354,6 +1371,10 @@ impl SimState {
                     } else {
                         (x, y)
                     };
+                    self.push_vfx(crate::sim::VisualEvent::ManipVfx {
+                        kind: 0, x0: cx, y0: cy, x1: cx, y1: cy, radius: g_rad * 0.72,
+                        color: [0.36, 0.92, 1.0], life: 0.32, max_life: 0.32,
+                    });
                     let mut gathered = 0usize;
                     for pi in 0..self.fields.px.len() {
                         if !matches!(
@@ -1431,6 +1452,10 @@ impl SimState {
                             (base.0, base.1, m.aim_x, m.aim_y)
                         })
                         .unwrap_or((x, y, x + dx * 200.0, y + dy * 200.0));
+                    self.push_vfx(crate::sim::VisualEvent::ManipVfx {
+                        kind: 1, x0: cx, y0: cy, x1: aim_x, y1: aim_y, radius: 86.0,
+                        color: [1.0, 0.76, 0.28], life: 0.28, max_life: 0.28,
+                    });
                     let h_spd = 780.0 * seg.speed_mult();
                     for pi in 0..self.fields.px.len() {
                         if !matches!(
@@ -1471,6 +1496,10 @@ impl SimState {
                     } else {
                         (x, y)
                     };
+                    self.push_vfx(crate::sim::VisualEvent::ManipVfx {
+                        kind: 2, x0: cx, y0: cy, x1: cx, y1: cy, radius: t_rad,
+                        color: [0.76, 0.38, 1.0], life: 0.34, max_life: 0.34,
+                    });
                     let has_fire_seg = seg.effects.contains(&Rune::Fire);
                     let has_acid_seg = seg.effects.contains(&Rune::Acid);
                     let mut debris_to_boulder = 0usize;
@@ -1552,6 +1581,10 @@ impl SimState {
                             (base.0, base.1, m.aim_x, m.aim_y)
                         })
                         .unwrap_or((x, y, x + dx * 200.0, y + dy * 200.0));
+                    self.push_vfx(crate::sim::VisualEvent::ManipVfx {
+                        kind: 3, x0: cx, y0: cy, x1: aim_x, y1: aim_y, radius: 115.0,
+                        color: [0.32, 0.96, 0.84], life: 0.30, max_life: 0.30,
+                    });
                     for p in &mut self.projectiles {
                         if (p.x - cx).powi(2) + (p.y - cy).powi(2) <= r_rad2 {
                             let spd = (p.vx * p.vx + p.vy * p.vy).sqrt().max(420.0);

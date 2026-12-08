@@ -2,8 +2,9 @@ use crate::rl::checkpoint::AdamStateData;
 use crate::rl::obs::{SingleHandAction, PRIV_CRITIC_DIM};
 use crate::rl::ppo::{fast_tanh, sigmoid, softmax2, softmax3, LinearLayer, PpoStats, RlConfig};
 use crate::rl::spatial::{
-    decode_hybrid_aim, encode_hybrid_aim_target, pool_spatial_features, LiveActionMask,
-    SpatialObservation, SCALAR_OBS_DIM, SPATIAL_POOL_DIM,
+    decode_discrete_polar_aim, encode_discrete_polar_aim_target, pool_spatial_features,
+    LiveActionMask, SpatialObservation, N_DIST_BINS, N_EGO_ANG_BINS, N_REL_ANG_BINS,
+    SCALAR_OBS_DIM, SPATIAL_POOL_DIM,
 };
 use crate::runes::RUNE_ACTION_COUNT;
 use faer::linalg::matmul::matmul;
@@ -100,25 +101,40 @@ pub fn hl_gauss_target(ret_real: f32, out: &mut [f32; N_VALUE_BINS]) {
 }
 
 #[inline]
-pub fn softmax_value_bins(logits: &[f32]) -> [f32; N_VALUE_BINS] {
+pub fn softmax_fixed<const N: usize>(logits: &[f32]) -> [f32; N] {
     let mut max_v = -1e9_f32;
-    for k in 0..N_VALUE_BINS {
+    for k in 0..N {
         if logits[k] > max_v {
             max_v = logits[k];
         }
     }
-    let mut probs = [0.0_f32; N_VALUE_BINS];
+    let mut probs = [0.0_f32; N];
     let mut sum = 0.0_f32;
-    for k in 0..N_VALUE_BINS {
+    for k in 0..N {
         let e = (logits[k] - max_v).exp();
         probs[k] = e;
         sum += e;
     }
-    let inv = if sum > 0.0 { 1.0 / sum } else { 1.0 / (N_VALUE_BINS as f32) };
-    for k in 0..N_VALUE_BINS {
+    let inv = if sum > 0.0 { 1.0 / sum } else { 1.0 / (N as f32) };
+    for k in 0..N {
         probs[k] *= inv;
     }
     probs
+}
+
+#[inline]
+pub fn softmax_value_bins(logits: &[f32]) -> [f32; N_VALUE_BINS] {
+    softmax_fixed::<N_VALUE_BINS>(logits)
+}
+
+#[inline]
+fn argmax_slice(probs: &[f32]) -> usize {
+    probs
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .map(|(i, _)| i)
+        .unwrap_or(0)
 }
 
 #[inline]
@@ -445,8 +461,9 @@ pub struct SpatialGRUActorCritic {
     pub aim_ctx: LinearLayer,         // 128 -> 64
     pub aim_rune_emb: Vec<f32>,       // 47 * 64
     pub head_aim_mode: LinearLayer,   // 64 -> 2 (0=EnemyRelPolar, 1=FreeEgo)
-    pub head_aim: LinearLayer,        // 64 -> 2 (u0, u1 mean)
-    pub aim_log_std: [f32; 2],
+    pub head_aim_ang: LinearLayer,    // 64 -> 21 (non-uniform Δθ around enemy)
+    pub head_aim_ego_ang: LinearLayer,// 64 -> 16 (uniform 360° Free-Ego)
+    pub head_aim_dist: LinearLayer,   // 64 -> 5 (radial multiplier/fraction)
     pub critic: CriticNet,
     #[serde(skip)]
     pub adam_m: Vec<f32>,
@@ -482,8 +499,8 @@ pub struct SampledStepV2 {
     pub spatial_pool: [f32; SPATIAL_POOL_DIM],
     pub aim_active: bool,
     pub aim_mode: u8,
-    pub aim_u0: f32,
-    pub aim_u1: f32,
+    pub aim_ang_bin: u8,
+    pub aim_dist_bin: u8,
 }
 
 #[derive(Debug, Clone)]
@@ -538,8 +555,8 @@ pub struct TransitionV2 {
     pub bootstrap_value: f32,
     pub aim_active: bool,
     pub aim_mode: u8,
-    pub aim_u0: f32,
-    pub aim_u1: f32,
+    pub aim_ang_bin: u8,
+    pub aim_dist_bin: u8,
     pub advantage: f32,
     pub ret: f32,
     pub precomputed_gae: bool,
@@ -606,8 +623,9 @@ impl SpatialGRUActorCritic {
             aim_ctx: LinearLayer::new(GRU_DIM_V2, AIM_HIDDEN_DIM, 1.0, rng),
             aim_rune_emb,
             head_aim_mode: LinearLayer::new(AIM_HIDDEN_DIM, 2, 0.25, rng),
-            head_aim: LinearLayer::new(AIM_HIDDEN_DIM, 2, 0.05, rng),
-            aim_log_std: [-2.65, -2.45],
+            head_aim_ang: LinearLayer::new(AIM_HIDDEN_DIM, N_REL_ANG_BINS, 0.05, rng),
+            head_aim_ego_ang: LinearLayer::new(AIM_HIDDEN_DIM, N_EGO_ANG_BINS, 0.05, rng),
+            head_aim_dist: LinearLayer::new(AIM_HIDDEN_DIM, N_DIST_BINS, 0.05, rng),
             critic: CriticNet::new(rng),
             adam_m: Vec::new(),
             adam_v: Vec::new(),
@@ -631,8 +649,9 @@ impl SpatialGRUActorCritic {
             + lin(&self.aim_ctx)
             + self.aim_rune_emb.len()
             + lin(&self.head_aim_mode)
-            + lin(&self.head_aim)
-            + 2
+            + lin(&self.head_aim_ang)
+            + lin(&self.head_aim_ego_ang)
+            + lin(&self.head_aim_dist)
     }
 
     pub fn param_count(&self) -> usize {
@@ -693,19 +712,11 @@ impl SpatialGRUActorCritic {
     }
 
     #[inline]
-    fn clamped_aim_stds(&self) -> (f32, f32) {
-        (
-            self.aim_log_std[0].clamp(-3.55, -1.90).exp(),
-            self.aim_log_std[1].clamp(-3.20, -1.75).exp(),
-        )
-    }
-
-    #[inline]
     pub fn eval_aim_conditioned(
         &self,
         aim_ctx_pre: &[f32; AIM_HIDDEN_DIM],
         rune_act: u8,
-    ) -> ([f32; 2], [f32; 2]) {
+    ) -> ([f32; 2], [f32; N_REL_ANG_BINS], [f32; N_EGO_ANG_BINS], [f32; N_DIST_BINS]) {
         let ra = (rune_act as usize).min(RUNE_ACTION_COUNT - 1);
         let emb = &self.aim_rune_emb[ra * AIM_HIDDEN_DIM..(ra + 1) * AIM_HIDDEN_DIM];
         let mut hid = [0.0_f32; AIM_HIDDEN_DIM];
@@ -713,10 +724,46 @@ impl SpatialGRUActorCritic {
             hid[k] = silu(aim_ctx_pre[k] + emb[k]);
         }
         let mut mode_logits = [0.0_f32; 2];
-        let mut u_raw = [0.0_f32; 2];
+        let mut rel_logits = [0.0_f32; N_REL_ANG_BINS];
+        let mut ego_logits = [0.0_f32; N_EGO_ANG_BINS];
+        let mut dist_logits = [0.0_f32; N_DIST_BINS];
         self.head_aim_mode.forward(&hid, &mut mode_logits);
-        self.head_aim.forward(&hid, &mut u_raw);
-        (mode_logits, [fast_tanh(u_raw[0]), fast_tanh(u_raw[1])])
+        self.head_aim_ang.forward(&hid, &mut rel_logits);
+        self.head_aim_ego_ang.forward(&hid, &mut ego_logits);
+        self.head_aim_dist.forward(&hid, &mut dist_logits);
+        (mode_logits, rel_logits, ego_logits, dist_logits)
+    }
+
+    #[inline]
+    fn sample_discrete_aim<R: Rng>(
+        &self,
+        scalar: &[f32; SCALAR_OBS_DIM],
+        aim_ctx_pre: &[f32; AIM_HIDDEN_DIM],
+        rune_act: u8,
+        rng: &mut R,
+    ) -> (u8, u8, u8, f32, f32, f32) {
+        let (mode_l, rel_l, ego_l, dist_l) = self.eval_aim_conditioned(aim_ctx_pre, rune_act);
+        let p_mode = softmax2(mode_l);
+        let p_rel = softmax_fixed::<N_REL_ANG_BINS>(&rel_l);
+        let p_ego = softmax_fixed::<N_EGO_ANG_BINS>(&ego_l);
+        let p_dist = softmax_fixed::<N_DIST_BINS>(&dist_l);
+
+        let aim_mode = sample_cat(&p_mode, rng) as u8;
+        let ang_bin = if aim_mode == 0 {
+            sample_cat(&p_rel, rng) as u8
+        } else {
+            sample_cat(&p_ego, rng) as u8
+        };
+        let dist_bin = sample_cat(&p_dist, rng) as u8;
+        let aim_lp = p_mode[aim_mode as usize].max(1e-8).ln()
+            + if aim_mode == 0 {
+                p_rel[ang_bin as usize].max(1e-8).ln()
+            } else {
+                p_ego[ang_bin as usize].max(1e-8).ln()
+            }
+            + p_dist[dist_bin as usize].max(1e-8).ln();
+        let (aim_dx, aim_dy) = decode_discrete_polar_aim(scalar, aim_mode, ang_bin, dist_bin);
+        (aim_mode, ang_bin, dist_bin, aim_lp, aim_dx, aim_dy)
     }
 
     pub fn forward_actor_from_pooled(
@@ -758,7 +805,15 @@ impl SpatialGRUActorCritic {
         self.head_move.forward(h, &mut logits_move);
         self.head_jump.forward(h, &mut logits_jump);
         self.head_rune.forward(h, &mut logits_rune);
-        let (aim_mode_logits, aim_mean) = self.eval_aim_conditioned(&aim_ctx_pre, 0);
+        let (aim_mode_logits, rel_l, ego_l, dist_l) = self.eval_aim_conditioned(&aim_ctx_pre, 0);
+        let g_mode = u8::from(aim_mode_logits[1] > aim_mode_logits[0]);
+        let g_ang = if g_mode == 0 {
+            argmax_slice(&rel_l) as u8
+        } else {
+            argmax_slice(&ego_l) as u8
+        };
+        let g_dist = argmax_slice(&dist_l) as u8;
+        let (ax, ay) = decode_discrete_polar_aim(scalar, g_mode, g_ang, g_dist);
 
         ForwardOutV2 {
             spatial_pool: *spatial_pool,
@@ -768,7 +823,7 @@ impl SpatialGRUActorCritic {
             gru_cache,
             aim_ctx_pre,
             aim_mode_logits,
-            aim_mean,
+            aim_mean: [ax, ay],
             logits_move,
             logits_jump,
             logits_rune,
@@ -818,8 +873,8 @@ impl SpatialGRUActorCritic {
         self.critic_value_priv(obs, &[0.0_f32; PRIV_CRITIC_DIM], h_prev)
     }
 
-    /// Evaluation policy: autoregressive `rune_act`-conditioned exact mean aim (zero aim jitter!) + sharp low-temperature (T=0.30) masked discrete sampling.
-    /// Runs ONLY Actor (zero Critic overhead!).
+    /// Evaluation policy: autoregressive `rune_act`-conditioned greedy discrete polar aim (zero aim jitter!)
+    /// + sharp low-temperature (T=0.30) masked discrete sampling.
     pub fn act_eval<R: Rng>(
         &self,
         obs: &SpatialObservation,
@@ -843,9 +898,15 @@ impl SpatialGRUActorCritic {
         let move_dir = sample_cat(&p_move, rng) as u8;
         let jump = sample_cat(&p_jump, rng) as u8;
         let rune_act = sample_cat(&p_rune, rng) as u8;
-        let (mode_logits, u_mean) = self.eval_aim_conditioned(&out.aim_ctx_pre, rune_act);
-        let aim_mode = u8::from(mode_logits[1] > mode_logits[0]);
-        let (aim_dx, aim_dy) = decode_hybrid_aim(&obs.scalar, aim_mode, u_mean[0], u_mean[1]);
+        let (mode_l, rel_l, ego_l, dist_l) = self.eval_aim_conditioned(&out.aim_ctx_pre, rune_act);
+        let aim_mode = u8::from(mode_l[1] > mode_l[0]);
+        let ang_bin = if aim_mode == 0 {
+            argmax_slice(&rel_l) as u8
+        } else {
+            argmax_slice(&ego_l) as u8
+        };
+        let dist_bin = argmax_slice(&dist_l) as u8;
+        let (aim_dx, aim_dy) = decode_discrete_polar_aim(&obs.scalar, aim_mode, ang_bin, dist_bin);
         let act = SingleHandAction {
             aim_dx,
             aim_dy,
@@ -874,18 +935,9 @@ impl SpatialGRUActorCritic {
         let jump = sample_cat(&p_jump, rng) as u8;
         let rune_act = sample_cat(&p_rune, rng) as u8;
 
-        let (mode_logits, u_mean) = self.eval_aim_conditioned(&out.aim_ctx_pre, rune_act);
-        let p_mode = softmax2(mode_logits);
-        let aim_mode = sample_cat(&p_mode, rng) as u8;
-        let (std0, std1) = self.clamped_aim_stds();
-        let (n0, n1) = box_muller(rng);
-        let u0 = (u_mean[0] + n0 * std0).clamp(-1.0, 1.0);
-        let u1 = (u_mean[1] + n1 * std1).clamp(-1.0, 1.0);
-        let (aim_dx, aim_dy) = decode_hybrid_aim(&obs.scalar, aim_mode, u0, u1);
-
-        let lp = p_mode[aim_mode as usize].max(1e-8).ln()
-            + gaussian_log_prob(u0, u_mean[0], std0)
-            + gaussian_log_prob(u1, u_mean[1], std1)
+        let (_m, _a, _d, aim_lp, aim_dx, aim_dy) =
+            self.sample_discrete_aim(&obs.scalar, &out.aim_ctx_pre, rune_act, rng);
+        let lp = aim_lp
             + p_move[move_dir as usize].max(1e-8).ln()
             + p_jump[jump as usize].max(1e-8).ln()
             + p_rune[rune_act as usize].max(1e-8).ln();
@@ -902,7 +954,7 @@ impl SpatialGRUActorCritic {
     }
 
     /// Samples an action with independent Actor and Asymmetric Critic (`priv_critic` + `h_prev_critic`),
-    /// autoregressive `rune_act`-conditioned Hybrid Target-Relative Polar Aim,
+    /// autoregressive `rune_act`-conditioned Factored Discrete Polar Aim,
     /// including aim log-prob ONLY when `is_directional_cast(rune_act, buf_runes)` is true.
     pub fn sample_action_decoupled_priv<R: Rng>(
         &self,
@@ -927,23 +979,15 @@ impl SpatialGRUActorCritic {
         let jump = sample_cat(&p_jump, rng) as u8;
         let rune_act = sample_cat(&p_rune, rng) as u8;
 
-        let (mode_logits, u_mean) = self.eval_aim_conditioned(&out.aim_ctx_pre, rune_act);
-        let p_mode = softmax2(mode_logits);
-        let aim_mode = sample_cat(&p_mode, rng) as u8;
-        let (std0, std1) = self.clamped_aim_stds();
-        let (n0, n1) = box_muller(rng);
-        let u0 = (u_mean[0] + n0 * std0).clamp(-1.0, 1.0);
-        let u1 = (u_mean[1] + n1 * std1).clamp(-1.0, 1.0);
-        let (aim_dx, aim_dy) = decode_hybrid_aim(&obs.scalar, aim_mode, u0, u1);
+        let (aim_mode, ang_bin, dist_bin, aim_lp, aim_dx, aim_dy) =
+            self.sample_discrete_aim(&obs.scalar, &out.aim_ctx_pre, rune_act, rng);
 
         let aim_active = is_directional_cast(rune_act, buf_runes);
         let mut lp = p_move[move_dir as usize].max(1e-8).ln()
             + p_jump[jump as usize].max(1e-8).ln()
             + p_rune[rune_act as usize].max(1e-8).ln();
         if aim_active {
-            lp += p_mode[aim_mode as usize].max(1e-8).ln()
-                + gaussian_log_prob(u0, u_mean[0], std0)
-                + gaussian_log_prob(u1, u_mean[1], std1);
+            lp += aim_lp;
         }
 
         SampledStepV2 {
@@ -962,8 +1006,8 @@ impl SpatialGRUActorCritic {
             spatial_pool: out.spatial_pool,
             aim_active,
             aim_mode,
-            aim_u0: u0,
-            aim_u1: u1,
+            aim_ang_bin: ang_bin,
+            aim_dist_bin: dist_bin,
         }
     }
 
@@ -1053,8 +1097,6 @@ impl SpatialGRUActorCritic {
         self.head_rune.forward_batch4(&feats, &mut logits_rune);
         let (vs, _) = self.critic.forward_batch4(&pools, obs, &[[0.0_f32; PRIV_CRITIC_DIM]; 4], h_prevs);
 
-        let (std0, std1) = self.clamped_aim_stds();
-
         let mut acts = [SingleHandAction::default(); 4];
         let mut lps = [0.0_f32; 4];
 
@@ -1067,17 +1109,10 @@ impl SpatialGRUActorCritic {
             let jump = sample_cat(&p_jump, rng) as u8;
             let rune_act = sample_cat(&p_rune, rng) as u8;
 
-            let (mode_logits, u_mean) = self.eval_aim_conditioned(&aim_ctx_pres[b], rune_act);
-            let p_mode = softmax2(mode_logits);
-            let aim_mode = sample_cat(&p_mode, rng) as u8;
-            let (n0, n1) = box_muller(rng);
-            let u0 = (u_mean[0] + n0 * std0).clamp(-1.0, 1.0);
-            let u1 = (u_mean[1] + n1 * std1).clamp(-1.0, 1.0);
-            let (aim_dx, aim_dy) = decode_hybrid_aim(&obs[b].scalar, aim_mode, u0, u1);
+            let (_m, _a, _d, aim_lp, aim_dx, aim_dy) =
+                self.sample_discrete_aim(&obs[b].scalar, &aim_ctx_pres[b], rune_act, rng);
 
-            lps[b] = p_mode[aim_mode as usize].max(1e-8).ln()
-                + gaussian_log_prob(u0, u_mean[0], std0)
-                + gaussian_log_prob(u1, u_mean[1], std1)
+            lps[b] = aim_lp
                 + p_move[move_dir as usize].max(1e-8).ln()
                 + p_jump[jump as usize].max(1e-8).ln()
                 + p_rune[rune_act as usize].max(1e-8).ln();
@@ -1143,14 +1178,18 @@ impl SpatialGRUActorCritic {
         let mut aim_hid_pre = vec![0.0_f32; mb * AIM_HIDDEN_DIM];
         let mut aim_hid = vec![0.0_f32; mb * AIM_HIDDEN_DIM];
         let mut l_aim_mode = vec![0.0_f32; mb * 2];
-        let mut aim_raw = vec![0.0_f32; mb * 2];
+        let mut l_rel_ang = vec![0.0_f32; mb * N_REL_ANG_BINS];
+        let mut l_ego_ang = vec![0.0_f32; mb * N_EGO_ANG_BINS];
+        let mut l_dist = vec![0.0_f32; mb * N_DIST_BINS];
         let mut l_move = vec![0.0_f32; mb * 3];
         let mut l_jump = vec![0.0_f32; mb * 2];
         let mut l_rune = vec![0.0_f32; mb * RUNE_ACTION_COUNT];
         let mut val_raw = vec![0.0_f32; mb * N_VALUE_BINS];
 
         let mut d_aim_mode = vec![0.0_f32; mb * 2];
-        let mut d_aim = vec![0.0_f32; mb * 2];
+        let mut d_rel_ang = vec![0.0_f32; mb * N_REL_ANG_BINS];
+        let mut d_ego_ang = vec![0.0_f32; mb * N_EGO_ANG_BINS];
+        let mut d_dist = vec![0.0_f32; mb * N_DIST_BINS];
         let mut d_aim_hid = vec![0.0_f32; mb * AIM_HIDDEN_DIM];
         let mut d_aim_ctx_pre = vec![0.0_f32; mb * AIM_HIDDEN_DIM];
         let mut d_move = vec![0.0_f32; mb * 3];
@@ -1246,19 +1285,24 @@ impl SpatialGRUActorCritic {
                     }
                 }
                 gemm_fwd_bias(&aim_hid, m, AIM_HIDDEN_DIM, &self.head_aim_mode.w, &self.head_aim_mode.b, 2, &mut l_aim_mode);
-                gemm_fwd_bias(&aim_hid, m, AIM_HIDDEN_DIM, &self.head_aim.w, &self.head_aim.b, 2, &mut aim_raw);
+                gemm_fwd_bias(&aim_hid, m, AIM_HIDDEN_DIM, &self.head_aim_ang.w, &self.head_aim_ang.b, N_REL_ANG_BINS, &mut l_rel_ang);
+                gemm_fwd_bias(&aim_hid, m, AIM_HIDDEN_DIM, &self.head_aim_ego_ang.w, &self.head_aim_ego_ang.b, N_EGO_ANG_BINS, &mut l_ego_ang);
+                gemm_fwd_bias(&aim_hid, m, AIM_HIDDEN_DIM, &self.head_aim_dist.w, &self.head_aim_dist.b, N_DIST_BINS, &mut l_dist);
 
                 d_rune[..m * RUNE_ACTION_COUNT].fill(0.0);
+                d_rel_ang[..m * N_REL_ANG_BINS].fill(0.0);
+                d_ego_ang[..m * N_EGO_ANG_BINS].fill(0.0);
                 for s in 0..m {
                     let smp = &samples[indices[start + s]];
-                    let (t_mode, t_u0, t_u1) = encode_hybrid_aim_target(
+                    let (t_mode, t_ang, t_dist) = encode_discrete_polar_aim_target(
                         &smp.scalar,
                         smp.target_action.aim_dx,
                         smp.target_action.aim_dy,
                     );
                     let p_aim_mode = softmax2([l_aim_mode[s * 2], l_aim_mode[s * 2 + 1]]);
-                    let m0 = fast_tanh(aim_raw[s * 2]);
-                    let m1 = fast_tanh(aim_raw[s * 2 + 1]);
+                    let p_rel = softmax_fixed::<N_REL_ANG_BINS>(&l_rel_ang[s * N_REL_ANG_BINS..(s + 1) * N_REL_ANG_BINS]);
+                    let p_ego = softmax_fixed::<N_EGO_ANG_BINS>(&l_ego_ang[s * N_EGO_ANG_BINS..(s + 1) * N_EGO_ANG_BINS]);
+                    let p_dist = softmax_fixed::<N_DIST_BINS>(&l_dist[s * N_DIST_BINS..(s + 1) * N_DIST_BINS]);
                     let p_move = softmax3([l_move[s * 3], l_move[s * 3 + 1], l_move[s * 3 + 2]], &[true, true, true]);
                     let p_jump = softmax2([l_jump[s * 2], l_jump[s * 2 + 1]]);
                     let lr_arr: &[f32; RUNE_ACTION_COUNT] = l_rune[s * RUNE_ACTION_COUNT..(s + 1) * RUNE_ACTION_COUNT].try_into().unwrap();
@@ -1268,26 +1312,42 @@ impl SpatialGRUActorCritic {
                     let t_jump = (smp.target_action.jump as usize).min(1);
                     let t_rune = (smp.target_action.rune_act as usize).min(RUNE_ACTION_COUNT - 1);
 
+                    let ang_ce = if t_mode == 0 {
+                        -p_rel[t_ang as usize].max(1e-8).ln()
+                    } else {
+                        -p_ego[t_ang as usize].max(1e-8).ln()
+                    };
                     let ce = -p_move[t_move].max(1e-8).ln()
                         - p_jump[t_jump].max(1e-8).ln()
                         - 2.0 * p_rune[t_rune].max(1e-8).ln()
-                        - p_aim_mode[t_mode as usize].max(1e-8).ln();
-                    let ae0 = m0 - t_u0;
-                    let ae1 = m1 - t_u1;
-                    ep_loss += ce + 5.0 * (ae0 * ae0 + ae1 * ae1);
+                        - p_aim_mode[t_mode as usize].max(1e-8).ln()
+                        + 2.0 * ang_ce
+                        - p_dist[t_dist as usize].max(1e-8).ln();
+                    ep_loss += ce;
 
                     let pred_rune = p_rune.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i).unwrap_or(0);
                     if pred_rune == t_rune {
                         ep_correct += 1;
                     }
 
-                    let aim_w = if t_rune == 1 { 20.0 } else { 8.0 };
+                    let ang_w = if t_rune == 1 { 4.5 } else { 2.0 };
+                    let dist_w = if t_rune == 1 { 2.5 } else { 1.0 };
                     let mode_w = if t_rune == 1 { 3.0 } else { 1.0 };
                     for i in 0..2 {
                         d_aim_mode[s * 2 + i] = mode_w * (p_aim_mode[i] - f32::from(i == t_mode as usize)) * inv_c;
                     }
-                    d_aim[s * 2] = aim_w * ae0 * (1.0 - m0 * m0) * inv_c;
-                    d_aim[s * 2 + 1] = aim_w * ae1 * (1.0 - m1 * m1) * inv_c;
+                    if t_mode == 0 {
+                        for i in 0..N_REL_ANG_BINS {
+                            d_rel_ang[s * N_REL_ANG_BINS + i] = ang_w * (p_rel[i] - f32::from(i == t_ang as usize)) * inv_c;
+                        }
+                    } else {
+                        for i in 0..N_EGO_ANG_BINS {
+                            d_ego_ang[s * N_EGO_ANG_BINS + i] = ang_w * (p_ego[i] - f32::from(i == t_ang as usize)) * inv_c;
+                        }
+                    }
+                    for i in 0..N_DIST_BINS {
+                        d_dist[s * N_DIST_BINS + i] = dist_w * (p_dist[i] - f32::from(i == t_dist as usize)) * inv_c;
+                    }
                     let jump_w = if t_jump == 1 { 5.0 } else { 1.0 };
                     let rune_w = if t_rune == 1 { 4.5 } else if t_rune > 0 { 3.5 } else { 1.0 };
                     for i in 0..3 { d_move[s * 3 + i] = 1.5 * (p_move[i] - f32::from(i == t_move)) * inv_c; }
@@ -1318,21 +1378,20 @@ impl SpatialGRUActorCritic {
                 let off_aim_emb = cursor;
                 cursor += self.aim_rune_emb.len();
                 d_aim_hid[..m * AIM_HIDDEN_DIM].fill(0.0);
-                {
-                    let wl = self.head_aim_mode.w.len();
-                    let bl = self.head_aim_mode.b.len();
-                    let (gw, gb) = grads_a[cursor..cursor + wl + bl].split_at_mut(wl);
-                    gemm_bwd(&aim_hid, &d_aim_mode, m, AIM_HIDDEN_DIM, &self.head_aim_mode.w, 2, Some(&mut d_aim_hid), gw, gb);
-                    cursor += wl + bl;
+                macro_rules! bp_aim_sub {
+                    ($layer:expr, $dy:expr, $od:expr) => {{
+                        let wl = $layer.w.len();
+                        let bl = $layer.b.len();
+                        let (gw, gb) = grads_a[cursor..cursor + wl + bl].split_at_mut(wl);
+                        gemm_bwd(&aim_hid, &$dy, m, AIM_HIDDEN_DIM, &$layer.w, $od, Some(&mut d_aim_hid), gw, gb);
+                        cursor += wl + bl;
+                    }};
                 }
-                {
-                    let wl = self.head_aim.w.len();
-                    let bl = self.head_aim.b.len();
-                    let (gw, gb) = grads_a[cursor..cursor + wl + bl].split_at_mut(wl);
-                    gemm_bwd(&aim_hid, &d_aim, m, AIM_HIDDEN_DIM, &self.head_aim.w, 2, Some(&mut d_aim_hid), gw, gb);
-                    cursor += wl + bl;
-                }
-                let _ = cursor + 2;
+                bp_aim_sub!(self.head_aim_mode, d_aim_mode, 2);
+                bp_aim_sub!(self.head_aim_ang, d_rel_ang, N_REL_ANG_BINS);
+                bp_aim_sub!(self.head_aim_ego_ang, d_ego_ang, N_EGO_ANG_BINS);
+                bp_aim_sub!(self.head_aim_dist, d_dist, N_DIST_BINS);
+                let _ = cursor;
                 for s in 0..m {
                     let ra = (samples[indices[start + s]].target_action.rune_act as usize).min(RUNE_ACTION_COUNT - 1);
                     let off = s * AIM_HIDDEN_DIM;
@@ -1592,14 +1651,18 @@ impl SpatialGRUActorCritic {
         let mut aim_hid_pre = vec![0.0_f32; mb * AIM_HIDDEN_DIM];
         let mut aim_hid = vec![0.0_f32; mb * AIM_HIDDEN_DIM];
         let mut l_aim_mode = vec![0.0_f32; mb * 2];
-        let mut aim_raw = vec![0.0_f32; mb * 2];
+        let mut l_rel_ang = vec![0.0_f32; mb * N_REL_ANG_BINS];
+        let mut l_ego_ang = vec![0.0_f32; mb * N_EGO_ANG_BINS];
+        let mut l_dist = vec![0.0_f32; mb * N_DIST_BINS];
         let mut l_move = vec![0.0_f32; mb * 3];
         let mut l_jump = vec![0.0_f32; mb * 2];
         let mut l_rune = vec![0.0_f32; mb * RUNE_ACTION_COUNT];
         let mut val_raw = vec![0.0_f32; mb * N_VALUE_BINS];
 
         let mut d_aim_mode = vec![0.0_f32; mb * 2];
-        let mut d_aim = vec![0.0_f32; mb * 2];
+        let mut d_rel_ang = vec![0.0_f32; mb * N_REL_ANG_BINS];
+        let mut d_ego_ang = vec![0.0_f32; mb * N_EGO_ANG_BINS];
+        let mut d_dist = vec![0.0_f32; mb * N_DIST_BINS];
         let mut d_aim_hid = vec![0.0_f32; mb * AIM_HIDDEN_DIM];
         let mut d_aim_ctx_pre = vec![0.0_f32; mb * AIM_HIDDEN_DIM];
         let mut d_move = vec![0.0_f32; mb * 3];
@@ -1708,9 +1771,15 @@ impl SpatialGRUActorCritic {
                     }
                 }
                 gemm_fwd_bias(&aim_hid, m, AIM_HIDDEN_DIM, &self.head_aim_mode.w, &self.head_aim_mode.b, 2, &mut l_aim_mode);
-                gemm_fwd_bias(&aim_hid, m, AIM_HIDDEN_DIM, &self.head_aim.w, &self.head_aim.b, 2, &mut aim_raw);
+                gemm_fwd_bias(&aim_hid, m, AIM_HIDDEN_DIM, &self.head_aim_ang.w, &self.head_aim_ang.b, N_REL_ANG_BINS, &mut l_rel_ang);
+                gemm_fwd_bias(&aim_hid, m, AIM_HIDDEN_DIM, &self.head_aim_ego_ang.w, &self.head_aim_ego_ang.b, N_EGO_ANG_BINS, &mut l_ego_ang);
+                gemm_fwd_bias(&aim_hid, m, AIM_HIDDEN_DIM, &self.head_aim_dist.w, &self.head_aim_dist.b, N_DIST_BINS, &mut l_dist);
 
-                let (std0, std1) = self.clamped_aim_stds();
+                d_rel_ang[..m * N_REL_ANG_BINS].fill(0.0);
+                d_ego_ang[..m * N_EGO_ANG_BINS].fill(0.0);
+                d_dist[..m * N_DIST_BINS].fill(0.0);
+                d_aim_mode[..m * 2].fill(0.0);
+
                 let ent_w_move = -cfg.entropy_coef / count;
                 let inv_ln_rune = 1.0 / (RUNE_ACTION_COUNT as f32).ln();
                 let aim_active_cnt = (0..m).filter(|&s| batch[start + s].aim_active).count();
@@ -1719,8 +1788,6 @@ impl SpatialGRUActorCritic {
                 } else {
                     1.0
                 };
-                let mut d_log_std0 = 0.0_f32;
-                let mut d_log_std1 = 0.0_f32;
                 let mut mb_ploss = 0.0_f32;
                 let mut mb_ent = 0.0_f32;
 
@@ -1728,8 +1795,9 @@ impl SpatialGRUActorCritic {
                     let tr = &batch[start + s];
                     let adv = advantages[start + s];
                     let p_mode = softmax2([l_aim_mode[s * 2], l_aim_mode[s * 2 + 1]]);
-                    let m0 = fast_tanh(aim_raw[s * 2]);
-                    let m1 = fast_tanh(aim_raw[s * 2 + 1]);
+                    let p_rel = softmax_fixed::<N_REL_ANG_BINS>(&l_rel_ang[s * N_REL_ANG_BINS..(s + 1) * N_REL_ANG_BINS]);
+                    let p_ego = softmax_fixed::<N_EGO_ANG_BINS>(&l_ego_ang[s * N_EGO_ANG_BINS..(s + 1) * N_EGO_ANG_BINS]);
+                    let p_dist = softmax_fixed::<N_DIST_BINS>(&l_dist[s * N_DIST_BINS..(s + 1) * N_DIST_BINS]);
                     let p_move = softmax3([l_move[s * 3], l_move[s * 3 + 1], l_move[s * 3 + 2]], &[true, true, true]);
                     let p_jump = softmax2([l_jump[s * 2], l_jump[s * 2 + 1]]);
                     let lr_arr: &[f32; RUNE_ACTION_COUNT] = l_rune[s * RUNE_ACTION_COUNT..(s + 1) * RUNE_ACTION_COUNT].try_into().unwrap();
@@ -1740,8 +1808,12 @@ impl SpatialGRUActorCritic {
                         + p_rune[tr.action.rune_act as usize].max(1e-8).ln();
                     if tr.aim_active {
                         new_lp += p_mode[(tr.aim_mode as usize).min(1)].max(1e-8).ln()
-                            + gaussian_log_prob(tr.aim_u0, m0, std0)
-                            + gaussian_log_prob(tr.aim_u1, m1, std1);
+                            + if tr.aim_mode == 0 {
+                                p_rel[(tr.aim_ang_bin as usize).min(N_REL_ANG_BINS - 1)].max(1e-8).ln()
+                            } else {
+                                p_ego[(tr.aim_ang_bin as usize).min(N_EGO_ANG_BINS - 1)].max(1e-8).ln()
+                            }
+                            + p_dist[(tr.aim_dist_bin as usize).min(N_DIST_BINS - 1)].max(1e-8).ln();
                     }
 
                     let log_ratio = (new_lp - tr.log_prob).clamp(-10.0, 10.0);
@@ -1762,22 +1834,32 @@ impl SpatialGRUActorCritic {
 
                     if tr.aim_active {
                         let d_lp_aim = d_lp * aim_scale;
-                        let ent_w_mode = -0.25 * cfg.entropy_coef * aim_scale / count;
-                        cat_logit_grad_slice(&p_mode, (tr.aim_mode as usize).min(1), d_lp_aim, ent_w_mode, &mut d_aim_mode[s * 2..(s + 1) * 2]);
-                        let err0 = (tr.aim_u0 - m0) / (std0 * std0);
-                        let err1 = (tr.aim_u1 - m1) / (std1 * std1);
-                        d_aim[s * 2] = (d_lp_aim * err0 * (1.0 - m0 * m0)).clamp(-0.5, 0.5);
-                        d_aim[s * 2 + 1] = (d_lp_aim * err1 * (1.0 - m1 * m1)).clamp(-0.5, 0.5);
-                        let inv_aim = 1.0 / (aim_active_cnt.max(1) as f32);
-                        d_log_std0 += d_lp_aim * ((tr.aim_u0 - m0).powi(2) / (std0 * std0) - 1.0)
-                            + 0.001 * (self.aim_log_std[0] - (-3.05)) * inv_aim;
-                        d_log_std1 += d_lp_aim * ((tr.aim_u1 - m1).powi(2) / (std1 * std1) - 1.0)
-                            + 0.001 * (self.aim_log_std[1] - (-2.75)) * inv_aim;
-                    } else {
-                        d_aim_mode[s * 2] = 0.0;
-                        d_aim_mode[s * 2 + 1] = 0.0;
-                        d_aim[s * 2] = 0.0;
-                        d_aim[s * 2 + 1] = 0.0;
+                        let ent_w_aim = -0.20 * cfg.entropy_coef * aim_scale / count;
+                        cat_logit_grad_slice(&p_mode, (tr.aim_mode as usize).min(1), d_lp_aim, ent_w_aim, &mut d_aim_mode[s * 2..(s + 1) * 2]);
+                        cat_logit_grad_slice(
+                            &p_dist,
+                            (tr.aim_dist_bin as usize).min(N_DIST_BINS - 1),
+                            d_lp_aim,
+                            ent_w_aim,
+                            &mut d_dist[s * N_DIST_BINS..(s + 1) * N_DIST_BINS],
+                        );
+                        if tr.aim_mode == 0 {
+                            cat_logit_grad_slice(
+                                &p_rel,
+                                (tr.aim_ang_bin as usize).min(N_REL_ANG_BINS - 1),
+                                d_lp_aim,
+                                ent_w_aim,
+                                &mut d_rel_ang[s * N_REL_ANG_BINS..(s + 1) * N_REL_ANG_BINS],
+                            );
+                        } else {
+                            cat_logit_grad_slice(
+                                &p_ego,
+                                (tr.aim_ang_bin as usize).min(N_EGO_ANG_BINS - 1),
+                                d_lp_aim,
+                                ent_w_aim,
+                                &mut d_ego_ang[s * N_EGO_ANG_BINS..(s + 1) * N_EGO_ANG_BINS],
+                            );
+                        }
                     }
 
                     // Sparse-mask entropy scaling: don't force CLEAR on [Idle, CLEAR] or <=3 action states!
@@ -1812,22 +1894,20 @@ impl SpatialGRUActorCritic {
                 let off_aim_emb = cursor;
                 cursor += self.aim_rune_emb.len();
                 d_aim_hid[..m * AIM_HIDDEN_DIM].fill(0.0);
-                {
-                    let wl = self.head_aim_mode.w.len();
-                    let bl = self.head_aim_mode.b.len();
-                    let (gw, gb) = grads_a[cursor..cursor + wl + bl].split_at_mut(wl);
-                    gemm_bwd(&aim_hid, &d_aim_mode, m, AIM_HIDDEN_DIM, &self.head_aim_mode.w, 2, Some(&mut d_aim_hid), gw, gb);
-                    cursor += wl + bl;
+                macro_rules! bp_aim_head {
+                    ($layer:expr, $dy:expr, $od:expr) => {{
+                        let wl = $layer.w.len();
+                        let bl = $layer.b.len();
+                        let (gw, gb) = grads_a[cursor..cursor + wl + bl].split_at_mut(wl);
+                        gemm_bwd(&aim_hid, &$dy, m, AIM_HIDDEN_DIM, &$layer.w, $od, Some(&mut d_aim_hid), gw, gb);
+                        cursor += wl + bl;
+                    }};
                 }
-                {
-                    let wl = self.head_aim.w.len();
-                    let bl = self.head_aim.b.len();
-                    let (gw, gb) = grads_a[cursor..cursor + wl + bl].split_at_mut(wl);
-                    gemm_bwd(&aim_hid, &d_aim, m, AIM_HIDDEN_DIM, &self.head_aim.w, 2, Some(&mut d_aim_hid), gw, gb);
-                    cursor += wl + bl;
-                }
-                grads_a[cursor] += d_log_std0;
-                grads_a[cursor + 1] += d_log_std1;
+                bp_aim_head!(self.head_aim_mode, d_aim_mode, 2);
+                bp_aim_head!(self.head_aim_ang, d_rel_ang, N_REL_ANG_BINS);
+                bp_aim_head!(self.head_aim_ego_ang, d_ego_ang, N_EGO_ANG_BINS);
+                bp_aim_head!(self.head_aim_dist, d_dist, N_DIST_BINS);
+                let _ = cursor;
                 for s in 0..m {
                     let off = s * AIM_HIDDEN_DIM;
                     if !batch[start + s].aim_active {
@@ -2117,10 +2197,9 @@ impl SpatialGRUActorCritic {
         step_lin!(self.aim_ctx);
         apply_slice(&mut self.aim_rune_emb, true);
         step_lin!(self.head_aim_mode);
-        step_lin!(self.head_aim);
-        apply_slice(&mut self.aim_log_std, false);
-        self.aim_log_std[0] = self.aim_log_std[0].clamp(-3.55, -1.90);
-        self.aim_log_std[1] = self.aim_log_std[1].clamp(-3.20, -1.75);
+        step_lin!(self.head_aim_ang);
+        step_lin!(self.head_aim_ego_ang);
+        step_lin!(self.head_aim_dist);
     }
 
     pub fn save_v2<P: AsRef<Path>>(&self, path: P) -> Result<(), String> {
@@ -2227,12 +2306,6 @@ pub fn softmax_masked_47(
 }
 
 #[inline]
-fn gaussian_log_prob(x: f32, mean: f32, std: f32) -> f32 {
-    let diff = (x - mean) / std;
-    -0.5 * diff * diff - std.ln() - 0.9189385
-}
-
-#[inline]
 fn entropy_slice(probs: &[f32]) -> f32 {
     let mut h = 0.0_f32;
     for &p in probs {
@@ -2265,14 +2338,6 @@ fn sample_cat<R: Rng>(probs: &[f32], rng: &mut R) -> usize {
         }
     }
     0
-}
-
-#[inline]
-fn box_muller<R: Rng>(rng: &mut R) -> (f32, f32) {
-    let u1 = rng.gen_range(1e-6_f32..1.0_f32);
-    let u2 = rng.gen_range(0.0_f32..std::f32::consts::TAU);
-    let r = (-2.0 * u1.ln()).sqrt();
-    (r * u2.cos(), r * u2.sin())
 }
 
 pub use softmax_masked_47 as softmax_masked_43;

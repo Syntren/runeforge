@@ -1892,7 +1892,6 @@ impl LeagueManager {
                 let mut local_rng = Xoshiro256PlusPlus::seed_from_u64(agent_seeds[i]);
                 let lr_i = 1.5e-3 * [0.90_f32, 1.0, 1.12, 0.82][i % 4];
                 let res = ag.policy.bc_supervised_update(&all_samples, lr_i, ep_cnt, 128, &mut local_rng);
-                ag.policy.aim_log_std = [-2.95, -2.65];
                 // Reset AdamW moments after supervised BC so PPO starts cleanly without stale CE momentum
                 ag.policy.reset_adam();
                 res
@@ -2204,8 +2203,8 @@ impl LeagueManager {
                     let mut vals = [0.0_f32; 4];
                     let mut aim_actives = [false; 4];
                     let mut aim_modes = [0u8; 4];
-                    let mut aim_u0s = [0.0_f32; 4];
-                    let mut aim_u1s = [0.0_f32; 4];
+                    let mut aim_ang_bins = [10u8; 4];
+                    let mut aim_dist_bins = [2u8; 4];
                     let mut was_alive = [false; 4];
                     let h_prev = env.h;
                     let h_prev_critic = env.h_critic;
@@ -2269,8 +2268,8 @@ impl LeagueManager {
                         vals[slot] = step.value;
                         aim_actives[slot] = step.aim_active;
                         aim_modes[slot] = step.aim_mode;
-                        aim_u0s[slot] = step.aim_u0;
-                        aim_u1s[slot] = step.aim_u1;
+                        aim_ang_bins[slot] = step.aim_ang_bin;
+                        aim_dist_bins[slot] = step.aim_dist_bin;
                         env.h[slot] = step.h_actor;
                         env.h_critic[slot] = step.h_critic;
                         inputs[slot] = step.action.to_mage_input(env.sim.mages[slot].x, env.sim.mages[slot].y);
@@ -2339,8 +2338,8 @@ impl LeagueManager {
                                 bootstrap_value,
                                 aim_active: aim_actives[slot],
                                 aim_mode: aim_modes[slot],
-                                aim_u0: aim_u0s[slot],
-                                aim_u1: aim_u1s[slot],
+                                aim_ang_bin: aim_ang_bins[slot],
+                                aim_dist_bin: aim_dist_bins[slot],
                                 advantage: 0.0,
                                 ret: 0.0,
                                 precomputed_gae: false,

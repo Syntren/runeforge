@@ -30,12 +30,14 @@ pub use ppo_v2::{
     GRU_DIM_V2,
 };
 pub use spatial::{
-    build_spatial_observation_into, compute_live_action_mask, decode_hybrid_aim,
-    encode_hybrid_aim_target, extract_nearest_enemy_rel, global_idx, local_idx, mirror_action,
+    build_spatial_observation_into, compute_live_action_mask, decode_discrete_polar_aim,
+    decode_hybrid_aim, encode_discrete_polar_aim_target, encode_hybrid_aim_target,
+    extract_nearest_enemy_rel, global_idx, local_idx, mirror_action, mirror_discrete_polar_bin,
     mirror_spatial_obs, pool_spatial_features, LiveActionMask, SpatialObservation,
-    AIM_RADIAL_REL_SPAN, CURSOR_BASE, FIELD_ENT_BASE, GLOBAL_CH, GLOBAL_H, GLOBAL_W,
-    LOCAL_CELL_WORLD, LOCAL_CH, LOCAL_H, LOCAL_W, MATTER_BASE, MAX_REL_AIM_RAD, OPP_BASE,
-    OPP_STRIDE, PROJ_BASE, SCALAR_OBS_DIM, SPATIAL_POOL_DIM,
+    AIM_RADIAL_REL_SPAN, CURSOR_BASE, EGO_DIST_FRACS, FIELD_ENT_BASE, GLOBAL_CH, GLOBAL_H,
+    GLOBAL_W, LOCAL_CELL_WORLD, LOCAL_CH, LOCAL_H, LOCAL_W, MATTER_BASE, MAX_REL_AIM_RAD,
+    N_DIST_BINS, N_EGO_ANG_BINS, N_REL_ANG_BINS, OPP_BASE, OPP_STRIDE, PROJ_BASE, REL_ANG_BINS_DEG,
+    REL_DIST_MULTS, SCALAR_OBS_DIM, SPATIAL_POOL_DIM,
 };
 pub use ppo::{
     fast_tanh, sigmoid, softmax2, softmax3, ForwardOut, GruCache, GruCell, LinearLayer, PolicyNet,
@@ -165,8 +167,8 @@ mod tests {
                 bootstrap_value: 0.0,
                 aim_active: act.rune_act == 1,
                 aim_mode: 0,
-                aim_u0: 0.0,
-                aim_u1: 0.0,
+                aim_ang_bin: 10,
+                aim_dist_bin: 2,
                 advantage: 0.0,
                 ret: 0.0,
                 precomputed_gae: false,
@@ -874,8 +876,8 @@ mod tests {
             bootstrap_value: boot,
             aim_active: false,
             aim_mode: 0,
-            aim_u0: 0.0,
-            aim_u1: 0.0,
+            aim_ang_bin: 10,
+            aim_dist_bin: 2,
             advantage: 0.0,
             ret: 0.0,
             precomputed_gae: false,
@@ -924,12 +926,12 @@ mod tests {
     fn test_aim_gradient_masked_when_aim_inactive() {
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(3210);
         let mut net = SpatialGRUActorCritic::new(&mut rng);
-        let aim_w_before = net.head_aim.w.clone();
-        let aim_b_before = net.head_aim.b.clone();
+        let aim_ang_w_before = net.head_aim_ang.w.clone();
+        let aim_ego_w_before = net.head_aim_ego_ang.w.clone();
+        let aim_dist_w_before = net.head_aim_dist.w.clone();
         let aim_ctx_before = net.aim_ctx.w.clone();
         let aim_emb_before = net.aim_rune_emb.clone();
         let aim_mode_w_before = net.head_aim_mode.w.clone();
-        let log_std_before = net.aim_log_std;
         let move_w_before = net.head_move.w.clone();
 
         // Pure Self->Shield & Wait/RunePush must be non-directional; Bolt->Fire & Self->Warp must be directional
@@ -971,8 +973,8 @@ mod tests {
                 bootstrap_value: 0.0,
                 aim_active: false,
                 aim_mode: 0,
-                aim_u0: 0.0,
-                aim_u1: 0.0,
+                aim_ang_bin: 10,
+                aim_dist_bin: 2,
                 advantage: if i % 2 == 0 { 1.5 } else { -1.5 },
                 ret: 1.0,
                 precomputed_gae: true,
@@ -985,12 +987,12 @@ mod tests {
             ..Default::default()
         };
         let _ = net.ppo_update_faer(&batch, &cfg);
-        assert_eq!(net.head_aim.w, aim_w_before, "head_aim.w must receive exact 0 gradient when aim_active==false");
-        assert_eq!(net.head_aim.b, aim_b_before, "head_aim.b must receive exact 0 gradient when aim_active==false");
+        assert_eq!(net.head_aim_ang.w, aim_ang_w_before, "head_aim_ang.w must receive exact 0 gradient when aim_active==false");
+        assert_eq!(net.head_aim_ego_ang.w, aim_ego_w_before, "head_aim_ego_ang.w must receive exact 0 gradient when aim_active==false");
+        assert_eq!(net.head_aim_dist.w, aim_dist_w_before, "head_aim_dist.w must receive exact 0 gradient when aim_active==false");
         assert_eq!(net.aim_ctx.w, aim_ctx_before, "aim_ctx.w must receive exact 0 gradient when aim_active==false");
         assert_eq!(net.aim_rune_emb, aim_emb_before, "aim_rune_emb must receive exact 0 gradient when aim_active==false");
         assert_eq!(net.head_aim_mode.w, aim_mode_w_before, "head_aim_mode.w must receive exact 0 gradient when aim_active==false");
-        assert_eq!(net.aim_log_std, log_std_before, "aim_log_std must receive exact 0 gradient when aim_active==false");
         assert_ne!(net.head_move.w, move_w_before, "Discrete heads must still train normally");
     }
 
@@ -1095,5 +1097,19 @@ mod tests {
         assert_eq!(m1, 1);
         let (rx1, ry1) = decode_hybrid_aim(&obs.scalar, m1, eu0, eu1);
         assert!((rx1 - (-0.5)).abs() < 1e-4 && (ry1 - 0.3).abs() < 1e-4);
+
+        // Discrete non-uniform polar bins mirror exactness
+        for a in 0..N_REL_ANG_BINS as u8 {
+            for d in 0..N_DIST_BINS as u8 {
+                let (ax, ay) = decode_discrete_polar_aim(&obs.scalar, 0, a, d);
+                let (axm, aym) = decode_discrete_polar_aim(&obs_m.scalar, 0, mirror_discrete_polar_bin(0, a), d);
+                assert!((axm + ax).abs() < 1e-4 && (aym - ay).abs() < 1e-4);
+            }
+        }
+        for e in 0..N_EGO_ANG_BINS as u8 {
+            let (ex, ey) = decode_discrete_polar_aim(&obs.scalar, 1, e, 2);
+            let (exm, eym) = decode_discrete_polar_aim(&obs_m.scalar, 1, mirror_discrete_polar_bin(1, e), 2);
+            assert!((exm + ex).abs() < 1e-4 && (eym - ey).abs() < 1e-4);
+        }
     }
 }

@@ -848,3 +848,108 @@ pub fn encode_hybrid_aim_target(
     }
     (1, aim_dx.clamp(-1.0, 1.0), aim_dy.clamp(-1.0, 1.0))
 }
+
+pub const N_REL_ANG_BINS: usize = 21;
+pub const N_DIST_BINS: usize = 5;
+pub const N_EGO_ANG_BINS: usize = 16;
+
+pub const REL_ANG_BINS_DEG: [f32; N_REL_ANG_BINS] = [
+    -52.0, -40.0, -30.0, -22.0, -16.0, -11.0, -7.5, -4.5, -2.5, -1.0, 0.0,
+    1.0, 2.5, 4.5, 7.5, 11.0, 16.0, 22.0, 30.0, 40.0, 52.0,
+];
+pub const REL_DIST_MULTS: [f32; N_DIST_BINS] = [0.45, 0.72, 1.00, 1.32, 1.65];
+pub const EGO_DIST_FRACS: [f32; N_DIST_BINS] = [0.25, 0.45, 0.65, 0.85, 1.00];
+
+#[inline]
+pub fn decode_discrete_polar_aim(
+    scalar: &[f32; SCALAR_OBS_DIM],
+    mode: u8,
+    ang_bin: u8,
+    dist_bin: u8,
+) -> (f32, f32) {
+    let d_idx = (dist_bin as usize).min(N_DIST_BINS - 1);
+    if mode == 0 {
+        let (ex, ey, has_enemy) = extract_nearest_enemy_rel(scalar);
+        if has_enemy {
+            let a_idx = (ang_bin as usize).min(N_REL_ANG_BINS - 1);
+            let r_enemy = (ex * ex + ey * ey).sqrt().clamp(36.0, CURSOR_MAX_RADIUS);
+            let base_theta = if ex.abs() + ey.abs() > 1e-4 { ey.atan2(ex) } else { 0.0 };
+            let theta = base_theta + REL_ANG_BINS_DEG[a_idx].to_radians();
+            let r = (r_enemy * REL_DIST_MULTS[d_idx]).clamp(36.0, CURSOR_MAX_RADIUS);
+            return (
+                (r * theta.cos() / CURSOR_MAX_RADIUS).clamp(-1.0, 1.0),
+                (r * theta.sin() / CURSOR_MAX_RADIUS).clamp(-1.0, 1.0),
+            );
+        }
+    }
+    let e_idx = (ang_bin as usize) % N_EGO_ANG_BINS;
+    let theta = (e_idx as f32) * (std::f32::consts::TAU / (N_EGO_ANG_BINS as f32));
+    let frac = EGO_DIST_FRACS[d_idx];
+    ((frac * theta.cos()).clamp(-1.0, 1.0), (frac * theta.sin()).clamp(-1.0, 1.0))
+}
+
+#[inline]
+pub fn encode_discrete_polar_aim_target(
+    scalar: &[f32; SCALAR_OBS_DIM],
+    aim_dx: f32,
+    aim_dy: f32,
+) -> (u8, u8, u8) {
+    let tx = aim_dx.clamp(-1.0, 1.0) * CURSOR_MAX_RADIUS;
+    let ty = aim_dy.clamp(-1.0, 1.0) * CURSOR_MAX_RADIUS;
+    let rt = (tx * tx + ty * ty).sqrt();
+    let t_theta = if tx.abs() + ty.abs() > 1e-4 { ty.atan2(tx) } else { 0.0 };
+    let (ex, ey, has_enemy) = extract_nearest_enemy_rel(scalar);
+    if has_enemy && rt >= 32.0 {
+        let r_enemy = (ex * ex + ey * ey).sqrt().clamp(36.0, CURSOR_MAX_RADIUS);
+        let base_theta = if ex.abs() + ey.abs() > 1e-4 { ey.atan2(ex) } else { 0.0 };
+        let dtheta_deg = wrap_angle_pi(t_theta - base_theta).to_degrees();
+        if dtheta_deg.abs() <= 54.0 {
+            let mut best_a = N_REL_ANG_BINS / 2;
+            let mut best_a_err = f32::MAX;
+            for (i, &deg) in REL_ANG_BINS_DEG.iter().enumerate() {
+                let err = (dtheta_deg - deg).abs();
+                if err < best_a_err {
+                    best_a_err = err;
+                    best_a = i;
+                }
+            }
+            let mult = rt / r_enemy;
+            let mut best_d = 2usize;
+            let mut best_d_err = f32::MAX;
+            for (i, &m) in REL_DIST_MULTS.iter().enumerate() {
+                let err = (mult - m).abs();
+                if err < best_d_err {
+                    best_d_err = err;
+                    best_d = i;
+                }
+            }
+            return (0, best_a as u8, best_d as u8);
+        }
+    }
+    let norm_t = if t_theta < 0.0 {
+        t_theta + std::f32::consts::TAU
+    } else {
+        t_theta
+    };
+    let e_bin = ((norm_t / std::f32::consts::TAU) * (N_EGO_ANG_BINS as f32)).round() as usize % N_EGO_ANG_BINS;
+    let r_frac = (rt / CURSOR_MAX_RADIUS).clamp(0.0, 1.0);
+    let mut best_d = 2usize;
+    let mut best_d_err = f32::MAX;
+    for (i, &f) in EGO_DIST_FRACS.iter().enumerate() {
+        let err = (r_frac - f).abs();
+        if err < best_d_err {
+            best_d_err = err;
+            best_d = i;
+        }
+    }
+    (1, e_bin as u8, best_d as u8)
+}
+
+#[inline]
+pub fn mirror_discrete_polar_bin(mode: u8, ang_bin: u8) -> u8 {
+    if mode == 0 {
+        ((N_REL_ANG_BINS - 1) - (ang_bin as usize).min(N_REL_ANG_BINS - 1)) as u8
+    } else {
+        ((N_EGO_ANG_BINS + N_EGO_ANG_BINS / 2 - (ang_bin as usize % N_EGO_ANG_BINS)) % N_EGO_ANG_BINS) as u8
+    }
+}

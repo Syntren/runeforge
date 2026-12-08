@@ -3,8 +3,10 @@ use crate::rl::obs::{SingleHandAction, PRIV_CRITIC_DIM};
 use crate::rl::ppo::{fast_tanh, sigmoid, softmax2, softmax3, LinearLayer, PpoStats, RlConfig};
 use crate::rl::spatial::{
     decode_discrete_polar_aim, encode_discrete_polar_aim_target, pool_spatial_features,
-    LiveActionMask, SpatialObservation, N_DIST_BINS, N_EGO_ANG_BINS, N_REL_ANG_BINS,
-    RUNE_BUF_SLOTS, RUNE_VOCAB_SIZE, SCALAR_OBS_DIM, SPATIAL_POOL_DIM,
+    LiveActionMask, SpatialObservation, FIELD_ENT_BASE, FIELD_ENT_STRIDE, GLOBAL_CH, LOCAL_CH,
+    MAX_OBS_FIELD_ENT, MAX_OBS_PROJ, N_DIST_BINS, N_EGO_ANG_BINS, N_REL_ANG_BINS, OPP_BASE,
+    OPP_STRIDE, PROJ_BASE, PROJ_STRIDE, RUNE_BUF_SLOTS, RUNE_VOCAB_SIZE, SCALAR_OBS_DIM,
+    SPATIAL_POOL_DIM,
 };
 use crate::runes::RUNE_ACTION_COUNT;
 use faer::linalg::matmul::matmul;
@@ -12,48 +14,42 @@ use faer::{Accum, MatMut, MatRef, Par};
 use rand::seq::SliceRandom;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::path::Path;
 
-pub const CHECKPOINT_VERSION_V2: u32 = 40; // v3.3.0 Exp 5: Decoupled Actor/Critic + HL-Gauss + Discrete Polar Aim + RuneBufSeq
-pub const SPATIAL_EMBED_DIM: usize = 48;
+pub const CHECKPOINT_VERSION_V2: u32 = 41; // v3.3.0 Exp 6b: 2x2 SpatialConv + DeepSets + Pre/Post-RMSNorm SwiGLU + 2-Layer minGRU(T-BPTT=32)
+pub const LOCAL_POOL_H: usize = 6;
+pub const LOCAL_POOL_W: usize = 8;
+pub const LOCAL_POOL_POS: usize = LOCAL_POOL_H * LOCAL_POOL_W; // 48
+pub const GLOBAL_POOL_H: usize = 4;
+pub const GLOBAL_POOL_W: usize = 8;
+pub const GLOBAL_POOL_POS: usize = GLOBAL_POOL_H * GLOBAL_POOL_W; // 32
+
+pub const LOCAL_CONV_OUT: usize = 16; // 2x2 stride-2 over [9, 6, 8] -> 5 * 16 = 80 (Top/Bot/Left/Right Max + GlobalAvg)
+pub const GLOBAL_CONV_OUT: usize = 8; // 2x2 stride-2 over [6, 4, 8] -> 5 * 8 = 40
+pub const SPATIAL_CONV_DIM: usize = 5 * LOCAL_CONV_OUT + 5 * GLOBAL_CONV_OUT; // 120
+
+pub const PROJ_ENC_DIM: usize = 16; // DeepSets Max+Mean -> 32
+pub const FIELD_ENC_DIM: usize = 12; // DeepSets Max+Mean -> 24
+pub const OPP_ENC_DIM: usize = 24; // DeepSets Max+Mean -> 48
+pub const ENTITY_POOL_DIM: usize = 2 * (PROJ_ENC_DIM + FIELD_ENC_DIM + OPP_ENC_DIM); // 104
+
+pub const CORE_SCALAR_DIM: usize = 60; // scalar[0..60]
+pub const TARGET0_RAW_DIM: usize = 40; // scalar[OPP_BASE..OPP_BASE+40]
 pub const BUF_TOKEN_DIM: usize = 8;
 pub const BUF_EMBED_DIM: usize = RUNE_BUF_SLOTS * BUF_TOKEN_DIM; // 64
-pub const FUSED_IN_DIM: usize = SCALAR_OBS_DIM + SPATIAL_EMBED_DIM + BUF_EMBED_DIM; // 384
-pub const CRITIC_FUSED_IN_DIM: usize = FUSED_IN_DIM + PRIV_CRITIC_DIM; // 400
+pub const FUSED_IN_DIM: usize =
+    CORE_SCALAR_DIM + TARGET0_RAW_DIM + SPATIAL_CONV_DIM + ENTITY_POOL_DIM + BUF_EMBED_DIM; // 388
+pub const CRITIC_FUSED_IN_DIM: usize = FUSED_IN_DIM + PRIV_CRITIC_DIM; // 404
+
 pub const MLP_DIM_V2: usize = 128;
-pub const GRU_DIM_V2: usize = 128;
+pub const SWIGLU_DIM_V2: usize = 192;
+pub const ACTOR_GRU_DIM: usize = 128;
+pub const ACTOR_GRU_LAYERS: usize = 2;
+pub const GRU_DIM_V2: usize = ACTOR_GRU_DIM * ACTOR_GRU_LAYERS; // 256 packed [h1(128), h2(128)]
+pub const CRITIC_DIM_V2: usize = 128;
 pub const AIM_HIDDEN_DIM: usize = 64;
-
-#[inline]
-fn init_buf_emb<R: Rng>(rng: &mut R) -> Vec<f32> {
-    let n = RUNE_VOCAB_SIZE * BUF_TOKEN_DIM;
-    let mut v = Vec::with_capacity(n);
-    for _ in 0..n {
-        v.push(rng.gen_range(-0.15..0.15));
-    }
-    v
-}
-
-#[inline]
-fn encode_buf_tokens(emb: &[f32], ids: &[u8; RUNE_BUF_SLOTS], out: &mut [f32]) {
-    for (slot, &id) in ids.iter().enumerate() {
-        let tok = (id as usize).min(RUNE_VOCAB_SIZE - 1);
-        let src = &emb[tok * BUF_TOKEN_DIM..(tok + 1) * BUF_TOKEN_DIM];
-        out[slot * BUF_TOKEN_DIM..(slot + 1) * BUF_TOKEN_DIM].copy_from_slice(src);
-    }
-}
-
-#[inline]
-fn bwd_buf_tokens(d_buf: &[f32], ids: &[u8; RUNE_BUF_SLOTS], grad_emb: &mut [f32]) {
-    for (slot, &id) in ids.iter().enumerate() {
-        let tok = (id as usize).min(RUNE_VOCAB_SIZE - 1);
-        let src = &d_buf[slot * BUF_TOKEN_DIM..(slot + 1) * BUF_TOKEN_DIM];
-        let dst = &mut grad_emb[tok * BUF_TOKEN_DIM..(tok + 1) * BUF_TOKEN_DIM];
-        for k in 0..BUF_TOKEN_DIM {
-            dst[k] += src[k];
-        }
-    }
-}
+pub const TBPTT_HORIZON: usize = 32;
 
 pub const N_VALUE_BINS: usize = 31;
 pub const VALUE_BIN_MIN: f32 = -4.2;
@@ -107,7 +103,10 @@ fn value_bin_center(k: usize) -> f32 {
 
 #[inline]
 pub fn hl_gauss_target(ret_real: f32, out: &mut [f32; N_VALUE_BINS]) {
-    let y = symlog(ret_real).clamp(VALUE_BIN_MIN + 0.5 * VALUE_BIN_WIDTH, VALUE_BIN_MAX - 0.5 * VALUE_BIN_WIDTH);
+    let y = symlog(ret_real).clamp(
+        VALUE_BIN_MIN + 0.5 * VALUE_BIN_WIDTH,
+        VALUE_BIN_MAX - 0.5 * VALUE_BIN_WIDTH,
+    );
     let inv_sig = 1.0 / HL_GAUSS_SIGMA;
     let mut prev_cdf = 0.0_f32;
     let mut sum = 0.0_f32;
@@ -196,6 +195,652 @@ fn hl_gauss_kl_and_grad(ret_real: f32, logits: &[f32], grad_scale: f32, d_logits
     kl.max(0.0)
 }
 
+#[inline]
+fn rms_norm_copy(src: &[f32], dst: &mut [f32]) -> f32 {
+    let n = src.len() as f32;
+    let ms = src.iter().map(|&x| x * x).sum::<f32>() / n;
+    let inv_rms = 1.0 / (ms + 1e-5).sqrt();
+    for i in 0..src.len() {
+        dst[i] = src[i] * inv_rms;
+    }
+    inv_rms
+}
+
+/// Exact backward through `y = x * inv_rms` accumulating into `dx`:
+/// `dx_i += inv_rms * (dy_i - y_i * (1/D) * sum_k(dy_k * y_k))`.
+#[inline]
+fn rms_norm_bwd_add(y: &[f32], inv_rms: f32, dy: &[f32], dx: &mut [f32]) {
+    let inv_d = 1.0 / (y.len() as f32);
+    let mut dot = 0.0_f32;
+    for k in 0..y.len() {
+        dot += dy[k] * y[k];
+    }
+    let scale = dot * inv_d;
+    for i in 0..y.len() {
+        dx[i] += inv_rms * (dy[i] - y[i] * scale);
+    }
+}
+
+#[inline]
+fn init_buf_emb<R: Rng>(rng: &mut R) -> Vec<f32> {
+    let n = RUNE_VOCAB_SIZE * BUF_TOKEN_DIM;
+    let mut v = Vec::with_capacity(n);
+    for _ in 0..n {
+        v.push(rng.gen_range(-0.15..0.15));
+    }
+    v
+}
+
+#[inline]
+fn encode_buf_tokens(emb: &[f32], ids: &[u8; RUNE_BUF_SLOTS], out: &mut [f32]) {
+    for (slot, &id) in ids.iter().enumerate() {
+        let tok = (id as usize).min(RUNE_VOCAB_SIZE - 1);
+        let src = &emb[tok * BUF_TOKEN_DIM..(tok + 1) * BUF_TOKEN_DIM];
+        out[slot * BUF_TOKEN_DIM..(slot + 1) * BUF_TOKEN_DIM].copy_from_slice(src);
+    }
+}
+
+#[inline]
+fn bwd_buf_tokens(d_buf: &[f32], ids: &[u8; RUNE_BUF_SLOTS], grad_emb: &mut [f32]) {
+    for (slot, &id) in ids.iter().enumerate() {
+        let tok = (id as usize).min(RUNE_VOCAB_SIZE - 1);
+        let src = &d_buf[slot * BUF_TOKEN_DIM..(slot + 1) * BUF_TOKEN_DIM];
+        let dst = &mut grad_emb[tok * BUF_TOKEN_DIM..(tok + 1) * BUF_TOKEN_DIM];
+        for k in 0..BUF_TOKEN_DIM {
+            dst[k] += src[k];
+        }
+    }
+}
+
+#[derive(Default)]
+struct ConvWorkspace {
+    patches: Vec<f32>,
+    conv_pre: Vec<f32>,
+    argmax: Vec<u16>,
+    d_conv_act: Vec<f32>,
+    d_conv_pre: Vec<f32>,
+}
+
+impl ConvWorkspace {
+    /// Cache-friendly non-overlapping `2x2` stride-2 2D spatial patch convolution with
+    /// symmetric Top/Bot/Left/Right MaxPool + Global AvgPool (`5 * out_ch` outputs).
+    fn conv2x2_dir_pool_fwd(
+        &mut self,
+        pools: &[f32],
+        grid_offset: usize,
+        ch: usize,
+        h: usize,
+        w: usize,
+        out_ch: usize,
+        m: usize,
+        layer: &LinearLayer,
+        out_pool: &mut [f32],
+    ) {
+        let pos_cnt = h * w;
+        let th = h / 2;
+        let tw = w / 2;
+        let tile_cnt = th * tw;
+        let k_dim = ch * 4;
+        let patch_rows = m * tile_cnt;
+        self.patches.resize(patch_rows * k_dim, 0.0);
+        self.conv_pre.resize(patch_rows * out_ch, 0.0);
+        self.argmax.resize(m * 4 * out_ch, 0);
+
+        for s in 0..m {
+            let g_base = s * SPATIAL_POOL_DIM + grid_offset;
+            for ty in 0..th {
+                let y0 = ty * 2;
+                for tx in 0..tw {
+                    let x0 = tx * 2;
+                    let row_off = (s * tile_cnt + ty * tw + tx) * k_dim;
+                    for c in 0..ch {
+                        let ch_base = g_base + c * pos_cnt;
+                        let dst = &mut self.patches[row_off + c * 4..row_off + (c + 1) * 4];
+                        dst[0] = pools[ch_base + y0 * w + x0];
+                        dst[1] = pools[ch_base + y0 * w + x0 + 1];
+                        dst[2] = pools[ch_base + (y0 + 1) * w + x0];
+                        dst[3] = pools[ch_base + (y0 + 1) * w + x0 + 1];
+                    }
+                }
+            }
+        }
+
+        gemm_fwd_bias(
+            &self.patches,
+            patch_rows,
+            k_dim,
+            &layer.w,
+            &layer.b,
+            out_ch,
+            &mut self.conv_pre,
+        );
+
+        let out_stride = 5 * out_ch;
+        let inv_tiles = 1.0 / (tile_cnt as f32);
+        let top_limit = (th + 1) / 2;
+        let bot_start = th / 2;
+        let left_limit = tw / 2;
+
+        for s in 0..m {
+            let ob = s * out_stride;
+            out_pool[ob..ob + 4 * out_ch].fill(f32::NEG_INFINITY);
+            out_pool[ob + 4 * out_ch..ob + out_stride].fill(0.0);
+            let mb = ob + 4 * out_ch;
+            for ty in 0..th {
+                for tx in 0..tw {
+                    let t_idx = ty * tw + tx;
+                    let cb = (s * tile_cnt + t_idx) * out_ch;
+                    let regions = [
+                        ty < top_limit,
+                        ty >= bot_start,
+                        tx < left_limit,
+                        tx >= left_limit,
+                    ];
+                    for o in 0..out_ch {
+                        let a = silu(self.conv_pre[cb + o]);
+                        out_pool[mb + o] += a;
+                        for (reg, &in_reg) in regions.iter().enumerate() {
+                            if in_reg {
+                                let qb = ob + reg * out_ch + o;
+                                if a > out_pool[qb] {
+                                    out_pool[qb] = a;
+                                    self.argmax[s * 4 * out_ch + reg * out_ch + o] = t_idx as u16;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for o in 0..out_ch {
+                out_pool[mb + o] *= inv_tiles;
+            }
+        }
+    }
+
+    fn conv2x2_dir_pool_bwd(
+        &mut self,
+        ch: usize,
+        h: usize,
+        w: usize,
+        out_ch: usize,
+        m: usize,
+        layer: &LinearLayer,
+        d_out: &[f32],
+        grad_w_and_b: &mut [f32],
+    ) {
+        let tile_cnt = (h / 2) * (w / 2);
+        let k_dim = ch * 4;
+        let patch_rows = m * tile_cnt;
+        self.d_conv_act.resize(patch_rows * out_ch, 0.0);
+        self.d_conv_pre.resize(patch_rows * out_ch, 0.0);
+        self.d_conv_act[..patch_rows * out_ch].fill(0.0);
+
+        let out_stride = 5 * out_ch;
+        let inv_tiles = 1.0 / (tile_cnt as f32);
+        for s in 0..m {
+            let ob = s * out_stride;
+            let mb = ob + 4 * out_ch;
+            for t in 0..tile_cnt {
+                let cb = (s * tile_cnt + t) * out_ch;
+                for o in 0..out_ch {
+                    self.d_conv_act[cb + o] += d_out[mb + o] * inv_tiles;
+                }
+            }
+            for reg in 0..4 {
+                let qb = ob + reg * out_ch;
+                let ab = s * 4 * out_ch + reg * out_ch;
+                for o in 0..out_ch {
+                    let t_max = self.argmax[ab + o] as usize;
+                    self.d_conv_act[(s * tile_cnt + t_max) * out_ch + o] += d_out[qb + o];
+                }
+            }
+        }
+
+        for idx in 0..patch_rows * out_ch {
+            self.d_conv_pre[idx] = self.d_conv_act[idx] * silu_grad(self.conv_pre[idx]);
+        }
+        let wl = layer.w.len();
+        let (gw, gb) = grad_w_and_b[..wl + layer.b.len()].split_at_mut(wl);
+        gemm_bwd(
+            &self.patches,
+            &self.d_conv_pre,
+            patch_rows,
+            k_dim,
+            &layer.w,
+            out_ch,
+            None,
+            gw,
+            gb,
+        );
+    }
+}
+
+#[derive(Default)]
+struct EntityWorkspace {
+    ent_in: Vec<f32>,
+    ent_pre: Vec<f32>,
+    sample_idx: Vec<u32>,
+    counts: Vec<u16>,
+    argmax: Vec<u32>,
+    n_act: usize,
+    d_ent_act: Vec<f32>,
+    d_ent_pre: Vec<f32>,
+}
+
+impl EntityWorkspace {
+    fn forward(
+        &mut self,
+        scalars: &[f32],
+        base: usize,
+        max_k: usize,
+        stride: usize,
+        presence_col: usize,
+        out_dim: usize,
+        m: usize,
+        layer: &LinearLayer,
+        out_pool: &mut [f32],
+    ) {
+        self.ent_in.clear();
+        self.sample_idx.clear();
+        self.counts.resize(m, 0);
+        self.counts[..m].fill(0);
+
+        for s in 0..m {
+            let s_row = &scalars[s * SCALAR_OBS_DIM..(s + 1) * SCALAR_OBS_DIM];
+            for k in 0..max_k {
+                let b = base + k * stride;
+                if s_row[b + presence_col].abs() > 0.5 {
+                    self.ent_in.extend_from_slice(&s_row[b..b + stride]);
+                    self.sample_idx.push(s as u32);
+                    self.counts[s] += 1;
+                }
+            }
+        }
+        let n_act = self.sample_idx.len();
+        self.n_act = n_act;
+        out_pool[..m * 2 * out_dim].fill(0.0);
+        if n_act == 0 {
+            return;
+        }
+
+        self.ent_pre.resize(n_act * out_dim, 0.0);
+        self.argmax.resize(m * out_dim, 0);
+        gemm_fwd_bias(
+            &self.ent_in,
+            n_act,
+            stride,
+            &layer.w,
+            &layer.b,
+            out_dim,
+            &mut self.ent_pre,
+        );
+
+        for s in 0..m {
+            if self.counts[s] > 0 {
+                let mb = s * 2 * out_dim;
+                out_pool[mb..mb + out_dim].fill(f32::NEG_INFINITY);
+            }
+        }
+        for i in 0..n_act {
+            let s = self.sample_idx[i] as usize;
+            let mb = s * 2 * out_dim;
+            let sb = mb + out_dim;
+            let eb = i * out_dim;
+            for e in 0..out_dim {
+                let a = silu(self.ent_pre[eb + e]);
+                out_pool[sb + e] += a;
+                if a > out_pool[mb + e] {
+                    out_pool[mb + e] = a;
+                    self.argmax[s * out_dim + e] = i as u32;
+                }
+            }
+        }
+        for s in 0..m {
+            let c = self.counts[s];
+            if c > 0 {
+                let inv_c = 1.0 / (c as f32);
+                let sb = s * 2 * out_dim + out_dim;
+                for e in 0..out_dim {
+                    out_pool[sb + e] *= inv_c;
+                }
+            }
+        }
+    }
+
+    fn backward(
+        &mut self,
+        stride: usize,
+        out_dim: usize,
+        m: usize,
+        layer: &LinearLayer,
+        d_out: &[f32],
+        grad_w_and_b: &mut [f32],
+    ) {
+        let n_act = self.n_act;
+        if n_act == 0 {
+            return;
+        }
+        self.d_ent_act.resize(n_act * out_dim, 0.0);
+        self.d_ent_pre.resize(n_act * out_dim, 0.0);
+        self.d_ent_act[..n_act * out_dim].fill(0.0);
+
+        for s in 0..m {
+            if self.counts[s] > 0 {
+                let mb = s * 2 * out_dim;
+                for e in 0..out_dim {
+                    let arg = self.argmax[s * out_dim + e] as usize;
+                    self.d_ent_act[arg * out_dim + e] += d_out[mb + e];
+                }
+            }
+        }
+        for i in 0..n_act {
+            let s = self.sample_idx[i] as usize;
+            let inv_c = 1.0 / (self.counts[s] as f32);
+            let sb = s * 2 * out_dim + out_dim;
+            let eb = i * out_dim;
+            for e in 0..out_dim {
+                let da = self.d_ent_act[eb + e] + d_out[sb + e] * inv_c;
+                self.d_ent_pre[eb + e] = da * silu_grad(self.ent_pre[eb + e]);
+            }
+        }
+        let wl = layer.w.len();
+        let (gw, gb) = grad_w_and_b[..wl + layer.b.len()].split_at_mut(wl);
+        gemm_bwd(
+            &self.ent_in,
+            &self.d_ent_pre,
+            n_act,
+            stride,
+            &layer.w,
+            out_dim,
+            None,
+            gw,
+            gb,
+        );
+    }
+}
+
+#[derive(Default)]
+struct EncWorkspace {
+    local_ws: ConvWorkspace,
+    global_ws: ConvWorkspace,
+    proj_ws: EntityWorkspace,
+    field_ws: EntityWorkspace,
+    opp_ws: EntityWorkspace,
+    local_out: Vec<f32>,
+    global_out: Vec<f32>,
+    proj_out: Vec<f32>,
+    field_out: Vec<f32>,
+    opp_out: Vec<f32>,
+    d_local: Vec<f32>,
+    d_global: Vec<f32>,
+    d_proj: Vec<f32>,
+    d_field: Vec<f32>,
+    d_opp: Vec<f32>,
+}
+
+struct EncOffsets {
+    local_conv: usize,
+    global_conv: usize,
+    proj_enc: usize,
+    field_enc: usize,
+    opp_enc: usize,
+    buf_emb: usize,
+    end: usize,
+}
+
+impl EncOffsets {
+    fn new(enc: &StructuredEncoder, start: usize) -> Self {
+        let mut c = start;
+        let local_conv = c;
+        c += enc.local_conv.w.len() + enc.local_conv.b.len();
+        let global_conv = c;
+        c += enc.global_conv.w.len() + enc.global_conv.b.len();
+        let proj_enc = c;
+        c += enc.proj_enc.w.len() + enc.proj_enc.b.len();
+        let field_enc = c;
+        c += enc.field_enc.w.len() + enc.field_enc.b.len();
+        let opp_enc = c;
+        c += enc.opp_enc.w.len() + enc.opp_enc.b.len();
+        let buf_emb = c;
+        c += enc.buf_emb.len();
+        Self {
+            local_conv,
+            global_conv,
+            proj_enc,
+            field_enc,
+            opp_enc,
+            buf_emb,
+            end: c,
+        }
+    }
+}
+
+/// Shared structured Spatial Conv + DeepSets Entity + Ordered Rune-Buffer encoder.
+/// Eliminates flat 624->48 spatial collapse and permutation variance across Actor and Critic.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StructuredEncoder {
+    pub local_conv: LinearLayer,  // 9*4 = 36 -> 16
+    pub global_conv: LinearLayer, // 6*4 = 24 -> 8
+    pub proj_enc: LinearLayer,    // 8 -> 16
+    pub field_enc: LinearLayer,   // 7 -> 12
+    pub opp_enc: LinearLayer,     // 40 -> 24
+    pub buf_emb: Vec<f32>,        // 45 * 8 = 360
+}
+
+impl StructuredEncoder {
+    pub fn new<R: Rng>(rng: &mut R) -> Self {
+        Self {
+            local_conv: LinearLayer::new(LOCAL_CH * 4, LOCAL_CONV_OUT, 1.414, rng),
+            global_conv: LinearLayer::new(GLOBAL_CH * 4, GLOBAL_CONV_OUT, 1.414, rng),
+            proj_enc: LinearLayer::new(PROJ_STRIDE, PROJ_ENC_DIM, 1.414, rng),
+            field_enc: LinearLayer::new(FIELD_ENT_STRIDE, FIELD_ENC_DIM, 1.414, rng),
+            opp_enc: LinearLayer::new(OPP_STRIDE, OPP_ENC_DIM, 1.414, rng),
+            buf_emb: init_buf_emb(rng),
+        }
+    }
+
+    pub fn param_count(&self) -> usize {
+        EncOffsets::new(self, 0).end
+    }
+
+    fn forward_batch(
+        &self,
+        pools: &[f32],
+        scalars: &[f32],
+        rune_bufs: &[[u8; RUNE_BUF_SLOTS]],
+        privs_opt: Option<&[[f32; PRIV_CRITIC_DIM]]>,
+        m: usize,
+        ws: &mut EncWorkspace,
+        out_fused: &mut [f32],
+    ) {
+        const L_DIM: usize = 5 * LOCAL_CONV_OUT; // 80
+        const G_DIM: usize = 5 * GLOBAL_CONV_OUT; // 40
+        const P_DIM: usize = 2 * PROJ_ENC_DIM; // 32
+        const F_DIM: usize = 2 * FIELD_ENC_DIM; // 24
+        const O_DIM: usize = 2 * OPP_ENC_DIM; // 48
+        const G_OFF: usize = LOCAL_CH * LOCAL_POOL_POS; // 432
+
+        ws.local_out.resize(m * L_DIM, 0.0);
+        ws.global_out.resize(m * G_DIM, 0.0);
+        ws.proj_out.resize(m * P_DIM, 0.0);
+        ws.field_out.resize(m * F_DIM, 0.0);
+        ws.opp_out.resize(m * O_DIM, 0.0);
+
+        ws.local_ws.conv2x2_dir_pool_fwd(
+            pools,
+            0,
+            LOCAL_CH,
+            LOCAL_POOL_H,
+            LOCAL_POOL_W,
+            LOCAL_CONV_OUT,
+            m,
+            &self.local_conv,
+            &mut ws.local_out,
+        );
+        ws.global_ws.conv2x2_dir_pool_fwd(
+            pools,
+            G_OFF,
+            GLOBAL_CH,
+            GLOBAL_POOL_H,
+            GLOBAL_POOL_W,
+            GLOBAL_CONV_OUT,
+            m,
+            &self.global_conv,
+            &mut ws.global_out,
+        );
+        ws.proj_ws.forward(
+            scalars,
+            PROJ_BASE,
+            MAX_OBS_PROJ,
+            PROJ_STRIDE,
+            5,
+            PROJ_ENC_DIM,
+            m,
+            &self.proj_enc,
+            &mut ws.proj_out,
+        );
+        ws.field_ws.forward(
+            scalars,
+            FIELD_ENT_BASE,
+            MAX_OBS_FIELD_ENT,
+            FIELD_ENT_STRIDE,
+            6,
+            FIELD_ENC_DIM,
+            m,
+            &self.field_enc,
+            &mut ws.field_out,
+        );
+        ws.opp_ws.forward(
+            scalars,
+            OPP_BASE,
+            3,
+            OPP_STRIDE,
+            9,
+            OPP_ENC_DIM,
+            m,
+            &self.opp_enc,
+            &mut ws.opp_out,
+        );
+
+        let stride = if privs_opt.is_some() {
+            CRITIC_FUSED_IN_DIM
+        } else {
+            FUSED_IN_DIM
+        };
+        for s in 0..m {
+            let dst = &mut out_fused[s * stride..(s + 1) * stride];
+            let sc = &scalars[s * SCALAR_OBS_DIM..(s + 1) * SCALAR_OBS_DIM];
+            let mut off = 0usize;
+            dst[off..off + CORE_SCALAR_DIM].copy_from_slice(&sc[..CORE_SCALAR_DIM]);
+            off += CORE_SCALAR_DIM;
+            dst[off..off + TARGET0_RAW_DIM]
+                .copy_from_slice(&sc[OPP_BASE..OPP_BASE + TARGET0_RAW_DIM]);
+            off += TARGET0_RAW_DIM;
+            dst[off..off + L_DIM].copy_from_slice(&ws.local_out[s * L_DIM..(s + 1) * L_DIM]);
+            off += L_DIM;
+            dst[off..off + G_DIM].copy_from_slice(&ws.global_out[s * G_DIM..(s + 1) * G_DIM]);
+            off += G_DIM;
+            dst[off..off + P_DIM].copy_from_slice(&ws.proj_out[s * P_DIM..(s + 1) * P_DIM]);
+            off += P_DIM;
+            dst[off..off + F_DIM].copy_from_slice(&ws.field_out[s * F_DIM..(s + 1) * F_DIM]);
+            off += F_DIM;
+            dst[off..off + O_DIM].copy_from_slice(&ws.opp_out[s * O_DIM..(s + 1) * O_DIM]);
+            off += O_DIM;
+            encode_buf_tokens(&self.buf_emb, &rune_bufs[s], &mut dst[off..off + BUF_EMBED_DIM]);
+            off += BUF_EMBED_DIM;
+            debug_assert_eq!(off, FUSED_IN_DIM);
+            if let Some(privs) = privs_opt {
+                dst[FUSED_IN_DIM..CRITIC_FUSED_IN_DIM].copy_from_slice(&privs[s]);
+            }
+        }
+    }
+
+    fn backward_batch(
+        &self,
+        d_fused: &[f32],
+        stride: usize,
+        rune_bufs: &[[u8; RUNE_BUF_SLOTS]],
+        m: usize,
+        ws: &mut EncWorkspace,
+        offs: &EncOffsets,
+        grads: &mut [f32],
+    ) {
+        const L_DIM: usize = 5 * LOCAL_CONV_OUT;
+        const G_DIM: usize = 5 * GLOBAL_CONV_OUT;
+        const P_DIM: usize = 2 * PROJ_ENC_DIM;
+        const F_DIM: usize = 2 * FIELD_ENC_DIM;
+        const O_DIM: usize = 2 * OPP_ENC_DIM;
+
+        ws.d_local.resize(m * L_DIM, 0.0);
+        ws.d_global.resize(m * G_DIM, 0.0);
+        ws.d_proj.resize(m * P_DIM, 0.0);
+        ws.d_field.resize(m * F_DIM, 0.0);
+        ws.d_opp.resize(m * O_DIM, 0.0);
+
+        let buf_grad = &mut grads[offs.buf_emb..offs.buf_emb + RUNE_VOCAB_SIZE * BUF_TOKEN_DIM];
+        for s in 0..m {
+            let src = &d_fused[s * stride..(s + 1) * stride];
+            let mut off = CORE_SCALAR_DIM + TARGET0_RAW_DIM;
+            ws.d_local[s * L_DIM..(s + 1) * L_DIM].copy_from_slice(&src[off..off + L_DIM]);
+            off += L_DIM;
+            ws.d_global[s * G_DIM..(s + 1) * G_DIM].copy_from_slice(&src[off..off + G_DIM]);
+            off += G_DIM;
+            ws.d_proj[s * P_DIM..(s + 1) * P_DIM].copy_from_slice(&src[off..off + P_DIM]);
+            off += P_DIM;
+            ws.d_field[s * F_DIM..(s + 1) * F_DIM].copy_from_slice(&src[off..off + F_DIM]);
+            off += F_DIM;
+            ws.d_opp[s * O_DIM..(s + 1) * O_DIM].copy_from_slice(&src[off..off + O_DIM]);
+            off += O_DIM;
+            bwd_buf_tokens(&src[off..off + BUF_EMBED_DIM], &rune_bufs[s], buf_grad);
+        }
+
+        ws.local_ws.conv2x2_dir_pool_bwd(
+            LOCAL_CH,
+            LOCAL_POOL_H,
+            LOCAL_POOL_W,
+            LOCAL_CONV_OUT,
+            m,
+            &self.local_conv,
+            &ws.d_local,
+            &mut grads[offs.local_conv..offs.global_conv],
+        );
+        ws.global_ws.conv2x2_dir_pool_bwd(
+            GLOBAL_CH,
+            GLOBAL_POOL_H,
+            GLOBAL_POOL_W,
+            GLOBAL_CONV_OUT,
+            m,
+            &self.global_conv,
+            &ws.d_global,
+            &mut grads[offs.global_conv..offs.proj_enc],
+        );
+        ws.proj_ws.backward(
+            PROJ_STRIDE,
+            PROJ_ENC_DIM,
+            m,
+            &self.proj_enc,
+            &ws.d_proj,
+            &mut grads[offs.proj_enc..offs.field_enc],
+        );
+        ws.field_ws.backward(
+            FIELD_ENT_STRIDE,
+            FIELD_ENC_DIM,
+            m,
+            &self.field_enc,
+            &ws.d_field,
+            &mut grads[offs.field_enc..offs.opp_enc],
+        );
+        ws.opp_ws.backward(
+            OPP_STRIDE,
+            OPP_ENC_DIM,
+            m,
+            &self.opp_enc,
+            &ws.d_opp,
+            &mut grads[offs.opp_enc..offs.buf_emb],
+        );
+    }
+}
+
 /// Best-of-3 series tracker: persists minGRU hidden state across rounds against the SAME opponent!
 #[derive(Debug, Clone)]
 pub struct Bo3SeriesState {
@@ -244,79 +889,169 @@ impl Bo3SeriesState {
 }
 
 /// Minimal Gated Recurrent Unit (`minGRU`, Feng et al., ICLR 2025, arXiv:2410.01201):
-/// Removes `h_{t-1}` matrix dependencies from the gates -> only 2 weight matrices (`w_z`, `w_n`)
-/// instead of 6! 3x faster forward/backward AND enables zero-matmul Truncated BPTT across time!
+/// Removes `h_{t-1}` matrix dependencies from the gates -> 2 weight matrices (`w_z`, `w_n`),
+/// enabling batched GEMM forward and fast truncated BPTT across stacked layers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MinGruCell {
-    pub w_z: LinearLayer, // MLP_DIM_V2 -> GRU_DIM_V2 (update gate)
-    pub w_n: LinearLayer, // MLP_DIM_V2 -> GRU_DIM_V2 (candidate state)
+    pub w_z: LinearLayer, // dim -> dim
+    pub w_n: LinearLayer, // dim -> dim
 }
 
 impl MinGruCell {
-    pub fn new<R: Rng>(rng: &mut R) -> Self {
+    pub fn new_dim<R: Rng>(dim: usize, rng: &mut R) -> Self {
         Self {
-            w_z: LinearLayer::new(MLP_DIM_V2, GRU_DIM_V2, 0.9, rng),
-            w_n: LinearLayer::new(MLP_DIM_V2, GRU_DIM_V2, 1.0, rng),
+            w_z: LinearLayer::new(dim, dim, 0.9, rng),
+            w_n: LinearLayer::new(dim, dim, 1.0, rng),
         }
     }
 
-    #[inline]
-    pub fn forward(&self, x: &[f32; MLP_DIM_V2], h_prev: &[f32; GRU_DIM_V2]) -> MinGruCache {
-        let mut wz = [0.0_f32; GRU_DIM_V2];
-        let mut wn = [0.0_f32; GRU_DIM_V2];
-        self.w_z.forward(x, &mut wz);
-        self.w_n.forward(x, &mut wn);
-        let mut z = [0.0_f32; GRU_DIM_V2];
-        let mut n = [0.0_f32; GRU_DIM_V2];
-        let mut h = [0.0_f32; GRU_DIM_V2];
-        for i in 0..GRU_DIM_V2 {
-            let zv = sigmoid(wz[i]);
-            let nv = fast_tanh(wn[i]);
-            z[i] = zv;
-            n[i] = nv;
-            h[i] = (1.0 - zv) * h_prev[i] + zv * nv;
-        }
-        MinGruCache { z, n, h }
+    pub fn new<R: Rng>(rng: &mut R) -> Self {
+        Self::new_dim(ACTOR_GRU_DIM, rng)
     }
 
     #[inline]
-    pub fn forward_batch4(
-        &self,
-        xs: &[[f32; MLP_DIM_V2]; 4],
-        h_prevs: &[[f32; GRU_DIM_V2]; 4],
-    ) -> [[f32; GRU_DIM_V2]; 4] {
-        let mut wz = [[0.0_f32; GRU_DIM_V2]; 4];
-        let mut wn = [[0.0_f32; GRU_DIM_V2]; 4];
-        self.w_z.forward_batch4(xs, &mut wz);
-        self.w_n.forward_batch4(xs, &mut wn);
-        let mut h = [[0.0_f32; GRU_DIM_V2]; 4];
-        for b in 0..4 {
-            for i in 0..GRU_DIM_V2 {
-                let zv = sigmoid(wz[b][i]);
-                let nv = fast_tanh(wn[b][i]);
-                h[b][i] = (1.0 - zv) * h_prevs[b][i] + zv * nv;
+    pub fn param_count(&self) -> usize {
+        self.w_z.w.len() + self.w_z.b.len() + self.w_n.w.len() + self.w_n.b.len()
+    }
+}
+
+struct MinGruBatchWorkspace {
+    wz: Vec<f32>,
+    wn: Vec<f32>,
+    h_prev: Vec<f32>,
+    z_buf: Vec<f32>,
+    n_buf: Vec<f32>,
+    d_n_pre: Vec<f32>,
+    d_z_pre: Vec<f32>,
+}
+
+impl Default for MinGruBatchWorkspace {
+    fn default() -> Self {
+        Self {
+            wz: Vec::new(),
+            wn: Vec::new(),
+            h_prev: Vec::new(),
+            z_buf: Vec::new(),
+            n_buf: Vec::new(),
+            d_n_pre: Vec::new(),
+            d_z_pre: Vec::new(),
+        }
+    }
+}
+
+impl MinGruBatchWorkspace {
+    fn forward_residual(
+        &mut self,
+        cell: &MinGruCell,
+        dim: usize,
+        x_in: &[f32],
+        x_res: &[f32],
+        init_h_prev: &[f32],
+        seq_cont: Option<&[bool]>,
+        m: usize,
+        out_h_new: &mut [f32],
+        out_res_stream: &mut [f32],
+    ) {
+        self.wz.resize(m * dim, 0.0);
+        self.wn.resize(m * dim, 0.0);
+        self.h_prev.resize(m * dim, 0.0);
+        self.z_buf.resize(m * dim, 0.0);
+        self.n_buf.resize(m * dim, 0.0);
+
+        gemm_fwd_bias(x_in, m, dim, &cell.w_z.w, &cell.w_z.b, dim, &mut self.wz);
+        gemm_fwd_bias(x_in, m, dim, &cell.w_n.w, &cell.w_n.b, dim, &mut self.wn);
+
+        for s in 0..m {
+            let off = s * dim;
+            let carry = seq_cont.map(|c| c[s]).unwrap_or(false) && s > 0;
+            if carry {
+                let prev_off = (s - 1) * dim;
+                self.h_prev[off..off + dim].copy_from_slice(&out_h_new[prev_off..prev_off + dim]);
+            } else {
+                self.h_prev[off..off + dim].copy_from_slice(&init_h_prev[off..off + dim]);
+            }
+            for i in 0..dim {
+                let zv = sigmoid(self.wz[off + i]);
+                let nv = fast_tanh(self.wn[off + i]);
+                let hn = (1.0 - zv) * self.h_prev[off + i] + zv * nv;
+                self.z_buf[off + i] = zv;
+                self.n_buf[off + i] = nv;
+                out_h_new[off + i] = hn;
+                out_res_stream[off + i] = x_res[off + i] + hn;
             }
         }
-        h
+    }
+
+    fn backward_residual(
+        &mut self,
+        cell: &MinGruCell,
+        dim: usize,
+        x_in: &[f32],
+        d_res_stream: &[f32],
+        bptt_reset: Option<&[bool]>,
+        m: usize,
+        d_x_in: &mut [f32],
+        gw_z: &mut [f32],
+        gb_z: &mut [f32],
+        gw_n: &mut [f32],
+        gb_n: &mut [f32],
+    ) {
+        self.d_n_pre.resize(m * dim, 0.0);
+        self.d_z_pre.resize(m * dim, 0.0);
+        let mut dh_carry = vec![0.0_f32; dim];
+        let mut bptt_len = 0usize;
+
+        for s in (0..m).rev() {
+            let off = s * dim;
+            let reset = bptt_reset.map(|r| r[s]).unwrap_or(true) || bptt_len >= TBPTT_HORIZON;
+            if reset {
+                dh_carry.fill(0.0);
+                bptt_len = 0;
+            }
+            for i in 0..dim {
+                let dh = d_res_stream[off + i] + dh_carry[i];
+                let zv = self.z_buf[off + i];
+                let nv = self.n_buf[off + i];
+                self.d_n_pre[off + i] = dh * zv * (1.0 - nv * nv);
+                self.d_z_pre[off + i] = dh * (nv - self.h_prev[off + i]) * zv * (1.0 - zv);
+                dh_carry[i] = dh * (1.0 - zv);
+            }
+            bptt_len += 1;
+        }
+        d_x_in[..m * dim].fill(0.0);
+        gemm_bwd(
+            x_in,
+            &self.d_n_pre,
+            m,
+            dim,
+            &cell.w_n.w,
+            dim,
+            Some(d_x_in),
+            gw_n,
+            gb_n,
+        );
+        gemm_bwd(
+            x_in,
+            &self.d_z_pre,
+            m,
+            dim,
+            &cell.w_z.w,
+            dim,
+            Some(d_x_in),
+            gw_z,
+            gb_z,
+        );
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct MinGruCache {
-    pub z: [f32; GRU_DIM_V2],
-    pub n: [f32; GRU_DIM_V2],
-    pub h: [f32; GRU_DIM_V2],
-}
-
-/// Separate Critic trunk (SpatialFC -> Fused MLP -> minGRU -> Symlog Value)
+/// Separate Critic trunk (StructuredEncoder -> Fused MLP -> minGRU(128) -> HL-Gauss Value(31))
 /// so Value Loss gradients never destabilize Actor aim or rune features.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CriticNet {
-    pub spatial_fc: LinearLayer,
-    pub fc_fused: LinearLayer,
-    pub gru: MinGruCell,
-    pub head_value: LinearLayer,
-    pub buf_emb: Vec<f32>, // 45 * 8
+    pub enc: StructuredEncoder,
+    pub fc_fused: LinearLayer,   // CRITIC_FUSED_IN_DIM (444) -> 128
+    pub gru: MinGruCell,         // 128 -> 128
+    pub head_value: LinearLayer, // 128 -> 31
     #[serde(skip)]
     pub adam_m: Vec<f32>,
     #[serde(skip)]
@@ -325,14 +1060,231 @@ pub struct CriticNet {
     pub adam_t: u32,
 }
 
+struct CriticOffsets {
+    enc: EncOffsets,
+    fc_fused: usize,
+    gru_wz: usize,
+    gru_wn: usize,
+    head_value: usize,
+    total: usize,
+}
+
+impl CriticOffsets {
+    fn new(c: &CriticNet) -> Self {
+        let enc = EncOffsets::new(&c.enc, 0);
+        let mut p = enc.end;
+        let fc_fused = p;
+        p += c.fc_fused.w.len() + c.fc_fused.b.len();
+        let gru_wz = p;
+        p += c.gru.w_z.w.len() + c.gru.w_z.b.len();
+        let gru_wn = p;
+        p += c.gru.w_n.w.len() + c.gru.w_n.b.len();
+        let head_value = p;
+        p += c.head_value.w.len() + c.head_value.b.len();
+        Self {
+            enc,
+            fc_fused,
+            gru_wz,
+            gru_wn,
+            head_value,
+            total: p,
+        }
+    }
+}
+
+#[derive(Default)]
+struct CriticWorkspace {
+    enc_ws: EncWorkspace,
+    gru_ws: MinGruBatchWorkspace,
+    fused: Vec<f32>,
+    mlp_pre: Vec<f32>,
+    mlp_norm: Vec<f32>,
+    mlp_rms: Vec<f32>,
+    mlp_out: Vec<f32>,
+    h_prev: Vec<f32>,
+    h_new: Vec<f32>,
+    feat: Vec<f32>,
+    val_raw: Vec<f32>,
+    d_val: Vec<f32>,
+    d_feat: Vec<f32>,
+    d_mlp: Vec<f32>,
+    d_mlp_norm: Vec<f32>,
+    d_mlp_pre: Vec<f32>,
+    d_fused: Vec<f32>,
+}
+
+impl CriticWorkspace {
+    fn forward_batch(
+        &mut self,
+        critic: &CriticNet,
+        pools: &[f32],
+        scalars: &[f32],
+        rune_bufs: &[[u8; RUNE_BUF_SLOTS]],
+        privs: &[[f32; PRIV_CRITIC_DIM]],
+        h_prevs: &[f32], // [m * CRITIC_DIM_V2]
+        seq_cont: Option<&[bool]>,
+        m: usize,
+    ) {
+        self.fused.resize(m * CRITIC_FUSED_IN_DIM, 0.0);
+        self.mlp_pre.resize(m * CRITIC_DIM_V2, 0.0);
+        self.mlp_norm.resize(m * CRITIC_DIM_V2, 0.0);
+        self.mlp_rms.resize(m, 0.0);
+        self.mlp_out.resize(m * CRITIC_DIM_V2, 0.0);
+        self.h_prev.resize(m * CRITIC_DIM_V2, 0.0);
+        self.h_new.resize(m * CRITIC_DIM_V2, 0.0);
+        self.feat.resize(m * CRITIC_DIM_V2, 0.0);
+        self.val_raw.resize(m * N_VALUE_BINS, 0.0);
+
+        critic.enc.forward_batch(
+            pools,
+            scalars,
+            rune_bufs,
+            Some(privs),
+            m,
+            &mut self.enc_ws,
+            &mut self.fused,
+        );
+        gemm_fwd_bias(
+            &self.fused,
+            m,
+            CRITIC_FUSED_IN_DIM,
+            &critic.fc_fused.w,
+            &critic.fc_fused.b,
+            CRITIC_DIM_V2,
+            &mut self.mlp_pre,
+        );
+        for s in 0..m {
+            let off = s * CRITIC_DIM_V2;
+            self.mlp_rms[s] = rms_norm_copy(
+                &self.mlp_pre[off..off + CRITIC_DIM_V2],
+                &mut self.mlp_norm[off..off + CRITIC_DIM_V2],
+            );
+            for i in 0..CRITIC_DIM_V2 {
+                self.mlp_out[off + i] = silu(self.mlp_norm[off + i]);
+            }
+        }
+        self.h_prev[..m * CRITIC_DIM_V2].copy_from_slice(&h_prevs[..m * CRITIC_DIM_V2]);
+        self.gru_ws.forward_residual(
+            &critic.gru,
+            CRITIC_DIM_V2,
+            &self.mlp_out,
+            &self.mlp_out,
+            &self.h_prev,
+            seq_cont,
+            m,
+            &mut self.h_new,
+            &mut self.feat,
+        );
+        gemm_fwd_bias(
+            &self.feat,
+            m,
+            CRITIC_DIM_V2,
+            &critic.head_value.w,
+            &critic.head_value.b,
+            N_VALUE_BINS,
+            &mut self.val_raw,
+        );
+    }
+
+    fn backward_batch(
+        &mut self,
+        critic: &CriticNet,
+        rune_bufs: &[[u8; RUNE_BUF_SLOTS]],
+        bptt_reset: Option<&[bool]>,
+        m: usize,
+        offs: &CriticOffsets,
+        grads: &mut [f32],
+    ) {
+        self.d_feat.resize(m * CRITIC_DIM_V2, 0.0);
+        self.d_mlp.resize(m * CRITIC_DIM_V2, 0.0);
+        self.d_mlp_norm.resize(m * CRITIC_DIM_V2, 0.0);
+        self.d_mlp_pre.resize(m * CRITIC_DIM_V2, 0.0);
+        self.d_fused.resize(m * CRITIC_FUSED_IN_DIM, 0.0);
+
+        self.d_feat[..m * CRITIC_DIM_V2].fill(0.0);
+        {
+            let wl = critic.head_value.w.len();
+            let (gw, gb) = grads[offs.head_value..offs.total].split_at_mut(wl);
+            gemm_bwd(
+                &self.feat,
+                &self.d_val,
+                m,
+                CRITIC_DIM_V2,
+                &critic.head_value.w,
+                N_VALUE_BINS,
+                Some(&mut self.d_feat),
+                gw,
+                gb,
+            );
+        }
+        {
+            let (slice_wz, slice_wn) = grads[offs.gru_wz..offs.head_value]
+                .split_at_mut(offs.gru_wn - offs.gru_wz);
+            let (gw_z, gb_z) = slice_wz.split_at_mut(critic.gru.w_z.w.len());
+            let (gw_n, gb_n) = slice_wn.split_at_mut(critic.gru.w_n.w.len());
+            self.gru_ws.backward_residual(
+                &critic.gru,
+                CRITIC_DIM_V2,
+                &self.mlp_out,
+                &self.d_feat,
+                bptt_reset,
+                m,
+                &mut self.d_mlp,
+                gw_z,
+                gb_z,
+                gw_n,
+                gb_n,
+            );
+        }
+        for i in 0..m * CRITIC_DIM_V2 {
+            self.d_mlp[i] += self.d_feat[i];
+            self.d_mlp_norm[i] = self.d_mlp[i] * silu_grad(self.mlp_norm[i]);
+        }
+        self.d_mlp_pre[..m * CRITIC_DIM_V2].fill(0.0);
+        for s in 0..m {
+            let off = s * CRITIC_DIM_V2;
+            rms_norm_bwd_add(
+                &self.mlp_norm[off..off + CRITIC_DIM_V2],
+                self.mlp_rms[s],
+                &self.d_mlp_norm[off..off + CRITIC_DIM_V2],
+                &mut self.d_mlp_pre[off..off + CRITIC_DIM_V2],
+            );
+        }
+        self.d_fused[..m * CRITIC_FUSED_IN_DIM].fill(0.0);
+        {
+            let wl = critic.fc_fused.w.len();
+            let (gw, gb) = grads[offs.fc_fused..offs.gru_wz].split_at_mut(wl);
+            gemm_bwd(
+                &self.fused,
+                &self.d_mlp_pre,
+                m,
+                CRITIC_FUSED_IN_DIM,
+                &critic.fc_fused.w,
+                CRITIC_DIM_V2,
+                Some(&mut self.d_fused),
+                gw,
+                gb,
+            );
+        }
+        critic.enc.backward_batch(
+            &self.d_fused,
+            CRITIC_FUSED_IN_DIM,
+            rune_bufs,
+            m,
+            &mut self.enc_ws,
+            &offs.enc,
+            grads,
+        );
+    }
+}
+
 impl CriticNet {
     pub fn new<R: Rng>(rng: &mut R) -> Self {
         let mut c = Self {
-            spatial_fc: LinearLayer::new(SPATIAL_POOL_DIM, SPATIAL_EMBED_DIM, 1.414, rng),
-            fc_fused: LinearLayer::new(CRITIC_FUSED_IN_DIM, MLP_DIM_V2, 1.414, rng),
-            gru: MinGruCell::new(rng),
-            head_value: LinearLayer::new(GRU_DIM_V2, N_VALUE_BINS, 0.05, rng),
-            buf_emb: init_buf_emb(rng),
+            enc: StructuredEncoder::new(rng),
+            fc_fused: LinearLayer::new(CRITIC_FUSED_IN_DIM, CRITIC_DIM_V2, 1.414, rng),
+            gru: MinGruCell::new_dim(CRITIC_DIM_V2, rng),
+            head_value: LinearLayer::new(CRITIC_DIM_V2, N_VALUE_BINS, 0.05, rng),
             adam_m: Vec::new(),
             adam_v: Vec::new(),
             adam_t: 0,
@@ -344,176 +1296,67 @@ impl CriticNet {
     }
 
     pub fn param_count(&self) -> usize {
-        let lin = |l: &LinearLayer| l.w.len() + l.b.len();
-        lin(&self.spatial_fc)
-            + lin(&self.fc_fused)
-            + lin(&self.gru.w_z)
-            + lin(&self.gru.w_n)
-            + lin(&self.head_value)
-            + self.buf_emb.len()
-    }
-
-    #[inline]
-    pub fn forward_from_pooled(
-        &self,
-        spatial_pool: &[f32; SPATIAL_POOL_DIM],
-        scalar: &[f32; SCALAR_OBS_DIM],
-        rune_buf_ids: &[u8; RUNE_BUF_SLOTS],
-        priv_critic: &[f32; PRIV_CRITIC_DIM],
-        h_prev: &[f32; GRU_DIM_V2],
-    ) -> (f32, [f32; GRU_DIM_V2]) {
-        let mut spatial_emb = [0.0; SPATIAL_EMBED_DIM];
-        self.spatial_fc.forward(spatial_pool, &mut spatial_emb);
-        for v in &mut spatial_emb {
-            *v = silu(*v);
-        }
-        let mut fused_in = [0.0; CRITIC_FUSED_IN_DIM];
-        fused_in[..SCALAR_OBS_DIM].copy_from_slice(scalar);
-        fused_in[SCALAR_OBS_DIM..SCALAR_OBS_DIM + SPATIAL_EMBED_DIM].copy_from_slice(&spatial_emb);
-        encode_buf_tokens(
-            &self.buf_emb,
-            rune_buf_ids,
-            &mut fused_in[SCALAR_OBS_DIM + SPATIAL_EMBED_DIM..FUSED_IN_DIM],
-        );
-        fused_in[FUSED_IN_DIM..].copy_from_slice(priv_critic);
-
-        let mut mlp_out = [0.0; MLP_DIM_V2];
-        self.fc_fused.forward(&fused_in, &mut mlp_out);
-        rms_norm_in_place(&mut mlp_out);
-        for v in &mut mlp_out {
-            *v = silu(*v);
-        }
-        let gru_cache = self.gru.forward(&mlp_out, h_prev);
-        let mut feat = [0.0_f32; GRU_DIM_V2];
-        for i in 0..GRU_DIM_V2 {
-            feat[i] = mlp_out[i] + gru_cache.h[i];
-        }
-        let mut val_logits = [0.0; N_VALUE_BINS];
-        self.head_value.forward(&feat, &mut val_logits);
-        let probs = softmax_value_bins(&val_logits);
-        (hl_gauss_expected_value(&probs), gru_cache.h)
-    }
-
-    #[inline]
-    pub fn forward_batch4(
-        &self,
-        pools: &[[f32; SPATIAL_POOL_DIM]; 4],
-        obs: &[SpatialObservation; 4],
-        privs: &[[f32; PRIV_CRITIC_DIM]; 4],
-        h_prevs: &[[f32; GRU_DIM_V2]; 4],
-    ) -> ([f32; 4], [[f32; GRU_DIM_V2]; 4]) {
-        let mut spatial_embs = [[0.0_f32; SPATIAL_EMBED_DIM]; 4];
-        self.spatial_fc.forward_batch4(pools, &mut spatial_embs);
-        for b in 0..4 {
-            for v in &mut spatial_embs[b] {
-                *v = silu(*v);
-            }
-        }
-        let mut fused_ins = [[0.0_f32; CRITIC_FUSED_IN_DIM]; 4];
-        for b in 0..4 {
-            fused_ins[b][..SCALAR_OBS_DIM].copy_from_slice(&obs[b].scalar);
-            fused_ins[b][SCALAR_OBS_DIM..SCALAR_OBS_DIM + SPATIAL_EMBED_DIM]
-                .copy_from_slice(&spatial_embs[b]);
-            encode_buf_tokens(
-                &self.buf_emb,
-                &obs[b].rune_buf_ids,
-                &mut fused_ins[b][SCALAR_OBS_DIM + SPATIAL_EMBED_DIM..FUSED_IN_DIM],
-            );
-            fused_ins[b][FUSED_IN_DIM..].copy_from_slice(&privs[b]);
-        }
-        let mut mlp_outs = [[0.0_f32; MLP_DIM_V2]; 4];
-        self.fc_fused.forward_batch4(&fused_ins, &mut mlp_outs);
-        for b in 0..4 {
-            rms_norm_in_place(&mut mlp_outs[b]);
-            for v in &mut mlp_outs[b] {
-                *v = silu(*v);
-            }
-        }
-        let hs = self.gru.forward_batch4(&mlp_outs, h_prevs);
-        let mut feats = [[0.0_f32; GRU_DIM_V2]; 4];
-        for b in 0..4 {
-            for i in 0..GRU_DIM_V2 {
-                feats[b][i] = mlp_outs[b][i] + hs[b][i];
-            }
-        }
-        let mut vals = [[0.0_f32; N_VALUE_BINS]; 4];
-        self.head_value.forward_batch4(&feats, &mut vals);
-        (
-            [
-                hl_gauss_expected_value(&softmax_value_bins(&vals[0])),
-                hl_gauss_expected_value(&softmax_value_bins(&vals[1])),
-                hl_gauss_expected_value(&softmax_value_bins(&vals[2])),
-                hl_gauss_expected_value(&softmax_value_bins(&vals[3])),
-            ],
-            hs,
-        )
+        CriticOffsets::new(self).total
     }
 
     fn adamw_step(&mut self, grads: &[f32], clip_scale: f32, lr: f32, wd: f32) {
-        let pc = self.param_count();
-        if self.adam_m.len() != pc {
-            self.adam_m = vec![0.0; pc];
-            self.adam_v = vec![0.0; pc];
-        }
         self.adam_t = self.adam_t.saturating_add(1);
-        let b1 = 0.9_f32;
-        let b2 = 0.999_f32;
-        let eps = 1e-8_f32;
-        let bc1 = 1.0 - b1.powi(self.adam_t as i32);
-        let bc2 = 1.0 - b2.powi(self.adam_t as i32);
-        let mut idx = 0usize;
-        let mut apply_slice = |params: &mut [f32], apply_wd: bool| {
-            for p in params.iter_mut() {
-                let g = grads[idx] * clip_scale;
-                if g.is_finite() {
-                    let m = b1 * self.adam_m[idx] + (1.0 - b1) * g;
-                    let v = b2 * self.adam_v[idx] + (1.0 - b2) * g * g;
-                    self.adam_m[idx] = m;
-                    self.adam_v[idx] = v;
-                    let m_hat = m / bc1;
-                    let v_hat = v / bc2;
-                    if apply_wd {
-                        *p *= 1.0 - lr * wd;
-                    }
-                    *p -= lr * m_hat / (v_hat.sqrt() + eps);
-                }
-                idx += 1;
-            }
-        };
-        macro_rules! step_lin {
-            ($l:expr) => {
-                apply_slice(&mut $l.w, true);
-                apply_slice(&mut $l.b, false);
-            };
-        }
-        step_lin!(self.spatial_fc);
-        step_lin!(self.fc_fused);
-        step_lin!(self.gru.w_z);
-        step_lin!(self.gru.w_n);
-        step_lin!(self.head_value);
-        apply_slice(&mut self.buf_emb, true);
+        adamw_apply(
+            &mut self.adam_m,
+            &mut self.adam_v,
+            self.adam_t,
+            grads,
+            clip_scale,
+            lr,
+            wd,
+            &mut [
+                (&mut self.enc.local_conv.w, true),
+                (&mut self.enc.local_conv.b, false),
+                (&mut self.enc.global_conv.w, true),
+                (&mut self.enc.global_conv.b, false),
+                (&mut self.enc.proj_enc.w, true),
+                (&mut self.enc.proj_enc.b, false),
+                (&mut self.enc.field_enc.w, true),
+                (&mut self.enc.field_enc.b, false),
+                (&mut self.enc.opp_enc.w, true),
+                (&mut self.enc.opp_enc.b, false),
+                (&mut self.enc.buf_emb, true),
+                (&mut self.fc_fused.w, true),
+                (&mut self.fc_fused.b, false),
+                (&mut self.gru.w_z.w, true),
+                (&mut self.gru.w_z.b, false),
+                (&mut self.gru.w_n.w, true),
+                (&mut self.gru.w_n.b, false),
+                (&mut self.head_value.w, true),
+                (&mut self.head_value.b, false),
+            ],
+        );
     }
 }
 
-/// Decoupled Actor-Critic network (v3.3 Exp 5): separate Actor & Critic minGRU trunks,
-/// positional Rune-Buffer Sequence Encoder (`8 × 8`), autoregressive Discrete Polar Aim,
-/// and HL-Gauss Asymmetric Privileged Critic.
+/// Decoupled Actor-Critic v4.1 (Exp 6):
+/// Structured `3x3` 2D Conv + Permutation-Invariant DeepSets Entity Encoders + Ordered RuneBufSeq
+/// -> Pre-RMSNorm `SwiGLU` ResBlock -> 2-Layer Stacked Residual `minGRU` (`T-BPTT=32`)
+/// -> Autoregressive Discrete Polar Aim + HL-Gauss Asymmetric Privileged Critic.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SpatialGRUActorCritic {
     pub version: u32,
-    pub spatial_fc: LinearLayer,      // 624 -> 48
-    pub fc_fused: LinearLayer,        // 384 -> 128
-    pub gru: MinGruCell,              // 128 -> 128
-    pub head_move: LinearLayer,       // 128 -> 3
-    pub head_jump: LinearLayer,       // 128 -> 2
-    pub head_rune: LinearLayer,       // 128 -> 47
-    pub aim_ctx: LinearLayer,         // 128 -> 64
-    pub aim_rune_emb: Vec<f32>,       // 47 * 64
-    pub head_aim_mode: LinearLayer,   // 64 -> 2 (0=EnemyRelPolar, 1=FreeEgo)
-    pub head_aim_ang: LinearLayer,    // 64 -> 21 (non-uniform Δθ around enemy)
-    pub head_aim_ego_ang: LinearLayer,// 64 -> 16 (uniform 360° Free-Ego)
-    pub head_aim_dist: LinearLayer,   // 64 -> 5 (radial multiplier/fraction)
-    pub buf_emb: Vec<f32>,            // 45 * 8 (exact sequential rune buffer encoder)
+    pub enc: StructuredEncoder,
+    pub fc_fused: LinearLayer,         // 428 -> 160
+    pub swi_gate: LinearLayer,         // 160 -> 224
+    pub swi_up: LinearLayer,           // 160 -> 224
+    pub swi_down: LinearLayer,         // 224 -> 160
+    pub gru1: MinGruCell,              // 160 -> 160
+    pub gru2: MinGruCell,              // 160 -> 160
+    pub head_move: LinearLayer,        // 160 -> 3
+    pub head_jump: LinearLayer,        // 160 -> 2
+    pub head_rune: LinearLayer,        // 160 -> 47
+    pub aim_ctx: LinearLayer,          // 160 -> 64
+    pub aim_rune_emb: Vec<f32>,        // 47 * 64
+    pub head_aim_mode: LinearLayer,    // 64 -> 2
+    pub head_aim_ang: LinearLayer,     // 64 -> 21
+    pub head_aim_ego_ang: LinearLayer, // 64 -> 16
+    pub head_aim_dist: LinearLayer,    // 64 -> 5
     pub critic: CriticNet,
     #[serde(skip)]
     pub adam_m: Vec<f32>,
@@ -523,20 +1366,701 @@ pub struct SpatialGRUActorCritic {
     pub adam_t: u32,
 }
 
+struct ActorOffsets {
+    enc: EncOffsets,
+    fc_fused: usize,
+    swi_gate: usize,
+    swi_up: usize,
+    swi_down: usize,
+    gru1_wz: usize,
+    gru1_wn: usize,
+    gru2_wz: usize,
+    gru2_wn: usize,
+    head_move: usize,
+    head_jump: usize,
+    head_rune: usize,
+    aim_ctx: usize,
+    aim_rune_emb: usize,
+    head_aim_mode: usize,
+    head_aim_ang: usize,
+    head_aim_ego_ang: usize,
+    head_aim_dist: usize,
+    total: usize,
+}
+
+impl ActorOffsets {
+    fn new(a: &SpatialGRUActorCritic) -> Self {
+        let enc = EncOffsets::new(&a.enc, 0);
+        let mut p = enc.end;
+        let fc_fused = p;
+        p += a.fc_fused.w.len() + a.fc_fused.b.len();
+        let swi_gate = p;
+        p += a.swi_gate.w.len() + a.swi_gate.b.len();
+        let swi_up = p;
+        p += a.swi_up.w.len() + a.swi_up.b.len();
+        let swi_down = p;
+        p += a.swi_down.w.len() + a.swi_down.b.len();
+        let gru1_wz = p;
+        p += a.gru1.w_z.w.len() + a.gru1.w_z.b.len();
+        let gru1_wn = p;
+        p += a.gru1.w_n.w.len() + a.gru1.w_n.b.len();
+        let gru2_wz = p;
+        p += a.gru2.w_z.w.len() + a.gru2.w_z.b.len();
+        let gru2_wn = p;
+        p += a.gru2.w_n.w.len() + a.gru2.w_n.b.len();
+        let head_move = p;
+        p += a.head_move.w.len() + a.head_move.b.len();
+        let head_jump = p;
+        p += a.head_jump.w.len() + a.head_jump.b.len();
+        let head_rune = p;
+        p += a.head_rune.w.len() + a.head_rune.b.len();
+        let aim_ctx = p;
+        p += a.aim_ctx.w.len() + a.aim_ctx.b.len();
+        let aim_rune_emb = p;
+        p += a.aim_rune_emb.len();
+        let head_aim_mode = p;
+        p += a.head_aim_mode.w.len() + a.head_aim_mode.b.len();
+        let head_aim_ang = p;
+        p += a.head_aim_ang.w.len() + a.head_aim_ang.b.len();
+        let head_aim_ego_ang = p;
+        p += a.head_aim_ego_ang.w.len() + a.head_aim_ego_ang.b.len();
+        let head_aim_dist = p;
+        p += a.head_aim_dist.w.len() + a.head_aim_dist.b.len();
+        Self {
+            enc,
+            fc_fused,
+            swi_gate,
+            swi_up,
+            swi_down,
+            gru1_wz,
+            gru1_wn,
+            gru2_wz,
+            gru2_wn,
+            head_move,
+            head_jump,
+            head_rune,
+            aim_ctx,
+            aim_rune_emb,
+            head_aim_mode,
+            head_aim_ang,
+            head_aim_ego_ang,
+            head_aim_dist,
+            total: p,
+        }
+    }
+}
+
+#[derive(Default)]
+struct ActorWorkspace {
+    enc_ws: EncWorkspace,
+    gru1_ws: MinGruBatchWorkspace,
+    gru2_ws: MinGruBatchWorkspace,
+    fused: Vec<f32>,
+    x0_pre: Vec<f32>,
+    x0_norm: Vec<f32>,
+    rms_x0: Vec<f32>,
+    x0: Vec<f32>,
+    xn0: Vec<f32>,
+    rms0: Vec<f32>,
+    swi_g_pre: Vec<f32>,
+    swi_u: Vec<f32>,
+    swi_hid: Vec<f32>,
+    swi_delta: Vec<f32>,
+    x1: Vec<f32>,
+    in1: Vec<f32>,
+    rms1: Vec<f32>,
+    h1_prev_in: Vec<f32>,
+    h1_new: Vec<f32>,
+    r1: Vec<f32>,
+    in2: Vec<f32>,
+    rms2: Vec<f32>,
+    h2_prev_in: Vec<f32>,
+    h2_new: Vec<f32>,
+    r2: Vec<f32>,
+    rms_feat: Vec<f32>,
+    feat: Vec<f32>,
+
+    aim_ctx_pre: Vec<f32>,
+    aim_hid_pre: Vec<f32>,
+    aim_hid: Vec<f32>,
+    l_aim_mode: Vec<f32>,
+    l_rel_ang: Vec<f32>,
+    l_ego_ang: Vec<f32>,
+    l_dist: Vec<f32>,
+    l_move: Vec<f32>,
+    l_jump: Vec<f32>,
+    l_rune: Vec<f32>,
+
+    d_aim_mode: Vec<f32>,
+    d_rel_ang: Vec<f32>,
+    d_ego_ang: Vec<f32>,
+    d_dist: Vec<f32>,
+    d_aim_hid: Vec<f32>,
+    d_aim_ctx_pre: Vec<f32>,
+    d_move: Vec<f32>,
+    d_jump: Vec<f32>,
+    d_rune: Vec<f32>,
+    d_feat: Vec<f32>,
+    d_r2: Vec<f32>,
+    d_in2: Vec<f32>,
+    d_r1: Vec<f32>,
+    d_in1: Vec<f32>,
+    d_x1: Vec<f32>,
+    d_swi_hid: Vec<f32>,
+    d_swi_g: Vec<f32>,
+    d_swi_u: Vec<f32>,
+    d_xn0: Vec<f32>,
+    d_x0: Vec<f32>,
+    d_x0_norm: Vec<f32>,
+    d_x0_pre: Vec<f32>,
+    d_fused: Vec<f32>,
+}
+
+#[derive(Default)]
+struct RolloutBatchScratch {
+    pools: Vec<f32>,
+    scalars: Vec<f32>,
+    rune_bufs: Vec<[u8; RUNE_BUF_SLOTS]>,
+    h_act: Vec<f32>,
+    h_crit: Vec<f32>,
+    actor_ws: ActorWorkspace,
+    critic_ws: CriticWorkspace,
+}
+
+thread_local! {
+    static INFER_SCRATCH: RefCell<RolloutBatchScratch> = RefCell::new(RolloutBatchScratch::default());
+}
+
+impl ActorWorkspace {
+    fn forward_trunk(
+        &mut self,
+        actor: &SpatialGRUActorCritic,
+        pools: &[f32],
+        scalars: &[f32],
+        rune_bufs: &[[u8; RUNE_BUF_SLOTS]],
+        h_prevs_packed: &[f32], // [m * GRU_DIM_V2] -> slice [h1(160), h2(160)] per sample
+        seq_cont: Option<&[bool]>,
+        m: usize,
+    ) {
+        self.fused.resize(m * FUSED_IN_DIM, 0.0);
+        self.x0_pre.resize(m * MLP_DIM_V2, 0.0);
+        self.x0_norm.resize(m * MLP_DIM_V2, 0.0);
+        self.rms_x0.resize(m, 0.0);
+        self.x0.resize(m * MLP_DIM_V2, 0.0);
+        self.xn0.resize(m * MLP_DIM_V2, 0.0);
+        self.rms0.resize(m, 0.0);
+        self.swi_g_pre.resize(m * SWIGLU_DIM_V2, 0.0);
+        self.swi_u.resize(m * SWIGLU_DIM_V2, 0.0);
+        self.swi_hid.resize(m * SWIGLU_DIM_V2, 0.0);
+        self.swi_delta.resize(m * MLP_DIM_V2, 0.0);
+        self.x1.resize(m * MLP_DIM_V2, 0.0);
+
+        self.in1.resize(m * ACTOR_GRU_DIM, 0.0);
+        self.rms1.resize(m, 0.0);
+        self.h1_prev_in.resize(m * ACTOR_GRU_DIM, 0.0);
+        self.h1_new.resize(m * ACTOR_GRU_DIM, 0.0);
+        self.r1.resize(m * ACTOR_GRU_DIM, 0.0);
+
+        self.in2.resize(m * ACTOR_GRU_DIM, 0.0);
+        self.rms2.resize(m, 0.0);
+        self.h2_prev_in.resize(m * ACTOR_GRU_DIM, 0.0);
+        self.h2_new.resize(m * ACTOR_GRU_DIM, 0.0);
+        self.r2.resize(m * ACTOR_GRU_DIM, 0.0);
+        self.rms_feat.resize(m, 0.0);
+        self.feat.resize(m * ACTOR_GRU_DIM, 0.0);
+
+        self.aim_ctx_pre.resize(m * AIM_HIDDEN_DIM, 0.0);
+        self.l_move.resize(m * 3, 0.0);
+        self.l_jump.resize(m * 2, 0.0);
+        self.l_rune.resize(m * RUNE_ACTION_COUNT, 0.0);
+
+        actor.enc.forward_batch(
+            pools,
+            scalars,
+            rune_bufs,
+            None,
+            m,
+            &mut self.enc_ws,
+            &mut self.fused,
+        );
+        gemm_fwd_bias(
+            &self.fused,
+            m,
+            FUSED_IN_DIM,
+            &actor.fc_fused.w,
+            &actor.fc_fused.b,
+            MLP_DIM_V2,
+            &mut self.x0_pre,
+        );
+        for s in 0..m {
+            let off = s * MLP_DIM_V2;
+            self.rms_x0[s] = rms_norm_copy(
+                &self.x0_pre[off..off + MLP_DIM_V2],
+                &mut self.x0_norm[off..off + MLP_DIM_V2],
+            );
+            for i in 0..MLP_DIM_V2 {
+                self.x0[off + i] = silu(self.x0_norm[off + i]);
+            }
+            self.rms0[s] = rms_norm_copy(&self.x0[off..off + MLP_DIM_V2], &mut self.xn0[off..off + MLP_DIM_V2]);
+        }
+        gemm_fwd_bias(
+            &self.xn0,
+            m,
+            MLP_DIM_V2,
+            &actor.swi_gate.w,
+            &actor.swi_gate.b,
+            SWIGLU_DIM_V2,
+            &mut self.swi_g_pre,
+        );
+        gemm_fwd_bias(
+            &self.xn0,
+            m,
+            MLP_DIM_V2,
+            &actor.swi_up.w,
+            &actor.swi_up.b,
+            SWIGLU_DIM_V2,
+            &mut self.swi_u,
+        );
+        for i in 0..m * SWIGLU_DIM_V2 {
+            self.swi_hid[i] = silu(self.swi_g_pre[i]) * self.swi_u[i];
+        }
+        gemm_fwd_bias(
+            &self.swi_hid,
+            m,
+            SWIGLU_DIM_V2,
+            &actor.swi_down.w,
+            &actor.swi_down.b,
+            MLP_DIM_V2,
+            &mut self.swi_delta,
+        );
+        for i in 0..m * MLP_DIM_V2 {
+            self.x1[i] = self.x0[i] + self.swi_delta[i];
+        }
+
+        for s in 0..m {
+            let off = s * ACTOR_GRU_DIM;
+            let p_off = s * GRU_DIM_V2;
+            self.rms1[s] = rms_norm_copy(
+                &self.x1[off..off + ACTOR_GRU_DIM],
+                &mut self.in1[off..off + ACTOR_GRU_DIM],
+            );
+            self.h1_prev_in[off..off + ACTOR_GRU_DIM]
+                .copy_from_slice(&h_prevs_packed[p_off..p_off + ACTOR_GRU_DIM]);
+            self.h2_prev_in[off..off + ACTOR_GRU_DIM]
+                .copy_from_slice(&h_prevs_packed[p_off + ACTOR_GRU_DIM..p_off + GRU_DIM_V2]);
+        }
+        self.gru1_ws.forward_residual(
+            &actor.gru1,
+            ACTOR_GRU_DIM,
+            &self.in1,
+            &self.x1,
+            &self.h1_prev_in,
+            seq_cont,
+            m,
+            &mut self.h1_new,
+            &mut self.r1,
+        );
+        for s in 0..m {
+            let off = s * ACTOR_GRU_DIM;
+            self.rms2[s] = rms_norm_copy(
+                &self.r1[off..off + ACTOR_GRU_DIM],
+                &mut self.in2[off..off + ACTOR_GRU_DIM],
+            );
+        }
+        self.gru2_ws.forward_residual(
+            &actor.gru2,
+            ACTOR_GRU_DIM,
+            &self.in2,
+            &self.r1,
+            &self.h2_prev_in,
+            seq_cont,
+            m,
+            &mut self.h2_new,
+            &mut self.r2,
+        );
+        for s in 0..m {
+            let off = s * ACTOR_GRU_DIM;
+            self.rms_feat[s] = rms_norm_copy(
+                &self.r2[off..off + ACTOR_GRU_DIM],
+                &mut self.feat[off..off + ACTOR_GRU_DIM],
+            );
+        }
+
+        gemm_fwd_bias(
+            &self.feat,
+            m,
+            ACTOR_GRU_DIM,
+            &actor.head_move.w,
+            &actor.head_move.b,
+            3,
+            &mut self.l_move,
+        );
+        gemm_fwd_bias(
+            &self.feat,
+            m,
+            ACTOR_GRU_DIM,
+            &actor.head_jump.w,
+            &actor.head_jump.b,
+            2,
+            &mut self.l_jump,
+        );
+        gemm_fwd_bias(
+            &self.feat,
+            m,
+            ACTOR_GRU_DIM,
+            &actor.head_rune.w,
+            &actor.head_rune.b,
+            RUNE_ACTION_COUNT,
+            &mut self.l_rune,
+        );
+        gemm_fwd_bias(
+            &self.feat,
+            m,
+            ACTOR_GRU_DIM,
+            &actor.aim_ctx.w,
+            &actor.aim_ctx.b,
+            AIM_HIDDEN_DIM,
+            &mut self.aim_ctx_pre,
+        );
+    }
+
+    fn forward_aim_heads(
+        &mut self,
+        actor: &SpatialGRUActorCritic,
+        rune_acts: impl Fn(usize) -> u8,
+        m: usize,
+    ) {
+        self.aim_hid_pre.resize(m * AIM_HIDDEN_DIM, 0.0);
+        self.aim_hid.resize(m * AIM_HIDDEN_DIM, 0.0);
+        self.l_aim_mode.resize(m * 2, 0.0);
+        self.l_rel_ang.resize(m * N_REL_ANG_BINS, 0.0);
+        self.l_ego_ang.resize(m * N_EGO_ANG_BINS, 0.0);
+        self.l_dist.resize(m * N_DIST_BINS, 0.0);
+
+        for s in 0..m {
+            let ra = (rune_acts(s) as usize).min(RUNE_ACTION_COUNT - 1);
+            let off = s * AIM_HIDDEN_DIM;
+            let emb = &actor.aim_rune_emb[ra * AIM_HIDDEN_DIM..(ra + 1) * AIM_HIDDEN_DIM];
+            for k in 0..AIM_HIDDEN_DIM {
+                let pre = self.aim_ctx_pre[off + k] + emb[k];
+                self.aim_hid_pre[off + k] = pre;
+                self.aim_hid[off + k] = silu(pre);
+            }
+        }
+        gemm_fwd_bias(
+            &self.aim_hid,
+            m,
+            AIM_HIDDEN_DIM,
+            &actor.head_aim_mode.w,
+            &actor.head_aim_mode.b,
+            2,
+            &mut self.l_aim_mode,
+        );
+        gemm_fwd_bias(
+            &self.aim_hid,
+            m,
+            AIM_HIDDEN_DIM,
+            &actor.head_aim_ang.w,
+            &actor.head_aim_ang.b,
+            N_REL_ANG_BINS,
+            &mut self.l_rel_ang,
+        );
+        gemm_fwd_bias(
+            &self.aim_hid,
+            m,
+            AIM_HIDDEN_DIM,
+            &actor.head_aim_ego_ang.w,
+            &actor.head_aim_ego_ang.b,
+            N_EGO_ANG_BINS,
+            &mut self.l_ego_ang,
+        );
+        gemm_fwd_bias(
+            &self.aim_hid,
+            m,
+            AIM_HIDDEN_DIM,
+            &actor.head_aim_dist.w,
+            &actor.head_aim_dist.b,
+            N_DIST_BINS,
+            &mut self.l_dist,
+        );
+    }
+
+    fn backward_trunk(
+        &mut self,
+        actor: &SpatialGRUActorCritic,
+        rune_bufs: &[[u8; RUNE_BUF_SLOTS]],
+        aim_rune_acts: impl Fn(usize) -> u8,
+        aim_active_fn: impl Fn(usize) -> bool,
+        bptt_reset: Option<&[bool]>,
+        m: usize,
+        offs: &ActorOffsets,
+        grads: &mut [f32],
+    ) {
+        self.d_aim_hid.resize(m * AIM_HIDDEN_DIM, 0.0);
+        self.d_aim_ctx_pre.resize(m * AIM_HIDDEN_DIM, 0.0);
+        self.d_feat.resize(m * ACTOR_GRU_DIM, 0.0);
+        self.d_r2.resize(m * ACTOR_GRU_DIM, 0.0);
+        self.d_in2.resize(m * ACTOR_GRU_DIM, 0.0);
+        self.d_r1.resize(m * ACTOR_GRU_DIM, 0.0);
+        self.d_in1.resize(m * ACTOR_GRU_DIM, 0.0);
+        self.d_x1.resize(m * ACTOR_GRU_DIM, 0.0);
+        self.d_swi_hid.resize(m * SWIGLU_DIM_V2, 0.0);
+        self.d_swi_g.resize(m * SWIGLU_DIM_V2, 0.0);
+        self.d_swi_u.resize(m * SWIGLU_DIM_V2, 0.0);
+        self.d_xn0.resize(m * MLP_DIM_V2, 0.0);
+        self.d_x0.resize(m * MLP_DIM_V2, 0.0);
+        self.d_x0_norm.resize(m * MLP_DIM_V2, 0.0);
+        self.d_x0_pre.resize(m * MLP_DIM_V2, 0.0);
+        self.d_fused.resize(m * FUSED_IN_DIM, 0.0);
+
+        self.d_aim_hid[..m * AIM_HIDDEN_DIM].fill(0.0);
+        {
+            let wl = actor.head_aim_mode.w.len();
+            let (gw, gb) = grads[offs.head_aim_mode..offs.head_aim_ang].split_at_mut(wl);
+            gemm_bwd(&self.aim_hid, &self.d_aim_mode, m, AIM_HIDDEN_DIM, &actor.head_aim_mode.w, 2, Some(&mut self.d_aim_hid), gw, gb);
+        }
+        {
+            let wl = actor.head_aim_ang.w.len();
+            let (gw, gb) = grads[offs.head_aim_ang..offs.head_aim_ego_ang].split_at_mut(wl);
+            gemm_bwd(&self.aim_hid, &self.d_rel_ang, m, AIM_HIDDEN_DIM, &actor.head_aim_ang.w, N_REL_ANG_BINS, Some(&mut self.d_aim_hid), gw, gb);
+        }
+        {
+            let wl = actor.head_aim_ego_ang.w.len();
+            let (gw, gb) = grads[offs.head_aim_ego_ang..offs.head_aim_dist].split_at_mut(wl);
+            gemm_bwd(&self.aim_hid, &self.d_ego_ang, m, AIM_HIDDEN_DIM, &actor.head_aim_ego_ang.w, N_EGO_ANG_BINS, Some(&mut self.d_aim_hid), gw, gb);
+        }
+        {
+            let wl = actor.head_aim_dist.w.len();
+            let (gw, gb) = grads[offs.head_aim_dist..offs.total].split_at_mut(wl);
+            gemm_bwd(&self.aim_hid, &self.d_dist, m, AIM_HIDDEN_DIM, &actor.head_aim_dist.w, N_DIST_BINS, Some(&mut self.d_aim_hid), gw, gb);
+        }
+        for s in 0..m {
+            let off = s * AIM_HIDDEN_DIM;
+            if !aim_active_fn(s) {
+                self.d_aim_ctx_pre[off..off + AIM_HIDDEN_DIM].fill(0.0);
+                continue;
+            }
+            let ra = (aim_rune_acts(s) as usize).min(RUNE_ACTION_COUNT - 1);
+            let emb_off = ra * AIM_HIDDEN_DIM;
+            for k in 0..AIM_HIDDEN_DIM {
+                let g = self.d_aim_hid[off + k] * silu_grad(self.aim_hid_pre[off + k]);
+                self.d_aim_ctx_pre[off + k] = g;
+                grads[offs.aim_rune_emb + emb_off + k] += g;
+            }
+        }
+
+        self.d_feat[..m * ACTOR_GRU_DIM].fill(0.0);
+        {
+            let wl = actor.head_move.w.len();
+            let (gw, gb) = grads[offs.head_move..offs.head_jump].split_at_mut(wl);
+            gemm_bwd(&self.feat, &self.d_move, m, ACTOR_GRU_DIM, &actor.head_move.w, 3, Some(&mut self.d_feat), gw, gb);
+        }
+        {
+            let wl = actor.head_jump.w.len();
+            let (gw, gb) = grads[offs.head_jump..offs.head_rune].split_at_mut(wl);
+            gemm_bwd(&self.feat, &self.d_jump, m, ACTOR_GRU_DIM, &actor.head_jump.w, 2, Some(&mut self.d_feat), gw, gb);
+        }
+        {
+            let wl = actor.head_rune.w.len();
+            let (gw, gb) = grads[offs.head_rune..offs.aim_ctx].split_at_mut(wl);
+            gemm_bwd(&self.feat, &self.d_rune, m, ACTOR_GRU_DIM, &actor.head_rune.w, RUNE_ACTION_COUNT, Some(&mut self.d_feat), gw, gb);
+        }
+        {
+            let wl = actor.aim_ctx.w.len();
+            let (gw, gb) = grads[offs.aim_ctx..offs.aim_rune_emb].split_at_mut(wl);
+            gemm_bwd(&self.feat, &self.d_aim_ctx_pre, m, ACTOR_GRU_DIM, &actor.aim_ctx.w, AIM_HIDDEN_DIM, Some(&mut self.d_feat), gw, gb);
+        }
+
+        // Final Head RMSNorm (feat = rms_norm(r2)) -> d_r2
+        self.d_r2[..m * ACTOR_GRU_DIM].fill(0.0);
+        for s in 0..m {
+            let off = s * ACTOR_GRU_DIM;
+            rms_norm_bwd_add(
+                &self.feat[off..off + ACTOR_GRU_DIM],
+                self.rms_feat[s],
+                &self.d_feat[off..off + ACTOR_GRU_DIM],
+                &mut self.d_r2[off..off + ACTOR_GRU_DIM],
+            );
+        }
+
+        // Layer 2 stacked minGRU + Pre-RMSNorm residual backward
+        {
+            let (swz, swn) = grads[offs.gru2_wz..offs.head_move].split_at_mut(offs.gru2_wn - offs.gru2_wz);
+            let (gw_z, gb_z) = swz.split_at_mut(actor.gru2.w_z.w.len());
+            let (gw_n, gb_n) = swn.split_at_mut(actor.gru2.w_n.w.len());
+            self.gru2_ws.backward_residual(
+                &actor.gru2,
+                ACTOR_GRU_DIM,
+                &self.in2,
+                &self.d_r2,
+                bptt_reset,
+                m,
+                &mut self.d_in2,
+                gw_z,
+                gb_z,
+                gw_n,
+                gb_n,
+            );
+        }
+        self.d_r1[..m * ACTOR_GRU_DIM].copy_from_slice(&self.d_r2[..m * ACTOR_GRU_DIM]);
+        for s in 0..m {
+            let off = s * ACTOR_GRU_DIM;
+            rms_norm_bwd_add(
+                &self.in2[off..off + ACTOR_GRU_DIM],
+                self.rms2[s],
+                &self.d_in2[off..off + ACTOR_GRU_DIM],
+                &mut self.d_r1[off..off + ACTOR_GRU_DIM],
+            );
+        }
+
+        // Layer 1 stacked minGRU + Pre-RMSNorm residual backward
+        {
+            let (swz, swn) = grads[offs.gru1_wz..offs.gru2_wz].split_at_mut(offs.gru1_wn - offs.gru1_wz);
+            let (gw_z, gb_z) = swz.split_at_mut(actor.gru1.w_z.w.len());
+            let (gw_n, gb_n) = swn.split_at_mut(actor.gru1.w_n.w.len());
+            self.gru1_ws.backward_residual(
+                &actor.gru1,
+                ACTOR_GRU_DIM,
+                &self.in1,
+                &self.d_r1,
+                bptt_reset,
+                m,
+                &mut self.d_in1,
+                gw_z,
+                gb_z,
+                gw_n,
+                gb_n,
+            );
+        }
+        self.d_x1[..m * ACTOR_GRU_DIM].copy_from_slice(&self.d_r1[..m * ACTOR_GRU_DIM]);
+        for s in 0..m {
+            let off = s * ACTOR_GRU_DIM;
+            rms_norm_bwd_add(
+                &self.in1[off..off + ACTOR_GRU_DIM],
+                self.rms1[s],
+                &self.d_in1[off..off + ACTOR_GRU_DIM],
+                &mut self.d_x1[off..off + ACTOR_GRU_DIM],
+            );
+        }
+
+        // SwiGLU ResBlock + Pre-RMSNorm backward
+        self.d_swi_hid[..m * SWIGLU_DIM_V2].fill(0.0);
+        {
+            let wl = actor.swi_down.w.len();
+            let (gw, gb) = grads[offs.swi_down..offs.gru1_wz].split_at_mut(wl);
+            gemm_bwd(
+                &self.swi_hid,
+                &self.d_x1,
+                m,
+                SWIGLU_DIM_V2,
+                &actor.swi_down.w,
+                MLP_DIM_V2,
+                Some(&mut self.d_swi_hid),
+                gw,
+                gb,
+            );
+        }
+        for i in 0..m * SWIGLU_DIM_V2 {
+            let g_pre = self.swi_g_pre[i];
+            let dh = self.d_swi_hid[i];
+            self.d_swi_g[i] = dh * self.swi_u[i] * silu_grad(g_pre);
+            self.d_swi_u[i] = dh * silu(g_pre);
+        }
+        self.d_xn0[..m * MLP_DIM_V2].fill(0.0);
+        {
+            let wl = actor.swi_gate.w.len();
+            let (gw, gb) = grads[offs.swi_gate..offs.swi_up].split_at_mut(wl);
+            gemm_bwd(
+                &self.xn0,
+                &self.d_swi_g,
+                m,
+                MLP_DIM_V2,
+                &actor.swi_gate.w,
+                SWIGLU_DIM_V2,
+                Some(&mut self.d_xn0),
+                gw,
+                gb,
+            );
+        }
+        {
+            let wl = actor.swi_up.w.len();
+            let (gw, gb) = grads[offs.swi_up..offs.swi_down].split_at_mut(wl);
+            gemm_bwd(
+                &self.xn0,
+                &self.d_swi_u,
+                m,
+                MLP_DIM_V2,
+                &actor.swi_up.w,
+                SWIGLU_DIM_V2,
+                Some(&mut self.d_xn0),
+                gw,
+                gb,
+            );
+        }
+        self.d_x0[..m * MLP_DIM_V2].copy_from_slice(&self.d_x1[..m * MLP_DIM_V2]);
+        for s in 0..m {
+            let off = s * MLP_DIM_V2;
+            rms_norm_bwd_add(
+                &self.xn0[off..off + MLP_DIM_V2],
+                self.rms0[s],
+                &self.d_xn0[off..off + MLP_DIM_V2],
+                &mut self.d_x0[off..off + MLP_DIM_V2],
+            );
+        }
+
+        // fc_fused (x0 = silu(rms_norm(x0_pre))) + StructuredEncoder backward
+        self.d_x0_pre[..m * MLP_DIM_V2].fill(0.0);
+        for i in 0..m * MLP_DIM_V2 {
+            self.d_x0_norm[i] = self.d_x0[i] * silu_grad(self.x0_norm[i]);
+        }
+        for s in 0..m {
+            let off = s * MLP_DIM_V2;
+            rms_norm_bwd_add(
+                &self.x0_norm[off..off + MLP_DIM_V2],
+                self.rms_x0[s],
+                &self.d_x0_norm[off..off + MLP_DIM_V2],
+                &mut self.d_x0_pre[off..off + MLP_DIM_V2],
+            );
+        }
+        self.d_fused[..m * FUSED_IN_DIM].fill(0.0);
+        {
+            let wl = actor.fc_fused.w.len();
+            let (gw, gb) = grads[offs.fc_fused..offs.swi_gate].split_at_mut(wl);
+            gemm_bwd(
+                &self.fused,
+                &self.d_x0_pre,
+                m,
+                FUSED_IN_DIM,
+                &actor.fc_fused.w,
+                MLP_DIM_V2,
+                Some(&mut self.d_fused),
+                gw,
+                gb,
+            );
+        }
+        actor.enc.backward_batch(
+            &self.d_fused,
+            FUSED_IN_DIM,
+            rune_bufs,
+            m,
+            &mut self.enc_ws,
+            &offs.enc,
+            grads,
+        );
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ForwardOutV2 {
     pub spatial_pool: [f32; SPATIAL_POOL_DIM],
-    pub spatial_emb: [f32; SPATIAL_EMBED_DIM],
-    pub fused_in: [f32; FUSED_IN_DIM],
-    pub mlp_out: [f32; MLP_DIM_V2],
-    pub gru_cache: MinGruCache,
     pub aim_ctx_pre: [f32; AIM_HIDDEN_DIM],
     pub aim_mode_logits: [f32; 2],
     pub aim_mean: [f32; 2],
     pub logits_move: [f32; 3],
     pub logits_jump: [f32; 2],
     pub logits_rune: [f32; RUNE_ACTION_COUNT],
-    pub value: f32, // decoded real expected value via HL-Gauss + symexp
+    pub value: f32,
+    pub h_actor: [f32; GRU_DIM_V2],
 }
 
 #[derive(Debug, Clone)]
@@ -545,7 +2069,7 @@ pub struct SampledStepV2 {
     pub log_prob: f32,
     pub value: f32,
     pub h_actor: [f32; GRU_DIM_V2],
-    pub h_critic: [f32; GRU_DIM_V2],
+    pub h_critic: [f32; CRITIC_DIM_V2],
     pub spatial_pool: [f32; SPATIAL_POOL_DIM],
     pub aim_active: bool,
     pub aim_mode: u8,
@@ -566,8 +2090,6 @@ pub struct BcSampleV2 {
 }
 
 /// Returns true iff `rune_act == 1 (CAST)` and the buffered spell actually uses 2D cursor/aim direction.
-/// Pure `Self` buffs (`Self -> Shield/Heal/Cleanse/Reflect`) and non-cast actions (`Wait`, `RunePush`, `CLEAR`)
-/// return `false` so aim parameters receive exact zero gradient on non-directional steps.
 #[inline]
 pub fn is_directional_cast(rune_act: u8, buf_runes: &[crate::runes::Rune]) -> bool {
     if rune_act != 1 || buf_runes.is_empty() {
@@ -595,7 +2117,7 @@ pub struct TransitionV2 {
     pub rune_buf_ids: [u8; RUNE_BUF_SLOTS],
     pub priv_critic: [f32; PRIV_CRITIC_DIM],
     pub h_prev: [f32; GRU_DIM_V2],
-    pub h_prev_critic: [f32; GRU_DIM_V2],
+    pub h_prev_critic: [f32; CRITIC_DIM_V2],
     pub mask: LiveActionMask,
     pub action: SingleHandAction,
     pub log_prob: f32,
@@ -614,10 +2136,6 @@ pub struct TransitionV2 {
     pub precomputed_gae: bool,
 }
 
-/// Computes exact GAE(gamma, lambda) over a single contiguous `(env, slot)` trajectory segment:
-/// - `terminated == true`: true episode terminal -> `next_val = 0.0`, resets GAE carry.
-/// - `truncated == true && !terminated`: rollout horizon cutoff -> bootstraps `next_val = tr.bootstrap_value`, resets GAE carry.
-/// - intermediate step: `next_val = transitions[t + 1].value`, carries GAE backwards.
 pub fn compute_gae_segment(transitions: &mut [TransitionV2], gamma: f32, gae_lambda: f32) {
     let n = transitions.len();
     if n == 0 {
@@ -646,17 +2164,6 @@ pub fn compute_gae_segment(transitions: &mut [TransitionV2], gamma: f32, gae_lam
     }
 }
 
-#[inline]
-fn rms_norm_in_place(v: &mut [f32]) -> f32 {
-    let n = v.len() as f32;
-    let ms = v.iter().map(|x| x * x).sum::<f32>() / n;
-    let inv_rms = 1.0 / (ms + 1e-5).sqrt();
-    for x in v.iter_mut() {
-        *x *= inv_rms;
-    }
-    inv_rms
-}
-
 impl SpatialGRUActorCritic {
     pub fn new<R: Rng>(rng: &mut R) -> Self {
         let emb_len = RUNE_ACTION_COUNT * AIM_HIDDEN_DIM;
@@ -666,19 +2173,22 @@ impl SpatialGRUActorCritic {
         }
         let mut net = Self {
             version: CHECKPOINT_VERSION_V2,
-            spatial_fc: LinearLayer::new(SPATIAL_POOL_DIM, SPATIAL_EMBED_DIM, 1.414, rng),
+            enc: StructuredEncoder::new(rng),
             fc_fused: LinearLayer::new(FUSED_IN_DIM, MLP_DIM_V2, 1.414, rng),
-            gru: MinGruCell::new(rng),
-            head_move: LinearLayer::new(GRU_DIM_V2, 3, 0.08, rng),
-            head_jump: LinearLayer::new(GRU_DIM_V2, 2, 0.08, rng),
-            head_rune: LinearLayer::new(GRU_DIM_V2, RUNE_ACTION_COUNT, 0.05, rng),
-            aim_ctx: LinearLayer::new(GRU_DIM_V2, AIM_HIDDEN_DIM, 1.0, rng),
+            swi_gate: LinearLayer::new(MLP_DIM_V2, SWIGLU_DIM_V2, 1.0, rng),
+            swi_up: LinearLayer::new(MLP_DIM_V2, SWIGLU_DIM_V2, 1.0, rng),
+            swi_down: LinearLayer::new(SWIGLU_DIM_V2, MLP_DIM_V2, 0.20, rng),
+            gru1: MinGruCell::new_dim(ACTOR_GRU_DIM, rng),
+            gru2: MinGruCell::new_dim(ACTOR_GRU_DIM, rng),
+            head_move: LinearLayer::new(ACTOR_GRU_DIM, 3, 0.08, rng),
+            head_jump: LinearLayer::new(ACTOR_GRU_DIM, 2, 0.08, rng),
+            head_rune: LinearLayer::new(ACTOR_GRU_DIM, RUNE_ACTION_COUNT, 0.05, rng),
+            aim_ctx: LinearLayer::new(ACTOR_GRU_DIM, AIM_HIDDEN_DIM, 1.0, rng),
             aim_rune_emb,
             head_aim_mode: LinearLayer::new(AIM_HIDDEN_DIM, 2, 0.25, rng),
             head_aim_ang: LinearLayer::new(AIM_HIDDEN_DIM, N_REL_ANG_BINS, 0.05, rng),
             head_aim_ego_ang: LinearLayer::new(AIM_HIDDEN_DIM, N_EGO_ANG_BINS, 0.05, rng),
             head_aim_dist: LinearLayer::new(AIM_HIDDEN_DIM, N_DIST_BINS, 0.05, rng),
-            buf_emb: init_buf_emb(rng),
             critic: CriticNet::new(rng),
             adam_m: Vec::new(),
             adam_v: Vec::new(),
@@ -691,21 +2201,7 @@ impl SpatialGRUActorCritic {
     }
 
     pub fn actor_param_count(&self) -> usize {
-        let lin = |l: &LinearLayer| l.w.len() + l.b.len();
-        lin(&self.spatial_fc)
-            + lin(&self.fc_fused)
-            + lin(&self.gru.w_z)
-            + lin(&self.gru.w_n)
-            + lin(&self.head_move)
-            + lin(&self.head_jump)
-            + lin(&self.head_rune)
-            + lin(&self.aim_ctx)
-            + self.aim_rune_emb.len()
-            + lin(&self.head_aim_mode)
-            + lin(&self.head_aim_ang)
-            + lin(&self.head_aim_ego_ang)
-            + lin(&self.head_aim_dist)
-            + self.buf_emb.len()
+        ActorOffsets::new(self).total
     }
 
     pub fn param_count(&self) -> usize {
@@ -714,31 +2210,25 @@ impl SpatialGRUActorCritic {
 
     pub fn reset_adam(&mut self) {
         let apc = self.actor_param_count();
-        if self.adam_m.len() != apc {
-            self.adam_m = vec![0.0; apc];
-            self.adam_v = vec![0.0; apc];
-        } else {
-            self.adam_m.fill(0.0);
-            self.adam_v.fill(0.0);
-        }
+        self.adam_m.resize(apc, 0.0);
+        self.adam_m.fill(0.0);
+        self.adam_v.resize(apc, 0.0);
+        self.adam_v.fill(0.0);
         self.adam_t = 0;
 
         let cpc = self.critic.param_count();
-        if self.critic.adam_m.len() != cpc {
-            self.critic.adam_m = vec![0.0; cpc];
-            self.critic.adam_v = vec![0.0; cpc];
-        } else {
-            self.critic.adam_m.fill(0.0);
-            self.critic.adam_v.fill(0.0);
-        }
+        self.critic.adam_m.resize(cpc, 0.0);
+        self.critic.adam_m.fill(0.0);
+        self.critic.adam_v.resize(cpc, 0.0);
+        self.critic.adam_v.fill(0.0);
         self.critic.adam_t = 0;
     }
 
     pub fn pack_adam_state(&self) -> AdamStateData {
-        let mut m = Vec::with_capacity(self.param_count());
-        let mut v = Vec::with_capacity(self.param_count());
+        let mut m = Vec::with_capacity(self.adam_m.len() + self.critic.adam_m.len());
         m.extend_from_slice(&self.adam_m);
         m.extend_from_slice(&self.critic.adam_m);
+        let mut v = Vec::with_capacity(self.adam_v.len() + self.critic.adam_v.len());
         v.extend_from_slice(&self.adam_v);
         v.extend_from_slice(&self.critic.adam_v);
         AdamStateData {
@@ -752,16 +2242,15 @@ impl SpatialGRUActorCritic {
     pub fn unpack_adam_state(&mut self, adam: AdamStateData, reset: bool) {
         let apc = self.actor_param_count();
         let cpc = self.critic.param_count();
-        let pc = apc + cpc;
-        if !reset && adam.m.len() == pc && adam.v.len() == pc {
+        if reset || adam.m.len() != apc + cpc || adam.v.len() != apc + cpc {
+            self.reset_adam();
+        } else {
             self.adam_m = adam.m[..apc].to_vec();
             self.adam_v = adam.v[..apc].to_vec();
             self.adam_t = adam.t;
             self.critic.adam_m = adam.m[apc..].to_vec();
             self.critic.adam_v = adam.v[apc..].to_vec();
             self.critic.adam_t = if adam.critic_t > 0 { adam.critic_t } else { adam.t };
-        } else {
-            self.reset_adam();
         }
     }
 
@@ -827,68 +2316,52 @@ impl SpatialGRUActorCritic {
         rune_buf_ids: &[u8; RUNE_BUF_SLOTS],
         h_prev: &[f32; GRU_DIM_V2],
     ) -> ForwardOutV2 {
-        let mut spatial_emb = [0.0; SPATIAL_EMBED_DIM];
-        self.spatial_fc.forward(spatial_pool, &mut spatial_emb);
-        for v in &mut spatial_emb {
-            *v = silu(*v);
-        }
+        INFER_SCRATCH.with(|cell| {
+            let mut sc = cell.borrow_mut();
+            let ws = &mut sc.actor_ws;
+            ws.forward_trunk(
+                self,
+                spatial_pool,
+                scalar,
+                std::slice::from_ref(rune_buf_ids),
+                h_prev,
+                None,
+                1,
+            );
+            let mut aim_ctx_pre = [0.0_f32; AIM_HIDDEN_DIM];
+            aim_ctx_pre.copy_from_slice(&ws.aim_ctx_pre[..AIM_HIDDEN_DIM]);
+            let mut logits_move = [0.0_f32; 3];
+            logits_move.copy_from_slice(&ws.l_move[..3]);
+            let mut logits_jump = [0.0_f32; 2];
+            logits_jump.copy_from_slice(&ws.l_jump[..2]);
+            let mut logits_rune = [0.0_f32; RUNE_ACTION_COUNT];
+            logits_rune.copy_from_slice(&ws.l_rune[..RUNE_ACTION_COUNT]);
+            let mut h_actor = [0.0_f32; GRU_DIM_V2];
+            h_actor[..ACTOR_GRU_DIM].copy_from_slice(&ws.h1_new[..ACTOR_GRU_DIM]);
+            h_actor[ACTOR_GRU_DIM..GRU_DIM_V2].copy_from_slice(&ws.h2_new[..ACTOR_GRU_DIM]);
 
-        let mut fused_in = [0.0; FUSED_IN_DIM];
-        fused_in[..SCALAR_OBS_DIM].copy_from_slice(scalar);
-        fused_in[SCALAR_OBS_DIM..SCALAR_OBS_DIM + SPATIAL_EMBED_DIM].copy_from_slice(&spatial_emb);
-        encode_buf_tokens(
-            &self.buf_emb,
-            rune_buf_ids,
-            &mut fused_in[SCALAR_OBS_DIM + SPATIAL_EMBED_DIM..FUSED_IN_DIM],
-        );
+            let (aim_mode_logits, rel_l, ego_l, dist_l) = self.eval_aim_conditioned(&aim_ctx_pre, 0);
+            let g_mode = u8::from(aim_mode_logits[1] > aim_mode_logits[0]);
+            let g_ang = if g_mode == 0 {
+                argmax_slice(&rel_l) as u8
+            } else {
+                argmax_slice(&ego_l) as u8
+            };
+            let g_dist = argmax_slice(&dist_l) as u8;
+            let (ax, ay) = decode_discrete_polar_aim(scalar, g_mode, g_ang, g_dist);
 
-        let mut mlp_out = [0.0; MLP_DIM_V2];
-        self.fc_fused.forward(&fused_in, &mut mlp_out);
-        rms_norm_in_place(&mut mlp_out);
-        for v in &mut mlp_out {
-            *v = silu(*v);
-        }
-
-        let gru_cache = self.gru.forward(&mlp_out, h_prev);
-        let mut feat = [0.0_f32; GRU_DIM_V2];
-        for i in 0..GRU_DIM_V2 {
-            feat[i] = mlp_out[i] + gru_cache.h[i];
-        }
-        let h = &feat;
-
-        let mut aim_ctx_pre = [0.0_f32; AIM_HIDDEN_DIM];
-        let mut logits_move = [0.0; 3];
-        let mut logits_jump = [0.0; 2];
-        let mut logits_rune = [0.0; RUNE_ACTION_COUNT];
-
-        self.aim_ctx.forward(h, &mut aim_ctx_pre);
-        self.head_move.forward(h, &mut logits_move);
-        self.head_jump.forward(h, &mut logits_jump);
-        self.head_rune.forward(h, &mut logits_rune);
-        let (aim_mode_logits, rel_l, ego_l, dist_l) = self.eval_aim_conditioned(&aim_ctx_pre, 0);
-        let g_mode = u8::from(aim_mode_logits[1] > aim_mode_logits[0]);
-        let g_ang = if g_mode == 0 {
-            argmax_slice(&rel_l) as u8
-        } else {
-            argmax_slice(&ego_l) as u8
-        };
-        let g_dist = argmax_slice(&dist_l) as u8;
-        let (ax, ay) = decode_discrete_polar_aim(scalar, g_mode, g_ang, g_dist);
-
-        ForwardOutV2 {
-            spatial_pool: *spatial_pool,
-            spatial_emb,
-            fused_in,
-            mlp_out,
-            gru_cache,
-            aim_ctx_pre,
-            aim_mode_logits,
-            aim_mean: [ax, ay],
-            logits_move,
-            logits_jump,
-            logits_rune,
-            value: 0.0,
-        }
+            ForwardOutV2 {
+                spatial_pool: *spatial_pool,
+                aim_ctx_pre,
+                aim_mode_logits,
+                aim_mean: [ax, ay],
+                logits_move,
+                logits_jump,
+                logits_rune,
+                value: 0.0,
+                h_actor,
+            }
+        })
     }
 
     pub fn forward_from_pooled(
@@ -899,11 +2372,23 @@ impl SpatialGRUActorCritic {
         h_prev: &[f32; GRU_DIM_V2],
     ) -> ForwardOutV2 {
         let mut out = self.forward_actor_from_pooled(spatial_pool, scalar, rune_buf_ids, h_prev);
-        let zeros_priv = [0.0_f32; PRIV_CRITIC_DIM];
-        let (val, _) =
-            self.critic
-                .forward_from_pooled(spatial_pool, scalar, rune_buf_ids, &zeros_priv, h_prev);
-        out.value = val;
+        let privs = [[0.0_f32; PRIV_CRITIC_DIM]];
+        let h_c = [0.0_f32; CRITIC_DIM_V2];
+        out.value = INFER_SCRATCH.with(|cell| {
+            let mut sc = cell.borrow_mut();
+            sc.critic_ws.forward_batch(
+                &self.critic,
+                spatial_pool,
+                scalar,
+                std::slice::from_ref(rune_buf_ids),
+                &privs,
+                &h_c,
+                None,
+                1,
+            );
+            let probs = softmax_value_bins(&sc.critic_ws.val_raw[..N_VALUE_BINS]);
+            hl_gauss_expected_value(&probs)
+        });
         out
     }
 
@@ -919,27 +2404,36 @@ impl SpatialGRUActorCritic {
         self.forward_actor_from_pooled(&pooled, &obs.scalar, &obs.rune_buf_ids, h_prev)
     }
 
-    /// Fast critic-only value evaluation with privileged Asymmetric Critic features for exact bootstrapping.
     pub fn critic_value_priv(
         &self,
         obs: &SpatialObservation,
         priv_critic: &[f32; PRIV_CRITIC_DIM],
-        h_prev: &[f32; GRU_DIM_V2],
+        h_prev: &[f32; CRITIC_DIM_V2],
     ) -> f32 {
         let mut pooled = [0.0; SPATIAL_POOL_DIM];
         pool_spatial_features(obs, &mut pooled);
-        self.critic
-            .forward_from_pooled(&pooled, &obs.scalar, &obs.rune_buf_ids, priv_critic, h_prev)
-            .0
+        INFER_SCRATCH.with(|cell| {
+            let mut sc = cell.borrow_mut();
+            let privs = [*priv_critic];
+            sc.critic_ws.forward_batch(
+                &self.critic,
+                &pooled,
+                &obs.scalar,
+                std::slice::from_ref(&obs.rune_buf_ids),
+                &privs,
+                h_prev,
+                None,
+                1,
+            );
+            let probs = softmax_value_bins(&sc.critic_ws.val_raw[..N_VALUE_BINS]);
+            hl_gauss_expected_value(&probs)
+        })
     }
 
-    /// Fast critic-only value evaluation for exact truncation bootstrapping (`V(s_T, h_T)`).
-    pub fn critic_value(&self, obs: &SpatialObservation, h_prev: &[f32; GRU_DIM_V2]) -> f32 {
+    pub fn critic_value(&self, obs: &SpatialObservation, h_prev: &[f32; CRITIC_DIM_V2]) -> f32 {
         self.critic_value_priv(obs, &[0.0_f32; PRIV_CRITIC_DIM], h_prev)
     }
 
-    /// Evaluation policy: autoregressive `rune_act`-conditioned greedy discrete polar aim (zero aim jitter!)
-    /// + sharp low-temperature (T=0.30) masked discrete sampling.
     pub fn act_eval<R: Rng>(
         &self,
         obs: &SpatialObservation,
@@ -948,7 +2442,7 @@ impl SpatialGRUActorCritic {
         rng: &mut R,
     ) -> (SingleHandAction, [f32; GRU_DIM_V2]) {
         let out = self.forward_actor(obs, h_prev);
-        let inv_t = 1.0 / 0.30_f32;
+        let inv_t = 1.0 / 0.30;
         let p_move = softmax3(
             [out.logits_move[0] * inv_t, out.logits_move[1] * inv_t, out.logits_move[2] * inv_t],
             &[true, true, true],
@@ -963,6 +2457,7 @@ impl SpatialGRUActorCritic {
         let move_dir = sample_cat(&p_move, rng) as u8;
         let jump = sample_cat(&p_jump, rng) as u8;
         let rune_act = sample_cat(&p_rune, rng) as u8;
+
         let (mode_l, rel_l, ego_l, dist_l) = self.eval_aim_conditioned(&out.aim_ctx_pre, rune_act);
         let aim_mode = u8::from(mode_l[1] > mode_l[0]);
         let ang_bin = if aim_mode == 0 {
@@ -980,7 +2475,7 @@ impl SpatialGRUActorCritic {
             rune_act,
             is_live_rune_act: true,
         };
-        (act, out.gru_cache.h)
+        (act, out.h_actor)
     }
 
     pub fn sample_action<R: Rng>(
@@ -990,8 +2485,9 @@ impl SpatialGRUActorCritic {
         mask: &LiveActionMask,
         rng: &mut R,
     ) -> (SingleHandAction, f32, f32, [f32; GRU_DIM_V2], [f32; SPATIAL_POOL_DIM]) {
-        let out = self.forward(obs, h_prev);
-
+        let mut pooled = [0.0; SPATIAL_POOL_DIM];
+        pool_spatial_features(obs, &mut pooled);
+        let out = self.forward_actor_from_pooled(&pooled, &obs.scalar, &obs.rune_buf_ids, h_prev);
         let p_move = softmax3(out.logits_move, &[true, true, true]);
         let p_jump = softmax2(out.logits_jump);
         let p_rune = softmax_masked_47(&out.logits_rune, &mask.rune);
@@ -999,9 +2495,9 @@ impl SpatialGRUActorCritic {
         let move_dir = sample_cat(&p_move, rng) as u8;
         let jump = sample_cat(&p_jump, rng) as u8;
         let rune_act = sample_cat(&p_rune, rng) as u8;
-
         let (_m, _a, _d, aim_lp, aim_dx, aim_dy) =
             self.sample_discrete_aim(&obs.scalar, &out.aim_ctx_pre, rune_act, rng);
+
         let lp = aim_lp
             + p_move[move_dir as usize].max(1e-8).ln()
             + p_jump[jump as usize].max(1e-8).ln()
@@ -1015,72 +2511,174 @@ impl SpatialGRUActorCritic {
             rune_act,
             is_live_rune_act: true,
         };
-        (act, lp, out.value, out.gru_cache.h, out.spatial_pool)
+        (act, lp, 0.0, out.h_actor, pooled)
     }
 
-    /// Samples an action with independent Actor and Asymmetric Critic (`priv_critic` + `h_prev_critic`),
-    /// autoregressive `rune_act`-conditioned Factored Discrete Polar Aim,
-    /// including aim log-prob ONLY when `is_directional_cast(rune_act, buf_runes)` is true.
+    /// True batched `faer` GEMM inference for `B` observations belonging to the SAME policy!
+    /// Eliminates `B=1` matrix-vector cache thrashing during multi-arena RL rollouts.
+    pub fn sample_actions_batch_priv<R: Rng>(
+        &self,
+        obs: &[&SpatialObservation],
+        priv_critics: &[[f32; PRIV_CRITIC_DIM]],
+        h_actor_prevs: &[[f32; GRU_DIM_V2]],
+        h_critic_prevs: &[[f32; CRITIC_DIM_V2]],
+        masks: &[LiveActionMask],
+        buf_runes: &[&[crate::runes::Rune]],
+        rng: &mut R,
+        out_steps: &mut Vec<SampledStepV2>,
+    ) {
+        let m = obs.len();
+        out_steps.clear();
+        if m == 0 {
+            return;
+        }
+        INFER_SCRATCH.with(|cell| {
+            let mut sc = cell.borrow_mut();
+            let RolloutBatchScratch {
+                pools,
+                scalars,
+                rune_bufs,
+                h_act,
+                h_crit,
+                actor_ws,
+                critic_ws,
+                ..
+            } = &mut *sc;
+
+            pools.resize(m * SPATIAL_POOL_DIM, 0.0);
+            scalars.resize(m * SCALAR_OBS_DIM, 0.0);
+            rune_bufs.resize(m, [0; RUNE_BUF_SLOTS]);
+            h_act.resize(m * GRU_DIM_V2, 0.0);
+            h_crit.resize(m * CRITIC_DIM_V2, 0.0);
+
+            for s in 0..m {
+                let pool_dst: &mut [f32; SPATIAL_POOL_DIM] =
+                    (&mut pools[s * SPATIAL_POOL_DIM..(s + 1) * SPATIAL_POOL_DIM])
+                        .try_into()
+                        .unwrap();
+                pool_spatial_features(obs[s], pool_dst);
+                scalars[s * SCALAR_OBS_DIM..(s + 1) * SCALAR_OBS_DIM]
+                    .copy_from_slice(&obs[s].scalar);
+                rune_bufs[s] = obs[s].rune_buf_ids;
+                h_act[s * GRU_DIM_V2..(s + 1) * GRU_DIM_V2].copy_from_slice(&h_actor_prevs[s]);
+                h_crit[s * CRITIC_DIM_V2..(s + 1) * CRITIC_DIM_V2]
+                    .copy_from_slice(&h_critic_prevs[s]);
+            }
+
+            actor_ws.forward_trunk(self, pools, scalars, rune_bufs, h_act, None, m);
+            critic_ws.forward_batch(
+                &self.critic,
+                pools,
+                scalars,
+                rune_bufs,
+                priv_critics,
+                h_crit,
+                None,
+                m,
+            );
+
+            for s in 0..m {
+                let p_move = softmax3(
+                    [actor_ws.l_move[s * 3], actor_ws.l_move[s * 3 + 1], actor_ws.l_move[s * 3 + 2]],
+                    &[true, true, true],
+                );
+                let p_jump = softmax2([actor_ws.l_jump[s * 2], actor_ws.l_jump[s * 2 + 1]]);
+                let lr_arr: &[f32; RUNE_ACTION_COUNT] = actor_ws.l_rune
+                    [s * RUNE_ACTION_COUNT..(s + 1) * RUNE_ACTION_COUNT]
+                    .try_into()
+                    .unwrap();
+                let p_rune = softmax_masked_47(lr_arr, &masks[s].rune);
+
+                let move_dir = sample_cat(&p_move, rng) as u8;
+                let jump = sample_cat(&p_jump, rng) as u8;
+                let rune_act = sample_cat(&p_rune, rng) as u8;
+                let aim_active = is_directional_cast(rune_act, buf_runes[s]);
+
+                let ctx_pre: &[f32; AIM_HIDDEN_DIM] = actor_ws.aim_ctx_pre
+                    [s * AIM_HIDDEN_DIM..(s + 1) * AIM_HIDDEN_DIM]
+                    .try_into()
+                    .unwrap();
+                let (aim_mode, aim_ang_bin, aim_dist_bin, aim_lp, aim_dx, aim_dy) =
+                    self.sample_discrete_aim(&obs[s].scalar, ctx_pre, rune_act, rng);
+
+                let mut lp = p_move[move_dir as usize].max(1e-8).ln()
+                    + p_jump[jump as usize].max(1e-8).ln()
+                    + p_rune[rune_act as usize].max(1e-8).ln();
+                if aim_active {
+                    lp += aim_lp;
+                }
+
+                let val_probs = softmax_value_bins(
+                    &critic_ws.val_raw[s * N_VALUE_BINS..(s + 1) * N_VALUE_BINS],
+                );
+                let val = hl_gauss_expected_value(&val_probs);
+
+                let mut next_ha = [0.0_f32; GRU_DIM_V2];
+                next_ha[..ACTOR_GRU_DIM].copy_from_slice(
+                    &actor_ws.h1_new[s * ACTOR_GRU_DIM..(s + 1) * ACTOR_GRU_DIM],
+                );
+                next_ha[ACTOR_GRU_DIM..GRU_DIM_V2].copy_from_slice(
+                    &actor_ws.h2_new[s * ACTOR_GRU_DIM..(s + 1) * ACTOR_GRU_DIM],
+                );
+                let mut next_hc = [0.0_f32; CRITIC_DIM_V2];
+                next_hc.copy_from_slice(
+                    &critic_ws.h_new[s * CRITIC_DIM_V2..(s + 1) * CRITIC_DIM_V2],
+                );
+                let mut sp = [0.0_f32; SPATIAL_POOL_DIM];
+                sp.copy_from_slice(&pools[s * SPATIAL_POOL_DIM..(s + 1) * SPATIAL_POOL_DIM]);
+
+                out_steps.push(SampledStepV2 {
+                    action: SingleHandAction {
+                        aim_dx,
+                        aim_dy,
+                        move_dir,
+                        jump,
+                        rune_act,
+                        is_live_rune_act: true,
+                    },
+                    log_prob: lp,
+                    value: val,
+                    h_actor: next_ha,
+                    h_critic: next_hc,
+                    spatial_pool: sp,
+                    aim_active,
+                    aim_mode,
+                    aim_ang_bin,
+                    aim_dist_bin,
+                });
+            }
+        });
+    }
+
     pub fn sample_action_decoupled_priv<R: Rng>(
         &self,
         obs: &SpatialObservation,
         priv_critic: &[f32; PRIV_CRITIC_DIM],
-        h_prev_actor: &[f32; GRU_DIM_V2],
-        h_prev_critic: &[f32; GRU_DIM_V2],
+        h_actor_prev: &[f32; GRU_DIM_V2],
+        h_critic_prev: &[f32; CRITIC_DIM_V2],
         mask: &LiveActionMask,
         buf_runes: &[crate::runes::Rune],
         rng: &mut R,
     ) -> SampledStepV2 {
-        let out = self.forward_actor(obs, h_prev_actor);
-        let (val, h_critic_next) =
-            self.critic
-                .forward_from_pooled(&out.spatial_pool, &obs.scalar, &obs.rune_buf_ids, priv_critic, h_prev_critic);
-
-        let p_move = softmax3(out.logits_move, &[true, true, true]);
-        let p_jump = softmax2(out.logits_jump);
-        let p_rune = softmax_masked_47(&out.logits_rune, &mask.rune);
-
-        let move_dir = sample_cat(&p_move, rng) as u8;
-        let jump = sample_cat(&p_jump, rng) as u8;
-        let rune_act = sample_cat(&p_rune, rng) as u8;
-
-        let (aim_mode, ang_bin, dist_bin, aim_lp, aim_dx, aim_dy) =
-            self.sample_discrete_aim(&obs.scalar, &out.aim_ctx_pre, rune_act, rng);
-
-        let aim_active = is_directional_cast(rune_act, buf_runes);
-        let mut lp = p_move[move_dir as usize].max(1e-8).ln()
-            + p_jump[jump as usize].max(1e-8).ln()
-            + p_rune[rune_act as usize].max(1e-8).ln();
-        if aim_active {
-            lp += aim_lp;
-        }
-
-        SampledStepV2 {
-            action: SingleHandAction {
-                aim_dx,
-                aim_dy,
-                move_dir,
-                jump,
-                rune_act,
-                is_live_rune_act: true,
-            },
-            log_prob: lp,
-            value: val,
-            h_actor: out.gru_cache.h,
-            h_critic: h_critic_next,
-            spatial_pool: out.spatial_pool,
-            aim_active,
-            aim_mode,
-            aim_ang_bin: ang_bin,
-            aim_dist_bin: dist_bin,
-        }
+        let mut out = Vec::with_capacity(1);
+        self.sample_actions_batch_priv(
+            &[obs],
+            &[*priv_critic],
+            &[*h_actor_prev],
+            &[*h_critic_prev],
+            &[*mask],
+            &[buf_runes],
+            rng,
+            &mut out,
+        );
+        out.pop().unwrap()
     }
 
     pub fn sample_action_decoupled<R: Rng>(
         &self,
         obs: &SpatialObservation,
-        h_prev_actor: &[f32; GRU_DIM_V2],
-        h_prev_critic: &[f32; GRU_DIM_V2],
+        h_actor_prev: &[f32; GRU_DIM_V2],
+        h_critic_prev: &[f32; CRITIC_DIM_V2],
         mask: &LiveActionMask,
         buf_runes: &[crate::runes::Rune],
         rng: &mut R,
@@ -1088,15 +2686,14 @@ impl SpatialGRUActorCritic {
         self.sample_action_decoupled_priv(
             obs,
             &[0.0_f32; PRIV_CRITIC_DIM],
-            h_prev_actor,
-            h_prev_critic,
+            h_actor_prev,
+            h_critic_prev,
             mask,
             buf_runes,
             rng,
         )
     }
 
-    /// Samples an action and includes Hybrid Polar aim log-prob ONLY when `is_directional_cast(rune_act, buf_runes)` is true.
     pub fn sample_action_with_aim_mask<R: Rng>(
         &self,
         obs: &SpatialObservation,
@@ -1105,7 +2702,14 @@ impl SpatialGRUActorCritic {
         buf_runes: &[crate::runes::Rune],
         rng: &mut R,
     ) -> (SingleHandAction, f32, f32, [f32; GRU_DIM_V2], [f32; SPATIAL_POOL_DIM], bool) {
-        let s = self.sample_action_decoupled(obs, h_prev, h_prev, mask, buf_runes, rng);
+        let s = self.sample_action_decoupled(
+            obs,
+            h_prev,
+            &[0.0_f32; CRITIC_DIM_V2],
+            mask,
+            buf_runes,
+            rng,
+        );
         (s.action, s.log_prob, s.value, s.h_actor, s.spatial_pool, s.aim_active)
     }
 
@@ -1116,92 +2720,35 @@ impl SpatialGRUActorCritic {
         masks: &[LiveActionMask; 4],
         rng: &mut R,
     ) -> ([SingleHandAction; 4], [f32; 4], [f32; 4], [[f32; GRU_DIM_V2]; 4]) {
-        let mut pools = [[0.0_f32; SPATIAL_POOL_DIM]; 4];
-        for b in 0..4 {
-            pool_spatial_features(&obs[b], &mut pools[b]);
-        }
-        let mut spatial_embs = [[0.0_f32; SPATIAL_EMBED_DIM]; 4];
-        self.spatial_fc.forward_batch4(&pools, &mut spatial_embs);
-        for b in 0..4 {
-            for v in &mut spatial_embs[b] {
-                *v = silu(*v);
-            }
-        }
-
-        let mut fused_ins = [[0.0_f32; FUSED_IN_DIM]; 4];
-        for b in 0..4 {
-            fused_ins[b][..SCALAR_OBS_DIM].copy_from_slice(&obs[b].scalar);
-            fused_ins[b][SCALAR_OBS_DIM..SCALAR_OBS_DIM + SPATIAL_EMBED_DIM]
-                .copy_from_slice(&spatial_embs[b]);
-            encode_buf_tokens(
-                &self.buf_emb,
-                &obs[b].rune_buf_ids,
-                &mut fused_ins[b][SCALAR_OBS_DIM + SPATIAL_EMBED_DIM..FUSED_IN_DIM],
-            );
-        }
-
-        let mut mlp_outs = [[0.0_f32; MLP_DIM_V2]; 4];
-        self.fc_fused.forward_batch4(&fused_ins, &mut mlp_outs);
-        for b in 0..4 {
-            rms_norm_in_place(&mut mlp_outs[b]);
-            for v in &mut mlp_outs[b] {
-                *v = silu(*v);
-            }
-        }
-
-        let hs = self.gru.forward_batch4(&mlp_outs, h_prevs);
-        let mut feats = [[0.0_f32; GRU_DIM_V2]; 4];
-        for b in 0..4 {
-            for i in 0..GRU_DIM_V2 {
-                feats[b][i] = mlp_outs[b][i] + hs[b][i];
-            }
-        }
-
-        let mut aim_ctx_pres = [[0.0_f32; AIM_HIDDEN_DIM]; 4];
-        let mut logits_move = [[0.0_f32; 3]; 4];
-        let mut logits_jump = [[0.0_f32; 2]; 4];
-        let mut logits_rune = [[0.0_f32; RUNE_ACTION_COUNT]; 4];
-
-        self.aim_ctx.forward_batch4(&feats, &mut aim_ctx_pres);
-        self.head_move.forward_batch4(&feats, &mut logits_move);
-        self.head_jump.forward_batch4(&feats, &mut logits_jump);
-        self.head_rune.forward_batch4(&feats, &mut logits_rune);
-        let (vs, _) = self.critic.forward_batch4(&pools, obs, &[[0.0_f32; PRIV_CRITIC_DIM]; 4], h_prevs);
-
+        let mut steps = Vec::with_capacity(4);
+        let obs_refs = [&obs[0], &obs[1], &obs[2], &obs[3]];
+        let privs = [[0.0_f32; PRIV_CRITIC_DIM]; 4];
+        let h_crits = [[0.0_f32; CRITIC_DIM_V2]; 4];
+        let empty_buf: [&[crate::runes::Rune]; 4] = [&[]; 4];
+        self.sample_actions_batch_priv(
+            &obs_refs,
+            &privs,
+            h_prevs,
+            &h_crits,
+            masks,
+            &empty_buf,
+            rng,
+            &mut steps,
+        );
         let mut acts = [SingleHandAction::default(); 4];
         let mut lps = [0.0_f32; 4];
-
+        let mut vs = [0.0_f32; 4];
+        let mut hs = [[0.0_f32; GRU_DIM_V2]; 4];
         for b in 0..4 {
-            let p_move = softmax3(logits_move[b], &[true, true, true]);
-            let p_jump = softmax2(logits_jump[b]);
-            let p_rune = softmax_masked_47(&logits_rune[b], &masks[b].rune);
-
-            let move_dir = sample_cat(&p_move, rng) as u8;
-            let jump = sample_cat(&p_jump, rng) as u8;
-            let rune_act = sample_cat(&p_rune, rng) as u8;
-
-            let (_m, _a, _d, aim_lp, aim_dx, aim_dy) =
-                self.sample_discrete_aim(&obs[b].scalar, &aim_ctx_pres[b], rune_act, rng);
-
-            lps[b] = aim_lp
-                + p_move[move_dir as usize].max(1e-8).ln()
-                + p_jump[jump as usize].max(1e-8).ln()
-                + p_rune[rune_act as usize].max(1e-8).ln();
-            acts[b] = SingleHandAction {
-                aim_dx,
-                aim_dy,
-                move_dir,
-                jump,
-                rune_act,
-                is_live_rune_act: true,
-            };
+            acts[b] = steps[b].action;
+            lps[b] = steps[b].log_prob;
+            vs[b] = steps[b].value;
+            hs[b] = steps[b].h_actor;
         }
-
         (acts, lps, vs, hs)
     }
 
-    /// Fast `faer` BLAS-level GEMM Supervised Behavioral Cloning update:
-    /// independently trains Actor (Cross-Entropy + Aim MSE) and Critic (Symlog Value MSE).
+    /// Fast `faer` BLAS-level GEMM Supervised Behavioral Cloning update.
     pub fn bc_supervised_update<R: Rng>(
         &mut self,
         samples: &[BcSampleV2],
@@ -1214,81 +2761,27 @@ impl SpatialGRUActorCritic {
         if n < 8 {
             return (0.0, 0.0);
         }
-        let apc = self.actor_param_count();
-        let cpc = self.critic.param_count();
-        if self.adam_m.len() != apc {
-            self.adam_m = vec![0.0; apc];
-            self.adam_v = vec![0.0; apc];
-        }
-        if self.critic.adam_m.len() != cpc {
-            self.critic.adam_m = vec![0.0; cpc];
-            self.critic.adam_v = vec![0.0; cpc];
-        }
+        let a_offs = ActorOffsets::new(self);
+        let c_offs = CriticOffsets::new(&self.critic);
+        self.adam_m.resize(a_offs.total, 0.0);
+        self.adam_v.resize(a_offs.total, 0.0);
+        self.critic.adam_m.resize(c_offs.total, 0.0);
+        self.critic.adam_v.resize(c_offs.total, 0.0);
 
         let mut indices: Vec<usize> = (0..n).collect();
         let mb = batch_size.max(32).min(n);
-        let mut grads_a = vec![0.0_f32; apc];
-        let mut grads_c = vec![0.0_f32; cpc];
+        let mut grads_a = vec![0.0_f32; a_offs.total];
+        let mut grads_c = vec![0.0_f32; c_offs.total];
 
         let mut pools = vec![0.0_f32; mb * SPATIAL_POOL_DIM];
-        let mut sp_pre = vec![0.0_f32; mb * SPATIAL_EMBED_DIM];
-        let mut sp_emb = vec![0.0_f32; mb * SPATIAL_EMBED_DIM];
-        let mut fused = vec![0.0_f32; mb * FUSED_IN_DIM];
-        let mut c_fused = vec![0.0_f32; mb * CRITIC_FUSED_IN_DIM];
-        let mut mlp_pre = vec![0.0_f32; mb * MLP_DIM_V2];
-        let mut mlp_rms = vec![0.0_f32; mb];
-        let mut mlp_out = vec![0.0_f32; mb * MLP_DIM_V2];
+        let mut scalars = vec![0.0_f32; mb * SCALAR_OBS_DIM];
+        let mut rune_bufs = vec![[0u8; RUNE_BUF_SLOTS]; mb];
+        let mut privs = vec![[0.0_f32; PRIV_CRITIC_DIM]; mb];
         let mut h_prev = vec![0.0_f32; mb * GRU_DIM_V2];
-        let mut wz = vec![0.0_f32; mb * GRU_DIM_V2];
-        let mut wn = vec![0.0_f32; mb * GRU_DIM_V2];
-        let mut z_buf = vec![0.0_f32; mb * GRU_DIM_V2];
-        let mut n_buf = vec![0.0_f32; mb * GRU_DIM_V2];
-        let mut h_out = vec![0.0_f32; mb * GRU_DIM_V2];
+        let h_prev_c = vec![0.0_f32; mb * CRITIC_DIM_V2];
 
-        let mut aim_ctx_pre = vec![0.0_f32; mb * AIM_HIDDEN_DIM];
-        let mut aim_hid_pre = vec![0.0_f32; mb * AIM_HIDDEN_DIM];
-        let mut aim_hid = vec![0.0_f32; mb * AIM_HIDDEN_DIM];
-        let mut l_aim_mode = vec![0.0_f32; mb * 2];
-        let mut l_rel_ang = vec![0.0_f32; mb * N_REL_ANG_BINS];
-        let mut l_ego_ang = vec![0.0_f32; mb * N_EGO_ANG_BINS];
-        let mut l_dist = vec![0.0_f32; mb * N_DIST_BINS];
-        let mut l_move = vec![0.0_f32; mb * 3];
-        let mut l_jump = vec![0.0_f32; mb * 2];
-        let mut l_rune = vec![0.0_f32; mb * RUNE_ACTION_COUNT];
-        let mut val_raw = vec![0.0_f32; mb * N_VALUE_BINS];
-
-        let mut d_aim_mode = vec![0.0_f32; mb * 2];
-        let mut d_rel_ang = vec![0.0_f32; mb * N_REL_ANG_BINS];
-        let mut d_ego_ang = vec![0.0_f32; mb * N_EGO_ANG_BINS];
-        let mut d_dist = vec![0.0_f32; mb * N_DIST_BINS];
-        let mut d_aim_hid = vec![0.0_f32; mb * AIM_HIDDEN_DIM];
-        let mut d_aim_ctx_pre = vec![0.0_f32; mb * AIM_HIDDEN_DIM];
-        let mut d_move = vec![0.0_f32; mb * 3];
-        let mut d_jump = vec![0.0_f32; mb * 2];
-        let mut d_rune = vec![0.0_f32; mb * RUNE_ACTION_COUNT];
-        let mut d_val = vec![0.0_f32; mb * N_VALUE_BINS];
-
-        let mut d_h = vec![0.0_f32; mb * GRU_DIM_V2];
-        let mut d_n_pre = vec![0.0_f32; mb * GRU_DIM_V2];
-        let mut d_z_pre = vec![0.0_f32; mb * GRU_DIM_V2];
-        let mut d_mlp = vec![0.0_f32; mb * MLP_DIM_V2];
-        let mut d_mlp_pre = vec![0.0_f32; mb * MLP_DIM_V2];
-        let mut d_fused = vec![0.0_f32; mb * CRITIC_FUSED_IN_DIM];
-        let mut d_sp_pre = vec![0.0_f32; mb * SPATIAL_EMBED_DIM];
-
-        let a_off_sp = 0;
-        let a_off_fc = a_off_sp + self.spatial_fc.w.len() + self.spatial_fc.b.len();
-        let a_off_wz = a_off_fc + self.fc_fused.w.len() + self.fc_fused.b.len();
-        let a_off_wn = a_off_wz + self.gru.w_z.w.len() + self.gru.w_z.b.len();
-        let a_off_heads = a_off_wn + self.gru.w_n.w.len() + self.gru.w_n.b.len();
-
-        let c_off_sp = 0;
-        let c_off_fc = c_off_sp + self.critic.spatial_fc.w.len() + self.critic.spatial_fc.b.len();
-        let c_off_wz = c_off_fc + self.critic.fc_fused.w.len() + self.critic.fc_fused.b.len();
-        let c_off_wn = c_off_wz + self.critic.gru.w_z.w.len() + self.critic.gru.w_z.b.len();
-        let c_off_hv = c_off_wn + self.critic.gru.w_n.w.len() + self.critic.gru.w_n.b.len();
-        let c_off_buf_emb = c_off_hv + self.critic.head_value.w.len() + self.critic.head_value.b.len();
-
+        let mut a_ws = ActorWorkspace::default();
+        let mut c_ws = CriticWorkspace::default();
         let mut last_loss = 0.0_f32;
         let mut last_acc = 0.0_f32;
 
@@ -1297,7 +2790,6 @@ impl SpatialGRUActorCritic {
             let mut ep_loss = 0.0_f32;
             let mut ep_correct = 0usize;
             let mut ep_count = 0usize;
-
             let mut start = 0;
             while start < n {
                 let end = (start + mb).min(n);
@@ -1310,67 +2802,32 @@ impl SpatialGRUActorCritic {
                     let smp = &samples[indices[start + s]];
                     pools[s * SPATIAL_POOL_DIM..(s + 1) * SPATIAL_POOL_DIM]
                         .copy_from_slice(&smp.spatial_pool);
+                    scalars[s * SCALAR_OBS_DIM..(s + 1) * SCALAR_OBS_DIM]
+                        .copy_from_slice(&smp.scalar);
+                    rune_bufs[s] = smp.rune_buf_ids;
+                    privs[s] = smp.priv_critic;
                     h_prev[s * GRU_DIM_V2..(s + 1) * GRU_DIM_V2].copy_from_slice(&smp.h_prev);
                 }
 
-                // --- Actor Forward + Backward ---
-                gemm_fwd_bias(&pools, m, SPATIAL_POOL_DIM, &self.spatial_fc.w, &self.spatial_fc.b, SPATIAL_EMBED_DIM, &mut sp_pre);
-                for i in 0..m * SPATIAL_EMBED_DIM {
-                    sp_emb[i] = silu(sp_pre[i]);
-                }
-                for s in 0..m {
-                    let dst = &mut fused[s * FUSED_IN_DIM..(s + 1) * FUSED_IN_DIM];
-                    let smp = &samples[indices[start + s]];
-                    dst[..SCALAR_OBS_DIM].copy_from_slice(&smp.scalar);
-                    dst[SCALAR_OBS_DIM..SCALAR_OBS_DIM + SPATIAL_EMBED_DIM]
-                        .copy_from_slice(&sp_emb[s * SPATIAL_EMBED_DIM..(s + 1) * SPATIAL_EMBED_DIM]);
-                    encode_buf_tokens(
-                        &self.buf_emb,
-                        &smp.rune_buf_ids,
-                        &mut dst[SCALAR_OBS_DIM + SPATIAL_EMBED_DIM..FUSED_IN_DIM],
-                    );
-                }
-                gemm_fwd_bias(&fused, m, FUSED_IN_DIM, &self.fc_fused.w, &self.fc_fused.b, MLP_DIM_V2, &mut mlp_pre);
-                for s in 0..m {
-                    let row = &mut mlp_pre[s * MLP_DIM_V2..(s + 1) * MLP_DIM_V2];
-                    mlp_rms[s] = rms_norm_in_place(row);
-                    let out_r = &mut mlp_out[s * MLP_DIM_V2..(s + 1) * MLP_DIM_V2];
-                    for i in 0..MLP_DIM_V2 {
-                        out_r[i] = silu(row[i]);
-                    }
-                }
-                gemm_fwd_bias(&mlp_out, m, MLP_DIM_V2, &self.gru.w_z.w, &self.gru.w_z.b, GRU_DIM_V2, &mut wz);
-                gemm_fwd_bias(&mlp_out, m, MLP_DIM_V2, &self.gru.w_n.w, &self.gru.w_n.b, GRU_DIM_V2, &mut wn);
-                for i in 0..m * GRU_DIM_V2 {
-                    let zv = sigmoid(wz[i]);
-                    let nv = fast_tanh(wn[i]);
-                    z_buf[i] = zv;
-                    n_buf[i] = nv;
-                    h_out[i] = mlp_out[i] + (1.0 - zv) * h_prev[i] + zv * nv;
-                }
+                // Actor forward + backward
+                a_ws.forward_trunk(self, &pools, &scalars, &rune_bufs, &h_prev, None, m);
+                a_ws.forward_aim_heads(
+                    self,
+                    |s| samples[indices[start + s]].target_action.rune_act,
+                    m,
+                );
+                a_ws.d_aim_mode.resize(m * 2, 0.0);
+                a_ws.d_rel_ang.resize(m * N_REL_ANG_BINS, 0.0);
+                a_ws.d_ego_ang.resize(m * N_EGO_ANG_BINS, 0.0);
+                a_ws.d_dist.resize(m * N_DIST_BINS, 0.0);
+                a_ws.d_move.resize(m * 3, 0.0);
+                a_ws.d_jump.resize(m * 2, 0.0);
+                a_ws.d_rune.resize(m * RUNE_ACTION_COUNT, 0.0);
 
-                gemm_fwd_bias(&h_out, m, GRU_DIM_V2, &self.head_move.w, &self.head_move.b, 3, &mut l_move);
-                gemm_fwd_bias(&h_out, m, GRU_DIM_V2, &self.head_jump.w, &self.head_jump.b, 2, &mut l_jump);
-                gemm_fwd_bias(&h_out, m, GRU_DIM_V2, &self.head_rune.w, &self.head_rune.b, RUNE_ACTION_COUNT, &mut l_rune);
-                gemm_fwd_bias(&h_out, m, GRU_DIM_V2, &self.aim_ctx.w, &self.aim_ctx.b, AIM_HIDDEN_DIM, &mut aim_ctx_pre);
-                for s in 0..m {
-                    let ra = (samples[indices[start + s]].target_action.rune_act as usize).min(RUNE_ACTION_COUNT - 1);
-                    let off = s * AIM_HIDDEN_DIM;
-                    let emb = &self.aim_rune_emb[ra * AIM_HIDDEN_DIM..(ra + 1) * AIM_HIDDEN_DIM];
-                    for k in 0..AIM_HIDDEN_DIM {
-                        let pre = aim_ctx_pre[off + k] + emb[k];
-                        aim_hid_pre[off + k] = pre;
-                        aim_hid[off + k] = silu(pre);
-                    }
-                }
-                gemm_fwd_bias(&aim_hid, m, AIM_HIDDEN_DIM, &self.head_aim_mode.w, &self.head_aim_mode.b, 2, &mut l_aim_mode);
-                gemm_fwd_bias(&aim_hid, m, AIM_HIDDEN_DIM, &self.head_aim_ang.w, &self.head_aim_ang.b, N_REL_ANG_BINS, &mut l_rel_ang);
-                gemm_fwd_bias(&aim_hid, m, AIM_HIDDEN_DIM, &self.head_aim_ego_ang.w, &self.head_aim_ego_ang.b, N_EGO_ANG_BINS, &mut l_ego_ang);
-                gemm_fwd_bias(&aim_hid, m, AIM_HIDDEN_DIM, &self.head_aim_dist.w, &self.head_aim_dist.b, N_DIST_BINS, &mut l_dist);
+                a_ws.d_rune[..m * RUNE_ACTION_COUNT].fill(0.0);
+                a_ws.d_rel_ang[..m * N_REL_ANG_BINS].fill(0.0);
+                a_ws.d_ego_ang[..m * N_EGO_ANG_BINS].fill(0.0);
 
-                d_rune[..m * RUNE_ACTION_COUNT].fill(0.0);
-                d_rel_ang[..m * N_REL_ANG_BINS].fill(0.0);
-                d_ego_ang[..m * N_EGO_ANG_BINS].fill(0.0);
                 for s in 0..m {
                     let smp = &samples[indices[start + s]];
                     let (t_mode, t_ang, t_dist) = encode_discrete_polar_aim_target(
@@ -1378,13 +2835,25 @@ impl SpatialGRUActorCritic {
                         smp.target_action.aim_dx,
                         smp.target_action.aim_dy,
                     );
-                    let p_aim_mode = softmax2([l_aim_mode[s * 2], l_aim_mode[s * 2 + 1]]);
-                    let p_rel = softmax_fixed::<N_REL_ANG_BINS>(&l_rel_ang[s * N_REL_ANG_BINS..(s + 1) * N_REL_ANG_BINS]);
-                    let p_ego = softmax_fixed::<N_EGO_ANG_BINS>(&l_ego_ang[s * N_EGO_ANG_BINS..(s + 1) * N_EGO_ANG_BINS]);
-                    let p_dist = softmax_fixed::<N_DIST_BINS>(&l_dist[s * N_DIST_BINS..(s + 1) * N_DIST_BINS]);
-                    let p_move = softmax3([l_move[s * 3], l_move[s * 3 + 1], l_move[s * 3 + 2]], &[true, true, true]);
-                    let p_jump = softmax2([l_jump[s * 2], l_jump[s * 2 + 1]]);
-                    let lr_arr: &[f32; RUNE_ACTION_COUNT] = l_rune[s * RUNE_ACTION_COUNT..(s + 1) * RUNE_ACTION_COUNT].try_into().unwrap();
+                    let p_aim_mode = softmax2([a_ws.l_aim_mode[s * 2], a_ws.l_aim_mode[s * 2 + 1]]);
+                    let p_rel = softmax_fixed::<N_REL_ANG_BINS>(
+                        &a_ws.l_rel_ang[s * N_REL_ANG_BINS..(s + 1) * N_REL_ANG_BINS],
+                    );
+                    let p_ego = softmax_fixed::<N_EGO_ANG_BINS>(
+                        &a_ws.l_ego_ang[s * N_EGO_ANG_BINS..(s + 1) * N_EGO_ANG_BINS],
+                    );
+                    let p_dist = softmax_fixed::<N_DIST_BINS>(
+                        &a_ws.l_dist[s * N_DIST_BINS..(s + 1) * N_DIST_BINS],
+                    );
+                    let p_move = softmax3(
+                        [a_ws.l_move[s * 3], a_ws.l_move[s * 3 + 1], a_ws.l_move[s * 3 + 2]],
+                        &[true, true, true],
+                    );
+                    let p_jump = softmax2([a_ws.l_jump[s * 2], a_ws.l_jump[s * 2 + 1]]);
+                    let lr_arr: &[f32; RUNE_ACTION_COUNT] = a_ws.l_rune
+                        [s * RUNE_ACTION_COUNT..(s + 1) * RUNE_ACTION_COUNT]
+                        .try_into()
+                        .unwrap();
                     let p_rune = softmax_masked_47(lr_arr, &smp.mask.rune);
 
                     let t_move = (smp.target_action.move_dir as usize).min(2);
@@ -1396,16 +2865,14 @@ impl SpatialGRUActorCritic {
                     } else {
                         -p_ego[t_ang as usize].max(1e-8).ln()
                     };
-                    let ce = -p_move[t_move].max(1e-8).ln()
+                    ep_loss += -p_move[t_move].max(1e-8).ln()
                         - p_jump[t_jump].max(1e-8).ln()
                         - 2.0 * p_rune[t_rune].max(1e-8).ln()
                         - p_aim_mode[t_mode as usize].max(1e-8).ln()
                         + 2.0 * ang_ce
                         - p_dist[t_dist as usize].max(1e-8).ln();
-                    ep_loss += ce;
 
-                    let pred_rune = p_rune.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i).unwrap_or(0);
-                    if pred_rune == t_rune {
+                    if argmax_slice(&p_rune) == t_rune {
                         ep_correct += 1;
                     }
 
@@ -1413,245 +2880,97 @@ impl SpatialGRUActorCritic {
                     let dist_w = if t_rune == 1 { 2.5 } else { 1.0 };
                     let mode_w = if t_rune == 1 { 3.0 } else { 1.0 };
                     for i in 0..2 {
-                        d_aim_mode[s * 2 + i] = mode_w * (p_aim_mode[i] - f32::from(i == t_mode as usize)) * inv_c;
+                        a_ws.d_aim_mode[s * 2 + i] =
+                            mode_w * (p_aim_mode[i] - f32::from(i == t_mode as usize)) * inv_c;
                     }
                     if t_mode == 0 {
                         for i in 0..N_REL_ANG_BINS {
-                            d_rel_ang[s * N_REL_ANG_BINS + i] = ang_w * (p_rel[i] - f32::from(i == t_ang as usize)) * inv_c;
+                            a_ws.d_rel_ang[s * N_REL_ANG_BINS + i] =
+                                ang_w * (p_rel[i] - f32::from(i == t_ang as usize)) * inv_c;
                         }
                     } else {
                         for i in 0..N_EGO_ANG_BINS {
-                            d_ego_ang[s * N_EGO_ANG_BINS + i] = ang_w * (p_ego[i] - f32::from(i == t_ang as usize)) * inv_c;
+                            a_ws.d_ego_ang[s * N_EGO_ANG_BINS + i] =
+                                ang_w * (p_ego[i] - f32::from(i == t_ang as usize)) * inv_c;
                         }
                     }
                     for i in 0..N_DIST_BINS {
-                        d_dist[s * N_DIST_BINS + i] = dist_w * (p_dist[i] - f32::from(i == t_dist as usize)) * inv_c;
+                        a_ws.d_dist[s * N_DIST_BINS + i] =
+                            dist_w * (p_dist[i] - f32::from(i == t_dist as usize)) * inv_c;
                     }
                     let jump_w = if t_jump == 1 { 5.0 } else { 1.0 };
-                    let rune_w = if t_rune == 1 { 4.5 } else if t_rune > 0 { 3.5 } else { 1.0 };
-                    for i in 0..3 { d_move[s * 3 + i] = 1.5 * (p_move[i] - f32::from(i == t_move)) * inv_c; }
-                    for i in 0..2 { d_jump[s * 2 + i] = jump_w * (p_jump[i] - f32::from(i == t_jump)) * inv_c; }
+                    let rune_w = if t_rune == 1 {
+                        4.5
+                    } else if t_rune > 0 {
+                        3.5
+                    } else {
+                        1.0
+                    };
+                    for i in 0..3 {
+                        a_ws.d_move[s * 3 + i] = 1.5 * (p_move[i] - f32::from(i == t_move)) * inv_c;
+                    }
+                    for i in 0..2 {
+                        a_ws.d_jump[s * 2 + i] = jump_w * (p_jump[i] - f32::from(i == t_jump)) * inv_c;
+                    }
                     for i in 0..RUNE_ACTION_COUNT {
                         if smp.mask.rune[i] {
-                            d_rune[s * RUNE_ACTION_COUNT + i] = rune_w * (p_rune[i] - f32::from(i == t_rune)) * inv_c;
+                            a_ws.d_rune[s * RUNE_ACTION_COUNT + i] =
+                                rune_w * (p_rune[i] - f32::from(i == t_rune)) * inv_c;
                         }
                     }
                 }
 
-                d_h[..m * GRU_DIM_V2].fill(0.0);
-                let mut cursor = a_off_heads;
-                macro_rules! bp_ha {
-                    ($layer:expr, $dy:expr, $od:expr) => {{
-                        let wl = $layer.w.len();
-                        let bl = $layer.b.len();
-                        let (gw, gb) = grads_a[cursor..cursor + wl + bl].split_at_mut(wl);
-                        gemm_bwd(&h_out, &$dy, m, GRU_DIM_V2, &$layer.w, $od, Some(&mut d_h), gw, gb);
-                        cursor += wl + bl;
-                    }};
-                }
-                bp_ha!(self.head_move, d_move, 3);
-                bp_ha!(self.head_jump, d_jump, 2);
-                bp_ha!(self.head_rune, d_rune, RUNE_ACTION_COUNT);
-                let off_aim_ctx = cursor;
-                cursor += self.aim_ctx.w.len() + self.aim_ctx.b.len();
-                let off_aim_emb = cursor;
-                cursor += self.aim_rune_emb.len();
-                d_aim_hid[..m * AIM_HIDDEN_DIM].fill(0.0);
-                macro_rules! bp_aim_sub {
-                    ($layer:expr, $dy:expr, $od:expr) => {{
-                        let wl = $layer.w.len();
-                        let bl = $layer.b.len();
-                        let (gw, gb) = grads_a[cursor..cursor + wl + bl].split_at_mut(wl);
-                        gemm_bwd(&aim_hid, &$dy, m, AIM_HIDDEN_DIM, &$layer.w, $od, Some(&mut d_aim_hid), gw, gb);
-                        cursor += wl + bl;
-                    }};
-                }
-                bp_aim_sub!(self.head_aim_mode, d_aim_mode, 2);
-                bp_aim_sub!(self.head_aim_ang, d_rel_ang, N_REL_ANG_BINS);
-                bp_aim_sub!(self.head_aim_ego_ang, d_ego_ang, N_EGO_ANG_BINS);
-                bp_aim_sub!(self.head_aim_dist, d_dist, N_DIST_BINS);
-                let a_off_buf_emb = cursor;
-                for s in 0..m {
-                    let ra = (samples[indices[start + s]].target_action.rune_act as usize).min(RUNE_ACTION_COUNT - 1);
-                    let off = s * AIM_HIDDEN_DIM;
-                    let emb_off = ra * AIM_HIDDEN_DIM;
-                    for k in 0..AIM_HIDDEN_DIM {
-                        let g = d_aim_hid[off + k] * silu_grad(aim_hid_pre[off + k]);
-                        d_aim_ctx_pre[off + k] = g;
-                        grads_a[off_aim_emb + emb_off + k] += g;
-                    }
-                }
-                {
-                    let wl = self.aim_ctx.w.len();
-                    let bl = self.aim_ctx.b.len();
-                    let (gw, gb) = grads_a[off_aim_ctx..off_aim_ctx + wl + bl].split_at_mut(wl);
-                    gemm_bwd(&h_out, &d_aim_ctx_pre, m, GRU_DIM_V2, &self.aim_ctx.w, AIM_HIDDEN_DIM, Some(&mut d_h), gw, gb);
-                }
-
-                for i in 0..m * GRU_DIM_V2 {
-                    let dh = d_h[i];
-                    let zv = z_buf[i];
-                    let nv = n_buf[i];
-                    d_n_pre[i] = dh * zv * (1.0 - nv * nv);
-                    d_z_pre[i] = dh * (nv - h_prev[i]) * zv * (1.0 - zv);
-                }
-                d_mlp[..m * MLP_DIM_V2].copy_from_slice(&d_h[..m * GRU_DIM_V2]);
-                {
-                    let wl = self.gru.w_n.w.len();
-                    let bl = self.gru.w_n.b.len();
-                    let (gw, gb) = grads_a[a_off_wn..a_off_wn + wl + bl].split_at_mut(wl);
-                    gemm_bwd(&mlp_out, &d_n_pre, m, MLP_DIM_V2, &self.gru.w_n.w, GRU_DIM_V2, Some(&mut d_mlp), gw, gb);
-                }
-                {
-                    let wl = self.gru.w_z.w.len();
-                    let bl = self.gru.w_z.b.len();
-                    let (gw, gb) = grads_a[a_off_wz..a_off_wz + wl + bl].split_at_mut(wl);
-                    gemm_bwd(&mlp_out, &d_z_pre, m, MLP_DIM_V2, &self.gru.w_z.w, GRU_DIM_V2, Some(&mut d_mlp), gw, gb);
-                }
-                for s in 0..m {
-                    let inv_rms = mlp_rms[s];
-                    let off = s * MLP_DIM_V2;
-                    for i in 0..MLP_DIM_V2 {
-                        d_mlp_pre[off + i] = d_mlp[off + i] * silu_grad(mlp_pre[off + i]) * inv_rms;
-                    }
-                }
-                d_fused[..m * FUSED_IN_DIM].fill(0.0);
-                {
-                    let wl = self.fc_fused.w.len();
-                    let bl = self.fc_fused.b.len();
-                    let (gw, gb) = grads_a[a_off_fc..a_off_fc + wl + bl].split_at_mut(wl);
-                    gemm_bwd(&fused, &d_mlp_pre, m, FUSED_IN_DIM, &self.fc_fused.w, MLP_DIM_V2, Some(&mut d_fused), gw, gb);
-                }
-                {
-                    let buf_grad = &mut grads_a[a_off_buf_emb..a_off_buf_emb + RUNE_VOCAB_SIZE * BUF_TOKEN_DIM];
-                    for s in 0..m {
-                        let d_row = &d_fused[s * FUSED_IN_DIM + SCALAR_OBS_DIM + SPATIAL_EMBED_DIM..(s + 1) * FUSED_IN_DIM];
-                        bwd_buf_tokens(d_row, &samples[indices[start + s]].rune_buf_ids, buf_grad);
-                    }
-                }
-                for s in 0..m {
-                    for i in 0..SPATIAL_EMBED_DIM {
-                        d_sp_pre[s * SPATIAL_EMBED_DIM + i] =
-                            d_fused[s * FUSED_IN_DIM + SCALAR_OBS_DIM + i] * silu_grad(sp_pre[s * SPATIAL_EMBED_DIM + i]);
-                    }
-                }
-                {
-                    let wl = self.spatial_fc.w.len();
-                    let bl = self.spatial_fc.b.len();
-                    let (gw, gb) = grads_a[a_off_sp..a_off_sp + wl + bl].split_at_mut(wl);
-                    gemm_bwd(&pools, &d_sp_pre, m, SPATIAL_POOL_DIM, &self.spatial_fc.w, SPATIAL_EMBED_DIM, None, gw, gb);
-                }
+                a_ws.backward_trunk(
+                    self,
+                    &rune_bufs[..m],
+                    |s| samples[indices[start + s]].target_action.rune_act,
+                    |_| true,
+                    None,
+                    m,
+                    &a_offs,
+                    &mut grads_a,
+                );
                 let gnorm_a = grads_a.iter().map(|g| g * g).sum::<f32>().sqrt();
-                let clip_a = if gnorm_a > 1.5 && gnorm_a > 0.0 { 1.5 / gnorm_a } else { 1.0 };
+                let clip_a = if gnorm_a > 3.0 && gnorm_a > 0.0 {
+                    3.0 / gnorm_a
+                } else {
+                    1.0
+                };
                 self.adamw_step(&grads_a, clip_a, lr, 1e-4);
 
-                // --- Critic Forward + Backward (independent trunk & HL-Gauss optimizer) ---
-                gemm_fwd_bias(&pools, m, SPATIAL_POOL_DIM, &self.critic.spatial_fc.w, &self.critic.spatial_fc.b, SPATIAL_EMBED_DIM, &mut sp_pre);
-                for i in 0..m * SPATIAL_EMBED_DIM {
-                    sp_emb[i] = silu(sp_pre[i]);
-                }
-                for s in 0..m {
-                    let dst = &mut c_fused[s * CRITIC_FUSED_IN_DIM..(s + 1) * CRITIC_FUSED_IN_DIM];
-                    let smp = &samples[indices[start + s]];
-                    dst[..SCALAR_OBS_DIM].copy_from_slice(&smp.scalar);
-                    dst[SCALAR_OBS_DIM..SCALAR_OBS_DIM + SPATIAL_EMBED_DIM]
-                        .copy_from_slice(&sp_emb[s * SPATIAL_EMBED_DIM..(s + 1) * SPATIAL_EMBED_DIM]);
-                    encode_buf_tokens(
-                        &self.critic.buf_emb,
-                        &smp.rune_buf_ids,
-                        &mut dst[SCALAR_OBS_DIM + SPATIAL_EMBED_DIM..FUSED_IN_DIM],
-                    );
-                    dst[FUSED_IN_DIM..].copy_from_slice(&smp.priv_critic);
-                }
-                gemm_fwd_bias(&c_fused, m, CRITIC_FUSED_IN_DIM, &self.critic.fc_fused.w, &self.critic.fc_fused.b, MLP_DIM_V2, &mut mlp_pre);
-                for s in 0..m {
-                    let row = &mut mlp_pre[s * MLP_DIM_V2..(s + 1) * MLP_DIM_V2];
-                    mlp_rms[s] = rms_norm_in_place(row);
-                    let out_r = &mut mlp_out[s * MLP_DIM_V2..(s + 1) * MLP_DIM_V2];
-                    for i in 0..MLP_DIM_V2 {
-                        out_r[i] = silu(row[i]);
-                    }
-                }
-                gemm_fwd_bias(&mlp_out, m, MLP_DIM_V2, &self.critic.gru.w_z.w, &self.critic.gru.w_z.b, GRU_DIM_V2, &mut wz);
-                gemm_fwd_bias(&mlp_out, m, MLP_DIM_V2, &self.critic.gru.w_n.w, &self.critic.gru.w_n.b, GRU_DIM_V2, &mut wn);
-                for i in 0..m * GRU_DIM_V2 {
-                    let zv = sigmoid(wz[i]);
-                    let nv = fast_tanh(wn[i]);
-                    z_buf[i] = zv;
-                    n_buf[i] = nv;
-                    h_out[i] = mlp_out[i] + (1.0 - zv) * h_prev[i] + zv * nv;
-                }
-                gemm_fwd_bias(&h_out, m, GRU_DIM_V2, &self.critic.head_value.w, &self.critic.head_value.b, N_VALUE_BINS, &mut val_raw);
-
+                // Critic forward + backward
+                c_ws.forward_batch(
+                    &self.critic,
+                    &pools,
+                    &scalars,
+                    &rune_bufs,
+                    &privs[..m],
+                    &h_prev_c[..m * CRITIC_DIM_V2],
+                    None,
+                    m,
+                );
+                c_ws.d_val.resize(m * N_VALUE_BINS, 0.0);
                 for s in 0..m {
                     let smp = &samples[indices[start + s]];
-                    let v_slice = &val_raw[s * N_VALUE_BINS..(s + 1) * N_VALUE_BINS];
-                    let dv_slice = &mut d_val[s * N_VALUE_BINS..(s + 1) * N_VALUE_BINS];
-                    ep_loss += 0.5 * hl_gauss_kl_and_grad(smp.target_return, v_slice, 0.5 * inv_c, dv_slice);
+                    let v_slice = &c_ws.val_raw[s * N_VALUE_BINS..(s + 1) * N_VALUE_BINS];
+                    let dv_slice = &mut c_ws.d_val[s * N_VALUE_BINS..(s + 1) * N_VALUE_BINS];
+                    ep_loss += 0.5
+                        * hl_gauss_kl_and_grad(smp.target_return, v_slice, 0.5 * inv_c, dv_slice);
                 }
-
-                d_h[..m * GRU_DIM_V2].fill(0.0);
-                {
-                    let wl = self.critic.head_value.w.len();
-                    let bl = self.critic.head_value.b.len();
-                    let (gw, gb) = grads_c[c_off_hv..c_off_hv + wl + bl].split_at_mut(wl);
-                    gemm_bwd(&h_out, &d_val, m, GRU_DIM_V2, &self.critic.head_value.w, N_VALUE_BINS, Some(&mut d_h), gw, gb);
-                }
-                for i in 0..m * GRU_DIM_V2 {
-                    let dh = d_h[i];
-                    let zv = z_buf[i];
-                    let nv = n_buf[i];
-                    d_n_pre[i] = dh * zv * (1.0 - nv * nv);
-                    d_z_pre[i] = dh * (nv - h_prev[i]) * zv * (1.0 - zv);
-                }
-                d_mlp[..m * MLP_DIM_V2].copy_from_slice(&d_h[..m * GRU_DIM_V2]);
-                {
-                    let wl = self.critic.gru.w_n.w.len();
-                    let bl = self.critic.gru.w_n.b.len();
-                    let (gw, gb) = grads_c[c_off_wn..c_off_wn + wl + bl].split_at_mut(wl);
-                    gemm_bwd(&mlp_out, &d_n_pre, m, MLP_DIM_V2, &self.critic.gru.w_n.w, GRU_DIM_V2, Some(&mut d_mlp), gw, gb);
-                }
-                {
-                    let wl = self.critic.gru.w_z.w.len();
-                    let bl = self.critic.gru.w_z.b.len();
-                    let (gw, gb) = grads_c[c_off_wz..c_off_wz + wl + bl].split_at_mut(wl);
-                    gemm_bwd(&mlp_out, &d_z_pre, m, MLP_DIM_V2, &self.critic.gru.w_z.w, GRU_DIM_V2, Some(&mut d_mlp), gw, gb);
-                }
-                for s in 0..m {
-                    let inv_rms = mlp_rms[s];
-                    let off = s * MLP_DIM_V2;
-                    for i in 0..MLP_DIM_V2 {
-                        d_mlp_pre[off + i] = d_mlp[off + i] * silu_grad(mlp_pre[off + i]) * inv_rms;
-                    }
-                }
-                d_fused[..m * CRITIC_FUSED_IN_DIM].fill(0.0);
-                {
-                    let wl = self.critic.fc_fused.w.len();
-                    let bl = self.critic.fc_fused.b.len();
-                    let (gw, gb) = grads_c[c_off_fc..c_off_fc + wl + bl].split_at_mut(wl);
-                    gemm_bwd(&c_fused, &d_mlp_pre, m, CRITIC_FUSED_IN_DIM, &self.critic.fc_fused.w, MLP_DIM_V2, Some(&mut d_fused), gw, gb);
-                }
-                {
-                    let c_buf_grad = &mut grads_c[c_off_buf_emb..c_off_buf_emb + RUNE_VOCAB_SIZE * BUF_TOKEN_DIM];
-                    for s in 0..m {
-                        let d_row = &d_fused[s * CRITIC_FUSED_IN_DIM + SCALAR_OBS_DIM + SPATIAL_EMBED_DIM..s * CRITIC_FUSED_IN_DIM + FUSED_IN_DIM];
-                        bwd_buf_tokens(d_row, &samples[indices[start + s]].rune_buf_ids, c_buf_grad);
-                    }
-                }
-                for s in 0..m {
-                    for i in 0..SPATIAL_EMBED_DIM {
-                        d_sp_pre[s * SPATIAL_EMBED_DIM + i] =
-                            d_fused[s * CRITIC_FUSED_IN_DIM + SCALAR_OBS_DIM + i] * silu_grad(sp_pre[s * SPATIAL_EMBED_DIM + i]);
-                    }
-                }
-                {
-                    let wl = self.critic.spatial_fc.w.len();
-                    let bl = self.critic.spatial_fc.b.len();
-                    let (gw, gb) = grads_c[c_off_sp..c_off_sp + wl + bl].split_at_mut(wl);
-                    gemm_bwd(&pools, &d_sp_pre, m, SPATIAL_POOL_DIM, &self.critic.spatial_fc.w, SPATIAL_EMBED_DIM, None, gw, gb);
-                }
+                c_ws.backward_batch(
+                    &self.critic,
+                    &rune_bufs[..m],
+                    None,
+                    m,
+                    &c_offs,
+                    &mut grads_c,
+                );
                 let gnorm_c = grads_c.iter().map(|g| g * g).sum::<f32>().sqrt();
-                let clip_c = if gnorm_c > 1.5 && gnorm_c > 0.0 { 1.5 / gnorm_c } else { 1.0 };
+                let clip_c = if gnorm_c > 1.5 && gnorm_c > 0.0 {
+                    1.5 / gnorm_c
+                } else {
+                    1.0
+                };
                 self.critic.adamw_step(&grads_c, clip_c, lr * 1.5, 1e-4);
 
                 ep_count += m;
@@ -1663,29 +2982,19 @@ impl SpatialGRUActorCritic {
         (last_loss, last_acc)
     }
 
-    /// Full-minibatch `faer` BLAS-level GEMM PPO update with:
-    /// - Decoupled Actor & Critic trunks + independent gradient norms & AdamW moments
-    /// - minGRU Truncated BPTT across sequential steps (zero extra matmul!)
-    /// - True PPO clipped Symlog value loss (DreamerV3 + CleanRL)
-    /// - Sparse-mask scaled entropy on 47-way RuneHead (prevents CLEAR inflation)
-    /// - Approximate KL early stopping (`target_kl = 0.04`)
+    /// Full-minibatch `faer` BLAS-level GEMM PPO update with `T-BPTT = 32` across 2-layer `minGRU`.
     pub fn ppo_update_faer(&mut self, batch: &[TransitionV2], cfg: &RlConfig) -> PpoStats {
         let n = batch.len();
         if n == 0 {
             return PpoStats::default();
         }
-        let apc = self.actor_param_count();
-        let cpc = self.critic.param_count();
-        if self.adam_m.len() != apc {
-            self.adam_m = vec![0.0; apc];
-            self.adam_v = vec![0.0; apc];
-        }
-        if self.critic.adam_m.len() != cpc {
-            self.critic.adam_m = vec![0.0; cpc];
-            self.critic.adam_v = vec![0.0; cpc];
-        }
+        let a_offs = ActorOffsets::new(self);
+        let c_offs = CriticOffsets::new(&self.critic);
+        self.adam_m.resize(a_offs.total, 0.0);
+        self.adam_v.resize(a_offs.total, 0.0);
+        self.critic.adam_m.resize(c_offs.total, 0.0);
+        self.critic.adam_v.resize(c_offs.total, 0.0);
 
-        // GAE: use exact per-(env, slot) precomputed GAE when available, else compute respecting terminated vs truncated
         let mut advantages = vec![0.0_f32; n];
         let mut returns = vec![0.0_f32; n];
         if batch.iter().all(|tr| tr.precomputed_gae) {
@@ -1727,67 +3036,20 @@ impl SpatialGRUActorCritic {
         }
 
         let mb = cfg.minibatch_size.max(32).min(n);
-        let mut grads_a = vec![0.0_f32; apc];
-        let mut grads_c = vec![0.0_f32; cpc];
+        let mut grads_a = vec![0.0_f32; a_offs.total];
+        let mut grads_c = vec![0.0_f32; c_offs.total];
 
         let mut pools = vec![0.0_f32; mb * SPATIAL_POOL_DIM];
-        let mut sp_pre = vec![0.0_f32; mb * SPATIAL_EMBED_DIM];
-        let mut sp_emb = vec![0.0_f32; mb * SPATIAL_EMBED_DIM];
-        let mut fused = vec![0.0_f32; mb * FUSED_IN_DIM];
-        let mut c_fused = vec![0.0_f32; mb * CRITIC_FUSED_IN_DIM];
-        let mut mlp_pre = vec![0.0_f32; mb * MLP_DIM_V2];
-        let mut mlp_rms = vec![0.0_f32; mb];
-        let mut mlp_out = vec![0.0_f32; mb * MLP_DIM_V2];
+        let mut scalars = vec![0.0_f32; mb * SCALAR_OBS_DIM];
+        let mut rune_bufs = vec![[0u8; RUNE_BUF_SLOTS]; mb];
+        let mut privs = vec![[0.0_f32; PRIV_CRITIC_DIM]; mb];
         let mut h_prev = vec![0.0_f32; mb * GRU_DIM_V2];
-        let mut wz = vec![0.0_f32; mb * GRU_DIM_V2];
-        let mut wn = vec![0.0_f32; mb * GRU_DIM_V2];
-        let mut z_buf = vec![0.0_f32; mb * GRU_DIM_V2];
-        let mut n_buf = vec![0.0_f32; mb * GRU_DIM_V2];
-        let mut h_out = vec![0.0_f32; mb * GRU_DIM_V2];
+        let mut h_prev_c = vec![0.0_f32; mb * CRITIC_DIM_V2];
+        let mut seq_cont = vec![false; mb];
+        let mut bptt_reset = vec![false; mb];
 
-        let mut aim_ctx_pre = vec![0.0_f32; mb * AIM_HIDDEN_DIM];
-        let mut aim_hid_pre = vec![0.0_f32; mb * AIM_HIDDEN_DIM];
-        let mut aim_hid = vec![0.0_f32; mb * AIM_HIDDEN_DIM];
-        let mut l_aim_mode = vec![0.0_f32; mb * 2];
-        let mut l_rel_ang = vec![0.0_f32; mb * N_REL_ANG_BINS];
-        let mut l_ego_ang = vec![0.0_f32; mb * N_EGO_ANG_BINS];
-        let mut l_dist = vec![0.0_f32; mb * N_DIST_BINS];
-        let mut l_move = vec![0.0_f32; mb * 3];
-        let mut l_jump = vec![0.0_f32; mb * 2];
-        let mut l_rune = vec![0.0_f32; mb * RUNE_ACTION_COUNT];
-        let mut val_raw = vec![0.0_f32; mb * N_VALUE_BINS];
-
-        let mut d_aim_mode = vec![0.0_f32; mb * 2];
-        let mut d_rel_ang = vec![0.0_f32; mb * N_REL_ANG_BINS];
-        let mut d_ego_ang = vec![0.0_f32; mb * N_EGO_ANG_BINS];
-        let mut d_dist = vec![0.0_f32; mb * N_DIST_BINS];
-        let mut d_aim_hid = vec![0.0_f32; mb * AIM_HIDDEN_DIM];
-        let mut d_aim_ctx_pre = vec![0.0_f32; mb * AIM_HIDDEN_DIM];
-        let mut d_move = vec![0.0_f32; mb * 3];
-        let mut d_jump = vec![0.0_f32; mb * 2];
-        let mut d_rune = vec![0.0_f32; mb * RUNE_ACTION_COUNT];
-        let mut d_val = vec![0.0_f32; mb * N_VALUE_BINS];
-
-        let mut d_h = vec![0.0_f32; mb * GRU_DIM_V2];
-        let mut d_n_pre = vec![0.0_f32; mb * GRU_DIM_V2];
-        let mut d_z_pre = vec![0.0_f32; mb * GRU_DIM_V2];
-        let mut d_mlp = vec![0.0_f32; mb * MLP_DIM_V2];
-        let mut d_mlp_pre = vec![0.0_f32; mb * MLP_DIM_V2];
-        let mut d_fused = vec![0.0_f32; mb * CRITIC_FUSED_IN_DIM];
-        let mut d_sp_pre = vec![0.0_f32; mb * SPATIAL_EMBED_DIM];
-
-        let a_off_sp = 0;
-        let a_off_fc = a_off_sp + self.spatial_fc.w.len() + self.spatial_fc.b.len();
-        let a_off_wz = a_off_fc + self.fc_fused.w.len() + self.fc_fused.b.len();
-        let a_off_wn = a_off_wz + self.gru.w_z.w.len() + self.gru.w_z.b.len();
-        let a_off_heads = a_off_wn + self.gru.w_n.w.len() + self.gru.w_n.b.len();
-
-        let c_off_sp = 0;
-        let c_off_fc = c_off_sp + self.critic.spatial_fc.w.len() + self.critic.spatial_fc.b.len();
-        let c_off_wz = c_off_fc + self.critic.fc_fused.w.len() + self.critic.fc_fused.b.len();
-        let c_off_wn = c_off_wz + self.critic.gru.w_z.w.len() + self.critic.gru.w_z.b.len();
-        let c_off_hv = c_off_wn + self.critic.gru.w_n.w.len() + self.critic.gru.w_n.b.len();
-        let c_off_buf_emb = c_off_hv + self.critic.head_value.w.len() + self.critic.head_value.b.len();
+        let mut a_ws = ActorWorkspace::default();
+        let mut c_ws = CriticWorkspace::default();
 
         let mut total_ploss = 0.0_f32;
         let mut total_vloss = 0.0_f32;
@@ -1810,81 +3072,49 @@ impl SpatialGRUActorCritic {
                     let tr = &batch[start + s];
                     pools[s * SPATIAL_POOL_DIM..(s + 1) * SPATIAL_POOL_DIM]
                         .copy_from_slice(&tr.spatial_pool);
+                    scalars[s * SCALAR_OBS_DIM..(s + 1) * SCALAR_OBS_DIM]
+                        .copy_from_slice(&tr.scalar);
+                    rune_bufs[s] = tr.rune_buf_ids;
+                    privs[s] = tr.priv_critic;
                     h_prev[s * GRU_DIM_V2..(s + 1) * GRU_DIM_V2].copy_from_slice(&tr.h_prev);
+                    h_prev_c[s * CRITIC_DIM_V2..(s + 1) * CRITIC_DIM_V2]
+                        .copy_from_slice(&tr.h_prev_critic);
+                    seq_cont[s] = if s > 0 {
+                        let p = &batch[start + s - 1];
+                        !(p.done || p.terminated || p.truncated)
+                    } else {
+                        false
+                    };
+                    bptt_reset[s] = tr.done || tr.terminated || tr.truncated;
                 }
 
-                // === 1. ACTOR FORWARD + BACKWARD (100% isolated from Critic gradients!) ===
-                gemm_fwd_bias(&pools, m, SPATIAL_POOL_DIM, &self.spatial_fc.w, &self.spatial_fc.b, SPATIAL_EMBED_DIM, &mut sp_pre);
-                for i in 0..m * SPATIAL_EMBED_DIM {
-                    sp_emb[i] = silu(sp_pre[i]);
-                }
-                for s in 0..m {
-                    let dst = &mut fused[s * FUSED_IN_DIM..(s + 1) * FUSED_IN_DIM];
-                    let tr = &batch[start + s];
-                    dst[..SCALAR_OBS_DIM].copy_from_slice(&tr.scalar);
-                    dst[SCALAR_OBS_DIM..SCALAR_OBS_DIM + SPATIAL_EMBED_DIM]
-                        .copy_from_slice(&sp_emb[s * SPATIAL_EMBED_DIM..(s + 1) * SPATIAL_EMBED_DIM]);
-                    encode_buf_tokens(
-                        &self.buf_emb,
-                        &tr.rune_buf_ids,
-                        &mut dst[SCALAR_OBS_DIM + SPATIAL_EMBED_DIM..FUSED_IN_DIM],
-                    );
-                }
-                gemm_fwd_bias(&fused, m, FUSED_IN_DIM, &self.fc_fused.w, &self.fc_fused.b, MLP_DIM_V2, &mut mlp_pre);
-                for s in 0..m {
-                    let row = &mut mlp_pre[s * MLP_DIM_V2..(s + 1) * MLP_DIM_V2];
-                    mlp_rms[s] = rms_norm_in_place(row);
-                    let out_r = &mut mlp_out[s * MLP_DIM_V2..(s + 1) * MLP_DIM_V2];
-                    for i in 0..MLP_DIM_V2 {
-                        out_r[i] = silu(row[i]);
-                    }
-                }
-                gemm_fwd_bias(&mlp_out, m, MLP_DIM_V2, &self.gru.w_z.w, &self.gru.w_z.b, GRU_DIM_V2, &mut wz);
-                gemm_fwd_bias(&mlp_out, m, MLP_DIM_V2, &self.gru.w_n.w, &self.gru.w_n.b, GRU_DIM_V2, &mut wn);
-                let mut h_state_prev = [0.0_f32; GRU_DIM_V2];
-                for s in 0..m {
-                    let off = s * GRU_DIM_V2;
-                    let prev_tr = if s > 0 { Some(&batch[start + s - 1]) } else { None };
-                    let use_prev_out = prev_tr
-                        .map(|p| !(p.done || p.terminated || p.truncated))
-                        .unwrap_or(false);
-                    if use_prev_out {
-                        h_prev[off..off + GRU_DIM_V2].copy_from_slice(&h_state_prev);
-                    }
-                    for i in 0..GRU_DIM_V2 {
-                        let zv = sigmoid(wz[off + i]);
-                        let nv = fast_tanh(wn[off + i]);
-                        let h_new = (1.0 - zv) * h_prev[off + i] + zv * nv;
-                        z_buf[off + i] = zv;
-                        n_buf[off + i] = nv;
-                        h_state_prev[i] = h_new;
-                        h_out[off + i] = mlp_out[off + i] + h_new;
-                    }
-                }
+                // === 1. ACTOR FORWARD + BACKWARD (isolated from Critic gradients) ===
+                a_ws.forward_trunk(
+                    self,
+                    &pools,
+                    &scalars,
+                    &rune_bufs,
+                    &h_prev,
+                    Some(&seq_cont[..m]),
+                    m,
+                );
+                a_ws.forward_aim_heads(self, |s| batch[start + s].action.rune_act, m);
 
-                gemm_fwd_bias(&h_out, m, GRU_DIM_V2, &self.head_move.w, &self.head_move.b, 3, &mut l_move);
-                gemm_fwd_bias(&h_out, m, GRU_DIM_V2, &self.head_jump.w, &self.head_jump.b, 2, &mut l_jump);
-                gemm_fwd_bias(&h_out, m, GRU_DIM_V2, &self.head_rune.w, &self.head_rune.b, RUNE_ACTION_COUNT, &mut l_rune);
-                gemm_fwd_bias(&h_out, m, GRU_DIM_V2, &self.aim_ctx.w, &self.aim_ctx.b, AIM_HIDDEN_DIM, &mut aim_ctx_pre);
-                for s in 0..m {
-                    let ra = (batch[start + s].action.rune_act as usize).min(RUNE_ACTION_COUNT - 1);
-                    let off = s * AIM_HIDDEN_DIM;
-                    let emb = &self.aim_rune_emb[ra * AIM_HIDDEN_DIM..(ra + 1) * AIM_HIDDEN_DIM];
-                    for k in 0..AIM_HIDDEN_DIM {
-                        let pre = aim_ctx_pre[off + k] + emb[k];
-                        aim_hid_pre[off + k] = pre;
-                        aim_hid[off + k] = silu(pre);
-                    }
-                }
-                gemm_fwd_bias(&aim_hid, m, AIM_HIDDEN_DIM, &self.head_aim_mode.w, &self.head_aim_mode.b, 2, &mut l_aim_mode);
-                gemm_fwd_bias(&aim_hid, m, AIM_HIDDEN_DIM, &self.head_aim_ang.w, &self.head_aim_ang.b, N_REL_ANG_BINS, &mut l_rel_ang);
-                gemm_fwd_bias(&aim_hid, m, AIM_HIDDEN_DIM, &self.head_aim_ego_ang.w, &self.head_aim_ego_ang.b, N_EGO_ANG_BINS, &mut l_ego_ang);
-                gemm_fwd_bias(&aim_hid, m, AIM_HIDDEN_DIM, &self.head_aim_dist.w, &self.head_aim_dist.b, N_DIST_BINS, &mut l_dist);
+                a_ws.d_aim_mode.resize(m * 2, 0.0);
+                a_ws.d_rel_ang.resize(m * N_REL_ANG_BINS, 0.0);
+                a_ws.d_ego_ang.resize(m * N_EGO_ANG_BINS, 0.0);
+                a_ws.d_dist.resize(m * N_DIST_BINS, 0.0);
+                a_ws.d_move.resize(m * 3, 0.0);
+                a_ws.d_jump.resize(m * 2, 0.0);
+                a_ws.d_rune.resize(m * RUNE_ACTION_COUNT, 0.0);
 
-                d_rel_ang[..m * N_REL_ANG_BINS].fill(0.0);
-                d_ego_ang[..m * N_EGO_ANG_BINS].fill(0.0);
-                d_dist[..m * N_DIST_BINS].fill(0.0);
-                d_aim_mode[..m * 2].fill(0.0);
+                a_ws.d_aim_mode[..m * 2].fill(0.0);
+                a_ws.d_rel_ang[..m * N_REL_ANG_BINS].fill(0.0);
+                a_ws.d_ego_ang[..m * N_EGO_ANG_BINS].fill(0.0);
+                a_ws.d_dist[..m * N_DIST_BINS].fill(0.0);
+                a_ws.d_move[..m * 3].fill(0.0);
+                a_ws.d_jump[..m * 2].fill(0.0);
+                a_ws.d_rune[..m * RUNE_ACTION_COUNT].fill(0.0);
 
                 let ent_w_move = -cfg.entropy_coef / count;
                 let inv_ln_rune = 1.0 / (RUNE_ACTION_COUNT as f32).ln();
@@ -1900,13 +3130,25 @@ impl SpatialGRUActorCritic {
                 for s in 0..m {
                     let tr = &batch[start + s];
                     let adv = advantages[start + s];
-                    let p_mode = softmax2([l_aim_mode[s * 2], l_aim_mode[s * 2 + 1]]);
-                    let p_rel = softmax_fixed::<N_REL_ANG_BINS>(&l_rel_ang[s * N_REL_ANG_BINS..(s + 1) * N_REL_ANG_BINS]);
-                    let p_ego = softmax_fixed::<N_EGO_ANG_BINS>(&l_ego_ang[s * N_EGO_ANG_BINS..(s + 1) * N_EGO_ANG_BINS]);
-                    let p_dist = softmax_fixed::<N_DIST_BINS>(&l_dist[s * N_DIST_BINS..(s + 1) * N_DIST_BINS]);
-                    let p_move = softmax3([l_move[s * 3], l_move[s * 3 + 1], l_move[s * 3 + 2]], &[true, true, true]);
-                    let p_jump = softmax2([l_jump[s * 2], l_jump[s * 2 + 1]]);
-                    let lr_arr: &[f32; RUNE_ACTION_COUNT] = l_rune[s * RUNE_ACTION_COUNT..(s + 1) * RUNE_ACTION_COUNT].try_into().unwrap();
+                    let p_mode = softmax2([a_ws.l_aim_mode[s * 2], a_ws.l_aim_mode[s * 2 + 1]]);
+                    let p_rel = softmax_fixed::<N_REL_ANG_BINS>(
+                        &a_ws.l_rel_ang[s * N_REL_ANG_BINS..(s + 1) * N_REL_ANG_BINS],
+                    );
+                    let p_ego = softmax_fixed::<N_EGO_ANG_BINS>(
+                        &a_ws.l_ego_ang[s * N_EGO_ANG_BINS..(s + 1) * N_EGO_ANG_BINS],
+                    );
+                    let p_dist = softmax_fixed::<N_DIST_BINS>(
+                        &a_ws.l_dist[s * N_DIST_BINS..(s + 1) * N_DIST_BINS],
+                    );
+                    let p_move = softmax3(
+                        [a_ws.l_move[s * 3], a_ws.l_move[s * 3 + 1], a_ws.l_move[s * 3 + 2]],
+                        &[true, true, true],
+                    );
+                    let p_jump = softmax2([a_ws.l_jump[s * 2], a_ws.l_jump[s * 2 + 1]]);
+                    let lr_arr: &[f32; RUNE_ACTION_COUNT] = a_ws.l_rune
+                        [s * RUNE_ACTION_COUNT..(s + 1) * RUNE_ACTION_COUNT]
+                        .try_into()
+                        .unwrap();
                     let p_rune = softmax_masked_47(lr_arr, &tr.mask.rune);
 
                     let mut new_lp = p_move[tr.action.move_dir as usize].max(1e-8).ln()
@@ -1915,11 +3157,17 @@ impl SpatialGRUActorCritic {
                     if tr.aim_active {
                         new_lp += p_mode[(tr.aim_mode as usize).min(1)].max(1e-8).ln()
                             + if tr.aim_mode == 0 {
-                                p_rel[(tr.aim_ang_bin as usize).min(N_REL_ANG_BINS - 1)].max(1e-8).ln()
+                                p_rel[(tr.aim_ang_bin as usize).min(N_REL_ANG_BINS - 1)]
+                                    .max(1e-8)
+                                    .ln()
                             } else {
-                                p_ego[(tr.aim_ang_bin as usize).min(N_EGO_ANG_BINS - 1)].max(1e-8).ln()
+                                p_ego[(tr.aim_ang_bin as usize).min(N_EGO_ANG_BINS - 1)]
+                                    .max(1e-8)
+                                    .ln()
                             }
-                            + p_dist[(tr.aim_dist_bin as usize).min(N_DIST_BINS - 1)].max(1e-8).ln();
+                            + p_dist[(tr.aim_dist_bin as usize).min(N_DIST_BINS - 1)]
+                                .max(1e-8)
+                                .ln();
                     }
 
                     let log_ratio = (new_lp - tr.log_prob).clamp(-10.0, 10.0);
@@ -1941,13 +3189,19 @@ impl SpatialGRUActorCritic {
                     if tr.aim_active {
                         let d_lp_aim = d_lp * aim_scale;
                         let ent_w_aim = -0.20 * cfg.entropy_coef * aim_scale / count;
-                        cat_logit_grad_slice(&p_mode, (tr.aim_mode as usize).min(1), d_lp_aim, ent_w_aim, &mut d_aim_mode[s * 2..(s + 1) * 2]);
+                        cat_logit_grad_slice(
+                            &p_mode,
+                            (tr.aim_mode as usize).min(1),
+                            d_lp_aim,
+                            ent_w_aim,
+                            &mut a_ws.d_aim_mode[s * 2..(s + 1) * 2],
+                        );
                         cat_logit_grad_slice(
                             &p_dist,
                             (tr.aim_dist_bin as usize).min(N_DIST_BINS - 1),
                             d_lp_aim,
                             ent_w_aim,
-                            &mut d_dist[s * N_DIST_BINS..(s + 1) * N_DIST_BINS],
+                            &mut a_ws.d_dist[s * N_DIST_BINS..(s + 1) * N_DIST_BINS],
                         );
                         if tr.aim_mode == 0 {
                             cat_logit_grad_slice(
@@ -1955,7 +3209,7 @@ impl SpatialGRUActorCritic {
                                 (tr.aim_ang_bin as usize).min(N_REL_ANG_BINS - 1),
                                 d_lp_aim,
                                 ent_w_aim,
-                                &mut d_rel_ang[s * N_REL_ANG_BINS..(s + 1) * N_REL_ANG_BINS],
+                                &mut a_ws.d_rel_ang[s * N_REL_ANG_BINS..(s + 1) * N_REL_ANG_BINS],
                             );
                         } else {
                             cat_logit_grad_slice(
@@ -1963,12 +3217,11 @@ impl SpatialGRUActorCritic {
                                 (tr.aim_ang_bin as usize).min(N_EGO_ANG_BINS - 1),
                                 d_lp_aim,
                                 ent_w_aim,
-                                &mut d_ego_ang[s * N_EGO_ANG_BINS..(s + 1) * N_EGO_ANG_BINS],
+                                &mut a_ws.d_ego_ang[s * N_EGO_ANG_BINS..(s + 1) * N_EGO_ANG_BINS],
                             );
                         }
                     }
 
-                    // Sparse-mask entropy scaling: don't force CLEAR on [Idle, CLEAR] or <=3 action states!
                     let n_valid_rune = tr.mask.rune.iter().filter(|&&b| b).count();
                     let ent_w_rune_s = if n_valid_rune <= 3 {
                         0.0
@@ -1976,131 +3229,39 @@ impl SpatialGRUActorCritic {
                         -(cfg.entropy_coef * (n_valid_rune as f32).ln() * inv_ln_rune) / count
                     };
 
-                    cat_logit_grad_slice(&p_move, tr.action.move_dir as usize, d_lp, ent_w_move, &mut d_move[s * 3..(s + 1) * 3]);
-                    cat_logit_grad_slice(&p_jump, tr.action.jump as usize, d_lp, ent_w_move, &mut d_jump[s * 2..(s + 1) * 2]);
-                    cat_logit_grad_slice(&p_rune, tr.action.rune_act as usize, d_lp, ent_w_rune_s, &mut d_rune[s * RUNE_ACTION_COUNT..(s + 1) * RUNE_ACTION_COUNT]);
+                    cat_logit_grad_slice(
+                        &p_move,
+                        tr.action.move_dir as usize,
+                        d_lp,
+                        ent_w_move,
+                        &mut a_ws.d_move[s * 3..(s + 1) * 3],
+                    );
+                    cat_logit_grad_slice(
+                        &p_jump,
+                        tr.action.jump as usize,
+                        d_lp,
+                        ent_w_move,
+                        &mut a_ws.d_jump[s * 2..(s + 1) * 2],
+                    );
+                    cat_logit_grad_slice(
+                        &p_rune,
+                        tr.action.rune_act as usize,
+                        d_lp,
+                        ent_w_rune_s,
+                        &mut a_ws.d_rune[s * RUNE_ACTION_COUNT..(s + 1) * RUNE_ACTION_COUNT],
+                    );
                 }
 
-                d_h[..m * GRU_DIM_V2].fill(0.0);
-                let mut cursor = a_off_heads;
-                macro_rules! bp_head_a {
-                    ($layer:expr, $dy:expr, $od:expr) => {{
-                        let wl = $layer.w.len();
-                        let bl = $layer.b.len();
-                        let (gw, gb) = grads_a[cursor..cursor + wl + bl].split_at_mut(wl);
-                        gemm_bwd(&h_out, &$dy, m, GRU_DIM_V2, &$layer.w, $od, Some(&mut d_h), gw, gb);
-                        cursor += wl + bl;
-                    }};
-                }
-                bp_head_a!(self.head_move, d_move, 3);
-                bp_head_a!(self.head_jump, d_jump, 2);
-                bp_head_a!(self.head_rune, d_rune, RUNE_ACTION_COUNT);
-                let off_aim_ctx = cursor;
-                cursor += self.aim_ctx.w.len() + self.aim_ctx.b.len();
-                let off_aim_emb = cursor;
-                cursor += self.aim_rune_emb.len();
-                d_aim_hid[..m * AIM_HIDDEN_DIM].fill(0.0);
-                macro_rules! bp_aim_head {
-                    ($layer:expr, $dy:expr, $od:expr) => {{
-                        let wl = $layer.w.len();
-                        let bl = $layer.b.len();
-                        let (gw, gb) = grads_a[cursor..cursor + wl + bl].split_at_mut(wl);
-                        gemm_bwd(&aim_hid, &$dy, m, AIM_HIDDEN_DIM, &$layer.w, $od, Some(&mut d_aim_hid), gw, gb);
-                        cursor += wl + bl;
-                    }};
-                }
-                bp_aim_head!(self.head_aim_mode, d_aim_mode, 2);
-                bp_aim_head!(self.head_aim_ang, d_rel_ang, N_REL_ANG_BINS);
-                bp_aim_head!(self.head_aim_ego_ang, d_ego_ang, N_EGO_ANG_BINS);
-                bp_aim_head!(self.head_aim_dist, d_dist, N_DIST_BINS);
-                let a_off_buf_emb = cursor;
-                for s in 0..m {
-                    let off = s * AIM_HIDDEN_DIM;
-                    if !batch[start + s].aim_active {
-                        d_aim_ctx_pre[off..off + AIM_HIDDEN_DIM].fill(0.0);
-                        continue;
-                    }
-                    let ra = (batch[start + s].action.rune_act as usize).min(RUNE_ACTION_COUNT - 1);
-                    let emb_off = ra * AIM_HIDDEN_DIM;
-                    for k in 0..AIM_HIDDEN_DIM {
-                        let g = d_aim_hid[off + k] * silu_grad(aim_hid_pre[off + k]);
-                        d_aim_ctx_pre[off + k] = g;
-                        grads_a[off_aim_emb + emb_off + k] += g;
-                    }
-                }
-                {
-                    let wl = self.aim_ctx.w.len();
-                    let bl = self.aim_ctx.b.len();
-                    let (gw, gb) = grads_a[off_aim_ctx..off_aim_ctx + wl + bl].split_at_mut(wl);
-                    gemm_bwd(&h_out, &d_aim_ctx_pre, m, GRU_DIM_V2, &self.aim_ctx.w, AIM_HIDDEN_DIM, Some(&mut d_h), gw, gb);
-                }
-
-                let mut dh_carry = [0.0_f32; GRU_DIM_V2];
-                let mut bptt_len = 0usize;
-                for s in (0..m).rev() {
-                    let off = s * GRU_DIM_V2;
-                    let btr = &batch[start + s];
-                    if btr.done || btr.terminated || btr.truncated || bptt_len >= 16 {
-                        dh_carry = [0.0_f32; GRU_DIM_V2];
-                        bptt_len = 0;
-                    }
-                    for i in 0..GRU_DIM_V2 {
-                        let dh = d_h[off + i] + dh_carry[i];
-                        let zv = z_buf[off + i];
-                        let nv = n_buf[off + i];
-                        d_n_pre[off + i] = dh * zv * (1.0 - nv * nv);
-                        d_z_pre[off + i] = dh * (nv - h_prev[off + i]) * zv * (1.0 - zv);
-                        dh_carry[i] = dh * (1.0 - zv);
-                    }
-                    bptt_len += 1;
-                }
-                d_mlp[..m * MLP_DIM_V2].copy_from_slice(&d_h[..m * GRU_DIM_V2]);
-                {
-                    let wl = self.gru.w_n.w.len();
-                    let bl = self.gru.w_n.b.len();
-                    let (gw, gb) = grads_a[a_off_wn..a_off_wn + wl + bl].split_at_mut(wl);
-                    gemm_bwd(&mlp_out, &d_n_pre, m, MLP_DIM_V2, &self.gru.w_n.w, GRU_DIM_V2, Some(&mut d_mlp), gw, gb);
-                }
-                {
-                    let wl = self.gru.w_z.w.len();
-                    let bl = self.gru.w_z.b.len();
-                    let (gw, gb) = grads_a[a_off_wz..a_off_wz + wl + bl].split_at_mut(wl);
-                    gemm_bwd(&mlp_out, &d_z_pre, m, MLP_DIM_V2, &self.gru.w_z.w, GRU_DIM_V2, Some(&mut d_mlp), gw, gb);
-                }
-                for s in 0..m {
-                    let inv_rms = mlp_rms[s];
-                    let off = s * MLP_DIM_V2;
-                    for i in 0..MLP_DIM_V2 {
-                        d_mlp_pre[off + i] = d_mlp[off + i] * silu_grad(mlp_pre[off + i]) * inv_rms;
-                    }
-                }
-                d_fused[..m * FUSED_IN_DIM].fill(0.0);
-                {
-                    let wl = self.fc_fused.w.len();
-                    let bl = self.fc_fused.b.len();
-                    let (gw, gb) = grads_a[a_off_fc..a_off_fc + wl + bl].split_at_mut(wl);
-                    gemm_bwd(&fused, &d_mlp_pre, m, FUSED_IN_DIM, &self.fc_fused.w, MLP_DIM_V2, Some(&mut d_fused), gw, gb);
-                }
-                {
-                    let buf_grad = &mut grads_a[a_off_buf_emb..a_off_buf_emb + RUNE_VOCAB_SIZE * BUF_TOKEN_DIM];
-                    for s in 0..m {
-                        let d_row = &d_fused[s * FUSED_IN_DIM + SCALAR_OBS_DIM + SPATIAL_EMBED_DIM..(s + 1) * FUSED_IN_DIM];
-                        bwd_buf_tokens(d_row, &batch[start + s].rune_buf_ids, buf_grad);
-                    }
-                }
-                for s in 0..m {
-                    for i in 0..SPATIAL_EMBED_DIM {
-                        d_sp_pre[s * SPATIAL_EMBED_DIM + i] =
-                            d_fused[s * FUSED_IN_DIM + SCALAR_OBS_DIM + i] * silu_grad(sp_pre[s * SPATIAL_EMBED_DIM + i]);
-                    }
-                }
-                {
-                    let wl = self.spatial_fc.w.len();
-                    let bl = self.spatial_fc.b.len();
-                    let (gw, gb) = grads_a[a_off_sp..a_off_sp + wl + bl].split_at_mut(wl);
-                    gemm_bwd(&pools, &d_sp_pre, m, SPATIAL_POOL_DIM, &self.spatial_fc.w, SPATIAL_EMBED_DIM, None, gw, gb);
-                }
-
+                a_ws.backward_trunk(
+                    self,
+                    &rune_bufs[..m],
+                    |s| batch[start + s].action.rune_act,
+                    |s| batch[start + s].aim_active,
+                    Some(&bptt_reset[..m]),
+                    m,
+                    &a_offs,
+                    &mut grads_a,
+                );
                 let gnorm_a = grads_a.iter().map(|g| g * g).sum::<f32>().sqrt();
                 let clip_a = if gnorm_a > cfg.max_grad_norm && gnorm_a > 0.0 {
                     cfg.max_grad_norm / gnorm_a
@@ -2109,146 +3270,45 @@ impl SpatialGRUActorCritic {
                 };
                 self.adamw_step(&grads_a, clip_a, cfg.lr, cfg.weight_decay);
 
-                // === 2. CRITIC FORWARD + BACKWARD (HL-Gauss Asymmetric Critic, independent optimizer!) ===
-                for s in 0..m {
-                    h_prev[s * GRU_DIM_V2..(s + 1) * GRU_DIM_V2].copy_from_slice(&batch[start + s].h_prev_critic);
-                }
-                gemm_fwd_bias(&pools, m, SPATIAL_POOL_DIM, &self.critic.spatial_fc.w, &self.critic.spatial_fc.b, SPATIAL_EMBED_DIM, &mut sp_pre);
-                for i in 0..m * SPATIAL_EMBED_DIM {
-                    sp_emb[i] = silu(sp_pre[i]);
-                }
-                for s in 0..m {
-                    let dst = &mut c_fused[s * CRITIC_FUSED_IN_DIM..(s + 1) * CRITIC_FUSED_IN_DIM];
-                    let tr = &batch[start + s];
-                    dst[..SCALAR_OBS_DIM].copy_from_slice(&tr.scalar);
-                    dst[SCALAR_OBS_DIM..SCALAR_OBS_DIM + SPATIAL_EMBED_DIM]
-                        .copy_from_slice(&sp_emb[s * SPATIAL_EMBED_DIM..(s + 1) * SPATIAL_EMBED_DIM]);
-                    encode_buf_tokens(
-                        &self.critic.buf_emb,
-                        &tr.rune_buf_ids,
-                        &mut dst[SCALAR_OBS_DIM + SPATIAL_EMBED_DIM..FUSED_IN_DIM],
-                    );
-                    dst[FUSED_IN_DIM..].copy_from_slice(&tr.priv_critic);
-                }
-                gemm_fwd_bias(&c_fused, m, CRITIC_FUSED_IN_DIM, &self.critic.fc_fused.w, &self.critic.fc_fused.b, MLP_DIM_V2, &mut mlp_pre);
-                for s in 0..m {
-                    let row = &mut mlp_pre[s * MLP_DIM_V2..(s + 1) * MLP_DIM_V2];
-                    mlp_rms[s] = rms_norm_in_place(row);
-                    let out_r = &mut mlp_out[s * MLP_DIM_V2..(s + 1) * MLP_DIM_V2];
-                    for i in 0..MLP_DIM_V2 {
-                        out_r[i] = silu(row[i]);
-                    }
-                }
-                gemm_fwd_bias(&mlp_out, m, MLP_DIM_V2, &self.critic.gru.w_z.w, &self.critic.gru.w_z.b, GRU_DIM_V2, &mut wz);
-                gemm_fwd_bias(&mlp_out, m, MLP_DIM_V2, &self.critic.gru.w_n.w, &self.critic.gru.w_n.b, GRU_DIM_V2, &mut wn);
-                let mut ch_state_prev = [0.0_f32; GRU_DIM_V2];
-                for s in 0..m {
-                    let off = s * GRU_DIM_V2;
-                    let prev_tr = if s > 0 { Some(&batch[start + s - 1]) } else { None };
-                    let use_prev_out = prev_tr
-                        .map(|p| !(p.done || p.terminated || p.truncated))
-                        .unwrap_or(false);
-                    if use_prev_out {
-                        h_prev[off..off + GRU_DIM_V2].copy_from_slice(&ch_state_prev);
-                    }
-                    for i in 0..GRU_DIM_V2 {
-                        let zv = sigmoid(wz[off + i]);
-                        let nv = fast_tanh(wn[off + i]);
-                        let h_new = (1.0 - zv) * h_prev[off + i] + zv * nv;
-                        z_buf[off + i] = zv;
-                        n_buf[off + i] = nv;
-                        ch_state_prev[i] = h_new;
-                        h_out[off + i] = mlp_out[off + i] + h_new;
-                    }
-                }
-                gemm_fwd_bias(&h_out, m, GRU_DIM_V2, &self.critic.head_value.w, &self.critic.head_value.b, N_VALUE_BINS, &mut val_raw);
-
+                // === 2. CRITIC FORWARD + BACKWARD (HL-Gauss Asymmetric Critic, T-BPTT=32) ===
+                c_ws.forward_batch(
+                    &self.critic,
+                    &pools,
+                    &scalars,
+                    &rune_bufs,
+                    &privs[..m],
+                    &h_prev_c,
+                    Some(&seq_cont[..m]),
+                    m,
+                );
+                c_ws.d_val.resize(m * N_VALUE_BINS, 0.0);
                 let mut mb_vloss = 0.0_f32;
                 for s in 0..m {
-                    let v_slice = &val_raw[s * N_VALUE_BINS..(s + 1) * N_VALUE_BINS];
-                    let dv_slice = &mut d_val[s * N_VALUE_BINS..(s + 1) * N_VALUE_BINS];
-                    mb_vloss += hl_gauss_kl_and_grad(returns[start + s], v_slice, cfg.value_coef / count, dv_slice);
+                    let v_slice = &c_ws.val_raw[s * N_VALUE_BINS..(s + 1) * N_VALUE_BINS];
+                    let dv_slice = &mut c_ws.d_val[s * N_VALUE_BINS..(s + 1) * N_VALUE_BINS];
+                    mb_vloss += hl_gauss_kl_and_grad(
+                        returns[start + s],
+                        v_slice,
+                        cfg.value_coef / count,
+                        dv_slice,
+                    );
                 }
-
-                d_h[..m * GRU_DIM_V2].fill(0.0);
-                {
-                    let wl = self.critic.head_value.w.len();
-                    let bl = self.critic.head_value.b.len();
-                    let (gw, gb) = grads_c[c_off_hv..c_off_hv + wl + bl].split_at_mut(wl);
-                    gemm_bwd(&h_out, &d_val, m, GRU_DIM_V2, &self.critic.head_value.w, N_VALUE_BINS, Some(&mut d_h), gw, gb);
-                }
-                let mut cdh_carry = [0.0_f32; GRU_DIM_V2];
-                let mut cbptt_len = 0usize;
-                for s in (0..m).rev() {
-                    let off = s * GRU_DIM_V2;
-                    let btr = &batch[start + s];
-                    if btr.done || btr.terminated || btr.truncated || cbptt_len >= 16 {
-                        cdh_carry = [0.0_f32; GRU_DIM_V2];
-                        cbptt_len = 0;
-                    }
-                    for i in 0..GRU_DIM_V2 {
-                        let dh = d_h[off + i] + cdh_carry[i];
-                        let zv = z_buf[off + i];
-                        let nv = n_buf[off + i];
-                        d_n_pre[off + i] = dh * zv * (1.0 - nv * nv);
-                        d_z_pre[off + i] = dh * (nv - h_prev[off + i]) * zv * (1.0 - zv);
-                        cdh_carry[i] = dh * (1.0 - zv);
-                    }
-                    cbptt_len += 1;
-                }
-                d_mlp[..m * MLP_DIM_V2].copy_from_slice(&d_h[..m * GRU_DIM_V2]);
-                {
-                    let wl = self.critic.gru.w_n.w.len();
-                    let bl = self.critic.gru.w_n.b.len();
-                    let (gw, gb) = grads_c[c_off_wn..c_off_wn + wl + bl].split_at_mut(wl);
-                    gemm_bwd(&mlp_out, &d_n_pre, m, MLP_DIM_V2, &self.critic.gru.w_n.w, GRU_DIM_V2, Some(&mut d_mlp), gw, gb);
-                }
-                {
-                    let wl = self.critic.gru.w_z.w.len();
-                    let bl = self.critic.gru.w_z.b.len();
-                    let (gw, gb) = grads_c[c_off_wz..c_off_wz + wl + bl].split_at_mut(wl);
-                    gemm_bwd(&mlp_out, &d_z_pre, m, MLP_DIM_V2, &self.critic.gru.w_z.w, GRU_DIM_V2, Some(&mut d_mlp), gw, gb);
-                }
-                for s in 0..m {
-                    let inv_rms = mlp_rms[s];
-                    let off = s * MLP_DIM_V2;
-                    for i in 0..MLP_DIM_V2 {
-                        d_mlp_pre[off + i] = d_mlp[off + i] * silu_grad(mlp_pre[off + i]) * inv_rms;
-                    }
-                }
-                d_fused[..m * CRITIC_FUSED_IN_DIM].fill(0.0);
-                {
-                    let wl = self.critic.fc_fused.w.len();
-                    let bl = self.critic.fc_fused.b.len();
-                    let (gw, gb) = grads_c[c_off_fc..c_off_fc + wl + bl].split_at_mut(wl);
-                    gemm_bwd(&c_fused, &d_mlp_pre, m, CRITIC_FUSED_IN_DIM, &self.critic.fc_fused.w, MLP_DIM_V2, Some(&mut d_fused), gw, gb);
-                }
-                {
-                    let c_buf_grad = &mut grads_c[c_off_buf_emb..c_off_buf_emb + RUNE_VOCAB_SIZE * BUF_TOKEN_DIM];
-                    for s in 0..m {
-                        let d_row = &d_fused[s * CRITIC_FUSED_IN_DIM + SCALAR_OBS_DIM + SPATIAL_EMBED_DIM..s * CRITIC_FUSED_IN_DIM + FUSED_IN_DIM];
-                        bwd_buf_tokens(d_row, &batch[start + s].rune_buf_ids, c_buf_grad);
-                    }
-                }
-                for s in 0..m {
-                    for i in 0..SPATIAL_EMBED_DIM {
-                        d_sp_pre[s * SPATIAL_EMBED_DIM + i] =
-                            d_fused[s * CRITIC_FUSED_IN_DIM + SCALAR_OBS_DIM + i] * silu_grad(sp_pre[s * SPATIAL_EMBED_DIM + i]);
-                    }
-                }
-                {
-                    let wl = self.critic.spatial_fc.w.len();
-                    let bl = self.critic.spatial_fc.b.len();
-                    let (gw, gb) = grads_c[c_off_sp..c_off_sp + wl + bl].split_at_mut(wl);
-                    gemm_bwd(&pools, &d_sp_pre, m, SPATIAL_POOL_DIM, &self.critic.spatial_fc.w, SPATIAL_EMBED_DIM, None, gw, gb);
-                }
+                c_ws.backward_batch(
+                    &self.critic,
+                    &rune_bufs[..m],
+                    Some(&bptt_reset[..m]),
+                    m,
+                    &c_offs,
+                    &mut grads_c,
+                );
                 let gnorm_c = grads_c.iter().map(|g| g * g).sum::<f32>().sqrt();
                 let clip_c = if gnorm_c > cfg.max_grad_norm && gnorm_c > 0.0 {
                     cfg.max_grad_norm / gnorm_c
                 } else {
                     1.0
                 };
-                self.critic.adamw_step(&grads_c, clip_c, cfg.lr * 1.5, cfg.weight_decay);
+                self.critic
+                    .adamw_step(&grads_c, clip_c, cfg.lr * 1.5, cfg.weight_decay);
 
                 total_ploss += mb_ploss / count;
                 total_vloss += mb_vloss / count;
@@ -2258,7 +3318,6 @@ impl SpatialGRUActorCritic {
                 start = end;
             }
 
-            // CleanRL KL early-stopping (`target_kl = 0.04`)
             if epoch_kl_cnt > 0 && (epoch_kl_sum / epoch_kl_cnt as f32) > 0.04 {
                 break 'epochs;
             }
@@ -2279,53 +3338,61 @@ impl SpatialGRUActorCritic {
 
     fn adamw_step(&mut self, grads: &[f32], clip_scale: f32, lr: f32, wd: f32) {
         self.adam_t = self.adam_t.saturating_add(1);
-        let b1 = 0.9_f32;
-        let b2 = 0.999_f32;
-        let eps = 1e-8_f32;
-        let bc1 = 1.0 - b1.powi(self.adam_t as i32);
-        let bc2 = 1.0 - b2.powi(self.adam_t as i32);
-        let mut idx = 0usize;
-
-        let mut apply_slice = |params: &mut [f32], apply_wd: bool| {
-            for p in params.iter_mut() {
-                let g = grads[idx] * clip_scale;
-                if g.is_finite() {
-                    let m = b1 * self.adam_m[idx] + (1.0 - b1) * g;
-                    let v = b2 * self.adam_v[idx] + (1.0 - b2) * g * g;
-                    self.adam_m[idx] = m;
-                    self.adam_v[idx] = v;
-                    let m_hat = m / bc1;
-                    let v_hat = v / bc2;
-                    if apply_wd {
-                        *p *= 1.0 - lr * wd;
-                    }
-                    *p -= lr * m_hat / (v_hat.sqrt() + eps);
-                }
-                idx += 1;
-            }
-        };
-
-        macro_rules! step_lin {
-            ($l:expr) => {
-                apply_slice(&mut $l.w, true);
-                apply_slice(&mut $l.b, false);
-            };
-        }
-
-        step_lin!(self.spatial_fc);
-        step_lin!(self.fc_fused);
-        step_lin!(self.gru.w_z);
-        step_lin!(self.gru.w_n);
-        step_lin!(self.head_move);
-        step_lin!(self.head_jump);
-        step_lin!(self.head_rune);
-        step_lin!(self.aim_ctx);
-        apply_slice(&mut self.aim_rune_emb, true);
-        step_lin!(self.head_aim_mode);
-        step_lin!(self.head_aim_ang);
-        step_lin!(self.head_aim_ego_ang);
-        step_lin!(self.head_aim_dist);
-        apply_slice(&mut self.buf_emb, true);
+        adamw_apply(
+            &mut self.adam_m,
+            &mut self.adam_v,
+            self.adam_t,
+            grads,
+            clip_scale,
+            lr,
+            wd,
+            &mut [
+                (&mut self.enc.local_conv.w, true),
+                (&mut self.enc.local_conv.b, false),
+                (&mut self.enc.global_conv.w, true),
+                (&mut self.enc.global_conv.b, false),
+                (&mut self.enc.proj_enc.w, true),
+                (&mut self.enc.proj_enc.b, false),
+                (&mut self.enc.field_enc.w, true),
+                (&mut self.enc.field_enc.b, false),
+                (&mut self.enc.opp_enc.w, true),
+                (&mut self.enc.opp_enc.b, false),
+                (&mut self.enc.buf_emb, true),
+                (&mut self.fc_fused.w, true),
+                (&mut self.fc_fused.b, false),
+                (&mut self.swi_gate.w, true),
+                (&mut self.swi_gate.b, false),
+                (&mut self.swi_up.w, true),
+                (&mut self.swi_up.b, false),
+                (&mut self.swi_down.w, true),
+                (&mut self.swi_down.b, false),
+                (&mut self.gru1.w_z.w, true),
+                (&mut self.gru1.w_z.b, false),
+                (&mut self.gru1.w_n.w, true),
+                (&mut self.gru1.w_n.b, false),
+                (&mut self.gru2.w_z.w, true),
+                (&mut self.gru2.w_z.b, false),
+                (&mut self.gru2.w_n.w, true),
+                (&mut self.gru2.w_n.b, false),
+                (&mut self.head_move.w, true),
+                (&mut self.head_move.b, false),
+                (&mut self.head_jump.w, true),
+                (&mut self.head_jump.b, false),
+                (&mut self.head_rune.w, true),
+                (&mut self.head_rune.b, false),
+                (&mut self.aim_ctx.w, true),
+                (&mut self.aim_ctx.b, false),
+                (&mut self.aim_rune_emb, true),
+                (&mut self.head_aim_mode.w, true),
+                (&mut self.head_aim_mode.b, false),
+                (&mut self.head_aim_ang.w, true),
+                (&mut self.head_aim_ang.b, false),
+                (&mut self.head_aim_ego_ang.w, true),
+                (&mut self.head_aim_ego_ang.b, false),
+                (&mut self.head_aim_dist.w, true),
+                (&mut self.head_aim_dist.b, false),
+            ],
+        );
     }
 
     pub fn save_v2<P: AsRef<Path>>(&self, path: P) -> Result<(), String> {
@@ -2345,6 +3412,44 @@ impl SpatialGRUActorCritic {
         net.reset_adam();
         Ok(net)
     }
+}
+
+#[inline]
+fn adamw_apply(
+    adam_m: &mut [f32],
+    adam_v: &mut [f32],
+    adam_t: u32,
+    grads: &[f32],
+    clip_scale: f32,
+    lr: f32,
+    wd: f32,
+    slices: &mut [(&mut [f32], bool)],
+) {
+    let b1 = 0.9_f32;
+    let b2 = 0.999_f32;
+    let eps = 1e-8_f32;
+    let bc1 = 1.0 - b1.powi(adam_t as i32);
+    let bc2 = 1.0 - b2.powi(adam_t as i32);
+    let mut idx = 0usize;
+    for (params, apply_wd) in slices.iter_mut() {
+        for p in params.iter_mut() {
+            let g = grads[idx] * clip_scale;
+            if g.is_finite() {
+                let m = b1 * adam_m[idx] + (1.0 - b1) * g;
+                let v = b2 * adam_v[idx] + (1.0 - b2) * g * g;
+                adam_m[idx] = m;
+                adam_v[idx] = v;
+                let m_hat = m / bc1;
+                let v_hat = v / bc2;
+                if *apply_wd {
+                    *p *= 1.0 - lr * wd;
+                }
+                *p -= lr * m_hat / (v_hat.sqrt() + eps);
+            }
+            idx += 1;
+        }
+    }
+    debug_assert_eq!(idx, grads.len());
 }
 
 #[inline]
@@ -2398,18 +3503,21 @@ fn gemm_bwd(
     }
 }
 
-#[inline]
-pub fn softmax_masked_47(
-    logits: &[f32; RUNE_ACTION_COUNT],
-    mask: &[bool; RUNE_ACTION_COUNT],
-) -> [f32; RUNE_ACTION_COUNT] {
+pub fn softmax_masked_47(logits: &[f32; RUNE_ACTION_COUNT], mask: &[bool; RUNE_ACTION_COUNT]) -> [f32; RUNE_ACTION_COUNT] {
     let mut max_v = -1e9_f32;
+    let mut any = false;
     for i in 0..RUNE_ACTION_COUNT {
         if mask[i] && logits[i] > max_v {
             max_v = logits[i];
+            any = true;
         }
     }
-    let mut probs = [0.0_f32; RUNE_ACTION_COUNT];
+    if !any {
+        let mut p = [0.0; RUNE_ACTION_COUNT];
+        p[0] = 1.0;
+        return p;
+    }
+    let mut probs = [0.0; RUNE_ACTION_COUNT];
     let mut sum = 0.0_f32;
     for i in 0..RUNE_ACTION_COUNT {
         if mask[i] {
@@ -2418,15 +3526,9 @@ pub fn softmax_masked_47(
             sum += e;
         }
     }
-    if sum <= 0.0 {
-        probs[0] = 1.0;
-        return probs;
-    }
-    let inv = 1.0 / sum;
-    for i in 0..RUNE_ACTION_COUNT {
-        if mask[i] {
-            probs[i] *= inv;
-        }
+    let inv = if sum > 0.0 { 1.0 / sum } else { 1.0 };
+    for p in &mut probs {
+        *p *= inv;
     }
     probs
 }
@@ -2444,26 +3546,206 @@ fn entropy_slice(probs: &[f32]) -> f32 {
 
 #[inline]
 fn cat_logit_grad_slice(probs: &[f32], chosen: usize, d_lp: f32, ent_w: f32, out: &mut [f32]) {
-    let ent = entropy_slice(probs);
-    for i in 0..probs.len() {
-        let p = probs[i];
-        let one_hot = if i == chosen { 1.0 } else { 0.0 };
-        let d_ent = if p > 1e-8 { -p * (p.ln() + ent) } else { 0.0 };
-        out[i] = d_lp * (one_hot - p) + ent_w * d_ent;
+    let n = probs.len();
+    let c = chosen.min(n - 1);
+    let mut sum_p_logp = 0.0_f32;
+    for i in 0..n {
+        if probs[i] > 1e-8 {
+            sum_p_logp += probs[i] * probs[i].ln();
+        }
+    }
+    for i in 0..n {
+        let g_pg = d_lp * (f32::from(i == c) - probs[i]);
+        let g_ent = if ent_w != 0.0 && probs[i] > 1e-8 {
+            -ent_w * probs[i] * (probs[i].ln() - sum_p_logp)
+        } else {
+            0.0
+        };
+        out[i] += g_pg + g_ent;
     }
 }
 
 #[inline]
 fn sample_cat<R: Rng>(probs: &[f32], rng: &mut R) -> usize {
-    let u: f32 = rng.gen();
-    let mut acc = 0.0;
+    let mut u: f32 = rng.gen();
     for (i, &p) in probs.iter().enumerate() {
-        acc += p;
-        if u <= acc {
+        u -= p;
+        if u <= 0.0 {
             return i;
         }
     }
-    0
+    probs.len() - 1
 }
 
 pub use softmax_masked_47 as softmax_masked_43;
+
+#[cfg(test)]
+pub fn debug_verify_finite_diff_gradients() -> Result<(), String> {
+    use rand::SeedableRng;
+    use rand_xoshiro::Xoshiro256PlusPlus;
+
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(9001);
+    let mut net = SpatialGRUActorCritic::new(&mut rng);
+    let m = 4usize;
+
+    let mut pools = vec![0.0_f32; m * SPATIAL_POOL_DIM];
+    let mut scalars = vec![0.0_f32; m * SCALAR_OBS_DIM];
+    let mut rune_bufs = vec![[0u8; RUNE_BUF_SLOTS]; m];
+    let mut privs = vec![[0.0_f32; PRIV_CRITIC_DIM]; m];
+    for s in 0..m {
+        for i in 0..SPATIAL_POOL_DIM {
+            pools[s * SPATIAL_POOL_DIM + i] = ((s * 17 + i) % 11) as f32 * 0.07;
+        }
+        for i in 0..CORE_SCALAR_DIM {
+            scalars[s * SCALAR_OBS_DIM + i] = ((i % 9) as f32 - 4.0) * 0.1;
+        }
+        // Populate 2 projectiles, 1 field entity, 2 opponents (validating DeepSets masking + seq)
+        scalars[s * SCALAR_OBS_DIM + PROJ_BASE + 5] = 1.0;
+        scalars[s * SCALAR_OBS_DIM + PROJ_BASE + 0] = 0.25;
+        scalars[s * SCALAR_OBS_DIM + PROJ_BASE + PROJ_STRIDE + 5] = -1.0;
+        scalars[s * SCALAR_OBS_DIM + PROJ_BASE + PROJ_STRIDE + 1] = -0.3;
+        scalars[s * SCALAR_OBS_DIM + FIELD_ENT_BASE + 6] = 1.0;
+        scalars[s * SCALAR_OBS_DIM + FIELD_ENT_BASE + 5] = 0.5;
+        scalars[s * SCALAR_OBS_DIM + OPP_BASE + 9] = -1.0;
+        scalars[s * SCALAR_OBS_DIM + OPP_BASE + 0] = 0.35;
+        scalars[s * SCALAR_OBS_DIM + OPP_BASE + OPP_STRIDE + 9] = 1.0;
+        scalars[s * SCALAR_OBS_DIM + OPP_BASE + OPP_STRIDE + 2] = -0.4;
+        rune_bufs[s] = [1, 4, (s as u8 + 2), 0, 0, 0, 0, 0];
+        privs[s][0] = 0.2 * (s as f32 + 1.0);
+    }
+    let h_prev_a = vec![0.05_f32; m * GRU_DIM_V2];
+    let h_prev_c = vec![-0.04_f32; m * CRITIC_DIM_V2];
+    let seq_cont = [false, true, true, true];
+    let bptt_reset = [false, false, false, true];
+    let tgt_runes = [1u8, 5u8, 1u8, 0u8];
+    let returns = [1.5_f32, -2.0, 0.5, 4.0];
+
+    let a_offs = ActorOffsets::new(&net);
+    let c_offs = CriticOffsets::new(&net.critic);
+    let mut a_ws = ActorWorkspace::default();
+    let mut c_ws = CriticWorkspace::default();
+
+    let eval_losses = |pol: &SpatialGRUActorCritic,
+                       aw: &mut ActorWorkspace,
+                       cw: &mut CriticWorkspace,
+                       compute_grad: bool,
+                       ga: &mut [f32],
+                       gc: &mut [f32]|
+     -> (f32, f32) {
+        aw.forward_trunk(pol, &pools, &scalars, &rune_bufs, &h_prev_a, Some(&seq_cont), m);
+        aw.forward_aim_heads(pol, |s| tgt_runes[s], m);
+        let mut a_loss = 0.0_f32;
+        if compute_grad {
+            aw.d_aim_mode.resize(m * 2, 0.0);
+            aw.d_rel_ang.resize(m * N_REL_ANG_BINS, 0.0);
+            aw.d_ego_ang.resize(m * N_EGO_ANG_BINS, 0.0);
+            aw.d_dist.resize(m * N_DIST_BINS, 0.0);
+            aw.d_move.resize(m * 3, 0.0);
+            aw.d_jump.resize(m * 2, 0.0);
+            aw.d_rune.resize(m * RUNE_ACTION_COUNT, 0.0);
+            aw.d_aim_mode.fill(0.0);
+            aw.d_rel_ang.fill(0.0);
+            aw.d_ego_ang.fill(0.0);
+            aw.d_dist.fill(0.0);
+            aw.d_move.fill(0.0);
+            aw.d_jump.fill(0.0);
+            aw.d_rune.fill(0.0);
+        }
+        for s in 0..m {
+            let lm = softmax2([aw.l_aim_mode[s * 2], aw.l_aim_mode[s * 2 + 1]]);
+            let lr = softmax_fixed::<N_REL_ANG_BINS>(&aw.l_rel_ang[s * N_REL_ANG_BINS..(s + 1) * N_REL_ANG_BINS]);
+            let ld = softmax_fixed::<N_DIST_BINS>(&aw.l_dist[s * N_DIST_BINS..(s + 1) * N_DIST_BINS]);
+            let lmv = softmax3([aw.l_move[s * 3], aw.l_move[s * 3 + 1], aw.l_move[s * 3 + 2]], &[true, true, true]);
+            let ljp = softmax2([aw.l_jump[s * 2], aw.l_jump[s * 2 + 1]]);
+            let lru = softmax_fixed::<RUNE_ACTION_COUNT>(&aw.l_rune[s * RUNE_ACTION_COUNT..(s + 1) * RUNE_ACTION_COUNT]);
+
+            a_loss += -lm[0].max(1e-8).ln()
+                - lr[9].max(1e-8).ln()
+                - ld[2].max(1e-8).ln()
+                - lmv[1].max(1e-8).ln()
+                - ljp[0].max(1e-8).ln()
+                - lru[tgt_runes[s] as usize].max(1e-8).ln();
+            if compute_grad {
+                for i in 0..2 { aw.d_aim_mode[s * 2 + i] = lm[i] - f32::from(i == 0); }
+                for i in 0..N_REL_ANG_BINS { aw.d_rel_ang[s * N_REL_ANG_BINS + i] = lr[i] - f32::from(i == 9); }
+                for i in 0..N_DIST_BINS { aw.d_dist[s * N_DIST_BINS + i] = ld[i] - f32::from(i == 2); }
+                for i in 0..3 { aw.d_move[s * 3 + i] = lmv[i] - f32::from(i == 1); }
+                for i in 0..2 { aw.d_jump[s * 2 + i] = ljp[i] - f32::from(i == 0); }
+                for i in 0..RUNE_ACTION_COUNT { aw.d_rune[s * RUNE_ACTION_COUNT + i] = lru[i] - f32::from(i == tgt_runes[s] as usize); }
+            }
+        }
+        if compute_grad {
+            ga.fill(0.0);
+            aw.backward_trunk(pol, &rune_bufs, |s| tgt_runes[s], |_| true, Some(&bptt_reset), m, &a_offs, ga);
+        }
+
+        cw.forward_batch(&pol.critic, &pools, &scalars, &rune_bufs, &privs, &h_prev_c, Some(&seq_cont), m);
+        cw.d_val.resize(m * N_VALUE_BINS, 0.0);
+        let mut c_loss = 0.0_f32;
+        for s in 0..m {
+            c_loss += hl_gauss_kl_and_grad(
+                returns[s],
+                &cw.val_raw[s * N_VALUE_BINS..(s + 1) * N_VALUE_BINS],
+                1.0,
+                &mut cw.d_val[s * N_VALUE_BINS..(s + 1) * N_VALUE_BINS],
+            );
+        }
+        if compute_grad {
+            gc.fill(0.0);
+            cw.backward_batch(&pol.critic, &rune_bufs, Some(&bptt_reset), m, &c_offs, gc);
+        }
+        (a_loss, c_loss)
+    };
+
+    let mut ga = vec![0.0_f32; a_offs.total];
+    let mut gc = vec![0.0_f32; c_offs.total];
+    eval_losses(&net, &mut a_ws, &mut c_ws, true, &mut ga, &mut gc);
+
+    let eps = 1e-3_f32;
+    let mut da = Vec::new();
+    let mut dc = Vec::new();
+    macro_rules! fd_field {
+        ($name:expr, $analytic:expr, $place:expr, $is_crit:expr) => {{
+            let orig = $place;
+            $place = orig + eps;
+            let (ap, cp) = eval_losses(&net, &mut a_ws, &mut c_ws, false, &mut da, &mut dc);
+            $place = orig - eps;
+            let (am, cm) = eval_losses(&net, &mut a_ws, &mut c_ws, false, &mut da, &mut dc);
+            $place = orig;
+            let fd = if $is_crit { (cp - cm) / (2.0 * eps) } else { (ap - am) / (2.0 * eps) };
+            let an = $analytic;
+            let diff = (an - fd).abs();
+            let rel = diff / an.abs().max(fd.abs()).max(1e-3);
+            if diff > 5e-3 && rel > 3e-2 {
+                return Err(format!("FD mismatch {}: analytic={an:.6} vs fd={fd:.6}", $name));
+            }
+        }};
+    }
+
+    fd_field!("aim_rune_emb[1,3]", ga[a_offs.aim_rune_emb + 1 * AIM_HIDDEN_DIM + 3], net.aim_rune_emb[1 * AIM_HIDDEN_DIM + 3], false);
+    fd_field!("enc.local_conv.w[7]", ga[a_offs.enc.local_conv + 7], net.enc.local_conv.w[7], false);
+    fd_field!("enc.global_conv.w[5]", ga[a_offs.enc.global_conv + 5], net.enc.global_conv.w[5], false);
+    fd_field!("enc.proj_enc.w[13]", ga[a_offs.enc.proj_enc + 13], net.enc.proj_enc.w[13], false);
+    fd_field!("enc.field_enc.w[12]", ga[a_offs.enc.field_enc + 12], net.enc.field_enc.w[12], false);
+    fd_field!("enc.opp_enc.w[49]", ga[a_offs.enc.opp_enc + 49], net.enc.opp_enc.w[49], false);
+    fd_field!("enc.buf_emb[10]", ga[a_offs.enc.buf_emb + 10], net.enc.buf_emb[10], false);
+    fd_field!("fc_fused.w[25]", ga[a_offs.fc_fused + 25], net.fc_fused.w[25], false);
+    fd_field!("swi_gate.w[11]", ga[a_offs.swi_gate + 11], net.swi_gate.w[11], false);
+    fd_field!("swi_up.w[11]", ga[a_offs.swi_up + 11], net.swi_up.w[11], false);
+    fd_field!("swi_down.w[11]", ga[a_offs.swi_down + 11], net.swi_down.w[11], false);
+    fd_field!("gru1.w_z.w[9]", ga[a_offs.gru1_wz + 9], net.gru1.w_z.w[9], false);
+    fd_field!("gru1.w_n.w[9]", ga[a_offs.gru1_wn + 9], net.gru1.w_n.w[9], false);
+    fd_field!("gru2.w_z.w[9]", ga[a_offs.gru2_wz + 9], net.gru2.w_z.w[9], false);
+    fd_field!("gru2.w_n.w[9]", ga[a_offs.gru2_wn + 9], net.gru2.w_n.w[9], false);
+    fd_field!("aim_ctx.w[3]", ga[a_offs.aim_ctx + 3], net.aim_ctx.w[3], false);
+    fd_field!("head_aim_ang.w[4]", ga[a_offs.head_aim_ang + 4], net.head_aim_ang.w[4], false);
+    fd_field!("head_rune.w[3]", ga[a_offs.head_rune + 3], net.head_rune.w[3], false);
+
+    fd_field!("critic.local_conv.w[7]", gc[c_offs.enc.local_conv + 7], net.critic.enc.local_conv.w[7], true);
+    fd_field!("critic.proj_enc.w[13]", gc[c_offs.enc.proj_enc + 13], net.critic.enc.proj_enc.w[13], true);
+    fd_field!("critic.fc_fused.w[20]", gc[c_offs.fc_fused + 20], net.critic.fc_fused.w[20], true);
+    fd_field!("critic.gru.w_z.w[9]", gc[c_offs.gru_wz + 9], net.critic.gru.w_z.w[9], true);
+    fd_field!("critic.gru.w_n.w[9]", gc[c_offs.gru_wn + 9], net.critic.gru.w_n.w[9], true);
+    fd_field!("critic.head_value.w[5]", gc[c_offs.head_value + 5], net.critic.head_value.w[5], true);
+    Ok(())
+}

@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const RFV2_MAGIC: &[u8; 4] = b"RFV2";
 pub const RFV3_LZ4_MAGIC: &[u8; 4] = b"RFV3";
-pub const CHECKPOINT_VERSION_V3: u32 = 40;
+pub const CHECKPOINT_VERSION_V3: u32 = crate::rl::ppo_v2::CHECKPOINT_VERSION_V2;
 pub const CHECKPOINT_VERSION_V21: u32 = CHECKPOINT_VERSION_V3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

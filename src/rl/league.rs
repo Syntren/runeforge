@@ -9,12 +9,11 @@ use crate::rl::checkpoint::{
     CHECKPOINT_VERSION_V3,
 };
 use crate::rl::ppo_v2::{
-    compute_gae_segment, BcSampleV2, Bo3SeriesState, SpatialGRUActorCritic, TransitionV2,
-    CHECKPOINT_VERSION_V2, GRU_DIM_V2,
+    compute_gae_segment, BcSampleV2, Bo3SeriesState, SampledStepV2, SpatialGRUActorCritic,
+    TransitionV2, CHECKPOINT_VERSION_V2, CRITIC_DIM_V2, GRU_DIM_V2,
 };
 use crate::rl::spatial::{
     build_spatial_observation_into, compute_live_action_mask, LiveActionMask, SpatialObservation,
-    RUNE_BUF_SLOTS,
 };
 use crate::runes::{unique_mage_color, Grimoire, Rune, UniqueNameGen};
 use crate::sim::{ArenaMode, Biome, MageInput, SimState, MAGE_MAX_HP, WORLD_W};
@@ -879,7 +878,7 @@ pub struct PersistentTrainEnv {
     pub opp: OppPool,
     pub ids: [usize; 4],
     pub h: [[f32; GRU_DIM_V2]; 4],
-    pub h_critic: [[f32; GRU_DIM_V2]; 4],
+    pub h_critic: [[f32; CRITIC_DIM_V2]; 4],
     pub rng: Xoshiro256PlusPlus,
     pub round_ticks: usize,
 }
@@ -1140,10 +1139,13 @@ impl LeagueManager {
                 }
             };
             let pol = &mut self.agents[i].policy;
-            perturb(&mut pol.spatial_fc.w, &mut rng);
+            perturb(&mut pol.enc.local_conv.w, &mut rng);
             perturb(&mut pol.fc_fused.w, &mut rng);
-            perturb(&mut pol.gru.w_z.w, &mut rng);
-            perturb(&mut pol.gru.w_n.w, &mut rng);
+            perturb(&mut pol.swi_gate.w, &mut rng);
+            perturb(&mut pol.gru1.w_z.w, &mut rng);
+            perturb(&mut pol.gru1.w_n.w, &mut rng);
+            perturb(&mut pol.gru2.w_z.w, &mut rng);
+            perturb(&mut pol.gru2.w_n.w, &mut rng);
             perturb(&mut pol.head_rune.w, &mut rng);
             pol.reset_adam();
 
@@ -2112,7 +2114,7 @@ impl LeagueManager {
                     opp,
                     ids,
                     h: [[0.0_f32; GRU_DIM_V2]; 4],
-                    h_critic: [[0.0_f32; GRU_DIM_V2]; 4],
+                    h_critic: [[0.0_f32; CRITIC_DIM_V2]; 4],
                     rng: local_rng,
                     round_ticks: 0,
                 });
@@ -2136,6 +2138,70 @@ impl LeagueManager {
         let agent_gammas: Vec<f32> = self.agents.iter().map(|a| a.rl_cfg.gamma).collect();
         let agent_lambdas: Vec<f32> = self.agents.iter().map(|a| a.rl_cfg.gae_lambda).collect();
 
+        let decision_steps = (steps_per_arena / ACTION_REPEAT).max(16);
+        let n_envs = self.persistent_envs.len();
+
+        struct ArenaScratch {
+            slot_trajs: [Vec<(usize, TransitionV2)>; 4],
+            obs: [SpatialObservation; 4],
+            privs: [[f32; PRIV_CRITIC_DIM]; 4],
+            masks: [LiveActionMask; 4],
+            snaps: [RewardSnapshot; 4],
+            inputs: [MageInput; 4],
+            h_prev: [[f32; GRU_DIM_V2]; 4],
+            h_prev_critic: [[f32; CRITIC_DIM_V2]; 4],
+            sampled: [Option<SampledStepV2>; 4],
+            was_alive: [bool; 4],
+            is_live_pol: [bool; 4],
+            elo_events: Vec<(usize, Option<usize>, f32, bool)>,
+            weave_counts: [u32; 6],
+            rune_usage: [u32; 44],
+            spell_len_sum: u64,
+            spell_casts: u64,
+            mage_weaves: [u32; 4],
+            sensei_games: usize,
+            sensei_wins: usize,
+            env_steps: u64,
+            agent_steps: u64,
+            sim_ms: f64,
+            obs_ms: f64,
+            fwd_ms: f64,
+        }
+
+        let mut arena_states: Vec<ArenaScratch> = (0..n_envs)
+            .map(|_| ArenaScratch {
+                slot_trajs: [
+                    Vec::with_capacity(decision_steps),
+                    Vec::with_capacity(decision_steps),
+                    Vec::with_capacity(decision_steps),
+                    Vec::with_capacity(decision_steps),
+                ],
+                obs: std::array::from_fn(|_| SpatialObservation::default()),
+                privs: [[0.0; PRIV_CRITIC_DIM]; 4],
+                masks: [LiveActionMask::default(); 4],
+                snaps: [RewardSnapshot::default(); 4],
+                inputs: [MageInput::default(); 4],
+                h_prev: [[0.0; GRU_DIM_V2]; 4],
+                h_prev_critic: [[0.0; CRITIC_DIM_V2]; 4],
+                sampled: [None, None, None, None],
+                was_alive: [false; 4],
+                is_live_pol: [false; 4],
+                elo_events: Vec::new(),
+                weave_counts: [0; 6],
+                rune_usage: [0; 44],
+                spell_len_sum: 0,
+                spell_casts: 0,
+                mage_weaves: [0; 4],
+                sensei_games: 0,
+                sensei_wins: 0,
+                env_steps: 0,
+                agent_steps: 0,
+                sim_ms: 0.0,
+                obs_ms: 0.0,
+                fwd_ms: 0.0,
+            })
+            .collect();
+
         struct ArenaResult {
             mode: ArenaMode,
             opp: OppPool,
@@ -2156,196 +2222,237 @@ impl LeagueManager {
             fwd_ms: f64,
         }
 
+        let is_ext_opp_fn = |mode: ArenaMode, opp: OppPool, slot: usize| -> bool {
+            match mode {
+                ArenaMode::Duel1v1 => slot == 1 && !matches!(opp, OppPool::LiveSelfPlay),
+                ArenaMode::Team2v2 => slot >= 2 && !matches!(opp, OppPool::LiveSelfPlay),
+                ArenaMode::Ffa4 => slot == 3 && matches!(opp, OppPool::Sensei(_)),
+                _ => false,
+            }
+        };
+
+        let mut pol_rngs: Vec<Xoshiro256PlusPlus> = (0..pop)
+            .map(|_| Xoshiro256PlusPlus::seed_from_u64(self.rng.gen()))
+            .collect();
+        let mut by_pol: Vec<Vec<(usize, usize)>> = vec![Vec::with_capacity(n_envs * 2); pop];
+        let mut batch_fwd_sum_ms = 0.0_f64;
+
         let t_rollout_wall = std::time::Instant::now();
-        let results: Vec<ArenaResult> = self
-            .persistent_envs
-            .par_iter_mut()
-            .enumerate()
-            .map(|(arena_idx, env)| {
-                let decision_steps = (steps_per_arena / ACTION_REPEAT).max(16);
-                let mut slot_trajs: [Vec<(usize, TransitionV2)>; 4] = [
-                    Vec::with_capacity(decision_steps),
-                    Vec::with_capacity(decision_steps),
-                    Vec::with_capacity(decision_steps),
-                    Vec::with_capacity(decision_steps),
-                ];
-                let mut inputs = [MageInput::default(); 4];
-                let mut snaps = [RewardSnapshot::default(); 4];
-                let mut obs = SpatialObservation::default();
-                let mut elo_events = Vec::new();
-                let mut weave_counts = [0u32; 6];
-                let mut rune_usage = [0u32; 44];
-                let mut spell_len_sum = 0u64;
-                let mut spell_casts = 0u64;
-                let mut mage_weaves = [0u32; 4];
-                let mut sensei_games = 0usize;
-                let mut sensei_wins = 0usize;
-                let mut env_steps = 0u64;
-                let mut agent_steps = 0u64;
-                let mut sim_ms = 0.0_f64;
-                let mut obs_ms = 0.0_f64;
-                let mut fwd_ms = 0.0_f64;
-
-                let is_ext_opp_fn = |mode: ArenaMode, opp: OppPool, slot: usize| -> bool {
-                    match mode {
-                        ArenaMode::Duel1v1 => slot == 1 && !matches!(opp, OppPool::LiveSelfPlay),
-                        ArenaMode::Team2v2 => slot >= 2 && !matches!(opp, OppPool::LiveSelfPlay),
-                        ArenaMode::Ffa4 => slot == 3 && matches!(opp, OppPool::Sensei(_)),
-                        _ => false,
-                    }
-                };
-
-                for step_i in 0..decision_steps {
+        for step_i in 0..decision_steps {
+            // Phase 1: Parallel Observation + Mask + External Opponent evaluation across 16 arenas
+            self.persistent_envs
+                .par_iter_mut()
+                .zip(arena_states.par_iter_mut())
+                .for_each(|(env, st)| {
                     let n_slots = env.sim.mages.len().min(4);
-                    let mut pools = [[0.0_f32; crate::rl::spatial::SPATIAL_POOL_DIM]; 4];
-                    let mut scalars = [[0.0_f32; crate::rl::spatial::SCALAR_OBS_DIM]; 4];
-                    let mut rune_bufs = [[0u8; RUNE_BUF_SLOTS]; 4];
-                    let mut privs = [[0.0_f32; PRIV_CRITIC_DIM]; 4];
-                    let mut masks = [LiveActionMask::default(); 4];
-                    let mut acts = [SingleHandAction::default(); 4];
-                    let mut lps = [0.0_f32; 4];
-                    let mut vals = [0.0_f32; 4];
-                    let mut aim_actives = [false; 4];
-                    let mut aim_modes = [0u8; 4];
-                    let mut aim_ang_bins = [10u8; 4];
-                    let mut aim_dist_bins = [2u8; 4];
-                    let mut was_alive = [false; 4];
-                    let h_prev = env.h;
-                    let h_prev_critic = env.h_critic;
-
+                    for slot in 0..4 {
+                        st.was_alive[slot] = false;
+                        st.is_live_pol[slot] = false;
+                        st.inputs[slot] = MageInput::default();
+                        st.sampled[slot] = None;
+                    }
                     for slot in 0..n_slots {
                         if !env.sim.mages[slot].alive {
-                            inputs[slot] = MageInput::default();
                             continue;
                         }
-                        was_alive[slot] = true;
-                        snaps[slot] = RewardSnapshot::from_sim(&env.sim, slot);
+                        st.was_alive[slot] = true;
+                        st.snaps[slot] = RewardSnapshot::from_sim(&env.sim, slot);
+                        st.h_prev[slot] = env.h[slot];
+                        st.h_prev_critic[slot] = env.h_critic[slot];
                         if is_ext_opp_fn(env.mode, env.opp, slot) {
                             match env.opp {
                                 OppPool::Sensei(tier) => {
                                     let tf = std::time::Instant::now();
                                     let act = sensei_action_tier(&env.sim, slot, tier);
-                                    inputs[slot] = act.to_mage_input(env.sim.mages[slot].x, env.sim.mages[slot].y);
-                                    fwd_ms += tf.elapsed().as_secs_f64() * 1000.0;
+                                    st.inputs[slot] = act.to_mage_input(
+                                        env.sim.mages[slot].x,
+                                        env.sim.mages[slot].y,
+                                    );
+                                    st.fwd_ms += tf.elapsed().as_secs_f64() * 1000.0;
                                 }
                                 OppPool::HallOfFame(hi) => {
                                     let to = std::time::Instant::now();
-                                    build_spatial_observation_into(&env.sim, slot, false, 0, 0, &mut obs);
+                                    build_spatial_observation_into(&env.sim, slot, false, 0, 0, &mut st.obs[slot]);
                                     let m = compute_live_action_mask(&env.sim, slot);
-                                    obs_ms += to.elapsed().as_secs_f64() * 1000.0;
+                                    st.obs_ms += to.elapsed().as_secs_f64() * 1000.0;
                                     let tf = std::time::Instant::now();
                                     let (act, _, _, h_new, _) = hof_policies[hi].1.sample_action(
-                                        &obs,
-                                        &h_prev[slot],
+                                        &st.obs[slot],
+                                        &st.h_prev[slot],
                                         &m,
                                         &mut env.rng,
                                     );
-                                    fwd_ms += tf.elapsed().as_secs_f64() * 1000.0;
+                                    st.fwd_ms += tf.elapsed().as_secs_f64() * 1000.0;
                                     env.h[slot] = h_new;
-                                    inputs[slot] = act.to_mage_input(env.sim.mages[slot].x, env.sim.mages[slot].y);
+                                    st.inputs[slot] = act.to_mage_input(
+                                        env.sim.mages[slot].x,
+                                        env.sim.mages[slot].y,
+                                    );
                                 }
                                 OppPool::LiveSelfPlay => {}
                             }
                             continue;
                         }
                         let to = std::time::Instant::now();
-                        build_spatial_observation_into(&env.sim, slot, false, 0, 0, &mut obs);
-                        privs[slot] = compute_critic_privileged_features(&env.sim, slot);
-                        masks[slot] = compute_live_action_mask(&env.sim, slot);
-                        obs_ms += to.elapsed().as_secs_f64() * 1000.0;
-                        let tf = std::time::Instant::now();
-                        let step = policies[env.ids[slot]]
-                            .sample_action_decoupled_priv(
-                                &obs,
-                                &privs[slot],
-                                &h_prev[slot],
-                                &h_prev_critic[slot],
-                                &masks[slot],
-                                &env.sim.mages[slot].rune_buf.runes,
-                                &mut env.rng,
-                            );
-                        fwd_ms += tf.elapsed().as_secs_f64() * 1000.0;
-                        pools[slot] = step.spatial_pool;
-                        scalars[slot] = obs.scalar;
-                        rune_bufs[slot] = obs.rune_buf_ids;
-                        acts[slot] = step.action;
-                        lps[slot] = step.log_prob;
-                        vals[slot] = step.value;
-                        aim_actives[slot] = step.aim_active;
-                        aim_modes[slot] = step.aim_mode;
-                        aim_ang_bins[slot] = step.aim_ang_bin;
-                        aim_dist_bins[slot] = step.aim_dist_bin;
-                        env.h[slot] = step.h_actor;
-                        env.h_critic[slot] = step.h_critic;
-                        inputs[slot] = step.action.to_mage_input(env.sim.mages[slot].x, env.sim.mages[slot].y);
+                        build_spatial_observation_into(&env.sim, slot, false, 0, 0, &mut st.obs[slot]);
+                        st.privs[slot] = compute_critic_privileged_features(&env.sim, slot);
+                        st.masks[slot] = compute_live_action_mask(&env.sim, slot);
+                        st.obs_ms += to.elapsed().as_secs_f64() * 1000.0;
+                        st.is_live_pol[slot] = true;
                     }
+                });
 
-                    // Run ACTION_REPEAT=4 full 60Hz physics ticks per RL decision
+            // Phase 2: Gather live observations per Policy ID & run batched faer GEMM in parallel across all 4 policies
+            for list in &mut by_pol {
+                list.clear();
+            }
+            for ai in 0..n_envs {
+                let st = &arena_states[ai];
+                let env = &self.persistent_envs[ai];
+                let n_slots = env.sim.mages.len().min(4);
+                for slot in 0..n_slots {
+                    if st.is_live_pol[slot] {
+                        by_pol[env.ids[slot]].push((ai, slot));
+                    }
+                }
+            }
+
+            let env_ref = &self.persistent_envs;
+            let state_ref = &arena_states;
+            let pol_outputs: Vec<(usize, Vec<SampledStepV2>, f64)> = policies
+                .par_iter()
+                .zip(pol_rngs.par_iter_mut())
+                .zip(by_pol.par_iter())
+                .enumerate()
+                .map(|(pid, ((pol, rng), jobs))| {
+                    if jobs.is_empty() {
+                        return (pid, Vec::new(), 0.0);
+                    }
+                    let tf = std::time::Instant::now();
+                    let m = jobs.len();
+                    let mut obs_refs = Vec::with_capacity(m);
+                    let mut priv_v = Vec::with_capacity(m);
+                    let mut ha_v = Vec::with_capacity(m);
+                    let mut hc_v = Vec::with_capacity(m);
+                    let mut mask_v = Vec::with_capacity(m);
+                    let mut buf_v = Vec::with_capacity(m);
+                    for &(ai, slot) in jobs {
+                        let st = &state_ref[ai];
+                        obs_refs.push(&st.obs[slot]);
+                        priv_v.push(st.privs[slot]);
+                        ha_v.push(st.h_prev[slot]);
+                        hc_v.push(st.h_prev_critic[slot]);
+                        mask_v.push(st.masks[slot]);
+                        buf_v.push(env_ref[ai].sim.mages[slot].rune_buf.runes.as_slice());
+                    }
+                    let mut steps = Vec::with_capacity(m);
+                    pol.sample_actions_batch_priv(
+                        &obs_refs,
+                        &priv_v,
+                        &ha_v,
+                        &hc_v,
+                        &mask_v,
+                        &buf_v,
+                        rng,
+                        &mut steps,
+                    );
+                    (pid, steps, tf.elapsed().as_secs_f64() * 1000.0)
+                })
+                .collect();
+
+            for (pid, steps, ms) in pol_outputs {
+                batch_fwd_sum_ms += ms;
+                for ((ai, slot), step) in by_pol[pid].iter().copied().zip(steps.into_iter()) {
+                    let env = &mut self.persistent_envs[ai];
+                    let st = &mut arena_states[ai];
+                    env.h[slot] = step.h_actor;
+                    env.h_critic[slot] = step.h_critic;
+                    st.inputs[slot] = step
+                        .action
+                        .to_mage_input(env.sim.mages[slot].x, env.sim.mages[slot].y);
+                    st.sampled[slot] = Some(step);
+                }
+            }
+
+            // Phase 3: Parallel Physics Step + Rewards + Truncation Bootstrapping across 16 arenas
+            let is_last_step = step_i + 1 == decision_steps;
+            self.persistent_envs
+                .par_iter_mut()
+                .zip(arena_states.par_iter_mut())
+                .enumerate()
+                .for_each(|(arena_idx, (env, st))| {
+                    let n_slots = env.sim.mages.len().min(4);
                     let ts = std::time::Instant::now();
                     for rep in 0..ACTION_REPEAT {
                         if rep > 0 {
                             for slot in 0..n_slots {
-                                inputs[slot].rune_action = 0;
-                                inputs[slot].jump = false;
+                                st.inputs[slot].rune_action = 0;
+                                st.inputs[slot].jump = false;
                             }
                         }
-                        env.sim.step_with_inputs(&inputs[..n_slots]);
-                        env_steps += 1;
-                        agent_steps += n_slots as u64;
+                        env.sim.step_with_inputs(&st.inputs[..n_slots]);
+                        st.env_steps += 1;
+                        st.agent_steps += n_slots as u64;
                         env.round_ticks += 1;
                         if env.sim.round_over {
                             break;
                         }
                     }
-                    sim_ms += ts.elapsed().as_secs_f64() * 1000.0;
+                    st.sim_ms += ts.elapsed().as_secs_f64() * 1000.0;
 
-                    let is_last_step = step_i + 1 == decision_steps;
                     let round_ended = env.sim.round_over;
-
                     for slot in 0..n_slots {
-                        if !was_alive[slot] || is_ext_opp_fn(env.mode, env.opp, slot) {
+                        if !st.was_alive[slot] || is_ext_opp_fn(env.mode, env.opp, slot) {
                             continue;
                         }
+                        let Some(step) = st.sampled[slot].take() else {
+                            continue;
+                        };
                         let cur = RewardSnapshot::from_sim(&env.sim, slot);
                         let won = env.sim.winner_team == Some(env.sim.mages[slot].team);
                         let draw = round_ended && env.sim.winner_team.is_none();
-                        let reward = compute_step_reward(&snaps[slot], &cur, round_ended, won, draw);
+                        let reward = compute_step_reward(&st.snaps[slot], &cur, round_ended, won, draw);
                         let terminated = round_ended || !cur.alive;
                         let truncated = is_last_step && !terminated;
                         let bootstrap_value = if truncated {
                             let to = std::time::Instant::now();
-                            build_spatial_observation_into(&env.sim, slot, false, 0, 0, &mut obs);
+                            let mut boot_obs = SpatialObservation::default();
+                            build_spatial_observation_into(&env.sim, slot, false, 0, 0, &mut boot_obs);
                             let boot_priv = compute_critic_privileged_features(&env.sim, slot);
-                            obs_ms += to.elapsed().as_secs_f64() * 1000.0;
+                            st.obs_ms += to.elapsed().as_secs_f64() * 1000.0;
                             let tf = std::time::Instant::now();
-                            let bv = policies[env.ids[slot]].critic_value_priv(&obs, &boot_priv, &env.h_critic[slot]);
-                            fwd_ms += tf.elapsed().as_secs_f64() * 1000.0;
+                            let bv = policies[env.ids[slot]].critic_value_priv(
+                                &boot_obs,
+                                &boot_priv,
+                                &env.h_critic[slot],
+                            );
+                            st.fwd_ms += tf.elapsed().as_secs_f64() * 1000.0;
                             bv
                         } else {
                             0.0
                         };
-                        slot_trajs[slot].push((
+                        st.slot_trajs[slot].push((
                             env.ids[slot],
                             TransitionV2 {
-                                spatial_pool: pools[slot],
-                                scalar: scalars[slot],
-                                rune_buf_ids: rune_bufs[slot],
-                                priv_critic: privs[slot],
-                                h_prev: h_prev[slot],
-                                h_prev_critic: h_prev_critic[slot],
-                                mask: masks[slot],
-                                action: acts[slot],
-                                log_prob: lps[slot],
-                                value: vals[slot],
+                                spatial_pool: step.spatial_pool,
+                                scalar: st.obs[slot].scalar,
+                                rune_buf_ids: st.obs[slot].rune_buf_ids,
+                                priv_critic: st.privs[slot],
+                                h_prev: st.h_prev[slot],
+                                h_prev_critic: st.h_prev_critic[slot],
+                                mask: st.masks[slot],
+                                action: step.action,
+                                log_prob: step.log_prob,
+                                value: step.value,
                                 reward,
                                 done: terminated,
                                 terminated,
                                 truncated,
                                 bootstrap_value,
-                                aim_active: aim_actives[slot],
-                                aim_mode: aim_modes[slot],
-                                aim_ang_bin: aim_ang_bins[slot],
-                                aim_dist_bin: aim_dist_bins[slot],
+                                aim_active: step.aim_active,
+                                aim_mode: step.aim_mode,
+                                aim_ang_bin: step.aim_ang_bin,
+                                aim_dist_bin: step.aim_dist_bin,
                                 advantage: 0.0,
                                 ret: 0.0,
                                 precomputed_gae: false,
@@ -2353,18 +2460,17 @@ impl LeagueManager {
                         ));
                     }
 
-                    // Reset persistent arena ONLY when `sim.round_over` actually occurs!
                     if round_ended {
                         for k in 0..6 {
-                            weave_counts[k] += env.sim.weave_counts[k];
+                            st.weave_counts[k] += env.sim.weave_counts[k];
                         }
                         for k in 0..44 {
-                            rune_usage[k] += env.sim.rune_usage_counts[k];
+                            st.rune_usage[k] += env.sim.rune_usage_counts[k];
                         }
-                        spell_len_sum += env.sim.total_live_spell_len;
-                        spell_casts += env.sim.total_live_casts;
+                        st.spell_len_sum += env.sim.total_live_spell_len;
+                        st.spell_casts += env.sim.total_live_casts;
                         for s in 0..n_slots {
-                            mage_weaves[s] += env.sim.mages[s].weaves;
+                            st.mage_weaves[s] += env.sim.mages[s].weaves;
                         }
 
                         if n_slots >= 2 {
@@ -2379,22 +2485,21 @@ impl LeagueManager {
                             };
                             match env.opp {
                                 OppPool::Sensei(tier) => {
-                                    sensei_games += 1;
+                                    st.sensei_games += 1;
                                     if team0_won {
-                                        sensei_wins += 1;
+                                        st.sensei_wins += 1;
                                     }
-                                    elo_events.push((env.ids[0], None, tier.ref_elo(), team0_won));
+                                    st.elo_events.push((env.ids[0], None, tier.ref_elo(), team0_won));
                                 }
                                 OppPool::HallOfFame(hi) => {
-                                    elo_events.push((env.ids[0], None, hof_policies[hi].0, team0_won));
+                                    st.elo_events.push((env.ids[0], None, hof_policies[hi].0, team0_won));
                                 }
                                 OppPool::LiveSelfPlay => {
-                                    elo_events.push((env.ids[0], Some(env.ids[1]), 0.0, team0_won));
+                                    st.elo_events.push((env.ids[0], Some(env.ids[1]), 0.0, team0_won));
                                 }
                             }
                         }
 
-                        // Respawn fresh match with newly shuffled fighters/opponent/biome and reset hidden states
                         let next_seed: u64 = env.rng.gen();
                         let next_biome = Biome::ALL[env.rng.gen_range(0..Biome::ALL.len())];
                         let (next_mode, next_opp) = Self::pick_opp_pool(
@@ -2415,19 +2520,24 @@ impl LeagueManager {
                             Self::swap_spawn_sides(&mut env.sim);
                         }
                         env.h = [[0.0_f32; GRU_DIM_V2]; 4];
-                        env.h_critic = [[0.0_f32; GRU_DIM_V2]; 4];
+                        env.h_critic = [[0.0_f32; CRITIC_DIM_V2]; 4];
                         env.round_ticks = 0;
                     }
-                }
+                });
+        }
 
-                // Compute exact GAE separately per `(env, slot)` BEFORE merging across arenas or agents!
+        // Exact GAE separately per `(env, slot)` BEFORE merging across arenas or agents!
+        let results: Vec<ArenaResult> = self
+            .persistent_envs
+            .par_iter()
+            .zip(arena_states.into_par_iter())
+            .map(|(env, mut st)| {
                 let mut transitions = Vec::with_capacity(decision_steps * 4);
                 for slot in 0..4 {
-                    let traj = &mut slot_trajs[slot];
+                    let traj = &mut st.slot_trajs[slot];
                     if traj.is_empty() {
                         continue;
                     }
-                    // Each contiguous run of the same agent_id (or separated by terminated) gets exact GAE
                     let mut seg_start = 0usize;
                     while seg_start < traj.len() {
                         let aid = traj[seg_start].0;
@@ -2448,25 +2558,24 @@ impl LeagueManager {
                         seg_start = seg_end;
                     }
                 }
-
                 ArenaResult {
                     mode: env.mode,
                     opp: env.opp,
                     ids: env.ids,
                     transitions,
-                    elo_events,
-                    weave_counts,
-                    rune_usage,
-                    spell_len_sum,
-                    spell_casts,
-                    mage_weaves,
-                    sensei_games,
-                    sensei_wins,
-                    env_steps,
-                    agent_steps,
-                    sim_ms,
-                    obs_ms,
-                    fwd_ms,
+                    elo_events: st.elo_events,
+                    weave_counts: st.weave_counts,
+                    rune_usage: st.rune_usage,
+                    spell_len_sum: st.spell_len_sum,
+                    spell_casts: st.spell_casts,
+                    mage_weaves: st.mage_weaves,
+                    sensei_games: st.sensei_games,
+                    sensei_wins: st.sensei_wins,
+                    env_steps: st.env_steps,
+                    agent_steps: st.agent_steps,
+                    sim_ms: st.sim_ms,
+                    obs_ms: st.obs_ms,
+                    fwd_ms: st.fwd_ms,
                 }
             })
             .collect();
@@ -2477,7 +2586,7 @@ impl LeagueManager {
         let mut reward_cnt = 0usize;
         let mut sensei_games = 0usize;
         let mut sensei_wins = 0usize;
-        let (mut sum_sim_ms, mut sum_obs_ms, mut sum_fwd_ms) = (0.0_f64, 0.0_f64, 0.0_f64);
+        let (mut sum_sim_ms, mut sum_obs_ms, mut sum_fwd_ms) = (0.0_f64, 0.0_f64, batch_fwd_sum_ms);
         let (mut round_arena_steps, mut round_agent_steps) = (0u64, 0u64);
 
         for res in results {

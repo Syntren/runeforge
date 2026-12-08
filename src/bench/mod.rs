@@ -1,7 +1,7 @@
 use crate::rl::{
     build_spatial_observation_into, compute_live_action_mask, pool_spatial_features, sensei_action,
     DualHandAction, LiveActionMask, RlConfig, SpatialGRUActorCritic, SpatialObservation,
-    TransitionV2, GRU_DIM_V2, SPATIAL_POOL_DIM,
+    TransitionV2, CRITIC_DIM_V2, GRU_DIM_V2, SPATIAL_POOL_DIM,
 };
 use crate::sim::{
     ArenaMode, Biome, MageInput, ParticleKind, SimState, Weather, FIXED_DT,
@@ -159,7 +159,7 @@ fn bench_ppo_update_v2(seed: u64) -> f64 {
             rune_buf_ids: [0; crate::rl::RUNE_BUF_SLOTS],
             priv_critic: [0.0; crate::rl::PRIV_CRITIC_DIM],
             h_prev: [0.0; GRU_DIM_V2],
-            h_prev_critic: [0.0; GRU_DIM_V2],
+            h_prev_critic: [0.0; CRITIC_DIM_V2],
             mask,
             action: act,
             log_prob: -4.2,

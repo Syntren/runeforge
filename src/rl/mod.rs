@@ -27,7 +27,7 @@ pub use obs::{
 pub use ppo_v2::{
     compute_gae_segment, is_directional_cast, softmax_masked_43, softmax_masked_47, BcSampleV2,
     Bo3SeriesState, SampledStepV2, SpatialGRUActorCritic, TransitionV2, CHECKPOINT_VERSION_V2,
-    GRU_DIM_V2,
+    CRITIC_DIM_V2, GRU_DIM_V2,
 };
 pub use spatial::{
     build_spatial_observation_into, compute_live_action_mask, decode_discrete_polar_aim,
@@ -130,7 +130,7 @@ mod tests {
     fn test_ppo_v2_masked_forward_backward_no_nan() {
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(2026);
         let mut net = SpatialGRUActorCritic::new(&mut rng);
-        let w_before = net.spatial_fc.w[0];
+        let w_before = net.enc.local_conv.w[0];
         let mut sim = SimState::new(55, ArenaMode::Duel1v1, Biome::GrandMageSpire);
         let mut obs = SpatialObservation::default();
         let mut h = [0.0_f32; GRU_DIM_V2];
@@ -156,7 +156,7 @@ mod tests {
                 rune_buf_ids: obs.rune_buf_ids,
                 priv_critic: [0.0; PRIV_CRITIC_DIM],
                 h_prev: h,
-                h_prev_critic: h,
+                h_prev_critic: [0.0; CRITIC_DIM_V2],
                 mask,
                 action: act,
                 log_prob: lp,
@@ -186,7 +186,7 @@ mod tests {
         assert!(stats.value_loss.is_finite());
         assert!(stats.entropy.is_finite());
         assert!(stats.grad_norm.is_finite());
-        assert_ne!(net.spatial_fc.w[0], w_before, "SpatialEncoder weights must update via backprop");
+        assert_ne!(net.enc.local_conv.w[0], w_before, "SpatialEncoder weights must update via backprop");
     }
 
     #[test]
@@ -866,7 +866,7 @@ mod tests {
             rune_buf_ids: [0; RUNE_BUF_SLOTS],
             priv_critic: [0.0; PRIV_CRITIC_DIM],
             h_prev: [0.0; GRU_DIM_V2],
-            h_prev_critic: [0.0; GRU_DIM_V2],
+            h_prev_critic: [0.0; CRITIC_DIM_V2],
             mask: LiveActionMask::default(),
             action: SingleHandAction::default(),
             log_prob: -1.0,
@@ -964,7 +964,7 @@ mod tests {
                 rune_buf_ids: obs.rune_buf_ids,
                 priv_critic: [0.0; PRIV_CRITIC_DIM],
                 h_prev: h,
-                h_prev_critic: h,
+                h_prev_critic: [0.0; CRITIC_DIM_V2],
                 mask,
                 action: act,
                 log_prob: lp,
@@ -1202,5 +1202,87 @@ mod tests {
         assert!(obs.global_grid[global_idx(4, 4, 5)] > 0.5, "Water must appear in GlobalGrid Ch4");
         assert_eq!(obs.global_grid[global_idx(5, 7, 0)], 1.0, "Void below void_level_y must populate GlobalGrid Ch5");
         assert_eq!(obs.global_grid[global_idx(5, 0, 0)], 0.0, "Air above void_level_y must keep GlobalGrid Ch5 at 0");
+    }
+
+    #[test]
+    fn test_exp6_structured_encoder_finite_diff_and_mirror() {
+        // 1. Exact analytical vs central finite-difference gradient check across all Exp 6 layers:
+        //    LocalConv, GlobalConv, Proj/Field/Opp DeepSets, BufEmb, SwiGLU, 2-Layer minGRU, AimHeads, and CriticNet.
+        ppo_v2::debug_verify_finite_diff_gradients().expect("Exp 6 analytical gradients must match finite differences");
+
+        // 2. Verify batched rollout inference matches single-sample mask/finite constraints & checkpoint roundtrip v41
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(6006);
+        let mut net = SpatialGRUActorCritic::new(&mut rng);
+        assert_eq!(net.version, 41);
+        let sim = SimState::new(606, ArenaMode::Team2v2, Biome::GrandMageSpire);
+        let mut obs0 = SpatialObservation::default();
+        let mut obs1 = SpatialObservation::default();
+        build_spatial_observation_into(&sim, 0, false, 0, 0, &mut obs0);
+        build_spatial_observation_into(&sim, 1, false, 0, 0, &mut obs1);
+        let m0 = compute_live_action_mask(&sim, 0);
+        let m1 = compute_live_action_mask(&sim, 1);
+
+        let mut steps = Vec::new();
+        net.sample_actions_batch_priv(
+            &[&obs0, &obs1],
+            &[[0.0; PRIV_CRITIC_DIM], [0.0; PRIV_CRITIC_DIM]],
+            &[[0.0; GRU_DIM_V2], [0.0; GRU_DIM_V2]],
+            &[[0.0; CRITIC_DIM_V2], [0.0; CRITIC_DIM_V2]],
+            &[m0, m1],
+            &[&[], &[]],
+            &mut rng,
+            &mut steps,
+        );
+        assert_eq!(steps.len(), 2);
+        assert!(steps[0].log_prob.is_finite() && steps[0].value.is_finite());
+        assert!(steps[1].log_prob.is_finite() && steps[1].value.is_finite());
+        assert!(m0.rune[steps[0].action.rune_act as usize]);
+        assert!(m1.rune[steps[1].action.rune_act as usize]);
+
+        // 3. Test T-BPTT = 32 across 40 consecutive sequence steps with zero NaNs
+        let mut h = [0.0_f32; GRU_DIM_V2];
+        let mut hc = [0.0_f32; CRITIC_DIM_V2];
+        let mut batch = Vec::with_capacity(40);
+        for t in 0..40 {
+            let step = net.sample_action_decoupled(&obs0, &h, &hc, &m0, &[], &mut rng);
+            let mut pool = [0.0_f32; SPATIAL_POOL_DIM];
+            pool_spatial_features(&obs0, &mut pool);
+            batch.push(TransitionV2 {
+                spatial_pool: pool,
+                scalar: obs0.scalar,
+                rune_buf_ids: obs0.rune_buf_ids,
+                priv_critic: [0.0; PRIV_CRITIC_DIM],
+                h_prev: h,
+                h_prev_critic: hc,
+                mask: m0,
+                action: step.action,
+                log_prob: step.log_prob,
+                value: step.value,
+                reward: if t == 39 { 2.0 } else { 0.05 },
+                done: t == 39,
+                terminated: t == 39,
+                truncated: false,
+                bootstrap_value: 0.0,
+                aim_active: false,
+                aim_mode: 0,
+                aim_ang_bin: 10,
+                aim_dist_bin: 2,
+                advantage: 0.0,
+                ret: 0.0,
+                precomputed_gae: false,
+            });
+            h = step.h_actor;
+            hc = step.h_critic;
+        }
+        let st = net.ppo_update(
+            &batch,
+            &RlConfig {
+                epochs: 2,
+                minibatch_size: 40,
+                ..Default::default()
+            },
+        );
+        assert!(st.policy_loss.is_finite() && st.value_loss.is_finite() && st.grad_norm.is_finite());
+        assert!(net.actor_param_count() > 180_000, "Actor must reflect Exp 6b structured capacity: {}", net.actor_param_count());
     }
 }

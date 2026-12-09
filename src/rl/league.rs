@@ -879,6 +879,7 @@ pub struct PersistentTrainEnv {
     pub ids: [usize; 4],
     pub h: [[f32; GRU_DIM_V2]; 4],
     pub h_critic: [[f32; CRITIC_DIM_V2]; 4],
+    pub round_rune_counts: [[u8; 45]; 4],
     pub rng: Xoshiro256PlusPlus,
     pub round_ticks: usize,
 }
@@ -905,6 +906,7 @@ impl Clone for PersistentTrainEnv {
             ids: self.ids,
             h: self.h,
             h_critic: self.h_critic,
+            round_rune_counts: [[0; 45]; 4],
             rng: self.rng.clone(),
             round_ticks: 0,
         }
@@ -1057,12 +1059,12 @@ impl LeagueManager {
             .iter()
             .map(|a| a.elo)
             .fold(1000.0_f32, f32::max);
-        if top_elo < 1080.0 {
-            4
-        } else if top_elo < 1200.0 {
+        if self.sensei_tier >= 3 || top_elo >= 1150.0 || self.ppo_updates >= 240 {
+            8
+        } else if self.sensei_tier >= 2 || top_elo >= 1060.0 || self.ppo_updates >= 100 {
             6
         } else {
-            8
+            4
         }
     }
 
@@ -2005,7 +2007,7 @@ impl LeagueManager {
         (ser_a.my_wins >= ser_b.my_wins, tot_da, tot_db, tot_wa, tot_wb)
     }
 
-    fn pick_opp_pool(
+    pub(crate) fn pick_opp_pool(
         tmode: TrainMode,
         arena_idx: usize,
         has_hof: bool,
@@ -2019,7 +2021,9 @@ impl LeagueManager {
                 SenseiSetting::Fixed(t) => OppPool::Sensei(t),
                 SenseiSetting::Auto => {
                     let cur_u8 = sensei_tier.clamp(1, 4);
-                    if cur_u8 > 1 && r.gen_bool(0.20) {
+                    // Past-tier replay prevents catastrophic forgetting as curriculum climbs T1->T2->T3->T4
+                    let past_p = if cur_u8 >= 3 { 0.45 } else { 0.35 };
+                    if cur_u8 > 1 && r.gen_bool(past_p) {
                         OppPool::Sensei(SenseiTier::from_u8(r.gen_range(1..cur_u8)))
                     } else {
                         OppPool::Sensei(SenseiTier::from_u8(cur_u8))
@@ -2036,8 +2040,8 @@ impl LeagueManager {
                 };
                 let roll: f32 = rng.gen();
                 let o = if m == ArenaMode::Ffa4 {
-                    if roll < 0.30 { pick_sensei(rng) } else { OppPool::LiveSelfPlay }
-                } else if roll < 0.30 {
+                    if roll < 0.35 { pick_sensei(rng) } else { OppPool::LiveSelfPlay }
+                } else if roll < 0.40 {
                     pick_sensei(rng)
                 } else if roll < 0.65 && has_hof {
                     OppPool::HallOfFame(rng.gen_range(0..hof_len))
@@ -2119,6 +2123,7 @@ impl LeagueManager {
                     ids,
                     h: [[0.0_f32; GRU_DIM_V2]; 4],
                     h_critic: [[0.0_f32; CRITIC_DIM_V2]; 4],
+                    round_rune_counts: [[0; 45]; 4],
                     rng: local_rng,
                     round_ticks: 0,
                 });
@@ -2415,7 +2420,28 @@ impl LeagueManager {
                         let cur = RewardSnapshot::from_sim(&env.sim, slot);
                         let won = env.sim.winner_team == Some(env.sim.mages[slot].team);
                         let draw = round_ended && env.sim.winner_team.is_none();
-                        let reward = compute_step_reward(&st.snaps[slot], &cur, round_ended, won, draw);
+                        let mut reward = compute_step_reward(&st.snaps[slot], &cur, round_ended, won, draw);
+                        if cur.weaves > st.snaps[slot].weaves {
+                            let mut apply_rune_novelty = |tok: u8| -> f32 {
+                                let idx = tok as usize;
+                                if (1..=44).contains(&idx) {
+                                    let c = env.round_rune_counts[slot][idx];
+                                    env.round_rune_counts[slot][idx] = c.saturating_add(1);
+                                    match c {
+                                        0 => 0.34,
+                                        _ => 0.0,
+                                    }
+                                } else {
+                                    0.0
+                                }
+                            };
+                            for &tok in &st.obs[slot].rune_buf_ids {
+                                reward += apply_rune_novelty(tok);
+                            }
+                            if step.action.rune_act >= 3 {
+                                reward += apply_rune_novelty(step.action.rune_act - 2);
+                            }
+                        }
                         let terminated = round_ended || !cur.alive;
                         let truncated = is_last_step && !terminated;
                         let bootstrap_value = if truncated {
@@ -2530,6 +2556,7 @@ impl LeagueManager {
                         }
                         env.h = [[0.0_f32; GRU_DIM_V2]; 4];
                         env.h_critic = [[0.0_f32; CRITIC_DIM_V2]; 4];
+                        env.round_rune_counts = [[0; 45]; 4];
                         env.round_ticks = 0;
                     }
                 });
@@ -2737,11 +2764,33 @@ impl LeagueManager {
         let mut eval_wall_ms = 0.0_f64;
         if self.ppo_updates % 30 == 0 && self.sensei_pretrained {
             let te = std::time::Instant::now();
-            let (wr_tot, _wr_l, _wr_r) = self.evaluate_vs_sensei_split(6);
+            let (wr_tot, wr_l, wr_r) = self.evaluate_vs_sensei_split(12);
             eval_wall_ms = te.elapsed().as_secs_f64() * 1000.0;
             if wr_tot >= self.best_sensei_winrate {
                 self.best_sensei_winrate = wr_tot;
                 self.best_guard_policies[top_idx] = Some(self.agents[top_idx].policy.clone());
+            }
+            let min_upd_next = match self.sensei_tier {
+                1 => 60,
+                2 => 180,
+                _ => 420,
+            };
+            if self.sensei_setting == SenseiSetting::Auto
+                && self.sensei_tier < 4
+                && self.ppo_updates >= min_upd_next
+                && wr_tot >= 0.75
+                && wr_l >= 0.66
+                && wr_r >= 0.66
+            {
+                self.sensei_tier += 1;
+                self.best_sensei_winrate = 0.0;
+                println!(
+                    "[Ladder] Promoted training tier to Sensei T{} (WR {:.1}% | L {:.1}% | R {:.1}%)",
+                    self.sensei_tier,
+                    wr_tot * 100.0,
+                    wr_l * 100.0,
+                    wr_r * 100.0
+                );
             }
         }
 

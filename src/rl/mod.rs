@@ -1292,7 +1292,7 @@ mod tests {
 
     #[test]
     fn test_exp7_kl_anchor_and_anti_clear_reward() {
-        // 1. Verify CLEAR action applies gentle -0.045 anti-spam reward penalty without blocking genuine clears
+        // 1. Verify CLEAR action applies anti-spam reward penalty (-0.35) without blocking genuine clears
         let sim_prev = SimState::new(701, ArenaMode::Duel1v1, Biome::GrandMageSpire);
         let mut sim_curr = SimState::new(701, ArenaMode::Duel1v1, Biome::GrandMageSpire);
         let snap_prev = RewardSnapshot::from_sim(&sim_prev, 0);
@@ -1300,8 +1300,8 @@ mod tests {
         sim_curr.mages[0].statuses.clear_cd = 0.55;
         let r_clear = compute_step_reward(&snap_prev, &RewardSnapshot::from_sim(&sim_curr, 0), false, false, false);
         assert!(
-            (r_idle - r_clear - 0.055).abs() < 1e-4,
-            "Triggering CLEAR must subtract ~0.055: r_idle={r_idle}, r_clear={r_clear}"
+            (r_idle - r_clear - 0.35).abs() < 1e-4,
+            "Triggering CLEAR must subtract ~0.35: r_idle={r_idle}, r_clear={r_clear}"
         );
 
         // 2. Verify capture_bc_anchor + decaying KL-to-BC update & persistence across checkpoint
@@ -1365,5 +1365,79 @@ mod tests {
         loaded.ppo_step_count = 360;
         let _ = loaded.ppo_update(&batch, &RlConfig { epochs: 1, minibatch_size: 16, ..Default::default() });
         assert!(loaded.kl_anchor.is_none(), "KL anchor must automatically free after 360 updates");
+    }
+
+    #[test]
+    fn test_exp9_ladder_curriculum_and_bc_smoothing() {
+        use crate::rl::league::OppPool;
+        // 1. Auto curriculum unlocks 4 -> 6 -> 8 runes across sensei_tier / updates / Elo while obeying Fixed override
+        let mut league = LeagueManager::new(LEAGUE_SIZE, 909);
+        assert_eq!(league.curriculum_max_runes(), 4);
+        league.sensei_tier = 2;
+        assert_eq!(league.curriculum_max_runes(), 6);
+        league.sensei_tier = 3;
+        assert_eq!(league.curriculum_max_runes(), 8);
+        league.sensei_tier = 1;
+        league.ppo_updates = 100;
+        assert_eq!(league.curriculum_max_runes(), 6);
+        league.ppo_updates = 240;
+        assert_eq!(league.curriculum_max_runes(), 8);
+        league.curriculum_override = CurriculumOverride::Fixed(5);
+        assert_eq!(league.curriculum_max_runes(), 5);
+
+        // 2. Anti-forgetting opponent pool mixes past tiers (~35%) with current tier (~65%) when T >= 2
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(9090);
+        let mut past_cnt = 0usize;
+        let mut cur_cnt = 0usize;
+        for _ in 0..400 {
+            let (_m, opp) = LeagueManager::pick_opp_pool(
+                TrainMode::VsSensei,
+                0,
+                false,
+                0,
+                SenseiSetting::Auto,
+                3,
+                &mut rng,
+            );
+            match opp {
+                OppPool::Sensei(SenseiTier::T3Master) => cur_cnt += 1,
+                OppPool::Sensei(SenseiTier::T1Novice | SenseiTier::T2Adept) => past_cnt += 1,
+                _ => panic!("Expected Sensei pool in VsSensei mode"),
+            }
+        }
+        assert!(past_cnt > 90 && cur_cnt > 200, "Must balance current T3 ({cur_cnt}) with past T1/T2 ({past_cnt})");
+
+        // 3. Verify sharp BC accuracy & persistent rollout distinct-rune bitmask tracking
+        let mut net = SpatialGRUActorCritic::new(&mut rng);
+        let mut mask = LiveActionMask::default();
+        mask.rune[0] = true;
+        mask.rune[2] = true;
+        mask.rune[5] = true;
+        mask.rune[10] = true;
+        let mut obs = SpatialObservation::default();
+        obs.scalar[OPP_BASE + 9] = -1.0;
+        obs.scalar[OPP_BASE + 0] = 0.25;
+        let tgt = SingleHandAction { aim_dx: 0.5, aim_dy: 0.0, move_dir: 1, jump: 0, rune_act: 5, is_live_rune_act: true };
+        let sample = BcSampleV2 {
+            spatial_pool: [0.0; SPATIAL_POOL_DIM],
+            scalar: obs.scalar,
+            rune_buf_ids: obs.rune_buf_ids,
+            priv_critic: [0.0; PRIV_CRITIC_DIM],
+            h_prev: [0.0; GRU_DIM_V2],
+            mask,
+            target_action: tgt,
+            target_return: 1.0,
+        };
+        let samples = vec![sample; 32];
+        let (loss, acc) = net.bc_supervised_update(&samples, 1e-3, 4, 32, &mut rng);
+        assert!(loss.is_finite() && acc > 0.5, "BC update must stay accurate: loss={loss}, acc={acc}");
+        let out = net.forward_actor(&obs, &[0.0; GRU_DIM_V2]);
+        let p = softmax_masked_47(&out.logits_rune, &mask.rune);
+        assert!(p[5] > p[2], "Target weaving rune ({:.4}) must dominate CLEAR ({:.4})", p[5], p[2]);
+
+        league.curriculum_override = CurriculumOverride::Auto;
+        league.run_parallel_training_round(2, 48);
+        assert_eq!(league.persistent_envs.len(), 2);
+        assert!(league.persistent_envs.iter().all(|e| e.round_rune_counts.iter().all(|arr| arr[0] == 0)));
     }
 }

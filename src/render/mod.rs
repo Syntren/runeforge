@@ -1488,6 +1488,7 @@ struct RuneForgeApp {
     sim: SimState,
     league: LeagueManager,
     gru_h: [[f32; GRU_DIM_V2]; 4],
+    cached_ai_inputs: [Option<MageInput>; 4],
     obs_scratch: SpatialObservation,
     nn_rng: Xoshiro256PlusPlus,
     cam: Camera2D,
@@ -1548,6 +1549,7 @@ impl RuneForgeApp {
             sim,
             league,
             gru_h: [[0.0; GRU_DIM_V2]; 4],
+            cached_ai_inputs: [None; 4],
             obs_scratch: SpatialObservation::default(),
             nn_rng: Xoshiro256PlusPlus::seed_from_u64(seed ^ 0xA5A5_5A5A),
             cam: Camera2D::default(),
@@ -1565,6 +1567,7 @@ impl RuneForgeApp {
 
     fn sync_sim_fighters(&mut self) {
         self.gru_h = [[0.0; GRU_DIM_V2]; 4];
+        self.cached_ai_inputs = [None; 4];
         self.sim.max_live_buffer_len = self.league.curriculum_max_runes();
         for i in 0..self.sim.mages.len() {
             let ctrl = self.ui_state.fighter_controllers[i % 4].clone();
@@ -2066,9 +2069,18 @@ impl RuneForgeApp {
         let prev_clashes = self.sim.beam_clashes + self.sim.spell_clashes;
 
         while self.accum >= crate::sim::FIXED_DT && steps < max_steps && !self.sim.round_over {
+            let decide_ai = (self.sim.tick as usize) % crate::rl::league::ACTION_REPEAT == 0;
             let mut inputs = Vec::with_capacity(self.sim.mages.len());
             for i in 0..self.sim.mages.len() {
                 let ctrl = self.ui_state.fighter_controllers[i % 4].clone();
+                if !matches!(ctrl, FighterController::HumanP1) && !decide_ai {
+                    if let Some(mut held) = self.cached_ai_inputs[i % 4] {
+                        held.rune_action = 0;
+                        held.jump = false;
+                        inputs.push(held);
+                        continue;
+                    }
+                }
                 let inp = match ctrl {
                     FighterController::HumanP1 => {
                         let move_dir = (self.input.right as i8) - (self.input.left as i8);
@@ -2089,38 +2101,46 @@ impl RuneForgeApp {
                         }
                     }
                     FighterController::SenseiScript => {
-                        let act = sensei_action(&self.sim, i);
-                        act.to_mage_input(self.sim.mages[i].x, self.sim.mages[i].y)
+                        let full = sensei_action(&self.sim, i)
+                            .to_mage_input(self.sim.mages[i].x, self.sim.mages[i].y);
+                        self.cached_ai_inputs[i % 4] = Some(full);
+                        full
                     }
                     FighterController::SenseiTier(tier) => {
-                        let act = sensei_action_tier(&self.sim, i, tier);
-                        act.to_mage_input(self.sim.mages[i].x, self.sim.mages[i].y)
+                        let full = sensei_action_tier(&self.sim, i, tier)
+                            .to_mage_input(self.sim.mages[i].x, self.sim.mages[i].y);
+                        self.cached_ai_inputs[i % 4] = Some(full);
+                        full
                     }
                     FighterController::NeuralNet(aid) => {
                         build_spatial_observation_into(&self.sim, i, false, 0, 0, &mut self.obs_scratch);
                         let mask = compute_live_action_mask(&self.sim, i);
                         let agent = &self.league.agents[aid % self.league.agents.len()];
-                        let (act, _, _, h_next, _) = agent.policy.sample_action(
+                        let (act, h_next) = agent.policy.act_eval(
                             &self.obs_scratch,
                             &self.gru_h[i % 4],
                             &mask,
                             &mut self.nn_rng,
                         );
                         self.gru_h[i % 4] = h_next;
-                        act.to_mage_input(self.sim.mages[i].x, self.sim.mages[i].y)
+                        let full = act.to_mage_input(self.sim.mages[i].x, self.sim.mages[i].y);
+                        self.cached_ai_inputs[i % 4] = Some(full);
+                        full
                     }
                     FighterController::LoadedModel(mid) => {
                         build_spatial_observation_into(&self.sim, i, false, 0, 0, &mut self.obs_scratch);
                         let mask = compute_live_action_mask(&self.sim, i);
                         if let Some(md) = self.ui_state.loaded_models.get(mid) {
-                            let (act, _, _, h_next, _) = md.policy.sample_action(
+                            let (act, h_next) = md.policy.act_eval(
                                 &self.obs_scratch,
                                 &self.gru_h[i % 4],
                                 &mask,
                                 &mut self.nn_rng,
                             );
                             self.gru_h[i % 4] = h_next;
-                            act.to_mage_input(self.sim.mages[i].x, self.sim.mages[i].y)
+                            let full = act.to_mage_input(self.sim.mages[i].x, self.sim.mages[i].y);
+                            self.cached_ai_inputs[i % 4] = Some(full);
+                            full
                         } else {
                             MageInput::default()
                         }
@@ -2431,7 +2451,7 @@ impl ApplicationHandler for RuneForgeApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gpu.is_none() {
             let attrs = Window::default_attributes()
-                .with_title("RuneForge v3.2.1 — Persistent RL Arenas, Masked Aim & Cleanse/Bedrock Fixes")
+                .with_title("RuneForge v3.3.0 — Structured RL Brain, Discrete Polar Aim & Auto Sensei Ladder")
                 .with_inner_size(LogicalSize::new(1440.0, 860.0));
             let window = Arc::new(
                 event_loop

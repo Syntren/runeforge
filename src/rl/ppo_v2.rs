@@ -2578,15 +2578,30 @@ impl SpatialGRUActorCritic {
         rng: &mut R,
     ) -> (SingleHandAction, [f32; GRU_DIM_V2]) {
         let out = self.forward_actor(obs, h_prev);
-        let inv_t = 1.0 / 0.30;
+        let inv_t_mov = 1.0 / 0.45;
         let p_move = softmax3(
-            [out.logits_move[0] * inv_t, out.logits_move[1] * inv_t, out.logits_move[2] * inv_t],
+            [out.logits_move[0] * inv_t_mov, out.logits_move[1] * inv_t_mov, out.logits_move[2] * inv_t_mov],
             &[true, true, true],
         );
-        let p_jump = softmax2([out.logits_jump[0] * inv_t, out.logits_jump[1] * inv_t]);
+        let p_jump = softmax2([out.logits_jump[0] * inv_t_mov, out.logits_jump[1] * inv_t_mov]);
+        let mut max_rl = -1e9_f32;
+        for i in 0..RUNE_ACTION_COUNT {
+            if mask.rune[i] && out.logits_rune[i] > max_rl {
+                max_rl = out.logits_rune[i];
+            }
+        }
+        let inv_t_ctrl = 1.0 / 0.55;
+        let inv_t_rune = 1.0 / 0.66;
+        let inv_t_clear = 1.0 / 0.04;
         let mut lr_scaled = [0.0_f32; RUNE_ACTION_COUNT];
         for i in 0..RUNE_ACTION_COUNT {
-            lr_scaled[i] = out.logits_rune[i] * inv_t;
+            let gap = out.logits_rune[i] - max_rl;
+            let inv_t_i = match i {
+                0 | 1 => inv_t_ctrl,
+                2 => inv_t_clear,
+                _ => inv_t_rune,
+            };
+            lr_scaled[i] = gap * inv_t_i;
         }
         let p_rune = softmax_masked_47(&lr_scaled, &mask.rune);
 
@@ -3514,13 +3529,20 @@ impl SpatialGRUActorCritic {
                         ent_w_move,
                         &mut a_ws.d_jump[s * 2..(s + 1) * 2],
                     );
-                    cat_logit_grad_slice(
-                        &p_rune,
-                        tr.action.rune_act as usize,
-                        d_lp,
-                        ent_w_rune_s,
-                        &mut a_ws.d_rune[s * RUNE_ACTION_COUNT..(s + 1) * RUNE_ACTION_COUNT],
-                    );
+                    let dr = &mut a_ws.d_rune[s * RUNE_ACTION_COUNT..(s + 1) * RUNE_ACTION_COUNT];
+                    cat_logit_grad_slice(&p_rune, tr.action.rune_act as usize, d_lp, 0.0, dr);
+                    if ent_w_rune_s != 0.0 {
+                        // Control+Rune entropy strictly excluding CLEAR (2)
+                        add_conditional_entropy_grad(&p_rune, &tr.mask.rune, 0, Some(2), ent_w_rune_s, dr);
+                    }
+                    // Conditional 44-rune weaving entropy H(p(r | weave)) over slots 3..47 ONLY:
+                    // drives multi-rune repertoire breadth (>=18/44) without adding Wait/Clear/aim jitter.
+                    let n_valid_w = (3..RUNE_ACTION_COUNT).filter(|&i| tr.mask.rune[i]).count();
+                    if n_valid_w >= 4 {
+                        let scale_w = if tr.action.rune_act >= 3 { 1.4 } else { 0.85 };
+                        let ent_w_weave = -(0.036 * scale_w * (n_valid_w as f32).ln() * inv_ln_rune) / count;
+                        add_conditional_entropy_grad(&p_rune, &tr.mask.rune, 3, None, ent_w_weave, dr);
+                    }
 
                     if kl_w > 1e-6 && !anc_p_rune.is_empty() {
                         let idx = start + s;
@@ -3870,6 +3892,42 @@ fn cat_logit_grad_slice(probs: &[f32], chosen: usize, d_lp: f32, ent_w: f32, out
             0.0
         };
         out[i] += g_pg + g_ent;
+    }
+}
+
+/// Adds conditional entropy gradient `-ent_w * ∂H(q)/∂z` restricted to masked slots in `[start..47] \ skip`.
+#[inline]
+fn add_conditional_entropy_grad(
+    probs: &[f32; RUNE_ACTION_COUNT],
+    mask: &[bool; RUNE_ACTION_COUNT],
+    start: usize,
+    skip: Option<usize>,
+    ent_w: f32,
+    out: &mut [f32],
+) {
+    let mut q = [0.0_f32; RUNE_ACTION_COUNT];
+    let mut sum = 0.0_f32;
+    for i in start..RUNE_ACTION_COUNT {
+        if skip != Some(i) && mask[i] {
+            q[i] = probs[i];
+            sum += probs[i];
+        }
+    }
+    if sum <= 1e-6 {
+        return;
+    }
+    let inv_s = 1.0 / sum;
+    let mut sum_q_logq = 0.0_f32;
+    for i in start..RUNE_ACTION_COUNT {
+        q[i] *= inv_s;
+        if q[i] > 1e-8 {
+            sum_q_logq += q[i] * q[i].ln();
+        }
+    }
+    for i in start..RUNE_ACTION_COUNT {
+        if skip != Some(i) && q[i] > 1e-8 {
+            out[i] += -ent_w * q[i] * (q[i].ln() - sum_q_logq);
+        }
     }
 }
 

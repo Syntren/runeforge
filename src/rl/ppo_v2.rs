@@ -676,30 +676,45 @@ impl ConvWorkspace {
         let bot_start = th / 2;
         let left_limit = tw / 2;
 
+        let simd_ch = out_ch & !7;
         for s in 0..m {
             let ob = s * out_stride;
             out_pool[ob..ob + 4 * out_ch].fill(f32::NEG_INFINITY);
             out_pool[ob + 4 * out_ch..ob + out_stride].fill(0.0);
             let mb = ob + 4 * out_ch;
+            let mut act_row = [0.0_f32; 32];
+            debug_assert!(out_ch <= 32);
             for ty in 0..th {
+                let in_top = ty < top_limit;
+                let in_bot = ty >= bot_start;
                 for tx in 0..tw {
                     let t_idx = ty * tw + tx;
                     let cb = (s * tile_cnt + t_idx) * out_ch;
-                    let regions = [
-                        ty < top_limit,
-                        ty >= bot_start,
-                        tx < left_limit,
-                        tx >= left_limit,
-                    ];
-                    for o in 0..out_ch {
+                    let mut o = 0;
+                    while o < simd_ch {
+                        let vx = f32x8::new(self.conv_pre[cb + o..cb + o + 8].try_into().unwrap());
+                        let va = vx * sigmoid_x8(vx);
+                        act_row[o..o + 8].copy_from_slice(&va.to_array());
+                        let vm = f32x8::new(out_pool[mb + o..mb + o + 8].try_into().unwrap());
+                        out_pool[mb + o..mb + o + 8].copy_from_slice(&(vm + va).to_array());
+                        o += 8;
+                    }
+                    while o < out_ch {
                         let a = silu(self.conv_pre[cb + o]);
+                        act_row[o] = a;
                         out_pool[mb + o] += a;
-                        for (reg, &in_reg) in regions.iter().enumerate() {
-                            if in_reg {
-                                let qb = ob + reg * out_ch + o;
-                                if a > out_pool[qb] {
-                                    out_pool[qb] = a;
-                                    self.argmax[s * 4 * out_ch + reg * out_ch + o] = t_idx as u16;
+                        o += 1;
+                    }
+                    let in_regs = [in_top, in_bot, tx < left_limit, tx >= left_limit];
+                    for (reg, &active) in in_regs.iter().enumerate() {
+                        if active {
+                            let qb = ob + reg * out_ch;
+                            let ab = s * 4 * out_ch + reg * out_ch;
+                            for o in 0..out_ch {
+                                let a = act_row[o];
+                                if a > out_pool[qb + o] {
+                                    out_pool[qb + o] = a;
+                                    self.argmax[ab + o] = t_idx as u16;
                                 }
                             }
                         }
@@ -839,13 +854,27 @@ impl EntityWorkspace {
                 out_pool[mb..mb + out_dim].fill(f32::NEG_INFINITY);
             }
         }
+        let simd_e = out_dim & !7;
+        let mut act = [0.0_f32; 32];
+        debug_assert!(out_dim <= 32);
         for i in 0..n_act {
             let s = self.sample_idx[i] as usize;
             let mb = s * 2 * out_dim;
             let sb = mb + out_dim;
             let eb = i * out_dim;
+            let mut e = 0;
+            while e < simd_e {
+                let vx = f32x8::new(self.ent_pre[eb + e..eb + e + 8].try_into().unwrap());
+                let va = vx * sigmoid_x8(vx);
+                act[e..e + 8].copy_from_slice(&va.to_array());
+                e += 8;
+            }
+            while e < out_dim {
+                act[e] = silu(self.ent_pre[eb + e]);
+                e += 1;
+            }
             for e in 0..out_dim {
-                let a = silu(self.ent_pre[eb + e]);
+                let a = act[e];
                 out_pool[sb + e] += a;
                 if a > out_pool[mb + e] {
                     out_pool[mb + e] = a;
@@ -3219,11 +3248,13 @@ impl SpatialGRUActorCritic {
                 ..
             } = &mut *sc;
 
-            pools.resize(m * SPATIAL_POOL_DIM, 0.0);
-            scalars.resize(m * SCALAR_OBS_DIM, 0.0);
-            rune_bufs.resize(m, [0; RUNE_BUF_SLOTS]);
-            h_act.resize(m * GRU_DIM_V2, 0.0);
-            h_crit.resize(m * CRITIC_DIM_V2, 0.0);
+            ensure_len_f32(pools, m * SPATIAL_POOL_DIM);
+            ensure_len_f32(scalars, m * SCALAR_OBS_DIM);
+            if rune_bufs.len() < m {
+                rune_bufs.resize(m, [0; RUNE_BUF_SLOTS]);
+            }
+            ensure_len_f32(h_act, m * GRU_DIM_V2);
+            ensure_len_f32(h_crit, m * CRITIC_DIM_V2);
 
             for s in 0..m {
                 let pool_dst: &mut [f32; SPATIAL_POOL_DIM] =

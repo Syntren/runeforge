@@ -2301,10 +2301,28 @@ impl LeagueManager {
             }
         };
 
+        #[derive(Default)]
+        struct PolGatherScratch {
+            priv_v: Vec<[f32; PRIV_CRITIC_DIM]>,
+            ha_v: Vec<[f32; GRU_DIM_V2]>,
+            hc_v: Vec<[f32; CRITIC_DIM_V2]>,
+            mask_v: Vec<LiveActionMask>,
+            steps: Vec<SampledStepV2>,
+        }
+
         let mut pol_rngs: Vec<Xoshiro256PlusPlus> = (0..pop)
             .map(|_| Xoshiro256PlusPlus::seed_from_u64(self.rng.gen()))
             .collect();
         let mut by_pol: Vec<Vec<(usize, usize)>> = vec![Vec::with_capacity(n_envs * 2); pop];
+        let mut pol_scratches: Vec<PolGatherScratch> = (0..pop)
+            .map(|_| PolGatherScratch {
+                priv_v: Vec::with_capacity(n_envs * 2),
+                ha_v: Vec::with_capacity(n_envs * 2),
+                hc_v: Vec::with_capacity(n_envs * 2),
+                mask_v: Vec::with_capacity(n_envs * 2),
+                steps: Vec::with_capacity(n_envs * 2),
+            })
+            .collect();
         let mut batch_fwd_sum_ms = 0.0_f64;
 
         let t_rollout_wall = std::time::Instant::now();
@@ -2389,50 +2407,73 @@ impl LeagueManager {
 
             let env_ref = &self.persistent_envs;
             let state_ref = &arena_states;
-            let pol_outputs: Vec<(usize, Vec<SampledStepV2>, f64)> = policies
+            let pol_outputs: Vec<(usize, f64)> = policies
                 .par_iter()
                 .zip(pol_rngs.par_iter_mut())
                 .zip(by_pol.par_iter())
+                .zip(pol_scratches.par_iter_mut())
                 .enumerate()
-                .map(|(pid, ((pol, rng), jobs))| {
+                .map(|(pid, (((pol, rng), jobs), gs))| {
                     if jobs.is_empty() {
-                        return (pid, Vec::new(), 0.0);
+                        gs.steps.clear();
+                        return (pid, 0.0);
                     }
                     let tf = std::time::Instant::now();
                     let m = jobs.len();
-                    let mut obs_refs = Vec::with_capacity(m);
-                    let mut priv_v = Vec::with_capacity(m);
-                    let mut ha_v = Vec::with_capacity(m);
-                    let mut hc_v = Vec::with_capacity(m);
-                    let mut mask_v = Vec::with_capacity(m);
-                    let mut buf_v = Vec::with_capacity(m);
+                    gs.priv_v.clear();
+                    gs.ha_v.clear();
+                    gs.hc_v.clear();
+                    gs.mask_v.clear();
                     for &(ai, slot) in jobs {
                         let st = &state_ref[ai];
-                        obs_refs.push(&st.obs[slot]);
-                        priv_v.push(st.privs[slot]);
-                        ha_v.push(st.h_prev[slot]);
-                        hc_v.push(st.h_prev_critic[slot]);
-                        mask_v.push(st.masks[slot]);
-                        buf_v.push(env_ref[ai].sim.mages[slot].rune_buf.runes.as_slice());
+                        gs.priv_v.push(st.privs[slot]);
+                        gs.ha_v.push(st.h_prev[slot]);
+                        gs.hc_v.push(st.h_prev_critic[slot]);
+                        gs.mask_v.push(st.masks[slot]);
                     }
-                    let mut steps = Vec::with_capacity(m);
-                    pol.sample_actions_batch_priv(
-                        &obs_refs,
-                        &priv_v,
-                        &ha_v,
-                        &hc_v,
-                        &mask_v,
-                        &buf_v,
-                        rng,
-                        &mut steps,
-                    );
-                    (pid, steps, tf.elapsed().as_secs_f64() * 1000.0)
+                    if m <= 64 {
+                        let (a0, s0) = jobs[0];
+                        let mut obs_arr = [&state_ref[a0].obs[s0]; 64];
+                        let mut buf_arr = [env_ref[a0].sim.mages[s0].rune_buf.runes.as_slice(); 64];
+                        for (i, &(ai, slot)) in jobs.iter().enumerate() {
+                            obs_arr[i] = &state_ref[ai].obs[slot];
+                            buf_arr[i] = env_ref[ai].sim.mages[slot].rune_buf.runes.as_slice();
+                        }
+                        pol.sample_actions_batch_priv(
+                            &obs_arr[..m],
+                            &gs.priv_v,
+                            &gs.ha_v,
+                            &gs.hc_v,
+                            &gs.mask_v,
+                            &buf_arr[..m],
+                            rng,
+                            &mut gs.steps,
+                        );
+                    } else {
+                        let mut obs_refs = Vec::with_capacity(m);
+                        let mut buf_v = Vec::with_capacity(m);
+                        for &(ai, slot) in jobs {
+                            obs_refs.push(&state_ref[ai].obs[slot]);
+                            buf_v.push(env_ref[ai].sim.mages[slot].rune_buf.runes.as_slice());
+                        }
+                        pol.sample_actions_batch_priv(
+                            &obs_refs,
+                            &gs.priv_v,
+                            &gs.ha_v,
+                            &gs.hc_v,
+                            &gs.mask_v,
+                            &buf_v,
+                            rng,
+                            &mut gs.steps,
+                        );
+                    }
+                    (pid, tf.elapsed().as_secs_f64() * 1000.0)
                 })
                 .collect();
 
-            for (pid, steps, ms) in pol_outputs {
+            for (pid, ms) in pol_outputs {
                 batch_fwd_sum_ms += ms;
-                for ((ai, slot), step) in by_pol[pid].iter().copied().zip(steps.into_iter()) {
+                for ((ai, slot), step) in by_pol[pid].iter().copied().zip(pol_scratches[pid].steps.drain(..)) {
                     let env = &mut self.persistent_envs[ai];
                     let st = &mut arena_states[ai];
                     env.h[slot] = step.h_actor;

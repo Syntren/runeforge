@@ -26,7 +26,7 @@ pub struct RlConfig {
 impl Default for RlConfig {
     fn default() -> Self {
         Self {
-            gamma: 0.99,
+            gamma: 0.98,
             gae_lambda: 0.95,
             clip_eps: 0.2,
             value_clip_eps: 0.2,

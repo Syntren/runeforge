@@ -238,6 +238,7 @@ pub struct RewardSnapshot {
     pub nearest_enemy_dist: f32,
     pub aim_alignment: f32,
     pub has_los: bool,
+    pub clear_cd: f32,
 }
 
 impl RewardSnapshot {
@@ -277,6 +278,7 @@ impl RewardSnapshot {
             nearest_enemy_dist,
             aim_alignment,
             has_los,
+            clear_cd: m.statuses.clear_cd,
         }
     }
 }
@@ -313,10 +315,15 @@ pub fn compute_step_reward(
 
     // Mild engagement & aiming signal so early updates have non-zero gradients before first kill
     if prev.alive && curr.alive {
-        // Gentle time pressure to discourage passive stalling
+        // Gentle time pressure to discourage passive stalling + anti-CLEAR-spam penalty
         r -= 0.0012;
-        if curr.has_los && curr.aim_alignment > 0.85 {
-            r += 0.0025;
+        if curr.clear_cd > prev.clear_cd + 0.25 {
+            r -= 0.055;
+        }
+        if curr.has_los && curr.aim_alignment > 0.92 {
+            r += 0.004;
+        } else if curr.has_los && curr.aim_alignment > 0.85 {
+            r += 0.002;
         }
         // Closing huge distance (> 550px) toward enemy
         if prev.nearest_enemy_dist > 550.0 && curr.nearest_enemy_dist < prev.nearest_enemy_dist {

@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::path::Path;
 
-pub const CHECKPOINT_VERSION_V2: u32 = 41; // v3.3.0 Exp 6b: 2x2 SpatialConv + DeepSets + Pre/Post-RMSNorm SwiGLU + 2-Layer minGRU(T-BPTT=32)
+pub const CHECKPOINT_VERSION_V2: u32 = 42; // v3.3.0 Exp 7: T4 Diverse BC + Decaying KL-to-BC Prior + Anti-CLEAR + Gamma 0.98
 pub const LOCAL_POOL_H: usize = 6;
 pub const LOCAL_POOL_W: usize = 8;
 pub const LOCAL_POOL_POS: usize = LOCAL_POOL_H * LOCAL_POOL_W; // 48
@@ -1334,30 +1334,120 @@ impl CriticNet {
     }
 }
 
-/// Decoupled Actor-Critic v4.1 (Exp 6):
-/// Structured `3x3` 2D Conv + Permutation-Invariant DeepSets Entity Encoders + Ordered RuneBufSeq
-/// -> Pre-RMSNorm `SwiGLU` ResBlock -> 2-Layer Stacked Residual `minGRU` (`T-BPTT=32`)
-/// -> Autoregressive Discrete Polar Aim + HL-Gauss Asymmetric Privileged Critic.
+/// Frozen Actor-only snapshot saved at the end of Behavioral Cloning for decaying KL-to-BC regularization.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BcActorAnchor {
+    pub enc: StructuredEncoder,
+    pub fc_fused: LinearLayer,
+    pub swi_gate: LinearLayer,
+    pub swi_up: LinearLayer,
+    pub swi_down: LinearLayer,
+    pub gru1: MinGruCell,
+    pub gru2: MinGruCell,
+    pub head_move: LinearLayer,
+    pub head_jump: LinearLayer,
+    pub head_rune: LinearLayer,
+    pub aim_ctx: LinearLayer,
+    pub aim_rune_emb: Vec<f32>,
+    pub head_aim_mode: LinearLayer,
+    pub head_aim_ang: LinearLayer,
+    pub head_aim_ego_ang: LinearLayer,
+    pub head_aim_dist: LinearLayer,
+}
+
+#[derive(Clone, Copy)]
+struct ActorTrunkRef<'a> {
+    enc: &'a StructuredEncoder,
+    fc_fused: &'a LinearLayer,
+    swi_gate: &'a LinearLayer,
+    swi_up: &'a LinearLayer,
+    swi_down: &'a LinearLayer,
+    gru1: &'a MinGruCell,
+    gru2: &'a MinGruCell,
+    head_move: &'a LinearLayer,
+    head_jump: &'a LinearLayer,
+    head_rune: &'a LinearLayer,
+    aim_ctx: &'a LinearLayer,
+    aim_rune_emb: &'a [f32],
+    head_aim_mode: &'a LinearLayer,
+    head_aim_ang: &'a LinearLayer,
+    head_aim_ego_ang: &'a LinearLayer,
+    head_aim_dist: &'a LinearLayer,
+}
+
+impl BcActorAnchor {
+    fn from_actor(a: &SpatialGRUActorCritic) -> Self {
+        Self {
+            enc: a.enc.clone(),
+            fc_fused: a.fc_fused.clone(),
+            swi_gate: a.swi_gate.clone(),
+            swi_up: a.swi_up.clone(),
+            swi_down: a.swi_down.clone(),
+            gru1: a.gru1.clone(),
+            gru2: a.gru2.clone(),
+            head_move: a.head_move.clone(),
+            head_jump: a.head_jump.clone(),
+            head_rune: a.head_rune.clone(),
+            aim_ctx: a.aim_ctx.clone(),
+            aim_rune_emb: a.aim_rune_emb.clone(),
+            head_aim_mode: a.head_aim_mode.clone(),
+            head_aim_ang: a.head_aim_ang.clone(),
+            head_aim_ego_ang: a.head_aim_ego_ang.clone(),
+            head_aim_dist: a.head_aim_dist.clone(),
+        }
+    }
+
+    #[inline]
+    fn as_trunk_ref(&self) -> ActorTrunkRef<'_> {
+        ActorTrunkRef {
+            enc: &self.enc,
+            fc_fused: &self.fc_fused,
+            swi_gate: &self.swi_gate,
+            swi_up: &self.swi_up,
+            swi_down: &self.swi_down,
+            gru1: &self.gru1,
+            gru2: &self.gru2,
+            head_move: &self.head_move,
+            head_jump: &self.head_jump,
+            head_rune: &self.head_rune,
+            aim_ctx: &self.aim_ctx,
+            aim_rune_emb: &self.aim_rune_emb,
+            head_aim_mode: &self.head_aim_mode,
+            head_aim_ang: &self.head_aim_ang,
+            head_aim_ego_ang: &self.head_aim_ego_ang,
+            head_aim_dist: &self.head_aim_dist,
+        }
+    }
+}
+
+/// Decoupled Actor-Critic v4.2 (Exp 7):
+/// Structured `2x2` 2D Conv + Permutation-Invariant DeepSets Entity Encoders + Ordered RuneBufSeq
+/// -> Pre/Post-RMSNorm `SwiGLU` ResBlock -> 2-Layer Stacked Residual `minGRU` (`T-BPTT=32`)
+/// -> Autoregressive Discrete Polar Aim + HL-Gauss Asymmetric Privileged Critic + Decaying KL-to-BC Prior.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SpatialGRUActorCritic {
     pub version: u32,
     pub enc: StructuredEncoder,
-    pub fc_fused: LinearLayer,         // 428 -> 160
-    pub swi_gate: LinearLayer,         // 160 -> 224
-    pub swi_up: LinearLayer,           // 160 -> 224
-    pub swi_down: LinearLayer,         // 224 -> 160
-    pub gru1: MinGruCell,              // 160 -> 160
-    pub gru2: MinGruCell,              // 160 -> 160
-    pub head_move: LinearLayer,        // 160 -> 3
-    pub head_jump: LinearLayer,        // 160 -> 2
-    pub head_rune: LinearLayer,        // 160 -> 47
-    pub aim_ctx: LinearLayer,          // 160 -> 64
+    pub fc_fused: LinearLayer,         // 388 -> 128
+    pub swi_gate: LinearLayer,         // 128 -> 192
+    pub swi_up: LinearLayer,           // 128 -> 192
+    pub swi_down: LinearLayer,         // 192 -> 128
+    pub gru1: MinGruCell,              // 128 -> 128
+    pub gru2: MinGruCell,              // 128 -> 128
+    pub head_move: LinearLayer,        // 128 -> 3
+    pub head_jump: LinearLayer,        // 128 -> 2
+    pub head_rune: LinearLayer,        // 128 -> 47
+    pub aim_ctx: LinearLayer,          // 128 -> 64
     pub aim_rune_emb: Vec<f32>,        // 47 * 64
     pub head_aim_mode: LinearLayer,    // 64 -> 2
     pub head_aim_ang: LinearLayer,     // 64 -> 21
     pub head_aim_ego_ang: LinearLayer, // 64 -> 16
     pub head_aim_dist: LinearLayer,    // 64 -> 5
     pub critic: CriticNet,
+    #[serde(default)]
+    pub kl_anchor: Option<Box<BcActorAnchor>>,
+    #[serde(default)]
+    pub ppo_step_count: u64,
     #[serde(skip)]
     pub adam_m: Vec<f32>,
     #[serde(skip)]
@@ -1534,7 +1624,7 @@ thread_local! {
 impl ActorWorkspace {
     fn forward_trunk(
         &mut self,
-        actor: &SpatialGRUActorCritic,
+        actor: ActorTrunkRef<'_>,
         pools: &[f32],
         scalars: &[f32],
         rune_bufs: &[[u8; RUNE_BUF_SLOTS]],
@@ -1726,7 +1816,7 @@ impl ActorWorkspace {
 
     fn forward_aim_heads(
         &mut self,
-        actor: &SpatialGRUActorCritic,
+        actor: ActorTrunkRef<'_>,
         rune_acts: impl Fn(usize) -> u8,
         m: usize,
     ) {
@@ -2190,6 +2280,8 @@ impl SpatialGRUActorCritic {
             head_aim_ego_ang: LinearLayer::new(AIM_HIDDEN_DIM, N_EGO_ANG_BINS, 0.05, rng),
             head_aim_dist: LinearLayer::new(AIM_HIDDEN_DIM, N_DIST_BINS, 0.05, rng),
             critic: CriticNet::new(rng),
+            kl_anchor: None,
+            ppo_step_count: 0,
             adam_m: Vec::new(),
             adam_v: Vec::new(),
             adam_t: 0,
@@ -2198,6 +2290,34 @@ impl SpatialGRUActorCritic {
         net.adam_m = vec![0.0; apc];
         net.adam_v = vec![0.0; apc];
         net
+    }
+
+    #[inline]
+    fn as_trunk_ref(&self) -> ActorTrunkRef<'_> {
+        ActorTrunkRef {
+            enc: &self.enc,
+            fc_fused: &self.fc_fused,
+            swi_gate: &self.swi_gate,
+            swi_up: &self.swi_up,
+            swi_down: &self.swi_down,
+            gru1: &self.gru1,
+            gru2: &self.gru2,
+            head_move: &self.head_move,
+            head_jump: &self.head_jump,
+            head_rune: &self.head_rune,
+            aim_ctx: &self.aim_ctx,
+            aim_rune_emb: &self.aim_rune_emb,
+            head_aim_mode: &self.head_aim_mode,
+            head_aim_ang: &self.head_aim_ang,
+            head_aim_ego_ang: &self.head_aim_ego_ang,
+            head_aim_dist: &self.head_aim_dist,
+        }
+    }
+
+    /// Captures a frozen Actor snapshot as the KL regularization anchor after Behavioral Cloning.
+    pub fn capture_bc_anchor(&mut self) {
+        self.kl_anchor = Some(Box::new(BcActorAnchor::from_actor(self)));
+        self.ppo_step_count = 0;
     }
 
     pub fn actor_param_count(&self) -> usize {
@@ -2320,7 +2440,7 @@ impl SpatialGRUActorCritic {
             let mut sc = cell.borrow_mut();
             let ws = &mut sc.actor_ws;
             ws.forward_trunk(
-                self,
+                self.as_trunk_ref(),
                 spatial_pool,
                 scalar,
                 std::slice::from_ref(rune_buf_ids),
@@ -2565,7 +2685,7 @@ impl SpatialGRUActorCritic {
                     .copy_from_slice(&h_critic_prevs[s]);
             }
 
-            actor_ws.forward_trunk(self, pools, scalars, rune_bufs, h_act, None, m);
+            actor_ws.forward_trunk(self.as_trunk_ref(), pools, scalars, rune_bufs, h_act, None, m);
             critic_ws.forward_batch(
                 &self.critic,
                 pools,
@@ -2810,9 +2930,9 @@ impl SpatialGRUActorCritic {
                 }
 
                 // Actor forward + backward
-                a_ws.forward_trunk(self, &pools, &scalars, &rune_bufs, &h_prev, None, m);
+                a_ws.forward_trunk(self.as_trunk_ref(), &pools, &scalars, &rune_bufs, &h_prev, None, m);
                 a_ws.forward_aim_heads(
-                    self,
+                    self.as_trunk_ref(),
                     |s| samples[indices[start + s]].target_action.rune_act,
                     m,
                 );
@@ -2901,6 +3021,8 @@ impl SpatialGRUActorCritic {
                     let jump_w = if t_jump == 1 { 5.0 } else { 1.0 };
                     let rune_w = if t_rune == 1 {
                         4.5
+                    } else if t_rune == 2 {
+                        0.30
                     } else if t_rune > 0 {
                         3.5
                     } else {
@@ -2979,6 +3101,7 @@ impl SpatialGRUActorCritic {
             last_loss = ep_loss / ep_count.max(1) as f32;
             last_acc = ep_correct as f32 / ep_count.max(1) as f32;
         }
+        self.capture_bc_anchor();
         (last_loss, last_acc)
     }
 
@@ -3051,6 +3174,82 @@ impl SpatialGRUActorCritic {
         let mut a_ws = ActorWorkspace::default();
         let mut c_ws = CriticWorkspace::default();
 
+        // Decaying Anti-Forgetting KL-to-BC Prior (`0.022 -> 0.0` over 360 PPO updates, cached ONCE before epochs)
+        self.ppo_step_count = self.ppo_step_count.saturating_add(1);
+        let kl_w = if self.kl_anchor.is_some() && self.ppo_step_count <= 360 {
+            0.022 * (1.0 - ((self.ppo_step_count - 1) as f32) / 360.0)
+        } else {
+            0.0
+        };
+        if self.ppo_step_count > 360 && self.kl_anchor.is_some() {
+            self.kl_anchor = None;
+        }
+        let mut anc_p_rune = Vec::new();
+        let mut anc_p_mode = Vec::new();
+        let mut anc_p_rel = Vec::new();
+        let mut anc_p_ego = Vec::new();
+        let mut anc_p_dist = Vec::new();
+        if kl_w > 1e-6 {
+            if let Some(ref anchor) = self.kl_anchor {
+                anc_p_rune.resize(n * RUNE_ACTION_COUNT, 0.0);
+                anc_p_mode.resize(n * 2, 0.0);
+                anc_p_rel.resize(n * N_REL_ANG_BINS, 0.0);
+                anc_p_ego.resize(n * N_EGO_ANG_BINS, 0.0);
+                anc_p_dist.resize(n * N_DIST_BINS, 0.0);
+                let mut start = 0;
+                while start < n {
+                    let end = (start + mb).min(n);
+                    let m = end - start;
+                    for s in 0..m {
+                        let tr = &batch[start + s];
+                        pools[s * SPATIAL_POOL_DIM..(s + 1) * SPATIAL_POOL_DIM]
+                            .copy_from_slice(&tr.spatial_pool);
+                        scalars[s * SCALAR_OBS_DIM..(s + 1) * SCALAR_OBS_DIM]
+                            .copy_from_slice(&tr.scalar);
+                        rune_bufs[s] = tr.rune_buf_ids;
+                        h_prev[s * GRU_DIM_V2..(s + 1) * GRU_DIM_V2].copy_from_slice(&tr.h_prev);
+                        seq_cont[s] = if s > 0 {
+                            let p = &batch[start + s - 1];
+                            !(p.done || p.terminated || p.truncated)
+                        } else {
+                            false
+                        };
+                    }
+                    let tr_ref = anchor.as_trunk_ref();
+                    a_ws.forward_trunk(tr_ref, &pools, &scalars, &rune_bufs, &h_prev, Some(&seq_cont[..m]), m);
+                    a_ws.forward_aim_heads(tr_ref, |s| batch[start + s].action.rune_act, m);
+                    for s in 0..m {
+                        let idx = start + s;
+                        let tr = &batch[idx];
+                        let lr_arr: &[f32; RUNE_ACTION_COUNT] = a_ws.l_rune
+                            [s * RUNE_ACTION_COUNT..(s + 1) * RUNE_ACTION_COUNT]
+                            .try_into()
+                            .unwrap();
+                        let pm = softmax_masked_47(lr_arr, &tr.mask.rune);
+                        anc_p_rune[idx * RUNE_ACTION_COUNT..(idx + 1) * RUNE_ACTION_COUNT]
+                            .copy_from_slice(&pm);
+                        let p_m = softmax2([a_ws.l_aim_mode[s * 2], a_ws.l_aim_mode[s * 2 + 1]]);
+                        anc_p_mode[idx * 2..idx * 2 + 2].copy_from_slice(&p_m);
+                        let p_r = softmax_fixed::<N_REL_ANG_BINS>(
+                            &a_ws.l_rel_ang[s * N_REL_ANG_BINS..(s + 1) * N_REL_ANG_BINS],
+                        );
+                        anc_p_rel[idx * N_REL_ANG_BINS..(idx + 1) * N_REL_ANG_BINS]
+                            .copy_from_slice(&p_r);
+                        let p_e = softmax_fixed::<N_EGO_ANG_BINS>(
+                            &a_ws.l_ego_ang[s * N_EGO_ANG_BINS..(s + 1) * N_EGO_ANG_BINS],
+                        );
+                        anc_p_ego[idx * N_EGO_ANG_BINS..(idx + 1) * N_EGO_ANG_BINS]
+                            .copy_from_slice(&p_e);
+                        let p_d = softmax_fixed::<N_DIST_BINS>(
+                            &a_ws.l_dist[s * N_DIST_BINS..(s + 1) * N_DIST_BINS],
+                        );
+                        anc_p_dist[idx * N_DIST_BINS..(idx + 1) * N_DIST_BINS].copy_from_slice(&p_d);
+                    }
+                    start = end;
+                }
+            }
+        }
+
         let mut total_ploss = 0.0_f32;
         let mut total_vloss = 0.0_f32;
         let mut total_ent = 0.0_f32;
@@ -3089,8 +3288,9 @@ impl SpatialGRUActorCritic {
                 }
 
                 // === 1. ACTOR FORWARD + BACKWARD (isolated from Critic gradients) ===
+                let actor_ref = self.as_trunk_ref();
                 a_ws.forward_trunk(
-                    self,
+                    actor_ref,
                     &pools,
                     &scalars,
                     &rune_bufs,
@@ -3098,7 +3298,7 @@ impl SpatialGRUActorCritic {
                     Some(&seq_cont[..m]),
                     m,
                 );
-                a_ws.forward_aim_heads(self, |s| batch[start + s].action.rune_act, m);
+                a_ws.forward_aim_heads(actor_ref, |s| batch[start + s].action.rune_act, m);
 
                 a_ws.d_aim_mode.resize(m * 2, 0.0);
                 a_ws.d_rel_ang.resize(m * N_REL_ANG_BINS, 0.0);
@@ -3250,6 +3450,40 @@ impl SpatialGRUActorCritic {
                         ent_w_rune_s,
                         &mut a_ws.d_rune[s * RUNE_ACTION_COUNT..(s + 1) * RUNE_ACTION_COUNT],
                     );
+
+                    if kl_w > 1e-6 && !anc_p_rune.is_empty() {
+                        let idx = start + s;
+                        let q_rune = &anc_p_rune[idx * RUNE_ACTION_COUNT..(idx + 1) * RUNE_ACTION_COUNT];
+                        let kl_r = kl_w / count;
+                        for i in 0..RUNE_ACTION_COUNT {
+                            // Never use BC KL anchor to preserve CLEAR spam (action 2)
+                            if tr.mask.rune[i] && i != 2 {
+                                a_ws.d_rune[s * RUNE_ACTION_COUNT + i] += kl_r * (p_rune[i] - q_rune[i]);
+                            }
+                        }
+                        if tr.aim_active {
+                            let kl_a = (kl_w * aim_scale.min(4.0)) / count;
+                            let q_mode = &anc_p_mode[idx * 2..(idx + 1) * 2];
+                            for i in 0..2 {
+                                a_ws.d_aim_mode[s * 2 + i] += kl_a * (p_mode[i] - q_mode[i]);
+                            }
+                            let q_dist = &anc_p_dist[idx * N_DIST_BINS..(idx + 1) * N_DIST_BINS];
+                            for i in 0..N_DIST_BINS {
+                                a_ws.d_dist[s * N_DIST_BINS + i] += kl_a * (p_dist[i] - q_dist[i]);
+                            }
+                            if tr.aim_mode == 0 {
+                                let q_rel = &anc_p_rel[idx * N_REL_ANG_BINS..(idx + 1) * N_REL_ANG_BINS];
+                                for i in 0..N_REL_ANG_BINS {
+                                    a_ws.d_rel_ang[s * N_REL_ANG_BINS + i] += kl_a * (p_rel[i] - q_rel[i]);
+                                }
+                            } else {
+                                let q_ego = &anc_p_ego[idx * N_EGO_ANG_BINS..(idx + 1) * N_EGO_ANG_BINS];
+                                for i in 0..N_EGO_ANG_BINS {
+                                    a_ws.d_ego_ang[s * N_EGO_ANG_BINS + i] += kl_a * (p_ego[i] - q_ego[i]);
+                                }
+                            }
+                        }
+                    }
                 }
 
                 a_ws.backward_trunk(
@@ -3632,8 +3866,8 @@ pub fn debug_verify_finite_diff_gradients() -> Result<(), String> {
                        ga: &mut [f32],
                        gc: &mut [f32]|
      -> (f32, f32) {
-        aw.forward_trunk(pol, &pools, &scalars, &rune_bufs, &h_prev_a, Some(&seq_cont), m);
-        aw.forward_aim_heads(pol, |s| tgt_runes[s], m);
+        aw.forward_trunk(pol.as_trunk_ref(), &pools, &scalars, &rune_bufs, &h_prev_a, Some(&seq_cont), m);
+        aw.forward_aim_heads(pol.as_trunk_ref(), |s| tgt_runes[s], m);
         let mut a_loss = 0.0_f32;
         if compute_grad {
             aw.d_aim_mode.resize(m * 2, 0.0);

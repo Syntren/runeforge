@@ -1213,7 +1213,7 @@ mod tests {
         // 2. Verify batched rollout inference matches single-sample mask/finite constraints & checkpoint roundtrip v41
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(6006);
         let mut net = SpatialGRUActorCritic::new(&mut rng);
-        assert_eq!(net.version, 41);
+        assert_eq!(net.version, CHECKPOINT_VERSION_V2);
         let sim = SimState::new(606, ArenaMode::Team2v2, Biome::GrandMageSpire);
         let mut obs0 = SpatialObservation::default();
         let mut obs1 = SpatialObservation::default();
@@ -1284,5 +1284,81 @@ mod tests {
         );
         assert!(st.policy_loss.is_finite() && st.value_loss.is_finite() && st.grad_norm.is_finite());
         assert!(net.actor_param_count() > 180_000, "Actor must reflect Exp 6b structured capacity: {}", net.actor_param_count());
+    }
+
+    #[test]
+    fn test_exp7_kl_anchor_and_anti_clear_reward() {
+        // 1. Verify CLEAR action applies gentle -0.045 anti-spam reward penalty without blocking genuine clears
+        let sim_prev = SimState::new(701, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+        let mut sim_curr = SimState::new(701, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+        let snap_prev = RewardSnapshot::from_sim(&sim_prev, 0);
+        let r_idle = compute_step_reward(&snap_prev, &RewardSnapshot::from_sim(&sim_curr, 0), false, false, false);
+        sim_curr.mages[0].statuses.clear_cd = 0.55;
+        let r_clear = compute_step_reward(&snap_prev, &RewardSnapshot::from_sim(&sim_curr, 0), false, false, false);
+        assert!(
+            (r_idle - r_clear - 0.055).abs() < 1e-4,
+            "Triggering CLEAR must subtract ~0.055: r_idle={r_idle}, r_clear={r_clear}"
+        );
+
+        // 2. Verify capture_bc_anchor + decaying KL-to-BC update & persistence across checkpoint
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(7070);
+        let mut net = SpatialGRUActorCritic::new(&mut rng);
+        assert!(net.kl_anchor.is_none());
+        net.capture_bc_anchor();
+        assert!(net.kl_anchor.is_some());
+
+        let mut obs = SpatialObservation::default();
+        obs.scalar[OPP_BASE + 9] = -1.0;
+        obs.scalar[OPP_BASE + 0] = 0.30;
+        let mut mask = LiveActionMask::default();
+        mask.rune[0] = true;
+        mask.rune[1] = true;
+        mask.rune[3] = true;
+        let mut batch = Vec::with_capacity(32);
+        let mut h = [0.0_f32; GRU_DIM_V2];
+        let mut hc = [0.0_f32; CRITIC_DIM_V2];
+        for t in 0..32 {
+            let st = net.sample_action_decoupled(&obs, &h, &hc, &mask, &[crate::runes::Rune::Bolt], &mut rng);
+            batch.push(TransitionV2 {
+                spatial_pool: st.spatial_pool,
+                scalar: obs.scalar,
+                rune_buf_ids: obs.rune_buf_ids,
+                priv_critic: [0.0; PRIV_CRITIC_DIM],
+                h_prev: h,
+                h_prev_critic: hc,
+                mask,
+                action: st.action,
+                log_prob: st.log_prob,
+                value: st.value,
+                reward: 0.1,
+                done: t == 31,
+                terminated: t == 31,
+                truncated: false,
+                bootstrap_value: 0.0,
+                aim_active: st.aim_active,
+                aim_mode: st.aim_mode,
+                aim_ang_bin: st.aim_ang_bin,
+                aim_dist_bin: st.aim_dist_bin,
+                advantage: 0.0,
+                ret: 0.0,
+                precomputed_gae: false,
+            });
+            h = st.h_actor;
+            hc = st.h_critic;
+        }
+        let stats = net.ppo_update(&batch, &RlConfig { epochs: 2, minibatch_size: 16, ..Default::default() });
+        assert!(stats.policy_loss.is_finite() && stats.grad_norm.is_finite());
+        assert_eq!(net.ppo_step_count, 1);
+
+        // Save/load checkpoint preserves kl_anchor & ppo_step_count, and step 361 drops anchor cleanly
+        let tmp = std::env::temp_dir().join("rf_test_exp7_anchor.rfv2");
+        net.save_v2(&tmp).unwrap();
+        let mut loaded = SpatialGRUActorCritic::load_v2(&tmp).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        assert!(loaded.kl_anchor.is_some());
+        assert_eq!(loaded.ppo_step_count, 1);
+        loaded.ppo_step_count = 360;
+        let _ = loaded.ppo_update(&batch, &RlConfig { epochs: 1, minibatch_size: 16, ..Default::default() });
+        assert!(loaded.kl_anchor.is_none(), "KL anchor must automatically free after 360 updates");
     }
 }

@@ -1819,7 +1819,11 @@ impl LeagueManager {
                         crate::rl::pool_spatial_features(&obs, &mut pooled);
                         let priv0 = compute_critic_privileged_features(&sim, 0);
                         let mask0 = compute_live_action_mask(&sim, 0);
-                        let bc_tier = if ep_idx % 2 == 0 { SenseiTier::T2Adept } else { SenseiTier::T3Master };
+                        let bc_tier = match ep_idx % 4 {
+                            0 => SenseiTier::T3Master,
+                            1 | 2 => SenseiTier::T4Grandmaster,
+                            _ => SenseiTier::T2Adept,
+                        };
                         let act0 = sensei_action_tier(&sim, 0, bc_tier);
                         inputs[0] = act0.to_mage_input(sim.mages[0].x, sim.mages[0].y);
                         for s in 1..n_slots {

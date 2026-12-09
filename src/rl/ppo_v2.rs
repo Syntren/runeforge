@@ -96,23 +96,6 @@ fn sigmoid_x8(x: f32x8) -> f32x8 {
 }
 
 #[inline]
-fn silu_slice(src: &[f32], dst: &mut [f32]) {
-    let n = src.len().min(dst.len());
-    let simd = n & !7;
-    let mut i = 0;
-    while i < simd {
-        let vx = f32x8::new(src[i..i + 8].try_into().unwrap());
-        let vy = vx * sigmoid_x8(vx);
-        dst[i..i + 8].copy_from_slice(&vy.to_array());
-        i += 8;
-    }
-    while i < n {
-        dst[i] = silu(src[i]);
-        i += 1;
-    }
-}
-
-#[inline]
 fn mul_silu_grad_slice(dy: &[f32], pre: &[f32], dst: &mut [f32]) {
     let n = dy.len().min(pre.len()).min(dst.len());
     let simd = n & !7;
@@ -335,6 +318,75 @@ fn rms_norm_copy(src: &[f32], dst: &mut [f32]) -> f32 {
     let v_inv = f32x8::splat(inv_rms);
     let simd8 = len & !7;
     i = 0;
+    while i < simd8 {
+        let a = f32x8::new(src[i..i + 8].try_into().unwrap());
+        dst[i..i + 8].copy_from_slice(&(a * v_inv).to_array());
+        i += 8;
+    }
+    while i < len {
+        dst[i] = src[i] * inv_rms;
+        i += 1;
+    }
+    inv_rms
+}
+
+#[inline]
+fn rms_norm_silu_copy(src: &[f32], norm_dst: &mut [f32], act_dst: &mut [f32]) -> (f32, f32) {
+    let len = src.len();
+    let mut acc0 = f32x8::ZERO;
+    let mut acc1 = f32x8::ZERO;
+    let simd16 = len & !15;
+    let mut i = 0;
+    while i < simd16 {
+        let a = f32x8::new(src[i..i + 8].try_into().unwrap());
+        let b = f32x8::new(src[i + 8..i + 16].try_into().unwrap());
+        acc0 = a.mul_add(a, acc0);
+        acc1 = b.mul_add(b, acc1);
+        i += 16;
+    }
+    let mut ss = (acc0 + acc1).reduce_add();
+    while i < len {
+        let x = src[i];
+        ss += x * x;
+        i += 1;
+    }
+    let inv_rms = 1.0 / (ss / (len as f32) + 1e-5).sqrt();
+    let v_inv = f32x8::splat(inv_rms);
+    let mut act_ss0 = f32x8::ZERO;
+    let mut act_ss1 = f32x8::ZERO;
+    i = 0;
+    while i < simd16 {
+        let a0 = f32x8::new(src[i..i + 8].try_into().unwrap()) * v_inv;
+        let a1 = f32x8::new(src[i + 8..i + 16].try_into().unwrap()) * v_inv;
+        let s0 = a0 * sigmoid_x8(a0);
+        let s1 = a1 * sigmoid_x8(a1);
+        norm_dst[i..i + 8].copy_from_slice(&a0.to_array());
+        norm_dst[i + 8..i + 16].copy_from_slice(&a1.to_array());
+        act_dst[i..i + 8].copy_from_slice(&s0.to_array());
+        act_dst[i + 8..i + 16].copy_from_slice(&s1.to_array());
+        act_ss0 = s0.mul_add(s0, act_ss0);
+        act_ss1 = s1.mul_add(s1, act_ss1);
+        i += 16;
+    }
+    let mut act_ss = (act_ss0 + act_ss1).reduce_add();
+    while i < len {
+        let yn = src[i] * inv_rms;
+        norm_dst[i] = yn;
+        let act = silu(yn);
+        act_dst[i] = act;
+        act_ss += act * act;
+        i += 1;
+    }
+    (inv_rms, act_ss)
+}
+
+#[inline]
+fn scale_with_ss_copy(src: &[f32], ss: f32, dst: &mut [f32]) -> f32 {
+    let len = src.len();
+    let inv_rms = 1.0 / (ss / (len as f32) + 1e-5).sqrt();
+    let v_inv = f32x8::splat(inv_rms);
+    let simd8 = len & !7;
+    let mut i = 0;
     while i < simd8 {
         let a = f32x8::new(src[i..i + 8].try_into().unwrap());
         dst[i..i + 8].copy_from_slice(&(a * v_inv).to_array());
@@ -582,9 +634,12 @@ impl ConvWorkspace {
         let tile_cnt = th * tw;
         let k_dim = ch * 4;
         let patch_rows = m * tile_cnt;
-        self.patches.resize(patch_rows * k_dim, 0.0);
-        self.conv_pre.resize(patch_rows * out_ch, 0.0);
-        self.argmax.resize(m * 4 * out_ch, 0);
+        ensure_len_f32(&mut self.patches, patch_rows * k_dim);
+        ensure_len_f32(&mut self.conv_pre, patch_rows * out_ch);
+        let arg_len = m * 4 * out_ch;
+        if self.argmax.len() < arg_len {
+            self.argmax.resize(arg_len, 0);
+        }
 
         for s in 0..m {
             let g_base = s * SPATIAL_POOL_DIM + grid_offset;
@@ -740,7 +795,9 @@ impl EntityWorkspace {
     ) {
         self.ent_in.clear();
         self.sample_idx.clear();
-        self.counts.resize(m, 0);
+        if self.counts.len() < m {
+            self.counts.resize(m, 0);
+        }
         self.counts[..m].fill(0);
 
         for s in 0..m {
@@ -761,8 +818,11 @@ impl EntityWorkspace {
             return;
         }
 
-        self.ent_pre.resize(n_act * out_dim, 0.0);
-        self.argmax.resize(m * out_dim, 0);
+        ensure_len_f32(&mut self.ent_pre, n_act * out_dim);
+        let arg_len = m * out_dim;
+        if self.argmax.len() < arg_len {
+            self.argmax.resize(arg_len, 0);
+        }
         gemm_fwd_bias(
             &self.ent_in,
             n_act,
@@ -816,6 +876,7 @@ impl EntityWorkspace {
     ) {
         let n_act = self.n_act;
         if n_act == 0 {
+            grad_w_and_b.fill(0.0);
             return;
         }
         ensure_len_f32(&mut self.d_ent_act, n_act * out_dim);
@@ -971,12 +1032,15 @@ impl StructuredEncoder {
         const O_DIM: usize = 2 * OPP_ENC_DIM; // 48
         const G_OFF: usize = LOCAL_CH * LOCAL_POOL_POS; // 432
 
-        ws.local_out.resize(m * L_DIM, 0.0);
-        ws.global_out.resize(m * G_DIM, 0.0);
-        ws.proj_out.resize(m * P_DIM, 0.0);
-        ws.field_out.resize(m * F_DIM, 0.0);
-        ws.opp_out.resize(m * O_DIM, 0.0);
-        ws.buf_pool_argmax.resize(m * BUF_POOL_DIM, u8::MAX);
+        ensure_len_f32(&mut ws.local_out, m * L_DIM);
+        ensure_len_f32(&mut ws.global_out, m * G_DIM);
+        ensure_len_f32(&mut ws.proj_out, m * P_DIM);
+        ensure_len_f32(&mut ws.field_out, m * F_DIM);
+        ensure_len_f32(&mut ws.opp_out, m * O_DIM);
+        let bpa_len = m * BUF_POOL_DIM;
+        if ws.buf_pool_argmax.len() < bpa_len {
+            ws.buf_pool_argmax.resize(bpa_len, u8::MAX);
+        }
 
         ws.local_ws.conv2x2_dir_pool_fwd(
             pools,
@@ -1090,11 +1154,11 @@ impl StructuredEncoder {
         const F_DIM: usize = 2 * FIELD_ENC_DIM;
         const O_DIM: usize = 2 * OPP_ENC_DIM;
 
-        ws.d_local.resize(m * L_DIM, 0.0);
-        ws.d_global.resize(m * G_DIM, 0.0);
-        ws.d_proj.resize(m * P_DIM, 0.0);
-        ws.d_field.resize(m * F_DIM, 0.0);
-        ws.d_opp.resize(m * O_DIM, 0.0);
+        ensure_len_f32(&mut ws.d_local, m * L_DIM);
+        ensure_len_f32(&mut ws.d_global, m * G_DIM);
+        ensure_len_f32(&mut ws.d_proj, m * P_DIM);
+        ensure_len_f32(&mut ws.d_field, m * F_DIM);
+        ensure_len_f32(&mut ws.d_opp, m * O_DIM);
 
         let buf_emb_len = self.buf_emb.len();
         let buf_pool_len = self.buf_pool_emb.len();
@@ -1501,15 +1565,15 @@ impl CriticWorkspace {
         seq_cont: Option<&[bool]>,
         m: usize,
     ) {
-        self.fused.resize(m * CRITIC_FUSED_IN_DIM, 0.0);
-        self.mlp_pre.resize(m * CRITIC_DIM_V2, 0.0);
-        self.mlp_norm.resize(m * CRITIC_DIM_V2, 0.0);
-        self.mlp_rms.resize(m, 0.0);
-        self.mlp_out.resize(m * CRITIC_DIM_V2, 0.0);
-        self.h_prev.resize(m * CRITIC_DIM_V2, 0.0);
-        self.h_new.resize(m * CRITIC_DIM_V2, 0.0);
-        self.feat.resize(m * CRITIC_DIM_V2, 0.0);
-        self.val_raw.resize(m * N_VALUE_BINS, 0.0);
+        ensure_len_f32(&mut self.fused, m * CRITIC_FUSED_IN_DIM);
+        ensure_len_f32(&mut self.mlp_pre, m * CRITIC_DIM_V2);
+        ensure_len_f32(&mut self.mlp_norm, m * CRITIC_DIM_V2);
+        ensure_len_f32(&mut self.mlp_rms, m);
+        ensure_len_f32(&mut self.mlp_out, m * CRITIC_DIM_V2);
+        ensure_len_f32(&mut self.h_prev, m * CRITIC_DIM_V2);
+        ensure_len_f32(&mut self.h_new, m * CRITIC_DIM_V2);
+        ensure_len_f32(&mut self.feat, m * CRITIC_DIM_V2);
+        ensure_len_f32(&mut self.val_raw, m * N_VALUE_BINS);
 
         critic.enc.forward_batch(
             pools,
@@ -1531,14 +1595,12 @@ impl CriticWorkspace {
         );
         for s in 0..m {
             let off = s * CRITIC_DIM_V2;
-            self.mlp_rms[s] = rms_norm_copy(
+            let (inv_r, _) = rms_norm_silu_copy(
                 &self.mlp_pre[off..off + CRITIC_DIM_V2],
                 &mut self.mlp_norm[off..off + CRITIC_DIM_V2],
-            );
-            silu_slice(
-                &self.mlp_norm[off..off + CRITIC_DIM_V2],
                 &mut self.mlp_out[off..off + CRITIC_DIM_V2],
             );
+            self.mlp_rms[s] = inv_r;
         }
         self.h_prev[..m * CRITIC_DIM_V2].copy_from_slice(&h_prevs[..m * CRITIC_DIM_V2]);
         self.gru_ws.forward_residual(
@@ -2055,37 +2117,37 @@ impl ActorWorkspace {
         seq_cont: Option<&[bool]>,
         m: usize,
     ) {
-        self.fused.resize(m * FUSED_IN_DIM, 0.0);
-        self.x0_pre.resize(m * MLP_DIM_V2, 0.0);
-        self.x0_norm.resize(m * MLP_DIM_V2, 0.0);
-        self.rms_x0.resize(m, 0.0);
-        self.x0.resize(m * MLP_DIM_V2, 0.0);
-        self.xn0.resize(m * MLP_DIM_V2, 0.0);
-        self.rms0.resize(m, 0.0);
-        self.swi_g_pre.resize(m * SWIGLU_DIM_V2, 0.0);
-        self.swi_u.resize(m * SWIGLU_DIM_V2, 0.0);
-        self.swi_hid.resize(m * SWIGLU_DIM_V2, 0.0);
-        self.swi_delta.resize(m * MLP_DIM_V2, 0.0);
-        self.x1.resize(m * MLP_DIM_V2, 0.0);
+        ensure_len_f32(&mut self.fused, m * FUSED_IN_DIM);
+        ensure_len_f32(&mut self.x0_pre, m * MLP_DIM_V2);
+        ensure_len_f32(&mut self.x0_norm, m * MLP_DIM_V2);
+        ensure_len_f32(&mut self.rms_x0, m);
+        ensure_len_f32(&mut self.x0, m * MLP_DIM_V2);
+        ensure_len_f32(&mut self.xn0, m * MLP_DIM_V2);
+        ensure_len_f32(&mut self.rms0, m);
+        ensure_len_f32(&mut self.swi_g_pre, m * SWIGLU_DIM_V2);
+        ensure_len_f32(&mut self.swi_u, m * SWIGLU_DIM_V2);
+        ensure_len_f32(&mut self.swi_hid, m * SWIGLU_DIM_V2);
+        ensure_len_f32(&mut self.swi_delta, m * MLP_DIM_V2);
+        ensure_len_f32(&mut self.x1, m * MLP_DIM_V2);
 
-        self.in1.resize(m * ACTOR_GRU_DIM, 0.0);
-        self.rms1.resize(m, 0.0);
-        self.h1_prev_in.resize(m * ACTOR_GRU_DIM, 0.0);
-        self.h1_new.resize(m * ACTOR_GRU_DIM, 0.0);
-        self.r1.resize(m * ACTOR_GRU_DIM, 0.0);
+        ensure_len_f32(&mut self.in1, m * ACTOR_GRU_DIM);
+        ensure_len_f32(&mut self.rms1, m);
+        ensure_len_f32(&mut self.h1_prev_in, m * ACTOR_GRU_DIM);
+        ensure_len_f32(&mut self.h1_new, m * ACTOR_GRU_DIM);
+        ensure_len_f32(&mut self.r1, m * ACTOR_GRU_DIM);
 
-        self.in2.resize(m * ACTOR_GRU_DIM, 0.0);
-        self.rms2.resize(m, 0.0);
-        self.h2_prev_in.resize(m * ACTOR_GRU_DIM, 0.0);
-        self.h2_new.resize(m * ACTOR_GRU_DIM, 0.0);
-        self.r2.resize(m * ACTOR_GRU_DIM, 0.0);
-        self.rms_feat.resize(m, 0.0);
-        self.feat.resize(m * ACTOR_GRU_DIM, 0.0);
+        ensure_len_f32(&mut self.in2, m * ACTOR_GRU_DIM);
+        ensure_len_f32(&mut self.rms2, m);
+        ensure_len_f32(&mut self.h2_prev_in, m * ACTOR_GRU_DIM);
+        ensure_len_f32(&mut self.h2_new, m * ACTOR_GRU_DIM);
+        ensure_len_f32(&mut self.r2, m * ACTOR_GRU_DIM);
+        ensure_len_f32(&mut self.rms_feat, m);
+        ensure_len_f32(&mut self.feat, m * ACTOR_GRU_DIM);
 
-        self.aim_ctx_pre.resize(m * AIM_HIDDEN_DIM, 0.0);
-        self.l_move.resize(m * 3, 0.0);
-        self.l_jump.resize(m * 2, 0.0);
-        self.l_rune.resize(m * RUNE_ACTION_COUNT, 0.0);
+        ensure_len_f32(&mut self.aim_ctx_pre, m * AIM_HIDDEN_DIM);
+        ensure_len_f32(&mut self.l_move, m * 3);
+        ensure_len_f32(&mut self.l_jump, m * 2);
+        ensure_len_f32(&mut self.l_rune, m * RUNE_ACTION_COUNT);
 
         actor.enc.forward_batch(
             pools,
@@ -2107,15 +2169,17 @@ impl ActorWorkspace {
         );
         for s in 0..m {
             let off = s * MLP_DIM_V2;
-            self.rms_x0[s] = rms_norm_copy(
+            let (inv_x0, ss_x0) = rms_norm_silu_copy(
                 &self.x0_pre[off..off + MLP_DIM_V2],
                 &mut self.x0_norm[off..off + MLP_DIM_V2],
-            );
-            silu_slice(
-                &self.x0_norm[off..off + MLP_DIM_V2],
                 &mut self.x0[off..off + MLP_DIM_V2],
             );
-            self.rms0[s] = rms_norm_copy(&self.x0[off..off + MLP_DIM_V2], &mut self.xn0[off..off + MLP_DIM_V2]);
+            self.rms_x0[s] = inv_x0;
+            self.rms0[s] = scale_with_ss_copy(
+                &self.x0[off..off + MLP_DIM_V2],
+                ss_x0,
+                &mut self.xn0[off..off + MLP_DIM_V2],
+            );
         }
         gemm_fwd_bias(
             &self.xn0,
@@ -2258,21 +2322,32 @@ impl ActorWorkspace {
         rune_acts: impl Fn(usize) -> u8,
         m: usize,
     ) {
-        self.aim_hid_pre.resize(m * AIM_HIDDEN_DIM, 0.0);
-        self.aim_hid.resize(m * AIM_HIDDEN_DIM, 0.0);
-        self.l_aim_mode.resize(m * 2, 0.0);
-        self.l_rel_ang.resize(m * N_REL_ANG_BINS, 0.0);
-        self.l_ego_ang.resize(m * N_EGO_ANG_BINS, 0.0);
-        self.l_dist.resize(m * N_DIST_BINS, 0.0);
+        ensure_len_f32(&mut self.aim_hid_pre, m * AIM_HIDDEN_DIM);
+        ensure_len_f32(&mut self.aim_hid, m * AIM_HIDDEN_DIM);
+        ensure_len_f32(&mut self.l_aim_mode, m * 2);
+        ensure_len_f32(&mut self.l_rel_ang, m * N_REL_ANG_BINS);
+        ensure_len_f32(&mut self.l_ego_ang, m * N_EGO_ANG_BINS);
+        ensure_len_f32(&mut self.l_dist, m * N_DIST_BINS);
 
         for s in 0..m {
             let ra = (rune_acts(s) as usize).min(RUNE_ACTION_COUNT - 1);
             let off = s * AIM_HIDDEN_DIM;
             let emb = &actor.aim_rune_emb[ra * AIM_HIDDEN_DIM..(ra + 1) * AIM_HIDDEN_DIM];
-            for k in 0..AIM_HIDDEN_DIM {
+            let simd8 = AIM_HIDDEN_DIM & !7;
+            let mut k = 0;
+            while k < simd8 {
+                let pre = f32x8::new(self.aim_ctx_pre[off + k..off + k + 8].try_into().unwrap())
+                    + f32x8::new(emb[k..k + 8].try_into().unwrap());
+                let act = pre * sigmoid_x8(pre);
+                self.aim_hid_pre[off + k..off + k + 8].copy_from_slice(&pre.to_array());
+                self.aim_hid[off + k..off + k + 8].copy_from_slice(&act.to_array());
+                k += 8;
+            }
+            while k < AIM_HIDDEN_DIM {
                 let pre = self.aim_ctx_pre[off + k] + emb[k];
                 self.aim_hid_pre[off + k] = pre;
                 self.aim_hid[off + k] = silu(pre);
+                k += 1;
             }
         }
         gemm_fwd_bias(
@@ -2325,28 +2400,27 @@ impl ActorWorkspace {
         offs: &ActorOffsets,
         grads: &mut [f32],
     ) {
-        self.d_aim_hid.resize(m * AIM_HIDDEN_DIM, 0.0);
-        self.d_aim_ctx_pre.resize(m * AIM_HIDDEN_DIM, 0.0);
-        self.d_feat.resize(m * ACTOR_GRU_DIM, 0.0);
-        self.d_r2.resize(m * ACTOR_GRU_DIM, 0.0);
-        self.d_in2.resize(m * ACTOR_GRU_DIM, 0.0);
-        self.d_r1.resize(m * ACTOR_GRU_DIM, 0.0);
-        self.d_in1.resize(m * ACTOR_GRU_DIM, 0.0);
-        self.d_x1.resize(m * ACTOR_GRU_DIM, 0.0);
-        self.d_swi_hid.resize(m * SWIGLU_DIM_V2, 0.0);
-        self.d_swi_g.resize(m * SWIGLU_DIM_V2, 0.0);
-        self.d_swi_u.resize(m * SWIGLU_DIM_V2, 0.0);
-        self.d_xn0.resize(m * MLP_DIM_V2, 0.0);
-        self.d_x0.resize(m * MLP_DIM_V2, 0.0);
-        self.d_x0_norm.resize(m * MLP_DIM_V2, 0.0);
-        self.d_x0_pre.resize(m * MLP_DIM_V2, 0.0);
-        self.d_fused.resize(m * FUSED_IN_DIM, 0.0);
+        ensure_len_f32(&mut self.d_aim_hid, m * AIM_HIDDEN_DIM);
+        ensure_len_f32(&mut self.d_aim_ctx_pre, m * AIM_HIDDEN_DIM);
+        ensure_len_f32(&mut self.d_feat, m * ACTOR_GRU_DIM);
+        ensure_len_f32(&mut self.d_r2, m * ACTOR_GRU_DIM);
+        ensure_len_f32(&mut self.d_in2, m * ACTOR_GRU_DIM);
+        ensure_len_f32(&mut self.d_r1, m * ACTOR_GRU_DIM);
+        ensure_len_f32(&mut self.d_in1, m * ACTOR_GRU_DIM);
+        ensure_len_f32(&mut self.d_x1, m * ACTOR_GRU_DIM);
+        ensure_len_f32(&mut self.d_swi_hid, m * SWIGLU_DIM_V2);
+        ensure_len_f32(&mut self.d_swi_g, m * SWIGLU_DIM_V2);
+        ensure_len_f32(&mut self.d_swi_u, m * SWIGLU_DIM_V2);
+        ensure_len_f32(&mut self.d_xn0, m * MLP_DIM_V2);
+        ensure_len_f32(&mut self.d_x0, m * MLP_DIM_V2);
+        ensure_len_f32(&mut self.d_x0_norm, m * MLP_DIM_V2);
+        ensure_len_f32(&mut self.d_x0_pre, m * MLP_DIM_V2);
+        ensure_len_f32(&mut self.d_fused, m * FUSED_IN_DIM);
 
-        self.d_aim_hid[..m * AIM_HIDDEN_DIM].fill(0.0);
         {
             let wl = actor.head_aim_mode.w.len();
             let (gw, gb) = grads[offs.head_aim_mode..offs.head_aim_ang].split_at_mut(wl);
-            gemm_bwd(&self.aim_hid, &self.d_aim_mode, m, AIM_HIDDEN_DIM, &actor.head_aim_mode.w, 2, Some(&mut self.d_aim_hid), gw, gb);
+            gemm_bwd_accum(&self.aim_hid, &self.d_aim_mode, m, AIM_HIDDEN_DIM, &actor.head_aim_mode.w, 2, Some((&mut self.d_aim_hid, Accum::Replace)), gw, gb);
         }
         {
             let wl = actor.head_aim_ang.w.len();
@@ -2363,6 +2437,8 @@ impl ActorWorkspace {
             let (gw, gb) = grads[offs.head_aim_dist..offs.head_aux].split_at_mut(wl);
             gemm_bwd(&self.aim_hid, &self.d_dist, m, AIM_HIDDEN_DIM, &actor.head_aim_dist.w, N_DIST_BINS, Some(&mut self.d_aim_hid), gw, gb);
         }
+        let one = f32x8::ONE;
+        let simd_aim = AIM_HIDDEN_DIM & !7;
         for s in 0..m {
             let off = s * AIM_HIDDEN_DIM;
             if !aim_active_fn(s) {
@@ -2370,11 +2446,23 @@ impl ActorWorkspace {
                 continue;
             }
             let ra = (aim_rune_acts(s) as usize).min(RUNE_ACTION_COUNT - 1);
-            let emb_off = ra * AIM_HIDDEN_DIM;
-            for k in 0..AIM_HIDDEN_DIM {
+            let emb_off = offs.aim_rune_emb + ra * AIM_HIDDEN_DIM;
+            let mut k = 0;
+            while k < simd_aim {
+                let vp = f32x8::new(self.aim_hid_pre[off + k..off + k + 8].try_into().unwrap());
+                let vd = f32x8::new(self.d_aim_hid[off + k..off + k + 8].try_into().unwrap());
+                let vs = sigmoid_x8(vp);
+                let vg = vd * (vs * (one + vp * (one - vs)));
+                let ve = f32x8::new(grads[emb_off + k..emb_off + k + 8].try_into().unwrap());
+                self.d_aim_ctx_pre[off + k..off + k + 8].copy_from_slice(&vg.to_array());
+                grads[emb_off + k..emb_off + k + 8].copy_from_slice(&(ve + vg).to_array());
+                k += 8;
+            }
+            while k < AIM_HIDDEN_DIM {
                 let g = self.d_aim_hid[off + k] * silu_grad(self.aim_hid_pre[off + k]);
                 self.d_aim_ctx_pre[off + k] = g;
-                grads[offs.aim_rune_emb + emb_off + k] += g;
+                grads[emb_off + k] += g;
+                k += 1;
             }
         }
 
@@ -2402,6 +2490,8 @@ impl ActorWorkspace {
             let wl = actor.head_aux.w.len();
             let (gw, gb) = grads[offs.head_aux..offs.total].split_at_mut(wl);
             gemm_bwd(&self.feat, &self.d_aux, m, ACTOR_GRU_DIM, &actor.head_aux.w, AUX_DIM, Some(&mut self.d_feat), gw, gb);
+        } else {
+            grads[offs.head_aux..offs.total].fill(0.0);
         }
 
         // Final Head RMSNorm (feat = rms_norm(r2)) -> d_r2
@@ -3379,8 +3469,8 @@ impl SpatialGRUActorCritic {
                 let end = (start + mb).min(n);
                 let m = end - start;
                 let inv_c = 1.0 / m as f32;
-                grads_a.fill(0.0);
-                grads_c.fill(0.0);
+                zero_actor_accum_grads(&mut grads_a, &a_offs);
+                zero_critic_accum_grads(&mut grads_c, &c_offs);
 
                 for s in 0..m {
                     let smp = &samples[indices[start + s]];
@@ -3401,12 +3491,12 @@ impl SpatialGRUActorCritic {
                     m,
                 );
                 a_ws.d_aim_mode.resize(m * 2, 0.0);
-                a_ws.d_rel_ang.resize(m * N_REL_ANG_BINS, 0.0);
-                a_ws.d_ego_ang.resize(m * N_EGO_ANG_BINS, 0.0);
+                ensure_len_f32(&mut a_ws.d_rel_ang, m * N_REL_ANG_BINS);
+                ensure_len_f32(&mut a_ws.d_ego_ang, m * N_EGO_ANG_BINS);
                 a_ws.d_dist.resize(m * N_DIST_BINS, 0.0);
                 a_ws.d_move.resize(m * 3, 0.0);
                 a_ws.d_jump.resize(m * 2, 0.0);
-                a_ws.d_rune.resize(m * RUNE_ACTION_COUNT, 0.0);
+                ensure_len_f32(&mut a_ws.d_rune, m * RUNE_ACTION_COUNT);
 
                 a_ws.d_rune[..m * RUNE_ACTION_COUNT].fill(0.0);
                 a_ws.d_rel_ang[..m * N_REL_ANG_BINS].fill(0.0);
@@ -3748,8 +3838,8 @@ impl SpatialGRUActorCritic {
                     let end = (start + mb).min(n);
                     let m = end - start;
                     let count = m as f32;
-                    grads_a[..a_offs.total].fill(0.0);
-                    grads_c[..c_offs.total].fill(0.0);
+                    zero_actor_accum_grads(&mut grads_a[..a_offs.total], &a_offs);
+                    zero_critic_accum_grads(&mut grads_c[..c_offs.total], &c_offs);
 
                     for s in 0..m {
                         let tr = &batch[start + s];
@@ -4361,6 +4451,17 @@ fn gemm_bwd(
 }
 
 #[inline]
+fn zero_actor_accum_grads(grads: &mut [f32], offs: &ActorOffsets) {
+    grads[offs.enc.buf_emb..offs.enc.end].fill(0.0);
+    grads[offs.aim_rune_emb..offs.head_aim_mode].fill(0.0);
+}
+
+#[inline]
+fn zero_critic_accum_grads(grads: &mut [f32], offs: &CriticOffsets) {
+    grads[offs.enc.buf_emb..offs.enc.end].fill(0.0);
+}
+
+#[inline]
 fn gemm_bwd_accum(
     x: &[f32],
     dy: &[f32],
@@ -4375,7 +4476,8 @@ fn gemm_bwd_accum(
     let xm = MatRef::from_row_major_slice(&x[..m * in_d], m, in_d);
     let dym = MatRef::from_row_major_slice(&dy[..m * out_d], m, out_d);
     let gwm = MatMut::from_row_major_slice_mut(&mut gw[..out_d * in_d], out_d, in_d);
-    matmul(gwm, Accum::Add, dym.transpose(), xm, 1.0_f32, Par::Seq);
+    matmul(gwm, Accum::Replace, dym.transpose(), xm, 1.0_f32, Par::Seq);
+    gb.fill(0.0);
     let simd = out_d & !7;
     for s in 0..m {
         let row = &dy[s * out_d..(s + 1) * out_d];

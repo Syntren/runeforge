@@ -85,6 +85,8 @@ pub struct ElementalFields {
     pub visited_stamp: Vec<u32>,
     pub current_stamp: u32,
     pub cell_flags: Vec<u8>,
+    pub active_fidxs: Vec<u16>,
+    pub dense_reset: bool,
     pub spawn_scratch: Vec<Particle>,
 }
 
@@ -115,6 +117,8 @@ impl ElementalFields {
             visited_stamp: vec![0; n],
             current_stamp: 1,
             cell_flags: vec![0u8; n],
+            active_fidxs: Vec::with_capacity(4096),
+            dense_reset: false,
             spawn_scratch: Vec::with_capacity(256),
         }
     }
@@ -282,32 +286,39 @@ impl ElementalFields {
         let tp = &mut self.temp[..n];
         let st = &mut self.steam[..n];
 
-        let mut i = 0;
-        while i < n {
-            let v_wx = f32x8::new([wx[i], wx[i+1], wx[i+2], wx[i+3], wx[i+4], wx[i+5], wx[i+6], wx[i+7]]);
-            let v_wy = f32x8::new([wy[i], wy[i+1], wy[i+2], wy[i+3], wy[i+4], wy[i+5], wy[i+6], wy[i+7]]);
-            let v_pr = f32x8::new([pr[i], pr[i+1], pr[i+2], pr[i+3], pr[i+4], pr[i+5], pr[i+6], pr[i+7]]);
-            let v_tp = f32x8::new([tp[i], tp[i+1], tp[i+2], tp[i+3], tp[i+4], tp[i+5], tp[i+6], tp[i+7]]);
-            let v_st = f32x8::new([st[i], st[i+1], st[i+2], st[i+3], st[i+4], st[i+5], st[i+6], st[i+7]]);
+        let damp_row = |fy: usize, wx: &mut [f32], wy: &mut [f32], pr: &mut [f32], tp: &mut [f32], st: &mut [f32]| {
+            let base = fy * FIELD_W;
+            let mut i = base;
+            let end = base + FIELD_W;
+            while i < end {
+                let v_wx = f32x8::new(wx[i..i + 8].try_into().unwrap());
+                let v_wy = f32x8::new(wy[i..i + 8].try_into().unwrap());
+                let v_pr = f32x8::new(pr[i..i + 8].try_into().unwrap());
+                let v_tp = f32x8::new(tp[i..i + 8].try_into().unwrap());
+                let v_st = f32x8::new(st[i..i + 8].try_into().unwrap());
 
-            let n_wx = v_wx * damp_w + w_add;
-            let excess_t = (v_tp - t_thresh).max(zero);
-            let n_wy = v_wy * damp_w - excess_t * t_lift - v_st * s_lift;
-            let n_pr = v_pr * damp_p;
-            let n_tp = v_tp + (t_amb - v_tp) * t_cool;
-            let n_st = v_st * damp_s;
+                let n_wx = v_wx * damp_w + w_add;
+                let excess_t = (v_tp - t_thresh).max(zero);
+                let n_wy = v_wy * damp_w - excess_t * t_lift - v_st * s_lift;
+                let n_pr = v_pr * damp_p;
+                let n_tp = v_tp + (t_amb - v_tp) * t_cool;
+                let n_st = v_st * damp_s;
 
-            wx[i..i+8].copy_from_slice(&n_wx.to_array());
-            wy[i..i+8].copy_from_slice(&n_wy.to_array());
-            pr[i..i+8].copy_from_slice(&n_pr.to_array());
-            tp[i..i+8].copy_from_slice(&n_tp.to_array());
-            st[i..i+8].copy_from_slice(&n_st.to_array());
-            i += 8;
-        }
+                wx[i..i + 8].copy_from_slice(&n_wx.to_array());
+                wy[i..i + 8].copy_from_slice(&n_wy.to_array());
+                pr[i..i + 8].copy_from_slice(&n_pr.to_array());
+                tp[i..i + 8].copy_from_slice(&n_tp.to_array());
+                st[i..i + 8].copy_from_slice(&n_st.to_array());
+                i += 8;
+            }
+        };
 
-        // Vectorized pressure gradient -> wind shockwave propagation
+        // Row-pipelined damping + pressure gradient: keeps pr/wx/wy L1-resident across both passes.
+        damp_row(0, wx, wy, pr, tp, st);
+        damp_row(1, wx, wy, pr, tp, st);
         let p_scale = f32x8::splat(1.4 * dt);
         for fy in 1..(FIELD_H - 1) {
+            damp_row(fy + 1, wx, wy, pr, tp, st);
             let row = fy * FIELD_W;
             let mut fx = 1;
             while fx + 8 < FIELD_W - 1 {
@@ -351,46 +362,122 @@ impl ElementalFields {
         const F_WATER: u8 = 4;
         const F_ICE: u8 = 8;
         const F_LAVA: u8 = 16;
+        const F_TRACKED: u8 = 0x80;
 
         // Branchless physics LUT indexed by ParticleKind as usize (includes Debris = 9)
         const GRAV_LUT: [f32; 10] = [720.0, 680.0, 640.0, -120.0, -165.0, -160.0, 520.0, -40.0, 200.0, 820.0];
         const WIND_LUT: [f32; 10] = [0.42, 0.36, 0.20, 1.10, 1.15, 1.25, 0.55, 1.05, 0.65, 0.35];
         const DRAG_LUT: [f32; 10] = [0.986, 0.986, 0.972, 0.965, 0.972, 0.955, 0.990, 0.970, 0.950, 0.992];
 
-        self.water_density.fill(0);
-        self.acid_density.fill(0);
-        self.lava_density.fill(0);
-        self.fire_density.fill(0);
-        self.blue_fire_density.fill(0);
-        self.cell_flags.fill(0);
+        if self.dense_reset {
+            self.water_density.fill(0);
+            self.acid_density.fill(0);
+            self.lava_density.fill(0);
+            self.fire_density.fill(0);
+            self.blue_fire_density.fill(0);
+            self.cell_flags.fill(0);
+            self.dense_reset = false;
+        } else if !self.active_fidxs.is_empty() {
+            for &fidx_u16 in &self.active_fidxs {
+                let fidx = fidx_u16 as usize;
+                self.water_density[fidx] = 0;
+                self.acid_density[fidx] = 0;
+                self.lava_density[fidx] = 0;
+                self.fire_density[fidx] = 0;
+                self.blue_fire_density[fidx] = 0;
+                self.cell_flags[fidx] = 0;
+            }
+            self.active_fidxs.clear();
+        }
         self.spawn_scratch.clear();
 
         let n = self.px.len();
-        for idx in 0..n {
-            let (fx, fy) = Self::field_coords(self.px[idx], self.py[idx]);
-            let fidx = fy * FIELD_W + fx;
-            match self.pkind[idx] {
-                ParticleKind::Water => {
-                    self.cell_flags[fidx] |= F_WATER;
-                    self.water_density[fidx] = self.water_density[fidx].saturating_add(1);
+        if n == 0 {
+            return;
+        }
+        if n > 2800 {
+            self.dense_reset = true;
+            for idx in 0..n {
+                let (fx, fy) = Self::field_coords(self.px[idx], self.py[idx]);
+                let fidx = fy * FIELD_W + fx;
+                match self.pkind[idx] {
+                    ParticleKind::Water => {
+                        self.cell_flags[fidx] |= F_WATER;
+                        self.water_density[fidx] = self.water_density[fidx].saturating_add(1);
+                    }
+                    ParticleKind::Acid => {
+                        self.acid_density[fidx] = self.acid_density[fidx].saturating_add(1);
+                    }
+                    ParticleKind::Lava => {
+                        self.cell_flags[fidx] |= F_LAVA;
+                        self.lava_density[fidx] = self.lava_density[fidx].saturating_add(1);
+                    }
+                    ParticleKind::Fire => {
+                        self.cell_flags[fidx] |= F_FIRE;
+                        self.fire_density[fidx] = self.fire_density[fidx].saturating_add(1);
+                    }
+                    ParticleKind::BlueFire => {
+                        self.cell_flags[fidx] |= F_BLUE;
+                        self.blue_fire_density[fidx] = self.blue_fire_density[fidx].saturating_add(1);
+                    }
+                    ParticleKind::IceShard => self.cell_flags[fidx] |= F_ICE,
+                    _ => {}
                 }
-                ParticleKind::Acid => {
-                    self.acid_density[fidx] = self.acid_density[fidx].saturating_add(1);
+            }
+        } else {
+            for idx in 0..n {
+                let (fx, fy) = Self::field_coords(self.px[idx], self.py[idx]);
+                let fidx = fy * FIELD_W + fx;
+                match self.pkind[idx] {
+                    ParticleKind::Water => {
+                        let cf = self.cell_flags[fidx];
+                        if (cf & F_TRACKED) == 0 {
+                            self.active_fidxs.push(fidx as u16);
+                        }
+                        self.cell_flags[fidx] = cf | F_WATER | F_TRACKED;
+                        self.water_density[fidx] = self.water_density[fidx].saturating_add(1);
+                    }
+                    ParticleKind::Acid => {
+                        let cf = self.cell_flags[fidx];
+                        if (cf & F_TRACKED) == 0 {
+                            self.cell_flags[fidx] = cf | F_TRACKED;
+                            self.active_fidxs.push(fidx as u16);
+                        }
+                        self.acid_density[fidx] = self.acid_density[fidx].saturating_add(1);
+                    }
+                    ParticleKind::Lava => {
+                        let cf = self.cell_flags[fidx];
+                        if (cf & F_TRACKED) == 0 {
+                            self.active_fidxs.push(fidx as u16);
+                        }
+                        self.cell_flags[fidx] = cf | F_LAVA | F_TRACKED;
+                        self.lava_density[fidx] = self.lava_density[fidx].saturating_add(1);
+                    }
+                    ParticleKind::Fire => {
+                        let cf = self.cell_flags[fidx];
+                        if (cf & F_TRACKED) == 0 {
+                            self.active_fidxs.push(fidx as u16);
+                        }
+                        self.cell_flags[fidx] = cf | F_FIRE | F_TRACKED;
+                        self.fire_density[fidx] = self.fire_density[fidx].saturating_add(1);
+                    }
+                    ParticleKind::BlueFire => {
+                        let cf = self.cell_flags[fidx];
+                        if (cf & F_TRACKED) == 0 {
+                            self.active_fidxs.push(fidx as u16);
+                        }
+                        self.cell_flags[fidx] = cf | F_BLUE | F_TRACKED;
+                        self.blue_fire_density[fidx] = self.blue_fire_density[fidx].saturating_add(1);
+                    }
+                    ParticleKind::IceShard => {
+                        let cf = self.cell_flags[fidx];
+                        if (cf & F_TRACKED) == 0 {
+                            self.active_fidxs.push(fidx as u16);
+                        }
+                        self.cell_flags[fidx] = cf | F_ICE | F_TRACKED;
+                    }
+                    _ => {}
                 }
-                ParticleKind::Lava => {
-                    self.cell_flags[fidx] |= F_LAVA;
-                    self.lava_density[fidx] = self.lava_density[fidx].saturating_add(1);
-                }
-                ParticleKind::Fire => {
-                    self.cell_flags[fidx] |= F_FIRE;
-                    self.fire_density[fidx] = self.fire_density[fidx].saturating_add(1);
-                }
-                ParticleKind::BlueFire => {
-                    self.cell_flags[fidx] |= F_BLUE;
-                    self.blue_fire_density[fidx] = self.blue_fire_density[fidx].saturating_add(1);
-                }
-                ParticleKind::IceShard => self.cell_flags[fidx] |= F_ICE,
-                _ => {}
             }
         }
 

@@ -1066,6 +1066,7 @@ struct MinGruBatchWorkspace {
     n_buf: Vec<f32>,
     d_n_pre: Vec<f32>,
     d_z_pre: Vec<f32>,
+    dh_carry: Vec<f32>,
 }
 
 impl Default for MinGruBatchWorkspace {
@@ -1078,7 +1079,15 @@ impl Default for MinGruBatchWorkspace {
             n_buf: Vec::new(),
             d_n_pre: Vec::new(),
             d_z_pre: Vec::new(),
+            dh_carry: Vec::new(),
         }
+    }
+}
+
+#[inline]
+fn ensure_len_f32(v: &mut Vec<f32>, len: usize) {
+    if v.len() < len {
+        v.resize(len, 0.0);
     }
 }
 
@@ -1095,11 +1104,11 @@ impl MinGruBatchWorkspace {
         out_h_new: &mut [f32],
         out_res_stream: &mut [f32],
     ) {
-        self.wz.resize(m * dim, 0.0);
-        self.wn.resize(m * dim, 0.0);
-        self.h_prev.resize(m * dim, 0.0);
-        self.z_buf.resize(m * dim, 0.0);
-        self.n_buf.resize(m * dim, 0.0);
+        ensure_len_f32(&mut self.wz, m * dim);
+        ensure_len_f32(&mut self.wn, m * dim);
+        ensure_len_f32(&mut self.h_prev, m * dim);
+        ensure_len_f32(&mut self.z_buf, m * dim);
+        ensure_len_f32(&mut self.n_buf, m * dim);
 
         gemm_fwd_bias(x_in, m, dim, &cell.w_z.w, &cell.w_z.b, dim, &mut self.wz);
         gemm_fwd_bias(x_in, m, dim, &cell.w_n.w, &cell.w_n.b, dim, &mut self.wn);
@@ -1139,9 +1148,11 @@ impl MinGruBatchWorkspace {
         gw_n: &mut [f32],
         gb_n: &mut [f32],
     ) {
-        self.d_n_pre.resize(m * dim, 0.0);
-        self.d_z_pre.resize(m * dim, 0.0);
-        let mut dh_carry = vec![0.0_f32; dim];
+        ensure_len_f32(&mut self.d_n_pre, m * dim);
+        ensure_len_f32(&mut self.d_z_pre, m * dim);
+        self.dh_carry.resize(dim, 0.0);
+        self.dh_carry.fill(0.0);
+        let dh_carry = &mut self.dh_carry[..dim];
         let mut bptt_len = 0usize;
 
         for s in (0..m).rev() {
@@ -1769,8 +1780,32 @@ struct RolloutBatchScratch {
     critic_ws: CriticWorkspace,
 }
 
+#[derive(Default)]
+struct PpoScratch {
+    advantages: Vec<f32>,
+    returns: Vec<f32>,
+    grads_a: Vec<f32>,
+    grads_c: Vec<f32>,
+    pools: Vec<f32>,
+    scalars: Vec<f32>,
+    rune_bufs: Vec<[u8; RUNE_BUF_SLOTS]>,
+    privs: Vec<[f32; PRIV_CRITIC_DIM]>,
+    h_prev: Vec<f32>,
+    h_prev_c: Vec<f32>,
+    seq_cont: Vec<bool>,
+    bptt_reset: Vec<bool>,
+    a_ws: ActorWorkspace,
+    c_ws: CriticWorkspace,
+    anc_p_rune: Vec<f32>,
+    anc_p_mode: Vec<f32>,
+    anc_p_rel: Vec<f32>,
+    anc_p_ego: Vec<f32>,
+    anc_p_dist: Vec<f32>,
+}
+
 thread_local! {
     static INFER_SCRATCH: RefCell<RolloutBatchScratch> = RefCell::new(RolloutBatchScratch::default());
+    static PPO_SCRATCH: RefCell<PpoScratch> = RefCell::new(PpoScratch::default());
 }
 
 impl ActorWorkspace {
@@ -3294,88 +3329,174 @@ impl SpatialGRUActorCritic {
         self.critic.adam_m.resize(c_offs.total, 0.0);
         self.critic.adam_v.resize(c_offs.total, 0.0);
 
-        let mut advantages = vec![0.0_f32; n];
-        let mut returns = vec![0.0_f32; n];
-        if batch.iter().all(|tr| tr.precomputed_gae) {
-            for t in 0..n {
-                advantages[t] = batch[t].advantage;
-                returns[t] = batch[t].ret;
+        let mut upd_stats = PpoStats::default();
+        PPO_SCRATCH.with(|cell| {
+            let mut sc = cell.borrow_mut();
+            let PpoScratch {
+                advantages,
+                returns,
+                grads_a,
+                grads_c,
+                pools,
+                scalars,
+                rune_bufs,
+                privs,
+                h_prev,
+                h_prev_c,
+                seq_cont,
+                bptt_reset,
+                a_ws,
+                c_ws,
+                anc_p_rune,
+                anc_p_mode,
+                anc_p_rel,
+                anc_p_ego,
+                anc_p_dist,
+            } = &mut *sc;
+
+            ensure_len_f32(advantages, n);
+            ensure_len_f32(returns, n);
+            let adv_s = &mut advantages[..n];
+            let ret_s = &mut returns[..n];
+            if batch.iter().all(|tr| tr.precomputed_gae) {
+                for t in 0..n {
+                    adv_s[t] = batch[t].advantage;
+                    ret_s[t] = batch[t].ret;
+                }
+            } else {
+                let mut gae = 0.0_f32;
+                for t in (0..n).rev() {
+                    let is_term = batch[t].terminated || (batch[t].done && !batch[t].truncated);
+                    let is_trunc = batch[t].truncated && !is_term;
+                    let boundary = is_term || is_trunc;
+                    let next_val = if is_term {
+                        0.0
+                    } else if is_trunc {
+                        batch[t].bootstrap_value
+                    } else if t + 1 < n {
+                        batch[t + 1].value
+                    } else {
+                        batch[t].bootstrap_value
+                    };
+                    let cont = if boundary { 0.0 } else { 1.0 };
+                    let delta = batch[t].reward + cfg.gamma * next_val - batch[t].value;
+                    gae = delta + cfg.gamma * cfg.gae_lambda * cont * gae;
+                    adv_s[t] = gae;
+                    ret_s[t] = gae + batch[t].value;
+                }
             }
-        } else {
-            let mut gae = 0.0_f32;
-            for t in (0..n).rev() {
-                let is_term = batch[t].terminated || (batch[t].done && !batch[t].truncated);
-                let is_trunc = batch[t].truncated && !is_term;
-                let boundary = is_term || is_trunc;
-                let next_val = if is_term {
-                    0.0
-                } else if is_trunc {
-                    batch[t].bootstrap_value
-                } else if t + 1 < n {
-                    batch[t + 1].value
-                } else {
-                    batch[t].bootstrap_value
-                };
-                let cont = if boundary { 0.0 } else { 1.0 };
-                let delta = batch[t].reward + cfg.gamma * next_val - batch[t].value;
-                gae = delta + cfg.gamma * cfg.gae_lambda * cont * gae;
-                advantages[t] = gae;
-                returns[t] = gae + batch[t].value;
+            let mean_adv = adv_s.iter().sum::<f32>() / (n as f32);
+            let var_adv = adv_s
+                .iter()
+                .map(|a| (a - mean_adv).powi(2))
+                .sum::<f32>()
+                / (n as f32);
+            let std_adv = var_adv.sqrt().max(1e-6);
+            for a in adv_s.iter_mut() {
+                *a = (*a - mean_adv) / std_adv;
             }
-        }
-        let mean_adv = advantages.iter().sum::<f32>() / (n as f32);
-        let var_adv = advantages
-            .iter()
-            .map(|a| (a - mean_adv).powi(2))
-            .sum::<f32>()
-            / (n as f32);
-        let std_adv = var_adv.sqrt().max(1e-6);
-        for a in &mut advantages {
-            *a = (*a - mean_adv) / std_adv;
-        }
 
-        let mb = cfg.minibatch_size.max(32).min(n);
-        let mut grads_a = vec![0.0_f32; a_offs.total];
-        let mut grads_c = vec![0.0_f32; c_offs.total];
+            let mb = cfg.minibatch_size.max(32).min(n);
+            grads_a.resize(a_offs.total, 0.0);
+            grads_c.resize(c_offs.total, 0.0);
 
-        let mut pools = vec![0.0_f32; mb * SPATIAL_POOL_DIM];
-        let mut scalars = vec![0.0_f32; mb * SCALAR_OBS_DIM];
-        let mut rune_bufs = vec![[0u8; RUNE_BUF_SLOTS]; mb];
-        let mut privs = vec![[0.0_f32; PRIV_CRITIC_DIM]; mb];
-        let mut h_prev = vec![0.0_f32; mb * GRU_DIM_V2];
-        let mut h_prev_c = vec![0.0_f32; mb * CRITIC_DIM_V2];
-        let mut seq_cont = vec![false; mb];
-        let mut bptt_reset = vec![false; mb];
+            ensure_len_f32(pools, mb * SPATIAL_POOL_DIM);
+            ensure_len_f32(scalars, mb * SCALAR_OBS_DIM);
+            rune_bufs.resize(mb, [0; RUNE_BUF_SLOTS]);
+            privs.resize(mb, [0.0_f32; PRIV_CRITIC_DIM]);
+            ensure_len_f32(h_prev, mb * GRU_DIM_V2);
+            ensure_len_f32(h_prev_c, mb * CRITIC_DIM_V2);
+            seq_cont.resize(mb, false);
+            bptt_reset.resize(mb, false);
 
-        let mut a_ws = ActorWorkspace::default();
-        let mut c_ws = CriticWorkspace::default();
+            self.ppo_step_count = self.ppo_step_count.saturating_add(1);
+            let kl_w = if self.kl_anchor.is_some() && self.ppo_step_count <= 360 {
+                0.022 * (1.0 - ((self.ppo_step_count - 1) as f32) / 360.0)
+            } else {
+                0.0
+            };
+            if self.ppo_step_count > 360 && self.kl_anchor.is_some() {
+                self.kl_anchor = None;
+            }
+            let has_kl_anchor = kl_w > 1e-6 && self.kl_anchor.is_some();
+            if has_kl_anchor {
+                if let Some(ref anchor) = self.kl_anchor {
+                    ensure_len_f32(anc_p_rune, n * RUNE_ACTION_COUNT);
+                    ensure_len_f32(anc_p_mode, n * 2);
+                    ensure_len_f32(anc_p_rel, n * N_REL_ANG_BINS);
+                    ensure_len_f32(anc_p_ego, n * N_EGO_ANG_BINS);
+                    ensure_len_f32(anc_p_dist, n * N_DIST_BINS);
+                    let mut start = 0;
+                    while start < n {
+                        let end = (start + mb).min(n);
+                        let m = end - start;
+                        for s in 0..m {
+                            let tr = &batch[start + s];
+                            pools[s * SPATIAL_POOL_DIM..(s + 1) * SPATIAL_POOL_DIM]
+                                .copy_from_slice(&tr.spatial_pool);
+                            scalars[s * SCALAR_OBS_DIM..(s + 1) * SCALAR_OBS_DIM]
+                                .copy_from_slice(&tr.scalar);
+                            rune_bufs[s] = tr.rune_buf_ids;
+                            h_prev[s * GRU_DIM_V2..(s + 1) * GRU_DIM_V2].copy_from_slice(&tr.h_prev);
+                            seq_cont[s] = if s > 0 {
+                                let p = &batch[start + s - 1];
+                                !(p.done || p.terminated || p.truncated)
+                            } else {
+                                false
+                            };
+                        }
+                        let tr_ref = anchor.as_trunk_ref();
+                        a_ws.forward_trunk(tr_ref, pools, scalars, rune_bufs, h_prev, Some(&seq_cont[..m]), m);
+                        a_ws.forward_aim_heads(tr_ref, |s| batch[start + s].action.rune_act, m);
+                        for s in 0..m {
+                            let idx = start + s;
+                            let tr = &batch[idx];
+                            let lr_arr: &[f32; RUNE_ACTION_COUNT] = a_ws.l_rune
+                                [s * RUNE_ACTION_COUNT..(s + 1) * RUNE_ACTION_COUNT]
+                                .try_into()
+                                .unwrap();
+                            let pm = softmax_masked_47(lr_arr, &tr.mask.rune);
+                            anc_p_rune[idx * RUNE_ACTION_COUNT..(idx + 1) * RUNE_ACTION_COUNT]
+                                .copy_from_slice(&pm);
+                            let p_m = softmax2([a_ws.l_aim_mode[s * 2], a_ws.l_aim_mode[s * 2 + 1]]);
+                            anc_p_mode[idx * 2..idx * 2 + 2].copy_from_slice(&p_m);
+                            let p_r = softmax_fixed::<N_REL_ANG_BINS>(
+                                &a_ws.l_rel_ang[s * N_REL_ANG_BINS..(s + 1) * N_REL_ANG_BINS],
+                            );
+                            anc_p_rel[idx * N_REL_ANG_BINS..(idx + 1) * N_REL_ANG_BINS]
+                                .copy_from_slice(&p_r);
+                            let p_e = softmax_fixed::<N_EGO_ANG_BINS>(
+                                &a_ws.l_ego_ang[s * N_EGO_ANG_BINS..(s + 1) * N_EGO_ANG_BINS],
+                            );
+                            anc_p_ego[idx * N_EGO_ANG_BINS..(idx + 1) * N_EGO_ANG_BINS]
+                                .copy_from_slice(&p_e);
+                            let p_d = softmax_fixed::<N_DIST_BINS>(
+                                &a_ws.l_dist[s * N_DIST_BINS..(s + 1) * N_DIST_BINS],
+                            );
+                            anc_p_dist[idx * N_DIST_BINS..(idx + 1) * N_DIST_BINS].copy_from_slice(&p_d);
+                        }
+                        start = end;
+                    }
+                }
+            }
 
-        // Decaying Anti-Forgetting KL-to-BC Prior (`0.022 -> 0.0` over 360 PPO updates, cached ONCE before epochs)
-        self.ppo_step_count = self.ppo_step_count.saturating_add(1);
-        let kl_w = if self.kl_anchor.is_some() && self.ppo_step_count <= 360 {
-            0.022 * (1.0 - ((self.ppo_step_count - 1) as f32) / 360.0)
-        } else {
-            0.0
-        };
-        if self.ppo_step_count > 360 && self.kl_anchor.is_some() {
-            self.kl_anchor = None;
-        }
-        let mut anc_p_rune = Vec::new();
-        let mut anc_p_mode = Vec::new();
-        let mut anc_p_rel = Vec::new();
-        let mut anc_p_ego = Vec::new();
-        let mut anc_p_dist = Vec::new();
-        if kl_w > 1e-6 {
-            if let Some(ref anchor) = self.kl_anchor {
-                anc_p_rune.resize(n * RUNE_ACTION_COUNT, 0.0);
-                anc_p_mode.resize(n * 2, 0.0);
-                anc_p_rel.resize(n * N_REL_ANG_BINS, 0.0);
-                anc_p_ego.resize(n * N_EGO_ANG_BINS, 0.0);
-                anc_p_dist.resize(n * N_DIST_BINS, 0.0);
+            let mut total_ploss = 0.0_f32;
+            let mut total_vloss = 0.0_f32;
+            let mut total_ent = 0.0_f32;
+            let mut total_gnorm = 0.0_f32;
+            let mut updates = 0usize;
+
+            'epochs: for _epoch in 0..cfg.epochs {
+                let mut epoch_kl_sum = 0.0_f32;
+                let mut epoch_kl_cnt = 0usize;
                 let mut start = 0;
                 while start < n {
                     let end = (start + mb).min(n);
                     let m = end - start;
+                    let count = m as f32;
+                    grads_a[..a_offs.total].fill(0.0);
+                    grads_c[..c_offs.total].fill(0.0);
+
                     for s in 0..m {
                         let tr = &batch[start + s];
                         pools[s * SPATIAL_POOL_DIM..(s + 1) * SPATIAL_POOL_DIM]
@@ -3383,145 +3504,60 @@ impl SpatialGRUActorCritic {
                         scalars[s * SCALAR_OBS_DIM..(s + 1) * SCALAR_OBS_DIM]
                             .copy_from_slice(&tr.scalar);
                         rune_bufs[s] = tr.rune_buf_ids;
+                        privs[s] = tr.priv_critic;
                         h_prev[s * GRU_DIM_V2..(s + 1) * GRU_DIM_V2].copy_from_slice(&tr.h_prev);
+                        h_prev_c[s * CRITIC_DIM_V2..(s + 1) * CRITIC_DIM_V2]
+                            .copy_from_slice(&tr.h_prev_critic);
                         seq_cont[s] = if s > 0 {
                             let p = &batch[start + s - 1];
                             !(p.done || p.terminated || p.truncated)
                         } else {
                             false
                         };
+                        bptt_reset[s] = tr.done || tr.terminated || tr.truncated;
                     }
-                    let tr_ref = anchor.as_trunk_ref();
-                    a_ws.forward_trunk(tr_ref, &pools, &scalars, &rune_bufs, &h_prev, Some(&seq_cont[..m]), m);
-                    a_ws.forward_aim_heads(tr_ref, |s| batch[start + s].action.rune_act, m);
-                    for s in 0..m {
-                        let idx = start + s;
-                        let tr = &batch[idx];
-                        let lr_arr: &[f32; RUNE_ACTION_COUNT] = a_ws.l_rune
-                            [s * RUNE_ACTION_COUNT..(s + 1) * RUNE_ACTION_COUNT]
-                            .try_into()
-                            .unwrap();
-                        let pm = softmax_masked_47(lr_arr, &tr.mask.rune);
-                        anc_p_rune[idx * RUNE_ACTION_COUNT..(idx + 1) * RUNE_ACTION_COUNT]
-                            .copy_from_slice(&pm);
-                        let p_m = softmax2([a_ws.l_aim_mode[s * 2], a_ws.l_aim_mode[s * 2 + 1]]);
-                        anc_p_mode[idx * 2..idx * 2 + 2].copy_from_slice(&p_m);
-                        let p_r = softmax_fixed::<N_REL_ANG_BINS>(
-                            &a_ws.l_rel_ang[s * N_REL_ANG_BINS..(s + 1) * N_REL_ANG_BINS],
-                        );
-                        anc_p_rel[idx * N_REL_ANG_BINS..(idx + 1) * N_REL_ANG_BINS]
-                            .copy_from_slice(&p_r);
-                        let p_e = softmax_fixed::<N_EGO_ANG_BINS>(
-                            &a_ws.l_ego_ang[s * N_EGO_ANG_BINS..(s + 1) * N_EGO_ANG_BINS],
-                        );
-                        anc_p_ego[idx * N_EGO_ANG_BINS..(idx + 1) * N_EGO_ANG_BINS]
-                            .copy_from_slice(&p_e);
-                        let p_d = softmax_fixed::<N_DIST_BINS>(
-                            &a_ws.l_dist[s * N_DIST_BINS..(s + 1) * N_DIST_BINS],
-                        );
-                        anc_p_dist[idx * N_DIST_BINS..(idx + 1) * N_DIST_BINS].copy_from_slice(&p_d);
-                    }
-                    start = end;
-                }
-            }
-        }
 
-        let mut total_ploss = 0.0_f32;
-        let mut total_vloss = 0.0_f32;
-        let mut total_ent = 0.0_f32;
-        let mut total_gnorm = 0.0_f32;
-        let mut updates = 0usize;
+                    let actor_ref = self.as_trunk_ref();
+                    a_ws.forward_trunk(
+                        actor_ref,
+                        pools,
+                        scalars,
+                        rune_bufs,
+                        h_prev,
+                        Some(&seq_cont[..m]),
+                        m,
+                    );
+                    a_ws.forward_aim_heads(actor_ref, |s| batch[start + s].action.rune_act, m);
+                    ensure_len_f32(&mut a_ws.l_aux, m * AUX_DIM);
+                    gemm_fwd_bias(
+                        &a_ws.feat,
+                        m,
+                        ACTOR_GRU_DIM,
+                        &self.head_aux.w,
+                        &self.head_aux.b,
+                        AUX_DIM,
+                        &mut a_ws.l_aux,
+                    );
 
-        'epochs: for _epoch in 0..cfg.epochs {
-            let mut epoch_kl_sum = 0.0_f32;
-            let mut epoch_kl_cnt = 0usize;
-            let mut start = 0;
-            while start < n {
-                let end = (start + mb).min(n);
-                let m = end - start;
-                let count = m as f32;
-                grads_a.fill(0.0);
-                grads_c.fill(0.0);
+                    ensure_len_f32(&mut a_ws.d_aim_mode, m * 2);
+                    ensure_len_f32(&mut a_ws.d_rel_ang, m * N_REL_ANG_BINS);
+                    ensure_len_f32(&mut a_ws.d_ego_ang, m * N_EGO_ANG_BINS);
+                    ensure_len_f32(&mut a_ws.d_dist, m * N_DIST_BINS);
+                    ensure_len_f32(&mut a_ws.d_move, m * 3);
+                    ensure_len_f32(&mut a_ws.d_jump, m * 2);
+                    ensure_len_f32(&mut a_ws.d_rune, m * RUNE_ACTION_COUNT);
+                    ensure_len_f32(&mut a_ws.d_aux, m * AUX_DIM);
 
-                for s in 0..m {
-                    let tr = &batch[start + s];
-                    pools[s * SPATIAL_POOL_DIM..(s + 1) * SPATIAL_POOL_DIM]
-                        .copy_from_slice(&tr.spatial_pool);
-                    scalars[s * SCALAR_OBS_DIM..(s + 1) * SCALAR_OBS_DIM]
-                        .copy_from_slice(&tr.scalar);
-                    rune_bufs[s] = tr.rune_buf_ids;
-                    privs[s] = tr.priv_critic;
-                    h_prev[s * GRU_DIM_V2..(s + 1) * GRU_DIM_V2].copy_from_slice(&tr.h_prev);
-                    h_prev_c[s * CRITIC_DIM_V2..(s + 1) * CRITIC_DIM_V2]
-                        .copy_from_slice(&tr.h_prev_critic);
-                    seq_cont[s] = if s > 0 {
-                        let p = &batch[start + s - 1];
-                        !(p.done || p.terminated || p.truncated)
-                    } else {
-                        false
-                    };
-                    bptt_reset[s] = tr.done || tr.terminated || tr.truncated;
-                }
+                    a_ws.d_aim_mode[..m * 2].fill(0.0);
+                    a_ws.d_rel_ang[..m * N_REL_ANG_BINS].fill(0.0);
+                    a_ws.d_ego_ang[..m * N_EGO_ANG_BINS].fill(0.0);
+                    a_ws.d_dist[..m * N_DIST_BINS].fill(0.0);
+                    a_ws.d_move[..m * 3].fill(0.0);
+                    a_ws.d_jump[..m * 2].fill(0.0);
+                    a_ws.d_rune[..m * RUNE_ACTION_COUNT].fill(0.0);
+                    a_ws.d_aux[..m * AUX_DIM].fill(0.0);
 
-                // === 1. ACTOR FORWARD + BACKWARD (isolated from Critic gradients) ===
-                let actor_ref = self.as_trunk_ref();
-                a_ws.forward_trunk(
-                    actor_ref,
-                    &pools,
-                    &scalars,
-                    &rune_bufs,
-                    &h_prev,
-                    Some(&seq_cont[..m]),
-                    m,
-                );
-                a_ws.forward_aim_heads(actor_ref, |s| batch[start + s].action.rune_act, m);
-                a_ws.l_aux.resize(m * AUX_DIM, 0.0);
-                gemm_fwd_bias(
-                    &a_ws.feat,
-                    m,
-                    ACTOR_GRU_DIM,
-                    &self.head_aux.w,
-                    &self.head_aux.b,
-                    AUX_DIM,
-                    &mut a_ws.l_aux,
-                );
-
-                a_ws.d_aim_mode.resize(m * 2, 0.0);
-                a_ws.d_rel_ang.resize(m * N_REL_ANG_BINS, 0.0);
-                a_ws.d_ego_ang.resize(m * N_EGO_ANG_BINS, 0.0);
-                a_ws.d_dist.resize(m * N_DIST_BINS, 0.0);
-                a_ws.d_move.resize(m * 3, 0.0);
-                a_ws.d_jump.resize(m * 2, 0.0);
-                a_ws.d_rune.resize(m * RUNE_ACTION_COUNT, 0.0);
-                a_ws.d_aux.resize(m * AUX_DIM, 0.0);
-
-                a_ws.d_aim_mode[..m * 2].fill(0.0);
-                a_ws.d_rel_ang[..m * N_REL_ANG_BINS].fill(0.0);
-                a_ws.d_ego_ang[..m * N_EGO_ANG_BINS].fill(0.0);
-                a_ws.d_dist[..m * N_DIST_BINS].fill(0.0);
-                a_ws.d_move[..m * 3].fill(0.0);
-                a_ws.d_jump[..m * 2].fill(0.0);
-                a_ws.d_rune[..m * RUNE_ACTION_COUNT].fill(0.0);
-                a_ws.d_aux[..m * AUX_DIM].fill(0.0);
-
-                let mut aux_valid_cnt = 0usize;
-                for s in 0..m {
-                    let idx = start + s;
-                    let tr = &batch[idx];
-                    if !(tr.done || tr.terminated || tr.truncated)
-                        && idx + 1 < n
-                        && tr.scalar[OPP_BASE + 9].abs() > 0.5
-                        && batch[idx + 1].scalar[OPP_BASE + 9].abs() > 0.5
-                    {
-                        aux_valid_cnt += 1;
-                    }
-                }
-                let aux_w = if aux_valid_cnt > 0 {
-                    0.08 / (aux_valid_cnt as f32)
-                } else {
-                    0.0
-                };
-                if aux_w > 0.0 {
+                    let mut aux_valid_cnt = 0usize;
                     for s in 0..m {
                         let idx = start + s;
                         let tr = &batch[idx];
@@ -3530,277 +3566,291 @@ impl SpatialGRUActorCritic {
                             && tr.scalar[OPP_BASE + 9].abs() > 0.5
                             && batch[idx + 1].scalar[OPP_BASE + 9].abs() > 0.5
                         {
-                            let nxt = &batch[idx + 1];
-                            let tgt = [
-                                ((nxt.scalar[OPP_BASE] - tr.scalar[OPP_BASE]) * 10.0).clamp(-1.5, 1.5),
-                                ((nxt.scalar[OPP_BASE + 1] - tr.scalar[OPP_BASE + 1]) * 10.0).clamp(-1.5, 1.5),
-                                nxt.scalar[OPP_BASE + 2],
-                                nxt.scalar[OPP_BASE + 3],
-                                tr.step_dmg_signal,
-                            ];
-                            let pred = &a_ws.l_aux[s * AUX_DIM..(s + 1) * AUX_DIM];
-                            for k in 0..AUX_DIM {
-                                a_ws.d_aux[s * AUX_DIM + k] = (pred[k] - tgt[k]).clamp(-1.0, 1.0) * aux_w;
-                            }
+                            aux_valid_cnt += 1;
                         }
                     }
-                }
-
-                let ent_w_move = -cfg.entropy_coef / count;
-                let inv_ln_rune = 1.0 / (RUNE_ACTION_COUNT as f32).ln();
-                let aim_active_cnt = (0..m).filter(|&s| batch[start + s].aim_active).count();
-                let aim_scale = if aim_active_cnt > 0 {
-                    (count / (aim_active_cnt as f32)).min(12.0)
-                } else {
-                    1.0
-                };
-                let mut mb_ploss = 0.0_f32;
-                let mut mb_ent = 0.0_f32;
-
-                for s in 0..m {
-                    let tr = &batch[start + s];
-                    let adv = advantages[start + s];
-                    let p_mode = softmax2([a_ws.l_aim_mode[s * 2], a_ws.l_aim_mode[s * 2 + 1]]);
-                    let p_rel = softmax_fixed::<N_REL_ANG_BINS>(
-                        &a_ws.l_rel_ang[s * N_REL_ANG_BINS..(s + 1) * N_REL_ANG_BINS],
-                    );
-                    let p_ego = softmax_fixed::<N_EGO_ANG_BINS>(
-                        &a_ws.l_ego_ang[s * N_EGO_ANG_BINS..(s + 1) * N_EGO_ANG_BINS],
-                    );
-                    let p_dist = softmax_fixed::<N_DIST_BINS>(
-                        &a_ws.l_dist[s * N_DIST_BINS..(s + 1) * N_DIST_BINS],
-                    );
-                    let p_move = softmax3(
-                        [a_ws.l_move[s * 3], a_ws.l_move[s * 3 + 1], a_ws.l_move[s * 3 + 2]],
-                        &[true, true, true],
-                    );
-                    let p_jump = softmax2([a_ws.l_jump[s * 2], a_ws.l_jump[s * 2 + 1]]);
-                    let lr_arr: &[f32; RUNE_ACTION_COUNT] = a_ws.l_rune
-                        [s * RUNE_ACTION_COUNT..(s + 1) * RUNE_ACTION_COUNT]
-                        .try_into()
-                        .unwrap();
-                    let p_rune = softmax_masked_47(lr_arr, &tr.mask.rune);
-
-                    let mut new_lp = p_move[tr.action.move_dir as usize].max(1e-8).ln()
-                        + p_jump[tr.action.jump as usize].max(1e-8).ln()
-                        + p_rune[tr.action.rune_act as usize].max(1e-8).ln();
-                    if tr.aim_active {
-                        new_lp += p_mode[(tr.aim_mode as usize).min(1)].max(1e-8).ln()
-                            + if tr.aim_mode == 0 {
-                                p_rel[(tr.aim_ang_bin as usize).min(N_REL_ANG_BINS - 1)]
-                                    .max(1e-8)
-                                    .ln()
-                            } else {
-                                p_ego[(tr.aim_ang_bin as usize).min(N_EGO_ANG_BINS - 1)]
-                                    .max(1e-8)
-                                    .ln()
-                            }
-                            + p_dist[(tr.aim_dist_bin as usize).min(N_DIST_BINS - 1)]
-                                .max(1e-8)
-                                .ln();
-                    }
-
-                    let log_ratio = (new_lp - tr.log_prob).clamp(-10.0, 10.0);
-                    let ratio = log_ratio.exp();
-                    epoch_kl_sum += (ratio - 1.0) - log_ratio;
-                    epoch_kl_cnt += 1;
-
-                    let surr1 = ratio * adv;
-                    let surr2 = ratio.clamp(1.0 - cfg.clip_eps, 1.0 + cfg.clip_eps) * adv;
-                    let clipped = (adv >= 0.0 && ratio > 1.0 + cfg.clip_eps)
-                        || (adv < 0.0 && ratio < 1.0 - cfg.clip_eps);
-                    mb_ploss += -surr1.min(surr2);
-                    let d_lp = if clipped { 0.0 } else { -ratio * adv / count };
-
-                    mb_ent += entropy_slice(&p_move)
-                        + entropy_slice(&p_jump)
-                        + entropy_slice(&p_rune);
-
-                    if tr.aim_active {
-                        let d_lp_aim = d_lp * aim_scale;
-                        let ent_w_aim = -0.20 * cfg.entropy_coef * aim_scale / count;
-                        cat_logit_grad_slice(
-                            &p_mode,
-                            (tr.aim_mode as usize).min(1),
-                            d_lp_aim,
-                            ent_w_aim,
-                            &mut a_ws.d_aim_mode[s * 2..(s + 1) * 2],
-                        );
-                        cat_logit_grad_slice(
-                            &p_dist,
-                            (tr.aim_dist_bin as usize).min(N_DIST_BINS - 1),
-                            d_lp_aim,
-                            ent_w_aim,
-                            &mut a_ws.d_dist[s * N_DIST_BINS..(s + 1) * N_DIST_BINS],
-                        );
-                        if tr.aim_mode == 0 {
-                            cat_logit_grad_slice(
-                                &p_rel,
-                                (tr.aim_ang_bin as usize).min(N_REL_ANG_BINS - 1),
-                                d_lp_aim,
-                                ent_w_aim,
-                                &mut a_ws.d_rel_ang[s * N_REL_ANG_BINS..(s + 1) * N_REL_ANG_BINS],
-                            );
-                        } else {
-                            cat_logit_grad_slice(
-                                &p_ego,
-                                (tr.aim_ang_bin as usize).min(N_EGO_ANG_BINS - 1),
-                                d_lp_aim,
-                                ent_w_aim,
-                                &mut a_ws.d_ego_ang[s * N_EGO_ANG_BINS..(s + 1) * N_EGO_ANG_BINS],
-                            );
-                        }
-                    }
-
-                    let n_valid_rune = tr.mask.rune.iter().filter(|&&b| b).count();
-                    let ent_w_rune_s = if n_valid_rune <= 3 {
-                        0.0
+                    let aux_w = if aux_valid_cnt > 0 {
+                        0.08 / (aux_valid_cnt as f32)
                     } else {
-                        -(cfg.entropy_coef * (n_valid_rune as f32).ln() * inv_ln_rune) / count
+                        0.0
                     };
-
-                    cat_logit_grad_slice(
-                        &p_move,
-                        tr.action.move_dir as usize,
-                        d_lp,
-                        ent_w_move,
-                        &mut a_ws.d_move[s * 3..(s + 1) * 3],
-                    );
-                    cat_logit_grad_slice(
-                        &p_jump,
-                        tr.action.jump as usize,
-                        d_lp,
-                        ent_w_move,
-                        &mut a_ws.d_jump[s * 2..(s + 1) * 2],
-                    );
-                    let dr = &mut a_ws.d_rune[s * RUNE_ACTION_COUNT..(s + 1) * RUNE_ACTION_COUNT];
-                    cat_logit_grad_slice(&p_rune, tr.action.rune_act as usize, d_lp, 0.0, dr);
-                    if ent_w_rune_s != 0.0 {
-                        // Control+Rune entropy strictly excluding CLEAR (2)
-                        add_conditional_entropy_grad(&p_rune, &tr.mask.rune, 0, Some(2), ent_w_rune_s, dr);
-                    }
-                    // Conditional 44-rune weaving entropy H(p(r | weave)) over slots 3..47 ONLY:
-                    // drives multi-rune repertoire breadth (>=18/44) without adding Wait/Clear/aim jitter.
-                    let n_valid_w = (3..RUNE_ACTION_COUNT).filter(|&i| tr.mask.rune[i]).count();
-                    if n_valid_w >= 4 {
-                        let ent_w_weave = -(0.0415 * (n_valid_w as f32).ln() * inv_ln_rune) / count;
-                        add_conditional_entropy_grad(&p_rune, &tr.mask.rune, 3, None, ent_w_weave, dr);
-                    }
-
-                    if kl_w > 1e-6 && !anc_p_rune.is_empty() {
-                        let idx = start + s;
-                        let q_rune = &anc_p_rune[idx * RUNE_ACTION_COUNT..(idx + 1) * RUNE_ACTION_COUNT];
-                        let kl_r = kl_w / count;
-                        for i in 0..RUNE_ACTION_COUNT {
-                            // Never use BC KL anchor to preserve CLEAR spam (action 2)
-                            if tr.mask.rune[i] && i != 2 {
-                                a_ws.d_rune[s * RUNE_ACTION_COUNT + i] += kl_r * (p_rune[i] - q_rune[i]);
+                    if aux_w > 0.0 {
+                        for s in 0..m {
+                            let idx = start + s;
+                            let tr = &batch[idx];
+                            if !(tr.done || tr.terminated || tr.truncated)
+                                && idx + 1 < n
+                                && tr.scalar[OPP_BASE + 9].abs() > 0.5
+                                && batch[idx + 1].scalar[OPP_BASE + 9].abs() > 0.5
+                            {
+                                let nxt = &batch[idx + 1];
+                                let tgt = [
+                                    ((nxt.scalar[OPP_BASE] - tr.scalar[OPP_BASE]) * 10.0).clamp(-1.5, 1.5),
+                                    ((nxt.scalar[OPP_BASE + 1] - tr.scalar[OPP_BASE + 1]) * 10.0).clamp(-1.5, 1.5),
+                                    nxt.scalar[OPP_BASE + 2],
+                                    nxt.scalar[OPP_BASE + 3],
+                                    tr.step_dmg_signal,
+                                ];
+                                let pred = &a_ws.l_aux[s * AUX_DIM..(s + 1) * AUX_DIM];
+                                for k in 0..AUX_DIM {
+                                    a_ws.d_aux[s * AUX_DIM + k] = (pred[k] - tgt[k]).clamp(-1.0, 1.0) * aux_w;
+                                }
                             }
                         }
+                    }
+
+                    let ent_w_move = -cfg.entropy_coef / count;
+                    let inv_ln_rune = 1.0 / (RUNE_ACTION_COUNT as f32).ln();
+                    let aim_active_cnt = (0..m).filter(|&s| batch[start + s].aim_active).count();
+                    let aim_scale = if aim_active_cnt > 0 {
+                        (count / (aim_active_cnt as f32)).min(12.0)
+                    } else {
+                        1.0
+                    };
+                    let mut mb_ploss = 0.0_f32;
+                    let mut mb_ent = 0.0_f32;
+
+                    for s in 0..m {
+                        let tr = &batch[start + s];
+                        let adv = adv_s[start + s];
+                        let p_mode = softmax2([a_ws.l_aim_mode[s * 2], a_ws.l_aim_mode[s * 2 + 1]]);
+                        let p_rel = softmax_fixed::<N_REL_ANG_BINS>(
+                            &a_ws.l_rel_ang[s * N_REL_ANG_BINS..(s + 1) * N_REL_ANG_BINS],
+                        );
+                        let p_ego = softmax_fixed::<N_EGO_ANG_BINS>(
+                            &a_ws.l_ego_ang[s * N_EGO_ANG_BINS..(s + 1) * N_EGO_ANG_BINS],
+                        );
+                        let p_dist = softmax_fixed::<N_DIST_BINS>(
+                            &a_ws.l_dist[s * N_DIST_BINS..(s + 1) * N_DIST_BINS],
+                        );
+                        let p_move = softmax3(
+                            [a_ws.l_move[s * 3], a_ws.l_move[s * 3 + 1], a_ws.l_move[s * 3 + 2]],
+                            &[true, true, true],
+                        );
+                        let p_jump = softmax2([a_ws.l_jump[s * 2], a_ws.l_jump[s * 2 + 1]]);
+                        let lr_arr: &[f32; RUNE_ACTION_COUNT] = a_ws.l_rune
+                            [s * RUNE_ACTION_COUNT..(s + 1) * RUNE_ACTION_COUNT]
+                            .try_into()
+                            .unwrap();
+                        let p_rune = softmax_masked_47(lr_arr, &tr.mask.rune);
+
+                        let mut new_lp = p_move[tr.action.move_dir as usize].max(1e-8).ln()
+                            + p_jump[tr.action.jump as usize].max(1e-8).ln()
+                            + p_rune[tr.action.rune_act as usize].max(1e-8).ln();
                         if tr.aim_active {
-                            let kl_a = (kl_w * aim_scale.min(4.0)) / count;
-                            let q_mode = &anc_p_mode[idx * 2..(idx + 1) * 2];
-                            for i in 0..2 {
-                                a_ws.d_aim_mode[s * 2 + i] += kl_a * (p_mode[i] - q_mode[i]);
-                            }
-                            let q_dist = &anc_p_dist[idx * N_DIST_BINS..(idx + 1) * N_DIST_BINS];
-                            for i in 0..N_DIST_BINS {
-                                a_ws.d_dist[s * N_DIST_BINS + i] += kl_a * (p_dist[i] - q_dist[i]);
-                            }
-                            if tr.aim_mode == 0 {
-                                let q_rel = &anc_p_rel[idx * N_REL_ANG_BINS..(idx + 1) * N_REL_ANG_BINS];
-                                for i in 0..N_REL_ANG_BINS {
-                                    a_ws.d_rel_ang[s * N_REL_ANG_BINS + i] += kl_a * (p_rel[i] - q_rel[i]);
+                            new_lp += p_mode[(tr.aim_mode as usize).min(1)].max(1e-8).ln()
+                                + if tr.aim_mode == 0 {
+                                    p_rel[(tr.aim_ang_bin as usize).min(N_REL_ANG_BINS - 1)]
+                                        .max(1e-8)
+                                        .ln()
+                                } else {
+                                    p_ego[(tr.aim_ang_bin as usize).min(N_EGO_ANG_BINS - 1)]
+                                        .max(1e-8)
+                                        .ln()
                                 }
+                                + p_dist[(tr.aim_dist_bin as usize).min(N_DIST_BINS - 1)]
+                                    .max(1e-8)
+                                    .ln();
+                        }
+
+                        let log_ratio = (new_lp - tr.log_prob).clamp(-10.0, 10.0);
+                        let ratio = log_ratio.exp();
+                        epoch_kl_sum += (ratio - 1.0) - log_ratio;
+                        epoch_kl_cnt += 1;
+
+                        let surr1 = ratio * adv;
+                        let surr2 = ratio.clamp(1.0 - cfg.clip_eps, 1.0 + cfg.clip_eps) * adv;
+                        let clipped = (adv >= 0.0 && ratio > 1.0 + cfg.clip_eps)
+                            || (adv < 0.0 && ratio < 1.0 - cfg.clip_eps);
+                        mb_ploss += -surr1.min(surr2);
+                        let d_lp = if clipped { 0.0 } else { -ratio * adv / count };
+
+                        mb_ent += entropy_slice(&p_move)
+                            + entropy_slice(&p_jump)
+                            + entropy_slice(&p_rune);
+
+                        if tr.aim_active {
+                            let d_lp_aim = d_lp * aim_scale;
+                            let ent_w_aim = -0.20 * cfg.entropy_coef * aim_scale / count;
+                            cat_logit_grad_slice(
+                                &p_mode,
+                                (tr.aim_mode as usize).min(1),
+                                d_lp_aim,
+                                ent_w_aim,
+                                &mut a_ws.d_aim_mode[s * 2..(s + 1) * 2],
+                            );
+                            cat_logit_grad_slice(
+                                &p_dist,
+                                (tr.aim_dist_bin as usize).min(N_DIST_BINS - 1),
+                                d_lp_aim,
+                                ent_w_aim,
+                                &mut a_ws.d_dist[s * N_DIST_BINS..(s + 1) * N_DIST_BINS],
+                            );
+                            if tr.aim_mode == 0 {
+                                cat_logit_grad_slice(
+                                    &p_rel,
+                                    (tr.aim_ang_bin as usize).min(N_REL_ANG_BINS - 1),
+                                    d_lp_aim,
+                                    ent_w_aim,
+                                    &mut a_ws.d_rel_ang[s * N_REL_ANG_BINS..(s + 1) * N_REL_ANG_BINS],
+                                );
                             } else {
-                                let q_ego = &anc_p_ego[idx * N_EGO_ANG_BINS..(idx + 1) * N_EGO_ANG_BINS];
-                                for i in 0..N_EGO_ANG_BINS {
-                                    a_ws.d_ego_ang[s * N_EGO_ANG_BINS + i] += kl_a * (p_ego[i] - q_ego[i]);
+                                cat_logit_grad_slice(
+                                    &p_ego,
+                                    (tr.aim_ang_bin as usize).min(N_EGO_ANG_BINS - 1),
+                                    d_lp_aim,
+                                    ent_w_aim,
+                                    &mut a_ws.d_ego_ang[s * N_EGO_ANG_BINS..(s + 1) * N_EGO_ANG_BINS],
+                                );
+                            }
+                        }
+
+                        let n_valid_rune = tr.mask.rune.iter().filter(|&&b| b).count();
+                        let ent_w_rune_s = if n_valid_rune <= 3 {
+                            0.0
+                        } else {
+                            -(cfg.entropy_coef * (n_valid_rune as f32).ln() * inv_ln_rune) / count
+                        };
+
+                        cat_logit_grad_slice(
+                            &p_move,
+                            tr.action.move_dir as usize,
+                            d_lp,
+                            ent_w_move,
+                            &mut a_ws.d_move[s * 3..(s + 1) * 3],
+                        );
+                        cat_logit_grad_slice(
+                            &p_jump,
+                            tr.action.jump as usize,
+                            d_lp,
+                            ent_w_move,
+                            &mut a_ws.d_jump[s * 2..(s + 1) * 2],
+                        );
+                        let dr = &mut a_ws.d_rune[s * RUNE_ACTION_COUNT..(s + 1) * RUNE_ACTION_COUNT];
+                        cat_logit_grad_slice(&p_rune, tr.action.rune_act as usize, d_lp, 0.0, dr);
+                        if ent_w_rune_s != 0.0 {
+                            add_conditional_entropy_grad(&p_rune, &tr.mask.rune, 0, Some(2), ent_w_rune_s, dr);
+                        }
+                        let n_valid_w = (3..RUNE_ACTION_COUNT).filter(|&i| tr.mask.rune[i]).count();
+                        if n_valid_w >= 4 {
+                            let ent_w_weave = -(0.0415 * (n_valid_w as f32).ln() * inv_ln_rune) / count;
+                            add_conditional_entropy_grad(&p_rune, &tr.mask.rune, 3, None, ent_w_weave, dr);
+                        }
+
+                        if has_kl_anchor {
+                            let idx = start + s;
+                            let q_rune = &anc_p_rune[idx * RUNE_ACTION_COUNT..(idx + 1) * RUNE_ACTION_COUNT];
+                            let kl_r = kl_w / count;
+                            for i in 0..RUNE_ACTION_COUNT {
+                                if tr.mask.rune[i] && i != 2 {
+                                    a_ws.d_rune[s * RUNE_ACTION_COUNT + i] += kl_r * (p_rune[i] - q_rune[i]);
+                                }
+                            }
+                            if tr.aim_active {
+                                let kl_a = (kl_w * aim_scale.min(4.0)) / count;
+                                let q_mode = &anc_p_mode[idx * 2..(idx + 1) * 2];
+                                for i in 0..2 {
+                                    a_ws.d_aim_mode[s * 2 + i] += kl_a * (p_mode[i] - q_mode[i]);
+                                }
+                                let q_dist = &anc_p_dist[idx * N_DIST_BINS..(idx + 1) * N_DIST_BINS];
+                                for i in 0..N_DIST_BINS {
+                                    a_ws.d_dist[s * N_DIST_BINS + i] += kl_a * (p_dist[i] - q_dist[i]);
+                                }
+                                if tr.aim_mode == 0 {
+                                    let q_rel = &anc_p_rel[idx * N_REL_ANG_BINS..(idx + 1) * N_REL_ANG_BINS];
+                                    for i in 0..N_REL_ANG_BINS {
+                                        a_ws.d_rel_ang[s * N_REL_ANG_BINS + i] += kl_a * (p_rel[i] - q_rel[i]);
+                                    }
+                                } else {
+                                    let q_ego = &anc_p_ego[idx * N_EGO_ANG_BINS..(idx + 1) * N_EGO_ANG_BINS];
+                                    for i in 0..N_EGO_ANG_BINS {
+                                        a_ws.d_ego_ang[s * N_EGO_ANG_BINS + i] += kl_a * (p_ego[i] - q_ego[i]);
+                                    }
                                 }
                             }
                         }
                     }
-                }
 
-                a_ws.backward_trunk(
-                    self,
-                    &rune_bufs[..m],
-                    |s| batch[start + s].action.rune_act,
-                    |s| batch[start + s].aim_active,
-                    Some(&bptt_reset[..m]),
-                    true,
-                    m,
-                    &a_offs,
-                    &mut grads_a,
-                );
-                let gnorm_a = grads_a.iter().map(|g| g * g).sum::<f32>().sqrt();
-                let clip_a = if gnorm_a > cfg.max_grad_norm && gnorm_a > 0.0 {
-                    cfg.max_grad_norm / gnorm_a
-                } else {
-                    1.0
-                };
-                self.adamw_step(&grads_a, clip_a, cfg.lr, cfg.weight_decay);
-
-                // === 2. CRITIC FORWARD + BACKWARD (HL-Gauss Asymmetric Critic, T-BPTT=32) ===
-                c_ws.forward_batch(
-                    &self.critic,
-                    &pools,
-                    &scalars,
-                    &rune_bufs,
-                    &privs[..m],
-                    &h_prev_c,
-                    Some(&seq_cont[..m]),
-                    m,
-                );
-                c_ws.d_val.resize(m * N_VALUE_BINS, 0.0);
-                let mut mb_vloss = 0.0_f32;
-                for s in 0..m {
-                    let v_slice = &c_ws.val_raw[s * N_VALUE_BINS..(s + 1) * N_VALUE_BINS];
-                    let dv_slice = &mut c_ws.d_val[s * N_VALUE_BINS..(s + 1) * N_VALUE_BINS];
-                    mb_vloss += hl_gauss_kl_and_grad(
-                        returns[start + s],
-                        v_slice,
-                        cfg.value_coef / count,
-                        dv_slice,
+                    a_ws.backward_trunk(
+                        self,
+                        &rune_bufs[..m],
+                        |s| batch[start + s].action.rune_act,
+                        |s| batch[start + s].aim_active,
+                        Some(&bptt_reset[..m]),
+                        true,
+                        m,
+                        &a_offs,
+                        &mut grads_a[..a_offs.total],
                     );
+                    let gnorm_a = grads_a[..a_offs.total].iter().map(|g| g * g).sum::<f32>().sqrt();
+                    let clip_a = if gnorm_a > cfg.max_grad_norm && gnorm_a > 0.0 {
+                        cfg.max_grad_norm / gnorm_a
+                    } else {
+                        1.0
+                    };
+                    self.adamw_step(&grads_a[..a_offs.total], clip_a, cfg.lr, cfg.weight_decay);
+
+                    c_ws.forward_batch(
+                        &self.critic,
+                        pools,
+                        scalars,
+                        rune_bufs,
+                        &privs[..m],
+                        h_prev_c,
+                        Some(&seq_cont[..m]),
+                        m,
+                    );
+                    ensure_len_f32(&mut c_ws.d_val, m * N_VALUE_BINS);
+                    let mut mb_vloss = 0.0_f32;
+                    for s in 0..m {
+                        let v_slice = &c_ws.val_raw[s * N_VALUE_BINS..(s + 1) * N_VALUE_BINS];
+                        let dv_slice = &mut c_ws.d_val[s * N_VALUE_BINS..(s + 1) * N_VALUE_BINS];
+                        mb_vloss += hl_gauss_kl_and_grad(
+                            ret_s[start + s],
+                            v_slice,
+                            cfg.value_coef / count,
+                            dv_slice,
+                        );
+                    }
+                    c_ws.backward_batch(
+                        &self.critic,
+                        &rune_bufs[..m],
+                        Some(&bptt_reset[..m]),
+                        m,
+                        &c_offs,
+                        &mut grads_c[..c_offs.total],
+                    );
+                    let gnorm_c = grads_c[..c_offs.total].iter().map(|g| g * g).sum::<f32>().sqrt();
+                    let clip_c = if gnorm_c > cfg.max_grad_norm && gnorm_c > 0.0 {
+                        cfg.max_grad_norm / gnorm_c
+                    } else {
+                        1.0
+                    };
+                    self.critic
+                        .adamw_step(&grads_c[..c_offs.total], clip_c, cfg.lr * 1.5, cfg.weight_decay);
+
+                    total_ploss += mb_ploss / count;
+                    total_vloss += mb_vloss / count;
+                    total_ent += mb_ent / count;
+                    total_gnorm += gnorm_a;
+                    updates += 1;
+                    start = end;
                 }
-                c_ws.backward_batch(
-                    &self.critic,
-                    &rune_bufs[..m],
-                    Some(&bptt_reset[..m]),
-                    m,
-                    &c_offs,
-                    &mut grads_c,
-                );
-                let gnorm_c = grads_c.iter().map(|g| g * g).sum::<f32>().sqrt();
-                let clip_c = if gnorm_c > cfg.max_grad_norm && gnorm_c > 0.0 {
-                    cfg.max_grad_norm / gnorm_c
-                } else {
-                    1.0
-                };
-                self.critic
-                    .adamw_step(&grads_c, clip_c, cfg.lr * 1.5, cfg.weight_decay);
 
-                total_ploss += mb_ploss / count;
-                total_vloss += mb_vloss / count;
-                total_ent += mb_ent / count;
-                total_gnorm += gnorm_a;
-                updates += 1;
-                start = end;
+                if epoch_kl_cnt > 0 && (epoch_kl_sum / epoch_kl_cnt as f32) > 0.04 {
+                    break 'epochs;
+                }
             }
 
-            if epoch_kl_cnt > 0 && (epoch_kl_sum / epoch_kl_cnt as f32) > 0.04 {
-                break 'epochs;
-            }
-        }
-
-        let u = updates.max(1) as f32;
-        PpoStats {
-            policy_loss: total_ploss / u,
-            value_loss: total_vloss / u,
-            entropy: total_ent / u,
-            grad_norm: total_gnorm / u,
-        }
+            let u = updates.max(1) as f32;
+            upd_stats = PpoStats {
+                policy_loss: total_ploss / u,
+                value_loss: total_vloss / u,
+                entropy: total_ent / u,
+                grad_norm: total_gnorm / u,
+            };
+        });
+        upd_stats
     }
 
     pub fn ppo_update(&mut self, batch: &[TransitionV2], cfg: &RlConfig) -> PpoStats {

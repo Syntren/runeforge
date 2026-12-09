@@ -2943,25 +2943,41 @@ impl SpatialGRUActorCritic {
     }
 
     #[inline]
+    fn eval_aim_hid(&self, aim_ctx_pre: &[f32; AIM_HIDDEN_DIM], rune_act: u8) -> [f32; AIM_HIDDEN_DIM] {
+        let ra = (rune_act as usize).min(RUNE_ACTION_COUNT - 1);
+        let emb = &self.aim_rune_emb[ra * AIM_HIDDEN_DIM..(ra + 1) * AIM_HIDDEN_DIM];
+        let mut hid = [0.0_f32; AIM_HIDDEN_DIM];
+        let simd = AIM_HIDDEN_DIM & !7;
+        let mut k = 0;
+        while k < simd {
+            let pre = f32x8::new(aim_ctx_pre[k..k + 8].try_into().unwrap())
+                + f32x8::new(emb[k..k + 8].try_into().unwrap());
+            let act = pre * sigmoid_x8(pre);
+            hid[k..k + 8].copy_from_slice(&act.to_array());
+            k += 8;
+        }
+        while k < AIM_HIDDEN_DIM {
+            hid[k] = silu(aim_ctx_pre[k] + emb[k]);
+            k += 1;
+        }
+        hid
+    }
+
+    #[inline]
     pub fn eval_aim_conditioned(
         &self,
         aim_ctx_pre: &[f32; AIM_HIDDEN_DIM],
         rune_act: u8,
     ) -> ([f32; 2], [f32; N_REL_ANG_BINS], [f32; N_EGO_ANG_BINS], [f32; N_DIST_BINS]) {
-        let ra = (rune_act as usize).min(RUNE_ACTION_COUNT - 1);
-        let emb = &self.aim_rune_emb[ra * AIM_HIDDEN_DIM..(ra + 1) * AIM_HIDDEN_DIM];
-        let mut hid = [0.0_f32; AIM_HIDDEN_DIM];
-        for k in 0..AIM_HIDDEN_DIM {
-            hid[k] = silu(aim_ctx_pre[k] + emb[k]);
-        }
+        let hid = self.eval_aim_hid(aim_ctx_pre, rune_act);
         let mut mode_logits = [0.0_f32; 2];
         let mut rel_logits = [0.0_f32; N_REL_ANG_BINS];
         let mut ego_logits = [0.0_f32; N_EGO_ANG_BINS];
         let mut dist_logits = [0.0_f32; N_DIST_BINS];
-        self.head_aim_mode.forward(&hid, &mut mode_logits);
-        self.head_aim_ang.forward(&hid, &mut rel_logits);
-        self.head_aim_ego_ang.forward(&hid, &mut ego_logits);
-        self.head_aim_dist.forward(&hid, &mut dist_logits);
+        gemm_fwd_1row(&hid, AIM_HIDDEN_DIM, &self.head_aim_mode.w, &self.head_aim_mode.b, 2, &mut mode_logits);
+        gemm_fwd_1row(&hid, AIM_HIDDEN_DIM, &self.head_aim_ang.w, &self.head_aim_ang.b, N_REL_ANG_BINS, &mut rel_logits);
+        gemm_fwd_1row(&hid, AIM_HIDDEN_DIM, &self.head_aim_ego_ang.w, &self.head_aim_ego_ang.b, N_EGO_ANG_BINS, &mut ego_logits);
+        gemm_fwd_1row(&hid, AIM_HIDDEN_DIM, &self.head_aim_dist.w, &self.head_aim_dist.b, N_DIST_BINS, &mut dist_logits);
         (mode_logits, rel_logits, ego_logits, dist_logits)
     }
 
@@ -2973,25 +2989,32 @@ impl SpatialGRUActorCritic {
         rune_act: u8,
         rng: &mut R,
     ) -> (u8, u8, u8, f32, f32, f32) {
-        let (mode_l, rel_l, ego_l, dist_l) = self.eval_aim_conditioned(aim_ctx_pre, rune_act);
+        let hid = self.eval_aim_hid(aim_ctx_pre, rune_act);
+        let mut mode_l = [0.0_f32; 2];
+        gemm_fwd_1row(&hid, AIM_HIDDEN_DIM, &self.head_aim_mode.w, &self.head_aim_mode.b, 2, &mut mode_l);
         let p_mode = softmax2(mode_l);
-        let p_rel = softmax_fixed::<N_REL_ANG_BINS>(&rel_l);
-        let p_ego = softmax_fixed::<N_EGO_ANG_BINS>(&ego_l);
+        let aim_mode = sample_cat(&p_mode, rng) as u8;
+
+        let mut dist_l = [0.0_f32; N_DIST_BINS];
+        gemm_fwd_1row(&hid, AIM_HIDDEN_DIM, &self.head_aim_dist.w, &self.head_aim_dist.b, N_DIST_BINS, &mut dist_l);
         let p_dist = softmax_fixed::<N_DIST_BINS>(&dist_l);
 
-        let aim_mode = sample_cat(&p_mode, rng) as u8;
-        let ang_bin = if aim_mode == 0 {
-            sample_cat(&p_rel, rng) as u8
+        let (ang_bin, ang_prob) = if aim_mode == 0 {
+            let mut rel_l = [0.0_f32; N_REL_ANG_BINS];
+            gemm_fwd_1row(&hid, AIM_HIDDEN_DIM, &self.head_aim_ang.w, &self.head_aim_ang.b, N_REL_ANG_BINS, &mut rel_l);
+            let p_rel = softmax_fixed::<N_REL_ANG_BINS>(&rel_l);
+            let b = sample_cat(&p_rel, rng) as u8;
+            (b, p_rel[b as usize])
         } else {
-            sample_cat(&p_ego, rng) as u8
+            let mut ego_l = [0.0_f32; N_EGO_ANG_BINS];
+            gemm_fwd_1row(&hid, AIM_HIDDEN_DIM, &self.head_aim_ego_ang.w, &self.head_aim_ego_ang.b, N_EGO_ANG_BINS, &mut ego_l);
+            let p_ego = softmax_fixed::<N_EGO_ANG_BINS>(&ego_l);
+            let b = sample_cat(&p_ego, rng) as u8;
+            (b, p_ego[b as usize])
         };
         let dist_bin = sample_cat(&p_dist, rng) as u8;
         let aim_lp = p_mode[aim_mode as usize].max(1e-8).ln()
-            + if aim_mode == 0 {
-                p_rel[ang_bin as usize].max(1e-8).ln()
-            } else {
-                p_ego[ang_bin as usize].max(1e-8).ln()
-            }
+            + ang_prob.max(1e-8).ln()
             + p_dist[dist_bin as usize].max(1e-8).ln();
         let (aim_dx, aim_dy) = decode_discrete_polar_aim(scalar, aim_mode, ang_bin, dist_bin);
         (aim_mode, ang_bin, dist_bin, aim_lp, aim_dx, aim_dy)
@@ -3217,9 +3240,7 @@ impl SpatialGRUActorCritic {
         (act, lp, 0.0, out.h_actor, pooled)
     }
 
-    /// True batched `faer` GEMM inference for `B` observations belonging to the SAME policy!
-    /// Eliminates `B=1` matrix-vector cache thrashing during multi-arena RL rollouts.
-    pub fn sample_actions_batch_priv<R: Rng>(
+    fn sample_actions_batch_core<R: Rng>(
         &self,
         obs: &[&SpatialObservation],
         priv_critics: &[[f32; PRIV_CRITIC_DIM]],
@@ -3228,10 +3249,9 @@ impl SpatialGRUActorCritic {
         masks: &[LiveActionMask],
         buf_runes: &[&[crate::runes::Rune]],
         rng: &mut R,
-        out_steps: &mut Vec<SampledStepV2>,
+        mut emit: impl FnMut(usize, SampleStepEmit<'_>),
     ) {
         let m = obs.len();
-        out_steps.clear();
         if m == 0 {
             return;
         }
@@ -3329,30 +3349,72 @@ impl SpatialGRUActorCritic {
                 next_hc.copy_from_slice(
                     &critic_ws.h_new[s * CRITIC_DIM_V2..(s + 1) * CRITIC_DIM_V2],
                 );
-                let mut sp = [0.0_f32; SPATIAL_POOL_DIM];
-                sp.copy_from_slice(&pools[s * SPATIAL_POOL_DIM..(s + 1) * SPATIAL_POOL_DIM]);
 
-                out_steps.push(SampledStepV2 {
-                    action: SingleHandAction {
-                        aim_dx,
-                        aim_dy,
-                        move_dir,
-                        jump,
-                        rune_act,
-                        is_live_rune_act: true,
+                emit(
+                    s,
+                    SampleStepEmit {
+                        action: SingleHandAction {
+                            aim_dx,
+                            aim_dy,
+                            move_dir,
+                            jump,
+                            rune_act,
+                            is_live_rune_act: true,
+                        },
+                        log_prob: lp,
+                        value: val,
+                        h_actor: next_ha,
+                        h_critic: next_hc,
+                        spatial_pool: &pools[s * SPATIAL_POOL_DIM..(s + 1) * SPATIAL_POOL_DIM],
+                        aim_mode,
+                        aim_ang_bin,
+                        aim_dist_bin,
+                        aim_active,
                     },
-                    log_prob: lp,
-                    value: val,
-                    h_actor: next_ha,
-                    h_critic: next_hc,
-                    spatial_pool: sp,
-                    aim_active,
-                    aim_mode,
-                    aim_ang_bin,
-                    aim_dist_bin,
-                });
+                );
             }
         });
+    }
+
+    /// True batched `faer` GEMM inference for `B` observations belonging to the SAME policy!
+    /// Eliminates `B=1` matrix-vector cache thrashing during multi-arena RL rollouts.
+    pub fn sample_actions_batch_priv<R: Rng>(
+        &self,
+        obs: &[&SpatialObservation],
+        priv_critics: &[[f32; PRIV_CRITIC_DIM]],
+        h_actor_prevs: &[[f32; GRU_DIM_V2]],
+        h_critic_prevs: &[[f32; CRITIC_DIM_V2]],
+        masks: &[LiveActionMask],
+        buf_runes: &[&[crate::runes::Rune]],
+        rng: &mut R,
+        out_steps: &mut Vec<SampledStepV2>,
+    ) {
+        out_steps.clear();
+        self.sample_actions_batch_core(
+            obs,
+            priv_critics,
+            h_actor_prevs,
+            h_critic_prevs,
+            masks,
+            buf_runes,
+            rng,
+            |_, e| {
+                let mut sp = [0.0_f32; SPATIAL_POOL_DIM];
+                sp.copy_from_slice(e.spatial_pool);
+                out_steps.push(SampledStepV2 {
+                    action: e.action,
+                    log_prob: e.log_prob,
+                    value: e.value,
+                    h_actor: e.h_actor,
+                    h_critic: e.h_critic,
+                    spatial_pool: sp,
+                    aim_active: e.aim_active,
+                    aim_mode: e.aim_mode,
+                    aim_ang_bin: e.aim_ang_bin,
+                    aim_dist_bin: e.aim_dist_bin,
+                });
+            },
+        );
     }
 
     pub fn sample_action_decoupled_priv<R: Rng>(
@@ -3425,12 +3487,15 @@ impl SpatialGRUActorCritic {
         masks: &[LiveActionMask; 4],
         rng: &mut R,
     ) -> ([SingleHandAction; 4], [f32; 4], [f32; 4], [[f32; GRU_DIM_V2]; 4]) {
-        let mut steps = Vec::with_capacity(4);
         let obs_refs = [&obs[0], &obs[1], &obs[2], &obs[3]];
         let privs = [[0.0_f32; PRIV_CRITIC_DIM]; 4];
         let h_crits = [[0.0_f32; CRITIC_DIM_V2]; 4];
         let empty_buf: [&[crate::runes::Rune]; 4] = [&[]; 4];
-        self.sample_actions_batch_priv(
+        let mut acts = [SingleHandAction::default(); 4];
+        let mut lps = [0.0_f32; 4];
+        let mut vs = [0.0_f32; 4];
+        let mut hs = [[0.0_f32; GRU_DIM_V2]; 4];
+        self.sample_actions_batch_core(
             &obs_refs,
             &privs,
             h_prevs,
@@ -3438,18 +3503,13 @@ impl SpatialGRUActorCritic {
             masks,
             &empty_buf,
             rng,
-            &mut steps,
+            |b, e| {
+                acts[b] = e.action;
+                lps[b] = e.log_prob;
+                vs[b] = e.value;
+                hs[b] = e.h_actor;
+            },
         );
-        let mut acts = [SingleHandAction::default(); 4];
-        let mut lps = [0.0_f32; 4];
-        let mut vs = [0.0_f32; 4];
-        let mut hs = [[0.0_f32; GRU_DIM_V2]; 4];
-        for b in 0..4 {
-            acts[b] = steps[b].action;
-            lps[b] = steps[b].log_prob;
-            vs[b] = steps[b].value;
-            hs[b] = steps[b].h_actor;
-        }
         (acts, lps, vs, hs)
     }
 
@@ -4425,6 +4485,234 @@ fn adamw_apply(
     debug_assert_eq!(idx, grads.len());
 }
 
+struct SampleStepEmit<'a> {
+    action: SingleHandAction,
+    log_prob: f32,
+    value: f32,
+    h_actor: [f32; GRU_DIM_V2],
+    h_critic: [f32; CRITIC_DIM_V2],
+    spatial_pool: &'a [f32],
+    aim_mode: u8,
+    aim_ang_bin: u8,
+    aim_dist_bin: u8,
+    aim_active: bool,
+}
+
+#[inline]
+fn gemm_fwd_1row(x: &[f32], in_d: usize, w: &[f32], b: &[f32], out_d: usize, y: &mut [f32]) {
+    let simd = in_d & !7;
+    let mut o = 0;
+    while o + 4 <= out_d {
+        let w0 = &w[o * in_d..(o + 1) * in_d];
+        let w1 = &w[(o + 1) * in_d..(o + 2) * in_d];
+        let w2 = &w[(o + 2) * in_d..(o + 3) * in_d];
+        let w3 = &w[(o + 3) * in_d..(o + 4) * in_d];
+        let mut a0 = f32x8::ZERO;
+        let mut a1 = f32x8::ZERO;
+        let mut a2 = f32x8::ZERO;
+        let mut a3 = f32x8::ZERO;
+        let mut i = 0;
+        while i < simd {
+            let vx = f32x8::new(x[i..i + 8].try_into().unwrap());
+            a0 = f32x8::new(w0[i..i + 8].try_into().unwrap()).mul_add(vx, a0);
+            a1 = f32x8::new(w1[i..i + 8].try_into().unwrap()).mul_add(vx, a1);
+            a2 = f32x8::new(w2[i..i + 8].try_into().unwrap()).mul_add(vx, a2);
+            a3 = f32x8::new(w3[i..i + 8].try_into().unwrap()).mul_add(vx, a3);
+            i += 8;
+        }
+        let mut s0 = b[o] + a0.reduce_add();
+        let mut s1 = b[o + 1] + a1.reduce_add();
+        let mut s2 = b[o + 2] + a2.reduce_add();
+        let mut s3 = b[o + 3] + a3.reduce_add();
+        while i < in_d {
+            let xi = x[i];
+            s0 += w0[i] * xi;
+            s1 += w1[i] * xi;
+            s2 += w2[i] * xi;
+            s3 += w3[i] * xi;
+            i += 1;
+        }
+        y[o] = s0;
+        y[o + 1] = s1;
+        y[o + 2] = s2;
+        y[o + 3] = s3;
+        o += 4;
+    }
+    while o < out_d {
+        let wo = &w[o * in_d..(o + 1) * in_d];
+        let mut a = f32x8::ZERO;
+        let mut i = 0;
+        while i < simd {
+            a = f32x8::new(wo[i..i + 8].try_into().unwrap())
+                .mul_add(f32x8::new(x[i..i + 8].try_into().unwrap()), a);
+            i += 8;
+        }
+        let mut s = b[o] + a.reduce_add();
+        while i < in_d {
+            s += wo[i] * x[i];
+            i += 1;
+        }
+        y[o] = s;
+        o += 1;
+    }
+}
+
+#[inline]
+fn gemm_fwd_2rows(
+    x0: &[f32],
+    x1: &[f32],
+    in_d: usize,
+    w: &[f32],
+    b: &[f32],
+    out_d: usize,
+    y0: &mut [f32],
+    y1: &mut [f32],
+) {
+    let simd = in_d & !7;
+    let mut o = 0;
+    while o + 4 <= out_d {
+        let w0 = &w[o * in_d..(o + 1) * in_d];
+        let w1 = &w[(o + 1) * in_d..(o + 2) * in_d];
+        let w2 = &w[(o + 2) * in_d..(o + 3) * in_d];
+        let w3 = &w[(o + 3) * in_d..(o + 4) * in_d];
+        let (mut a00, mut a01, mut a10, mut a11) = (f32x8::ZERO, f32x8::ZERO, f32x8::ZERO, f32x8::ZERO);
+        let (mut a20, mut a21, mut a30, mut a31) = (f32x8::ZERO, f32x8::ZERO, f32x8::ZERO, f32x8::ZERO);
+        let mut i = 0;
+        while i < simd {
+            let vx0 = f32x8::new(x0[i..i + 8].try_into().unwrap());
+            let vx1 = f32x8::new(x1[i..i + 8].try_into().unwrap());
+            let vw0 = f32x8::new(w0[i..i + 8].try_into().unwrap());
+            let vw1 = f32x8::new(w1[i..i + 8].try_into().unwrap());
+            let vw2 = f32x8::new(w2[i..i + 8].try_into().unwrap());
+            let vw3 = f32x8::new(w3[i..i + 8].try_into().unwrap());
+            a00 = vw0.mul_add(vx0, a00);
+            a01 = vw0.mul_add(vx1, a01);
+            a10 = vw1.mul_add(vx0, a10);
+            a11 = vw1.mul_add(vx1, a11);
+            a20 = vw2.mul_add(vx0, a20);
+            a21 = vw2.mul_add(vx1, a21);
+            a30 = vw3.mul_add(vx0, a30);
+            a31 = vw3.mul_add(vx1, a31);
+            i += 8;
+        }
+        let (mut s00, mut s01) = (b[o] + a00.reduce_add(), b[o] + a01.reduce_add());
+        let (mut s10, mut s11) = (b[o + 1] + a10.reduce_add(), b[o + 1] + a11.reduce_add());
+        let (mut s20, mut s21) = (b[o + 2] + a20.reduce_add(), b[o + 2] + a21.reduce_add());
+        let (mut s30, mut s31) = (b[o + 3] + a30.reduce_add(), b[o + 3] + a31.reduce_add());
+        while i < in_d {
+            let (xi0, xi1) = (x0[i], x1[i]);
+            s00 += w0[i] * xi0; s01 += w0[i] * xi1;
+            s10 += w1[i] * xi0; s11 += w1[i] * xi1;
+            s20 += w2[i] * xi0; s21 += w2[i] * xi1;
+            s30 += w3[i] * xi0; s31 += w3[i] * xi1;
+            i += 1;
+        }
+        y0[o] = s00; y1[o] = s01;
+        y0[o + 1] = s10; y1[o + 1] = s11;
+        y0[o + 2] = s20; y1[o + 2] = s21;
+        y0[o + 3] = s30; y1[o + 3] = s31;
+        o += 4;
+    }
+    while o < out_d {
+        let wo = &w[o * in_d..(o + 1) * in_d];
+        let (mut a0, mut a1) = (f32x8::ZERO, f32x8::ZERO);
+        let mut i = 0;
+        while i < simd {
+            let vw = f32x8::new(wo[i..i + 8].try_into().unwrap());
+            a0 = vw.mul_add(f32x8::new(x0[i..i + 8].try_into().unwrap()), a0);
+            a1 = vw.mul_add(f32x8::new(x1[i..i + 8].try_into().unwrap()), a1);
+            i += 8;
+        }
+        let (mut s0, mut s1) = (b[o] + a0.reduce_add(), b[o] + a1.reduce_add());
+        while i < in_d {
+            s0 += wo[i] * x0[i];
+            s1 += wo[i] * x1[i];
+            i += 1;
+        }
+        y0[o] = s0;
+        y1[o] = s1;
+        o += 1;
+    }
+}
+
+#[inline]
+fn gemm_fwd_4rows(
+    x0: &[f32],
+    x1: &[f32],
+    x2: &[f32],
+    x3: &[f32],
+    in_d: usize,
+    w: &[f32],
+    b: &[f32],
+    out_d: usize,
+    y: &mut [f32],
+) {
+    let simd = in_d & !7;
+    let (y0, r1) = y.split_at_mut(out_d);
+    let (y1, r2) = r1.split_at_mut(out_d);
+    let (y2, y3) = r2.split_at_mut(out_d);
+    let mut o = 0;
+    while o + 2 <= out_d {
+        let w0 = &w[o * in_d..(o + 1) * in_d];
+        let w1 = &w[(o + 1) * in_d..(o + 2) * in_d];
+        let (mut a00, mut a01, mut a02, mut a03) = (f32x8::ZERO, f32x8::ZERO, f32x8::ZERO, f32x8::ZERO);
+        let (mut a10, mut a11, mut a12, mut a13) = (f32x8::ZERO, f32x8::ZERO, f32x8::ZERO, f32x8::ZERO);
+        let mut i = 0;
+        while i < simd {
+            let vw0 = f32x8::new(w0[i..i + 8].try_into().unwrap());
+            let vw1 = f32x8::new(w1[i..i + 8].try_into().unwrap());
+            let vx0 = f32x8::new(x0[i..i + 8].try_into().unwrap());
+            let vx1 = f32x8::new(x1[i..i + 8].try_into().unwrap());
+            let vx2 = f32x8::new(x2[i..i + 8].try_into().unwrap());
+            let vx3 = f32x8::new(x3[i..i + 8].try_into().unwrap());
+            a00 = vw0.mul_add(vx0, a00);
+            a01 = vw0.mul_add(vx1, a01);
+            a02 = vw0.mul_add(vx2, a02);
+            a03 = vw0.mul_add(vx3, a03);
+            a10 = vw1.mul_add(vx0, a10);
+            a11 = vw1.mul_add(vx1, a11);
+            a12 = vw1.mul_add(vx2, a12);
+            a13 = vw1.mul_add(vx3, a13);
+            i += 8;
+        }
+        let b0 = b[o];
+        let b1 = b[o + 1];
+        let (mut s00, mut s01, mut s02, mut s03) = (b0 + a00.reduce_add(), b0 + a01.reduce_add(), b0 + a02.reduce_add(), b0 + a03.reduce_add());
+        let (mut s10, mut s11, mut s12, mut s13) = (b1 + a10.reduce_add(), b1 + a11.reduce_add(), b1 + a12.reduce_add(), b1 + a13.reduce_add());
+        while i < in_d {
+            let (cw0, cw1) = (w0[i], w1[i]);
+            s00 += cw0 * x0[i]; s01 += cw0 * x1[i]; s02 += cw0 * x2[i]; s03 += cw0 * x3[i];
+            s10 += cw1 * x0[i]; s11 += cw1 * x1[i]; s12 += cw1 * x2[i]; s13 += cw1 * x3[i];
+            i += 1;
+        }
+        y0[o] = s00; y1[o] = s01; y2[o] = s02; y3[o] = s03;
+        y0[o + 1] = s10; y1[o + 1] = s11; y2[o + 1] = s12; y3[o + 1] = s13;
+        o += 2;
+    }
+    while o < out_d {
+        let wo = &w[o * in_d..(o + 1) * in_d];
+        let (mut a0, mut a1, mut a2, mut a3) = (f32x8::ZERO, f32x8::ZERO, f32x8::ZERO, f32x8::ZERO);
+        let mut i = 0;
+        while i < simd {
+            let vw = f32x8::new(wo[i..i + 8].try_into().unwrap());
+            a0 = vw.mul_add(f32x8::new(x0[i..i + 8].try_into().unwrap()), a0);
+            a1 = vw.mul_add(f32x8::new(x1[i..i + 8].try_into().unwrap()), a1);
+            a2 = vw.mul_add(f32x8::new(x2[i..i + 8].try_into().unwrap()), a2);
+            a3 = vw.mul_add(f32x8::new(x3[i..i + 8].try_into().unwrap()), a3);
+            i += 8;
+        }
+        let bo = b[o];
+        let (mut s0, mut s1, mut s2, mut s3) = (bo + a0.reduce_add(), bo + a1.reduce_add(), bo + a2.reduce_add(), bo + a3.reduce_add());
+        while i < in_d {
+            let cw = wo[i];
+            s0 += cw * x0[i]; s1 += cw * x1[i]; s2 += cw * x2[i]; s3 += cw * x3[i];
+            i += 1;
+        }
+        y0[o] = s0; y1[o] = s1; y2[o] = s2; y3[o] = s3;
+        o += 1;
+    }
+}
+
 #[inline]
 fn gemm_fwd_bias(
     x: &[f32],
@@ -4435,6 +4723,48 @@ fn gemm_fwd_bias(
     out_d: usize,
     y: &mut [f32],
 ) {
+    if m <= 16 {
+        let mut s = 0usize;
+        while s + 4 <= m {
+            gemm_fwd_4rows(
+                &x[s * in_d..(s + 1) * in_d],
+                &x[(s + 1) * in_d..(s + 2) * in_d],
+                &x[(s + 2) * in_d..(s + 3) * in_d],
+                &x[(s + 3) * in_d..(s + 4) * in_d],
+                in_d,
+                w,
+                b,
+                out_d,
+                &mut y[s * out_d..(s + 4) * out_d],
+            );
+            s += 4;
+        }
+        if s + 2 <= m {
+            let (y0, y1) = y[s * out_d..(s + 2) * out_d].split_at_mut(out_d);
+            gemm_fwd_2rows(
+                &x[s * in_d..(s + 1) * in_d],
+                &x[(s + 1) * in_d..(s + 2) * in_d],
+                in_d,
+                w,
+                b,
+                out_d,
+                y0,
+                y1,
+            );
+            s += 2;
+        }
+        if s < m {
+            gemm_fwd_1row(
+                &x[s * in_d..(s + 1) * in_d],
+                in_d,
+                w,
+                b,
+                out_d,
+                &mut y[s * out_d..(s + 1) * out_d],
+            );
+        }
+        return;
+    }
     let xm = MatRef::from_row_major_slice(&x[..m * in_d], m, in_d);
     let wm = MatRef::from_row_major_slice(&w[..out_d * in_d], out_d, in_d);
     let ym = MatMut::from_row_major_slice_mut(&mut y[..m * out_d], m, out_d);

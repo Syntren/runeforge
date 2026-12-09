@@ -173,6 +173,7 @@ mod tests {
                 advantage: 0.0,
                 ret: 0.0,
                 precomputed_gae: false,
+                step_dmg_signal: 0.0,
             });
             h = h_next;
         }
@@ -883,6 +884,7 @@ mod tests {
             advantage: 0.0,
             ret: 0.0,
             precomputed_gae: false,
+            step_dmg_signal: 0.0,
         };
 
         // 1. Truncated episode MUST bootstrap from `bootstrap_value` (not 0.0!) and NEVER leak from Arena 2
@@ -981,6 +983,7 @@ mod tests {
                 advantage: if i % 2 == 0 { 1.5 } else { -1.5 },
                 ret: 1.0,
                 precomputed_gae: true,
+                step_dmg_signal: 0.0,
             });
         }
         let cfg = RlConfig {
@@ -1270,6 +1273,7 @@ mod tests {
                 advantage: 0.0,
                 ret: 0.0,
                 precomputed_gae: false,
+                step_dmg_signal: 0.0,
             });
             h = step.h_actor;
             hc = step.h_critic;
@@ -1342,6 +1346,7 @@ mod tests {
                 advantage: 0.0,
                 ret: 0.0,
                 precomputed_gae: false,
+                step_dmg_signal: 0.0,
             });
             h = st.h_actor;
             hc = st.h_critic;

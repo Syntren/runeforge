@@ -176,6 +176,7 @@ fn bench_ppo_update_v2(seed: u64) -> f64 {
             advantage: 0.0,
             ret: 0.0,
             precomputed_gae: false,
+            step_dmg_signal: 0.0,
         });
     }
     let cfg = RlConfig {

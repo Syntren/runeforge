@@ -17,7 +17,8 @@ use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::path::Path;
 
-pub const CHECKPOINT_VERSION_V2: u32 = 42; // v3.3.0 Exp 7: T4 Diverse BC + Decaying KL-to-BC Prior + Anti-CLEAR + Gamma 0.98
+pub const CHECKPOINT_VERSION_V2: u32 = 43; // v3.3.0 Exp 8: Auxiliary Next-Step Kinematics & Combat Predictive Head
+pub const AUX_DIM: usize = 5; // [Δopp_x, Δopp_y, next_opp_vx, next_opp_vy, net_step_dmg_signal]
 pub const LOCAL_POOL_H: usize = 6;
 pub const LOCAL_POOL_W: usize = 8;
 pub const LOCAL_POOL_POS: usize = LOCAL_POOL_H * LOCAL_POOL_W; // 48
@@ -1443,6 +1444,7 @@ pub struct SpatialGRUActorCritic {
     pub head_aim_ang: LinearLayer,     // 64 -> 21
     pub head_aim_ego_ang: LinearLayer, // 64 -> 16
     pub head_aim_dist: LinearLayer,    // 64 -> 5
+    pub head_aux: LinearLayer,         // 128 -> 5 (self-supervised dynamics/impact predictor)
     pub critic: CriticNet,
     #[serde(default)]
     pub kl_anchor: Option<Box<BcActorAnchor>>,
@@ -1475,6 +1477,7 @@ struct ActorOffsets {
     head_aim_ang: usize,
     head_aim_ego_ang: usize,
     head_aim_dist: usize,
+    head_aux: usize,
     total: usize,
 }
 
@@ -1516,6 +1519,8 @@ impl ActorOffsets {
         p += a.head_aim_ego_ang.w.len() + a.head_aim_ego_ang.b.len();
         let head_aim_dist = p;
         p += a.head_aim_dist.w.len() + a.head_aim_dist.b.len();
+        let head_aux = p;
+        p += a.head_aux.w.len() + a.head_aux.b.len();
         Self {
             enc,
             fc_fused,
@@ -1535,6 +1540,7 @@ impl ActorOffsets {
             head_aim_ang,
             head_aim_ego_ang,
             head_aim_dist,
+            head_aux,
             total: p,
         }
     }
@@ -1580,6 +1586,7 @@ struct ActorWorkspace {
     l_move: Vec<f32>,
     l_jump: Vec<f32>,
     l_rune: Vec<f32>,
+    l_aux: Vec<f32>,
 
     d_aim_mode: Vec<f32>,
     d_rel_ang: Vec<f32>,
@@ -1590,6 +1597,7 @@ struct ActorWorkspace {
     d_move: Vec<f32>,
     d_jump: Vec<f32>,
     d_rune: Vec<f32>,
+    d_aux: Vec<f32>,
     d_feat: Vec<f32>,
     d_r2: Vec<f32>,
     d_in2: Vec<f32>,
@@ -1882,6 +1890,7 @@ impl ActorWorkspace {
         aim_rune_acts: impl Fn(usize) -> u8,
         aim_active_fn: impl Fn(usize) -> bool,
         bptt_reset: Option<&[bool]>,
+        use_aux: bool,
         m: usize,
         offs: &ActorOffsets,
         grads: &mut [f32],
@@ -1921,7 +1930,7 @@ impl ActorWorkspace {
         }
         {
             let wl = actor.head_aim_dist.w.len();
-            let (gw, gb) = grads[offs.head_aim_dist..offs.total].split_at_mut(wl);
+            let (gw, gb) = grads[offs.head_aim_dist..offs.head_aux].split_at_mut(wl);
             gemm_bwd(&self.aim_hid, &self.d_dist, m, AIM_HIDDEN_DIM, &actor.head_aim_dist.w, N_DIST_BINS, Some(&mut self.d_aim_hid), gw, gb);
         }
         for s in 0..m {
@@ -1959,6 +1968,11 @@ impl ActorWorkspace {
             let wl = actor.aim_ctx.w.len();
             let (gw, gb) = grads[offs.aim_ctx..offs.aim_rune_emb].split_at_mut(wl);
             gemm_bwd(&self.feat, &self.d_aim_ctx_pre, m, ACTOR_GRU_DIM, &actor.aim_ctx.w, AIM_HIDDEN_DIM, Some(&mut self.d_feat), gw, gb);
+        }
+        if use_aux {
+            let wl = actor.head_aux.w.len();
+            let (gw, gb) = grads[offs.head_aux..offs.total].split_at_mut(wl);
+            gemm_bwd(&self.feat, &self.d_aux, m, ACTOR_GRU_DIM, &actor.head_aux.w, AUX_DIM, Some(&mut self.d_feat), gw, gb);
         }
 
         // Final Head RMSNorm (feat = rms_norm(r2)) -> d_r2
@@ -2224,6 +2238,7 @@ pub struct TransitionV2 {
     pub advantage: f32,
     pub ret: f32,
     pub precomputed_gae: bool,
+    pub step_dmg_signal: f32,
 }
 
 pub fn compute_gae_segment(transitions: &mut [TransitionV2], gamma: f32, gae_lambda: f32) {
@@ -2279,6 +2294,7 @@ impl SpatialGRUActorCritic {
             head_aim_ang: LinearLayer::new(AIM_HIDDEN_DIM, N_REL_ANG_BINS, 0.05, rng),
             head_aim_ego_ang: LinearLayer::new(AIM_HIDDEN_DIM, N_EGO_ANG_BINS, 0.05, rng),
             head_aim_dist: LinearLayer::new(AIM_HIDDEN_DIM, N_DIST_BINS, 0.05, rng),
+            head_aux: LinearLayer::new(ACTOR_GRU_DIM, AUX_DIM, 0.05, rng),
             critic: CriticNet::new(rng),
             kl_anchor: None,
             ppo_step_count: 0,
@@ -3048,6 +3064,7 @@ impl SpatialGRUActorCritic {
                     |s| samples[indices[start + s]].target_action.rune_act,
                     |_| true,
                     None,
+                    false,
                     m,
                     &a_offs,
                     &mut grads_a,
@@ -3299,6 +3316,16 @@ impl SpatialGRUActorCritic {
                     m,
                 );
                 a_ws.forward_aim_heads(actor_ref, |s| batch[start + s].action.rune_act, m);
+                a_ws.l_aux.resize(m * AUX_DIM, 0.0);
+                gemm_fwd_bias(
+                    &a_ws.feat,
+                    m,
+                    ACTOR_GRU_DIM,
+                    &self.head_aux.w,
+                    &self.head_aux.b,
+                    AUX_DIM,
+                    &mut a_ws.l_aux,
+                );
 
                 a_ws.d_aim_mode.resize(m * 2, 0.0);
                 a_ws.d_rel_ang.resize(m * N_REL_ANG_BINS, 0.0);
@@ -3307,6 +3334,7 @@ impl SpatialGRUActorCritic {
                 a_ws.d_move.resize(m * 3, 0.0);
                 a_ws.d_jump.resize(m * 2, 0.0);
                 a_ws.d_rune.resize(m * RUNE_ACTION_COUNT, 0.0);
+                a_ws.d_aux.resize(m * AUX_DIM, 0.0);
 
                 a_ws.d_aim_mode[..m * 2].fill(0.0);
                 a_ws.d_rel_ang[..m * N_REL_ANG_BINS].fill(0.0);
@@ -3315,6 +3343,49 @@ impl SpatialGRUActorCritic {
                 a_ws.d_move[..m * 3].fill(0.0);
                 a_ws.d_jump[..m * 2].fill(0.0);
                 a_ws.d_rune[..m * RUNE_ACTION_COUNT].fill(0.0);
+                a_ws.d_aux[..m * AUX_DIM].fill(0.0);
+
+                let mut aux_valid_cnt = 0usize;
+                for s in 0..m {
+                    let idx = start + s;
+                    let tr = &batch[idx];
+                    if !(tr.done || tr.terminated || tr.truncated)
+                        && idx + 1 < n
+                        && tr.scalar[OPP_BASE + 9].abs() > 0.5
+                        && batch[idx + 1].scalar[OPP_BASE + 9].abs() > 0.5
+                    {
+                        aux_valid_cnt += 1;
+                    }
+                }
+                let aux_w = if aux_valid_cnt > 0 {
+                    0.08 / (aux_valid_cnt as f32)
+                } else {
+                    0.0
+                };
+                if aux_w > 0.0 {
+                    for s in 0..m {
+                        let idx = start + s;
+                        let tr = &batch[idx];
+                        if !(tr.done || tr.terminated || tr.truncated)
+                            && idx + 1 < n
+                            && tr.scalar[OPP_BASE + 9].abs() > 0.5
+                            && batch[idx + 1].scalar[OPP_BASE + 9].abs() > 0.5
+                        {
+                            let nxt = &batch[idx + 1];
+                            let tgt = [
+                                ((nxt.scalar[OPP_BASE] - tr.scalar[OPP_BASE]) * 10.0).clamp(-1.5, 1.5),
+                                ((nxt.scalar[OPP_BASE + 1] - tr.scalar[OPP_BASE + 1]) * 10.0).clamp(-1.5, 1.5),
+                                nxt.scalar[OPP_BASE + 2],
+                                nxt.scalar[OPP_BASE + 3],
+                                tr.step_dmg_signal,
+                            ];
+                            let pred = &a_ws.l_aux[s * AUX_DIM..(s + 1) * AUX_DIM];
+                            for k in 0..AUX_DIM {
+                                a_ws.d_aux[s * AUX_DIM + k] = (pred[k] - tgt[k]).clamp(-1.0, 1.0) * aux_w;
+                            }
+                        }
+                    }
+                }
 
                 let ent_w_move = -cfg.entropy_coef / count;
                 let inv_ln_rune = 1.0 / (RUNE_ACTION_COUNT as f32).ln();
@@ -3492,6 +3563,7 @@ impl SpatialGRUActorCritic {
                     |s| batch[start + s].action.rune_act,
                     |s| batch[start + s].aim_active,
                     Some(&bptt_reset[..m]),
+                    true,
                     m,
                     &a_offs,
                     &mut grads_a,
@@ -3625,6 +3697,8 @@ impl SpatialGRUActorCritic {
                 (&mut self.head_aim_ego_ang.b, false),
                 (&mut self.head_aim_dist.w, true),
                 (&mut self.head_aim_dist.b, false),
+                (&mut self.head_aux.w, true),
+                (&mut self.head_aux.b, false),
             ],
         );
     }
@@ -3865,10 +3939,12 @@ pub fn debug_verify_finite_diff_gradients() -> Result<(), String> {
                        compute_grad: bool,
                        ga: &mut [f32],
                        gc: &mut [f32]|
-     -> (f32, f32) {
+     -> (f64, f64) {
         aw.forward_trunk(pol.as_trunk_ref(), &pools, &scalars, &rune_bufs, &h_prev_a, Some(&seq_cont), m);
         aw.forward_aim_heads(pol.as_trunk_ref(), |s| tgt_runes[s], m);
-        let mut a_loss = 0.0_f32;
+        aw.l_aux.resize(m * AUX_DIM, 0.0);
+        gemm_fwd_bias(&aw.feat, m, ACTOR_GRU_DIM, &pol.head_aux.w, &pol.head_aux.b, AUX_DIM, &mut aw.l_aux);
+        let mut a_loss = 0.0_f64;
         if compute_grad {
             aw.d_aim_mode.resize(m * 2, 0.0);
             aw.d_rel_ang.resize(m * N_REL_ANG_BINS, 0.0);
@@ -3877,6 +3953,7 @@ pub fn debug_verify_finite_diff_gradients() -> Result<(), String> {
             aw.d_move.resize(m * 3, 0.0);
             aw.d_jump.resize(m * 2, 0.0);
             aw.d_rune.resize(m * RUNE_ACTION_COUNT, 0.0);
+            aw.d_aux.resize(m * AUX_DIM, 0.0);
             aw.d_aim_mode.fill(0.0);
             aw.d_rel_ang.fill(0.0);
             aw.d_ego_ang.fill(0.0);
@@ -3884,7 +3961,9 @@ pub fn debug_verify_finite_diff_gradients() -> Result<(), String> {
             aw.d_move.fill(0.0);
             aw.d_jump.fill(0.0);
             aw.d_rune.fill(0.0);
+            aw.d_aux.fill(0.0);
         }
+        let aux_tgt = [0.1_f32, -0.2, 0.3, -0.1, 0.4];
         for s in 0..m {
             let lm = softmax2([aw.l_aim_mode[s * 2], aw.l_aim_mode[s * 2 + 1]]);
             let lr = softmax_fixed::<N_REL_ANG_BINS>(&aw.l_rel_ang[s * N_REL_ANG_BINS..(s + 1) * N_REL_ANG_BINS]);
@@ -3893,12 +3972,19 @@ pub fn debug_verify_finite_diff_gradients() -> Result<(), String> {
             let ljp = softmax2([aw.l_jump[s * 2], aw.l_jump[s * 2 + 1]]);
             let lru = softmax_fixed::<RUNE_ACTION_COUNT>(&aw.l_rune[s * RUNE_ACTION_COUNT..(s + 1) * RUNE_ACTION_COUNT]);
 
-            a_loss += -lm[0].max(1e-8).ln()
-                - lr[9].max(1e-8).ln()
-                - ld[2].max(1e-8).ln()
-                - lmv[1].max(1e-8).ln()
-                - ljp[0].max(1e-8).ln()
-                - lru[tgt_runes[s] as usize].max(1e-8).ln();
+            a_loss += -(lm[0].max(1e-8) as f64).ln()
+                - (lr[9].max(1e-8) as f64).ln()
+                - (ld[2].max(1e-8) as f64).ln()
+                - (lmv[1].max(1e-8) as f64).ln()
+                - (ljp[0].max(1e-8) as f64).ln()
+                - (lru[tgt_runes[s] as usize].max(1e-8) as f64).ln();
+            for k in 0..AUX_DIM {
+                let err = aw.l_aux[s * AUX_DIM + k] - aux_tgt[k];
+                a_loss += 0.5 * (err as f64) * (err as f64);
+                if compute_grad {
+                    aw.d_aux[s * AUX_DIM + k] = err;
+                }
+            }
             if compute_grad {
                 for i in 0..2 { aw.d_aim_mode[s * 2 + i] = lm[i] - f32::from(i == 0); }
                 for i in 0..N_REL_ANG_BINS { aw.d_rel_ang[s * N_REL_ANG_BINS + i] = lr[i] - f32::from(i == 9); }
@@ -3910,19 +3996,19 @@ pub fn debug_verify_finite_diff_gradients() -> Result<(), String> {
         }
         if compute_grad {
             ga.fill(0.0);
-            aw.backward_trunk(pol, &rune_bufs, |s| tgt_runes[s], |_| true, Some(&bptt_reset), m, &a_offs, ga);
+            aw.backward_trunk(pol, &rune_bufs, |s| tgt_runes[s], |_| true, Some(&bptt_reset), true, m, &a_offs, ga);
         }
 
         cw.forward_batch(&pol.critic, &pools, &scalars, &rune_bufs, &privs, &h_prev_c, Some(&seq_cont), m);
         cw.d_val.resize(m * N_VALUE_BINS, 0.0);
-        let mut c_loss = 0.0_f32;
+        let mut c_loss = 0.0_f64;
         for s in 0..m {
             c_loss += hl_gauss_kl_and_grad(
                 returns[s],
                 &cw.val_raw[s * N_VALUE_BINS..(s + 1) * N_VALUE_BINS],
                 1.0,
                 &mut cw.d_val[s * N_VALUE_BINS..(s + 1) * N_VALUE_BINS],
-            );
+            ) as f64;
         }
         if compute_grad {
             gc.fill(0.0);
@@ -3938,6 +4024,7 @@ pub fn debug_verify_finite_diff_gradients() -> Result<(), String> {
     let eps = 1e-3_f32;
     let mut da = Vec::new();
     let mut dc = Vec::new();
+    let mut errs = Vec::new();
     macro_rules! fd_field {
         ($name:expr, $analytic:expr, $place:expr, $is_crit:expr) => {{
             let orig = $place;
@@ -3946,12 +4033,13 @@ pub fn debug_verify_finite_diff_gradients() -> Result<(), String> {
             $place = orig - eps;
             let (am, cm) = eval_losses(&net, &mut a_ws, &mut c_ws, false, &mut da, &mut dc);
             $place = orig;
-            let fd = if $is_crit { (cp - cm) / (2.0 * eps) } else { (ap - am) / (2.0 * eps) };
+            let h = 2.0 * (eps as f64);
+            let fd = (if $is_crit { (cp - cm) / h } else { (ap - am) / h }) as f32;
             let an = $analytic;
             let diff = (an - fd).abs();
             let rel = diff / an.abs().max(fd.abs()).max(1e-3);
             if diff > 5e-3 && rel > 3e-2 {
-                return Err(format!("FD mismatch {}: analytic={an:.6} vs fd={fd:.6}", $name));
+                errs.push(format!("FD mismatch {}: analytic={an:.6} vs fd={fd:.6}", $name));
             }
         }};
     }
@@ -3974,6 +4062,7 @@ pub fn debug_verify_finite_diff_gradients() -> Result<(), String> {
     fd_field!("aim_ctx.w[3]", ga[a_offs.aim_ctx + 3], net.aim_ctx.w[3], false);
     fd_field!("head_aim_ang.w[4]", ga[a_offs.head_aim_ang + 4], net.head_aim_ang.w[4], false);
     fd_field!("head_rune.w[3]", ga[a_offs.head_rune + 3], net.head_rune.w[3], false);
+    fd_field!("head_aux.w[3]", ga[a_offs.head_aux + 3], net.head_aux.w[3], false);
 
     fd_field!("critic.local_conv.w[7]", gc[c_offs.enc.local_conv + 7], net.critic.enc.local_conv.w[7], true);
     fd_field!("critic.proj_enc.w[13]", gc[c_offs.enc.proj_enc + 13], net.critic.enc.proj_enc.w[13], true);
@@ -3981,5 +4070,8 @@ pub fn debug_verify_finite_diff_gradients() -> Result<(), String> {
     fd_field!("critic.gru.w_z.w[9]", gc[c_offs.gru_wz + 9], net.critic.gru.w_z.w[9], true);
     fd_field!("critic.gru.w_n.w[9]", gc[c_offs.gru_wn + 9], net.critic.gru.w_n.w[9], true);
     fd_field!("critic.head_value.w[5]", gc[c_offs.head_value + 5], net.critic.head_value.w[5], true);
+    if !errs.is_empty() {
+        return Err(errs.join(" | "));
+    }
     Ok(())
 }

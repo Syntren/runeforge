@@ -2435,6 +2435,10 @@ impl LeagueManager {
                         } else {
                             0.0
                         };
+                        let step_dmg_signal = (((cur.damage_dealt - st.snaps[slot].damage_dealt)
+                            - (cur.damage_taken - st.snaps[slot].damage_taken))
+                            / 50.0)
+                            .clamp(-1.5, 1.5);
                         st.slot_trajs[slot].push((
                             env.ids[slot],
                             TransitionV2 {
@@ -2460,6 +2464,7 @@ impl LeagueManager {
                                 advantage: 0.0,
                                 ret: 0.0,
                                 precomputed_gae: false,
+                                step_dmg_signal,
                             },
                         ));
                     }

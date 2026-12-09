@@ -34,6 +34,14 @@ pub struct StatusEffects {
     pub cleanse_cd: f32,
     #[serde(default)]
     pub clear_cd: f32,
+    #[serde(default)]
+    pub mana_font_cd: f32,
+    #[serde(default)]
+    pub overcharge_timer: f32,
+    #[serde(default)]
+    pub overcharge_max_bonus: f32,
+    #[serde(default)]
+    pub leyline_max_bonus: f32,
 }
 
 impl StatusEffects {
@@ -55,6 +63,11 @@ impl StatusEffects {
         self.dodge_timer = (self.dodge_timer - dt).max(0.0);
         self.cleanse_cd = (self.cleanse_cd - dt).max(0.0);
         self.clear_cd = (self.clear_cd - dt).max(0.0);
+        self.mana_font_cd = (self.mana_font_cd - dt).max(0.0);
+        self.overcharge_timer = (self.overcharge_timer - dt).max(0.0);
+        if self.overcharge_timer <= 0.0 {
+            self.overcharge_max_bonus = 0.0;
+        }
     }
 
     #[inline]
@@ -260,6 +273,11 @@ impl MageState {
         };
         m.refresh_grimoire_cache();
         m
+    }
+
+    #[inline]
+    pub fn max_mana(&self) -> f32 {
+        MAGE_MAX_MANA + self.statuses.overcharge_max_bonus + self.statuses.leyline_max_bonus
     }
 
     pub fn set_grimoire(&mut self, grimoire: Grimoire) {

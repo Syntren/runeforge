@@ -149,7 +149,7 @@ pub struct SimState {
     pub clash_flashes: Vec<ClashFlash>,
     pub combat_log: Vec<CombatEvent>,
     pub weave_counts: [u32; 6],
-    pub rune_usage_counts: [u32; 44],
+    pub rune_usage_counts: [u32; crate::runes::Rune::COUNT],
     pub total_live_spell_len: u64,
     pub total_live_casts: u64,
     pub max_live_buffer_len: usize,
@@ -189,10 +189,10 @@ impl SimState {
             clash_flashes: Vec::with_capacity(64),
             combat_log: Vec::with_capacity(32),
             weave_counts: [0; 6],
-            rune_usage_counts: [0; 44],
+            rune_usage_counts: [0; crate::runes::Rune::COUNT],
             total_live_spell_len: 0,
             total_live_casts: 0,
-            max_live_buffer_len: 8,
+            max_live_buffer_len: crate::runes::MAX_SPELL_RUNES,
             beam_clashes: 0,
             spell_clashes: 0,
             void_level_y: WORLD_H + 100.0,
@@ -1042,12 +1042,28 @@ impl SimState {
                 continue;
             }
 
-            let regen = if m.grounded {
+            let in_leyline = self.zones.iter().any(|z| {
+                z.is_leyline && {
+                    let dx = m.x - z.x;
+                    let dy = m.y - z.y;
+                    let r = z.radius + MAGE_RADIUS;
+                    dx * dx + dy * dy <= r * r
+                }
+            });
+            m.statuses.leyline_max_bonus = if in_leyline { 55.0 } else { 0.0 };
+
+            let mut regen = if m.grounded {
                 MANA_REGEN_GROUND
             } else {
                 MANA_REGEN_AIR
             };
-            m.mana = (m.mana + regen * FIXED_DT).min(MAGE_MAX_MANA);
+            if m.statuses.overcharge_timer > 0.0 {
+                regen += 22.0;
+            }
+            if in_leyline {
+                regen += 26.0;
+            }
+            m.mana = (m.mana + regen * FIXED_DT).min(m.max_mana());
             m.step_cape(wx, wy, FIXED_DT);
         }
 

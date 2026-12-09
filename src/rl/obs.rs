@@ -346,7 +346,7 @@ pub fn compute_step_reward(
     r
 }
 
-pub const PRIV_CRITIC_DIM: usize = 16;
+pub const PRIV_CRITIC_DIM: usize = 18;
 
 /// Privileged ground-truth combat state visible ONLY to the Asymmetric Critic during training/BC
 /// (zero inference/GUI reliance; mirrors cleanly under `mirror_priv_critic`).
@@ -381,7 +381,7 @@ pub fn compute_critic_privileged_features(sim: &SimState, mage_id: usize) -> [f3
     }
     if let Some(e) = opp {
         out[4] = (e.hp / MAGE_MAX_HP).clamp(0.0, 1.5);
-        out[5] = (e.mana / MAGE_MAX_MANA).clamp(0.0, 1.5);
+        out[5] = (e.mana / MAGE_MAX_MANA).clamp(0.0, 2.5);
         out[6] = (e.statuses.shield_hp / 80.0).clamp(0.0, 1.5);
         out[7] = (e.statuses.shield_cd / 8.0).clamp(0.0, 1.5);
         out[8] = (e.statuses.reflect_cd / 8.0).clamp(0.0, 1.5);
@@ -403,6 +403,8 @@ pub fn compute_critic_privileged_features(sim: &SimState, mage_id: usize) -> [f3
             .filter(|b| b.owner != mage_id && (b.vx * b.vx + b.vy * b.vy) > 9000.0)
             .count();
     out[15] = (threats as f32 / 8.0).clamp(0.0, 2.0);
+    out[16] = (me.max_mana() / MAGE_MAX_MANA).clamp(0.0, 2.5);
+    out[17] = (me.statuses.overcharge_timer / 8.0).clamp(0.0, 1.5);
     out
 }
 

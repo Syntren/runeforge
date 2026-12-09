@@ -2,7 +2,7 @@ use rand::Rng;
 use serde::{Deserialize, Serialize};
 
 pub const SPELL_EMBED_DIM: usize = 16;
-pub const MAX_SPELL_RUNES: usize = 8;
+pub const MAX_SPELL_RUNES: usize = 16;
 pub const MIN_SPELL_RUNES: usize = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -15,7 +15,7 @@ pub enum RuneCategory {
     Manipulation,
 }
 
-/// Complete specification of all 44 sequential runes across 6 categories (v3.0).
+/// Complete specification of all 45 sequential runes across 6 categories (v3.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum Rune {
@@ -59,7 +59,7 @@ pub enum Rune {
     Shatter = 30,
     ForcePush = 31,
 
-    // 5. Arcane, Sustain & Utility (8) — Blink upgraded to dual-role Warp!
+    // 5. Arcane, Sustain & Utility (9) — Blink upgraded to dual-role Warp; v3.4 adds ManaFont!
     Heal = 32,
     Siphon = 33,
     Shield = 34,
@@ -74,12 +74,15 @@ pub enum Rune {
     Hurl = 41,
     Transmute = 42,
     Redirect = 43,
+
+    // 5 (cont.). Arcane Overcharge & Ley-Line (appended at 44 to preserve indices 0..=43)
+    ManaFont = 44,
 }
 
 impl Rune {
-    pub const COUNT: usize = 44;
+    pub const COUNT: usize = 45;
 
-    pub const ALL: [Rune; 44] = [
+    pub const ALL: [Rune; 45] = [
         Rune::SelfCast,
         Rune::Touch,
         Rune::Bolt,
@@ -124,6 +127,7 @@ impl Rune {
         Rune::Hurl,
         Rune::Transmute,
         Rune::Redirect,
+        Rune::ManaFont,
     ];
 
     pub const DELIVERIES: [Rune; 8] = [
@@ -157,7 +161,7 @@ impl Rune {
         Rune::Duration,
     ];
 
-    pub const EFFECTS: [Rune; 18] = [
+    pub const EFFECTS: [Rune; 19] = [
         Rune::Fire,
         Rune::Water,
         Rune::Ice,
@@ -176,6 +180,7 @@ impl Rune {
         Rune::Warp,
         Rune::Swap,
         Rune::ManaDrain,
+        Rune::ManaFont,
     ];
 
     pub const MANIPULATORS: [Rune; 4] = [
@@ -192,7 +197,7 @@ impl Rune {
             8..=12 => RuneCategory::Trigger,
             13..=21 => RuneCategory::Modifier,
             22..=31 => RuneCategory::Elemental,
-            32..=39 => RuneCategory::Arcane,
+            32..=39 | 44 => RuneCategory::Arcane,
             _ => RuneCategory::Manipulation,
         }
     }
@@ -251,6 +256,7 @@ impl Rune {
             Rune::Hurl => "Hurl",
             Rune::Transmute => "Transmute",
             Rune::Redirect => "Redirect",
+            Rune::ManaFont => "ManaFont",
         }
     }
 
@@ -296,6 +302,7 @@ impl Rune {
             Rune::Warp => 12.0,
             Rune::Swap => 16.0,
             Rune::ManaDrain => 12.0,
+            Rune::ManaFont => 6.0,
             Rune::Gather => 5.0,
             Rune::Hurl => 6.0,
             Rune::Transmute => 7.0,
@@ -319,6 +326,7 @@ impl Rune {
             Rune::Heal => 1.25,
             Rune::Shield => 1.20,
             Rune::Reflect => 2.60,
+            Rune::ManaFont => 0.35,
             Rune::Warp | Rune::Swap => 1.15,
             Rune::Gather | Rune::Hurl | Rune::Transmute | Rune::Redirect => 0.18,
             _ => 0.12,
@@ -345,6 +353,7 @@ impl Rune {
             Rune::Warp => [0.56, 0.44, 1.0],
             Rune::Swap => [0.90, 0.36, 0.96],
             Rune::ManaDrain => [0.28, 0.46, 0.98],
+            Rune::ManaFont => [0.45, 0.92, 1.0],
             Rune::Gather => [0.38, 0.92, 0.86],
             Rune::Hurl => [1.0, 0.78, 0.28],
             Rune::Transmute => [0.82, 0.58, 1.0],
@@ -473,7 +482,97 @@ pub struct CompiledSpell {
     pub embedding: [f32; SPELL_EMBED_DIM],
 }
 
-/// Parses and compiles a 2..=8 rune sequence according to the strict RuneForge grammar:
+/// Shared segment-aware mana accumulator used by `compile_spell`,
+/// `estimate_partial_mana`, and `valid_rune_mask`.
+/// Starting from the 3rd segment (`seg_idx >= 2`), base rune mana is scaled by `0.85×`
+/// so deep 10–16 rune trigger combos are castable under ManaFont Overcharge without spam.
+#[inline]
+pub fn estimate_mana_with_extra(runes: &[Rune], extra: Option<Rune>) -> f32 {
+    if runes.is_empty() && extra.is_none() {
+        return 0.0;
+    }
+    let mut base_mana = 0.0_f32;
+    let mut amps = 0i32;
+    let mut warp_mod_count = 0i32;
+    let mut seg_idx = 0usize;
+    let mut seg_has_effect = false;
+    let mut has_warp_mod = false;
+
+    let step = |r: Rune,
+                base_mana: &mut f32,
+                amps: &mut i32,
+                warp_mod_count: &mut i32,
+                seg_idx: &mut usize,
+                seg_has_effect: &mut bool,
+                has_warp_mod: &mut bool| {
+        match r.category() {
+            RuneCategory::Trigger => {
+                *has_warp_mod = false;
+                *seg_idx += 1;
+                *seg_has_effect = false;
+                let mult = if *seg_idx >= 2 { 0.85 } else { 1.0 };
+                *base_mana += r.base_mana() * mult;
+            }
+            RuneCategory::Modifier => {
+                let mult = if *seg_idx >= 2 { 0.85 } else { 1.0 };
+                if r == Rune::Amplify {
+                    *amps += 1;
+                } else {
+                    *base_mana += r.base_mana() * mult;
+                }
+            }
+            RuneCategory::Delivery => {
+                let mult = if *seg_idx >= 2 { 0.85 } else { 1.0 };
+                *base_mana += r.base_mana() * mult;
+            }
+            RuneCategory::Elemental | RuneCategory::Arcane | RuneCategory::Manipulation => {
+                if r == Rune::Warp && !*seg_has_effect {
+                    *has_warp_mod = true;
+                } else {
+                    if *has_warp_mod {
+                        *warp_mod_count += 1;
+                        *has_warp_mod = false;
+                    }
+                    *seg_has_effect = true;
+                }
+                let mult = if *seg_idx >= 2 { 0.85 } else { 1.0 };
+                *base_mana += r.base_mana() * mult;
+            }
+        }
+    };
+
+    for &r in runes {
+        step(
+            r,
+            &mut base_mana,
+            &mut amps,
+            &mut warp_mod_count,
+            &mut seg_idx,
+            &mut seg_has_effect,
+            &mut has_warp_mod,
+        );
+    }
+    if let Some(r) = extra {
+        step(
+            r,
+            &mut base_mana,
+            &mut amps,
+            &mut warp_mod_count,
+            &mut seg_idx,
+            &mut seg_has_effect,
+            &mut has_warp_mod,
+        );
+    }
+
+    let warp_mult = if warp_mod_count > 0 {
+        1.35_f32.powi(warp_mod_count)
+    } else {
+        1.0
+    };
+    (base_mana * 1.60_f32.powi(amps) * warp_mult).clamp(0.0, 240.0)
+}
+
+/// Parses and compiles a 2..=16 rune sequence according to the strict RuneForge grammar:
 /// `[Delivery] -> [Modifiers*] -> [Effect+] -> ([Trigger] -> [Delivery? -> Modifiers* -> Effect+])*`
 pub fn compile_spell(runes: &[Rune]) -> Result<CompiledSpell, GrammarError> {
     if runes.len() < MIN_SPELL_RUNES {
@@ -544,7 +643,7 @@ pub fn compile_spell(runes: &[Rune]) -> Result<CompiledSpell, GrammarError> {
                     return Err(GrammarError::MissingEffectInSegment);
                 }
                 segments.push(cur);
-                if segments.len() > 3 {
+                if segments.len() > 5 {
                     return Err(GrammarError::TooManyTriggers);
                 }
                 cur = SpellSegment {
@@ -578,25 +677,11 @@ pub fn compile_spell(runes: &[Rune]) -> Result<CompiledSpell, GrammarError> {
     }
     segments.push(cur);
 
-    let mut base_mana = 0.0_f32;
     let mut total_cd = 0.0_f32;
-    let mut amps = 0i32;
-    let mut warp_mod_count = 0i32;
-    for seg in &segments {
-        if seg.warp_origin {
-            warp_mod_count += 1;
-        }
-    }
     for &r in runes {
-        if r == Rune::Amplify {
-            amps += 1;
-        } else {
-            base_mana += r.base_mana();
-        }
         total_cd += r.base_cooldown();
     }
-    let warp_mult = if warp_mod_count > 0 { 1.35_f32.powi(warp_mod_count) } else { 1.0 };
-    let mana_cost = (base_mana * 1.60_f32.powi(amps) * warp_mult).clamp(6.0, 120.0);
+    let mana_cost = estimate_mana_with_extra(runes, None).clamp(6.0, 240.0);
     let cooldown = total_cd.clamp(0.25, 3.8);
     let primary_effect = segments[0].effects[0];
     let primary_delivery = segments[0].delivery.unwrap_or(Rune::SelfCast);
@@ -659,7 +744,7 @@ fn compute_embedding(
                 Rune::Earth | Rune::Shatter => e[7] += 1.0,
                 Rune::Wind | Rune::ForcePush | Rune::GravityWell => e[8] += 1.0,
                 Rune::Acid | Rune::ManaDrain => e[9] += 1.0,
-                Rune::Heal | Rune::Siphon | Rune::Cleanse => e[10] += 1.0,
+                Rune::Heal | Rune::Siphon | Rune::Cleanse | Rune::ManaFont => e[10] += 1.0,
                 Rune::Shield | Rune::Reflect => e[11] += 1.0,
                 Rune::Warp | Rune::Swap => e[12] += 1.0,
                 Rune::Gather | Rune::Hurl | Rune::Transmute | Rune::Redirect => e[11] += 0.5,
@@ -1063,7 +1148,7 @@ pub fn unique_mage_color(index: usize) -> [f32; 3] {
 }
 
 
-pub const RUNE_ACTION_COUNT: usize = 47; // 0=Idle, 1=CAST, 2=CLEAR, 3..47 = 44 Runes
+pub const RUNE_ACTION_COUNT: usize = 48; // 0=Idle, 1=CAST, 2=CLEAR, 3..48 = 45 Runes
 pub const RUNE_CHANNEL_TICKS: u8 = 4;    // ~0.067s per rune at 60 Hz
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1150,7 +1235,7 @@ impl LiveRuneBuffer {
                 Rune::Fire | Rune::Lightning | Rune::Acid | Rune::ManaDrain => t[4] = 1.0,
                 Rune::Water | Rune::Ice => t[5] = 1.0,
                 Rune::Earth | Rune::Shatter | Rune::GravityWell | Rune::Wind | Rune::ForcePush | Rune::Gather | Rune::Hurl | Rune::Transmute | Rune::Redirect => t[6] = 1.0,
-                Rune::Shield | Rune::Reflect | Rune::Heal | Rune::Siphon | Rune::Cleanse | Rune::Warp | Rune::Swap => t[7] = 1.0,
+                Rune::Shield | Rune::Reflect | Rune::Heal | Rune::Siphon | Rune::Cleanse | Rune::Warp | Rune::Swap | Rune::ManaFont => t[7] = 1.0,
                 _ => {}
             }
         }
@@ -1161,20 +1246,11 @@ impl LiveRuneBuffer {
 /// Fast partial mana estimator for step-wise grammar masking.
 #[inline]
 pub fn estimate_partial_mana(runes: &[Rune]) -> f32 {
-    let mut mana = 0.0_f32;
-    let mut amps = 0i32;
-    for &r in runes {
-        if r == Rune::Amplify {
-            amps += 1;
-        } else {
-            mana += r.base_mana();
-        }
-    }
-    (mana * 1.60_f32.powi(amps)).clamp(0.0, 250.0)
+    estimate_mana_with_extra(runes, None)
 }
 
-/// Exact step-wise grammar mask for Real-Time 44-Rune Weaving (`[bool; 47]`):
-/// `0 = Idle`, `1 = CAST`, `2 = CLEAR`, `3..47 = Rune::ALL[0..44]`.
+/// Exact step-wise grammar mask for Real-Time 45-Rune Weaving (`[bool; 48]`):
+/// `0 = Idle`, `1 = CAST`, `2 = CLEAR`, `3..48 = Rune::ALL[0..45]`.
 pub fn valid_rune_mask(
     buf: &LiveRuneBuffer,
     current_mana: f32,
@@ -1267,7 +1343,7 @@ pub fn valid_rune_mask(
         }
     }
 
-    let cur_cost = estimate_partial_mana(&buf.runes).clamp(6.0, 120.0);
+    let cur_cost = estimate_partial_mana(&buf.runes).clamp(6.0, 240.0);
 
     if seg_has_effect && buf.global_cd <= 0.0 && current_mana >= cur_cost {
         mask[1] = true;
@@ -1276,20 +1352,8 @@ pub fn valid_rune_mask(
     let block_more_runes = seg_has_effect && cur_cost > current_mana + 35.0;
 
     if !block_more_runes && buf.channel_cd == 0 && cur_len < max_len {
-        let base_mana = {
-            let mut m = 0.0_f32;
-            let mut amps = 0i32;
-            for &r in &buf.runes {
-                if r == Rune::Amplify {
-                    amps += 1;
-                } else {
-                    m += r.base_mana();
-                }
-            }
-            (m, amps)
-        };
         let remaining_after = max_len - cur_len - 1;
-        let mana_cap = max_mana.min(95.0);
+        let mana_cap = max_mana * 0.95;
 
         for (i, &r) in Rune::ALL.iter().enumerate() {
             let allowed_cat = match r.category() {
@@ -1312,17 +1376,13 @@ pub fn valid_rune_mask(
                     seg_manip_count < 3 && seg_effect_count == 0 && (seg_used_effects & eff_bit(r)) == 0
                 }
                 RuneCategory::Trigger => {
-                    seg_has_effect && trigger_count < 3 && remaining_after >= 1
+                    seg_has_effect && trigger_count < 5 && remaining_after >= 1
                 }
             };
             if !allowed_cat {
                 continue;
             }
-            let new_mana = if r == Rune::Amplify {
-                base_mana.0 * 1.60_f32.powi(base_mana.1 + 1)
-            } else {
-                (base_mana.0 + r.base_mana()) * 1.60_f32.powi(base_mana.1)
-            };
+            let new_mana = estimate_mana_with_extra(&buf.runes, Some(r));
             if new_mana <= mana_cap {
                 mask[3 + i] = true;
             }
@@ -1345,8 +1405,8 @@ mod tests {
         let mut compiled_count = 0usize;
         for _ in 0..1000 {
             let mut buf = LiveRuneBuffer::default();
-            let max_len = rng.gen_range(2..=8);
-            for _step in 0..32 {
+            let max_len = rng.gen_range(2..=MAX_SPELL_RUNES);
+            for _step in 0..40 {
                 buf.channel_cd = 0;
                 buf.global_cd = 0.0;
                 let mask = valid_rune_mask(&buf, 150.0, 150.0, false, max_len);
@@ -1482,7 +1542,8 @@ mod tests {
 
     #[test]
     fn all_40_runes_have_valid_categories() {
-        assert_eq!(Rune::ALL.len(), 44);
+        assert_eq!(Rune::ALL.len(), 45);
+        assert_eq!(Rune::COUNT, 45);
         let delivery = Rune::ALL
             .iter()
             .filter(|r| r.category() == RuneCategory::Delivery)
@@ -1507,7 +1568,7 @@ mod tests {
             .iter()
             .filter(|r| r.category() == RuneCategory::Manipulation)
             .count();
-        assert_eq!((delivery, triggers, modifiers, elemental, arcane, manip), (8, 5, 9, 10, 8, 4));
+        assert_eq!((delivery, triggers, modifiers, elemental, arcane, manip), (8, 5, 9, 10, 9, 4));
     }
 
     #[test]

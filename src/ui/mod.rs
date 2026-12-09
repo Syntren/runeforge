@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use crate::runes::{valid_rune_mask, Rune, RuneCategory, WeaveType};
 use crate::sim::{
     ArenaMode, Biome, Material, ParticleKind, SimState, TimeOfDay, VisualEvent, Weather, GRID_H,
-    GRID_W, MAGE_MAX_HP, MAGE_MAX_MANA, WORLD_H, WORLD_W,
+    GRID_W, MAGE_MAX_HP, WORLD_H, WORLD_W,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,7 +135,7 @@ impl Default for UiState {
                 FighterController::NeuralNet(3),
             ],
             save_model_name: String::new(),
-            save_model_desc: "Live 44-rune mage".to_string(),
+            save_model_desc: "Live 45-rune mage".to_string(),
             save_agent_idx: 0,
             manual_load_path: String::new(),
             reset_optimizer_on_load: false,
@@ -794,20 +794,20 @@ fn draw_arena_overlay(
         || ui_state.selected_mode == ArenaMode::Sandbox
         || ui_state.fighter_controllers[0] == FighterController::HumanP1;
 
-    // Compact Live 44-Rune Single-Hand Weaving Bar for Play P1 & Sandbox (4 ticks/rune cadence!)
+    // Compact Live 45-Rune Single-Hand Weaving Bar for Play P1 & Sandbox (4 ticks/rune cadence!)
     if show_live_bar && !sim.mages.is_empty() {
         let p1 = &sim.mages[0];
         let mask = valid_rune_mask(
             &p1.rune_buf,
             p1.mana,
-            MAGE_MAX_MANA,
+            p1.max_mana(),
             p1.statuses.silenced > 0.0,
             sim.max_live_buffer_len,
         );
         egui::TopBottomPanel::bottom("live_weave_bar").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.strong(
-                    egui::RichText::new("Live 44-Rune Weaving (LMB=CAST · RMB/R=CLEAR)")
+                    egui::RichText::new("Live 45-Rune Weaving (LMB=CAST · RMB/R=CLEAR)")
                         .color(egui::Color32::from_rgb(255, 200, 110)),
                 );
                 if ui.small_button("CAST (LMB)").clicked() {
@@ -926,7 +926,19 @@ fn draw_arena_overlay(
                             } else {
                                 egui::Color32::from_rgb(225, 62, 58)
                             };
-                            let mana_frac = (m.mana / MAGE_MAX_MANA).clamp(0.0, 1.0);
+                            let max_mp = m.max_mana();
+                            let mana_frac = (m.mana / max_mp).clamp(0.0, 1.0);
+                            let overcharged = m.statuses.overcharge_timer > 0.0 || m.statuses.leyline_max_bonus > 0.0;
+                            let mana_col = if overcharged {
+                                egui::Color32::from_rgb(95, 225, 255)
+                            } else {
+                                egui::Color32::from_rgb(42, 148, 238)
+                            };
+                            let mana_txt = if overcharged {
+                                format!("MP {:.0}/{:.0}", m.mana, max_mp)
+                            } else {
+                                format!("MP {:.0}", m.mana)
+                            };
                             ui.columns(2, |cols| {
                                 cols[0].add(
                                     egui::ProgressBar::new(hp_frac)
@@ -937,8 +949,8 @@ fn draw_arena_overlay(
                                 cols[1].add(
                                     egui::ProgressBar::new(mana_frac)
                                         .desired_height(14.0)
-                                        .fill(egui::Color32::from_rgb(42, 148, 238))
-                                        .text(format!("MP {:.0}", m.mana)),
+                                        .fill(mana_col)
+                                        .text(mana_txt),
                                 );
                             });
 
@@ -1112,7 +1124,7 @@ fn draw_arena_overlay(
             .default_width(280.0)
             .show(ctx, |ui| {
                 let los = obs.scalar[OPP_BASE + 15] > 0.5;
-                let opp_tel_len = (obs.scalar[OPP_BASE + 16] * 8.0).round() as i32;
+                let opp_tel_len = (obs.scalar[OPP_BASE + 16] * crate::runes::MAX_SPELL_RUNES as f32).round() as i32;
                 ui.horizontal(|ui| {
                     ui.colored_label(
                         if los { egui::Color32::LIGHT_GREEN } else { egui::Color32::LIGHT_RED },
@@ -1432,9 +1444,10 @@ fn draw_models_tab(ctx: &egui::Context, league: &mut LeagueManager, ui_state: &m
                             ui.label("Max Runes:");
                             for co in [
                                 CurriculumOverride::Auto,
-                                CurriculumOverride::Fixed(3),
-                                CurriculumOverride::Fixed(5),
+                                CurriculumOverride::Fixed(4),
                                 CurriculumOverride::Fixed(8),
+                                CurriculumOverride::Fixed(12),
+                                CurriculumOverride::Fixed(16),
                             ] {
                                 ui.selectable_value(&mut league.curriculum_override, co, co.label());
                             }

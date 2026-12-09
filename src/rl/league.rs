@@ -212,8 +212,12 @@ impl EvalReport {
             self.mean_damage_dealt, self.mean_damage_taken
         );
         println!(
-            "  AvgSpellLen      : {:.2} | AgentActiveRunes (>1%): {}/44 (SimTotal {}/44)",
-            self.avg_spell_len, self.agent_active_runes_count, self.active_runes_count
+            "  AvgSpellLen      : {:.2} | AgentActiveRunes (>1%): {}/{} (SimTotal {}/{})",
+            self.avg_spell_len,
+            self.agent_active_runes_count,
+            Rune::COUNT,
+            self.active_runes_count,
+            Rune::COUNT
         );
         println!(
             "  Agent Top-10     : {}",
@@ -288,15 +292,16 @@ impl FighterController {
     }
 }
 
-/// Helper: steps a live rune buffer along a target rune recipe, returning the next valid 0..43 action.
+/// Helper: steps a live rune buffer along a target rune recipe, returning the next valid 0..48 action.
 fn step_live_recipe(
     buf: &crate::runes::LiveRuneBuffer,
     recipe: &[Rune],
     mana: f32,
+    max_mana: f32,
     silenced: bool,
     max_len: usize,
 ) -> u8 {
-    let mask = crate::runes::valid_rune_mask(buf, mana, crate::sim::MAGE_MAX_MANA, silenced, max_len);
+    let mask = crate::runes::valid_rune_mask(buf, mana, max_mana, silenced, max_len);
     // If current buffer matches a prefix of recipe, append next rune or CAST when complete!
     let cur = &buf.runes;
     if cur.len() <= recipe.len() && cur.iter().zip(recipe.iter()).all(|(a, b)| a == b) {
@@ -445,7 +450,7 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
             Some(&[Rune::Bolt, Rune::Lightning])
         };
         let rune_act = match recipe {
-            Some(rec) => step_live_recipe(&me.rune_buf, rec, me.mana, silenced, max_len),
+            Some(rec) => step_live_recipe(&me.rune_buf, rec, me.mana, me.max_mana(), silenced, max_len),
             None => 0,
         };
         return SingleHandAction { aim_dx, aim_dy, move_dir, jump, rune_act, is_live_rune_act: true };
@@ -499,6 +504,7 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
     let can_reflect = me.statuses.reflect_timer <= 0.05 && me.statuses.reflect_cd <= 0.0;
     let can_cleanse = me.statuses.cleanse_cd <= 0.0
         && (me.statuses.burning > 0.0 || me.statuses.corroded > 0.0);
+    let can_mana_font = me.statuses.mana_font_cd <= 0.0 && me.statuses.overcharge_timer <= 0.0;
 
     let recipe: Option<&[Rune]> = if can_cleanse {
         Some(&[Rune::SelfCast, Rune::Cleanse])
@@ -518,6 +524,31 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
         Some(&[Rune::SelfCast, Rune::Heal])
     } else if can_shield && me.hp < MAGE_MAX_HP * 0.72 && me.mana > 42.0 {
         Some(&[Rune::SelfCast, Rune::Shield])
+    } else if can_mana_font
+        && ((me.mana < 55.0 && me.mana >= 10.0)
+            || (matches!(tier, SenseiTier::T3Master | SenseiTier::T4Grandmaster)
+                && max_len >= 10
+                && me.mana < 110.0
+                && !threatened
+                && phase % 2 == 0))
+    {
+        if matches!(tier, SenseiTier::T3Master | SenseiTier::T4Grandmaster)
+            && !threatened
+            && dist > 260.0
+            && me.mana >= 21.0
+            && phase == 4
+        {
+            aim_dx = (me.x - tx).signum() * 0.15;
+            aim_dy = 0.0;
+            Some(&[Rune::Zone, Rune::ManaFont])
+        } else if matches!(tier, SenseiTier::T3Master | SenseiTier::T4Grandmaster)
+            && max_len >= 3
+            && me.mana >= 16.0
+        {
+            Some(&[Rune::SelfCast, Rune::Amplify, Rune::ManaFont])
+        } else {
+            Some(&[Rune::SelfCast, Rune::ManaFont])
+        }
     } else if !has_los {
         if dist < 580.0 && me.mana > 22.0 {
             if matches!(tier, SenseiTier::T3Master | SenseiTier::T4Grandmaster)
@@ -534,6 +565,25 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
         } else {
             None
         }
+    } else if tier == SenseiTier::T4Grandmaster
+        && max_len >= 10
+        && me.mana >= 155.0
+        && !threatened
+        && phase == 1
+    {
+        // Grandmaster Overcharge payoff: deep 10-rune multi-trigger combo!
+        Some(&[
+            Rune::Bolt,
+            Rune::Fire,
+            Rune::Wind,
+            Rune::OnHit,
+            Rune::Aoe,
+            Rune::Lightning,
+            Rune::OnExpire,
+            Rune::Zone,
+            Rune::Acid,
+            Rune::Shatter,
+        ])
     } else if tier == SenseiTier::T4Grandmaster && near_water >= 6 && max_len >= 4 && me.mana > 26.0 {
         // Grandmaster: Water -> Gather -> Transmute (IceShard) -> Hurl at enemy!
         Some(&[Rune::SelfCast, Rune::Gather, Rune::Transmute, Rune::Hurl])
@@ -582,7 +632,7 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
     };
 
     let rune_act = match recipe {
-        Some(rec) => step_live_recipe(&me.rune_buf, rec, me.mana, silenced, max_len),
+        Some(rec) => step_live_recipe(&me.rune_buf, rec, me.mana, me.max_mana(), silenced, max_len),
         None => 0,
     };
 
@@ -848,8 +898,11 @@ impl CurriculumOverride {
         match self {
             CurriculumOverride::Auto => "Auto (Elo)",
             CurriculumOverride::Fixed(3) => "Fixed 3 Runes",
+            CurriculumOverride::Fixed(4) => "Fixed 4 Runes",
             CurriculumOverride::Fixed(5) => "Fixed 5 Runes",
             CurriculumOverride::Fixed(8) => "Fixed 8 Runes",
+            CurriculumOverride::Fixed(12) => "Fixed 12 Runes",
+            CurriculumOverride::Fixed(16) => "Fixed 16 Runes",
             CurriculumOverride::Fixed(_) => "Fixed",
         }
     }
@@ -879,7 +932,7 @@ pub struct PersistentTrainEnv {
     pub ids: [usize; 4],
     pub h: [[f32; GRU_DIM_V2]; 4],
     pub h_critic: [[f32; CRITIC_DIM_V2]; 4],
-    pub round_rune_counts: [[u8; 45]; 4],
+    pub round_rune_counts: [[u8; crate::rl::spatial::RUNE_VOCAB_SIZE]; 4],
     pub round_clear_counts: [u8; 4],
     pub rng: Xoshiro256PlusPlus,
     pub round_ticks: usize,
@@ -907,7 +960,7 @@ impl Clone for PersistentTrainEnv {
             ids: self.ids,
             h: self.h,
             h_critic: self.h_critic,
-            round_rune_counts: [[0; 45]; 4],
+            round_rune_counts: [[0; crate::rl::spatial::RUNE_VOCAB_SIZE]; 4],
             round_clear_counts: [0; 4],
             rng: self.rng.clone(),
             round_ticks: 0,
@@ -927,7 +980,7 @@ pub struct LeagueManager {
     pub sensei_pretrained: bool,
     pub elo_history: Vec<(u32, f32, f32)>,
     pub weave_totals: [u32; 6],
-    pub rune_usage_totals: [u32; 44],
+    pub rune_usage_totals: [u32; Rune::COUNT],
     pub total_live_spell_len: u64,
     pub total_live_casts: u64,
     pub bo3_r1_wins: u32,
@@ -1007,7 +1060,7 @@ impl LeagueManager {
             sensei_pretrained: false,
             elo_history: vec![(0, 1000.0, 1000.0)],
             weave_totals: [0; 6],
-            rune_usage_totals: [0; 44],
+            rune_usage_totals: [0; Rune::COUNT],
             total_live_spell_len: 0,
             total_live_casts: 0,
             bo3_r1_wins: 0,
@@ -1054,17 +1107,19 @@ impl LeagueManager {
 
     pub fn curriculum_max_runes(&self) -> usize {
         if let CurriculumOverride::Fixed(n) = self.curriculum_override {
-            return n.clamp(2, 8);
+            return n.clamp(2, crate::runes::MAX_SPELL_RUNES);
         }
         let top_elo = self
             .agents
             .iter()
             .map(|a| a.elo)
             .fold(1000.0_f32, f32::max);
-        if self.sensei_tier >= 3 || top_elo >= 1150.0 || self.ppo_updates >= 240 {
+        if self.sensei_tier >= 4 || top_elo >= 1240.0 || self.ppo_updates >= 340 {
+            16
+        } else if self.sensei_tier >= 3 || top_elo >= 1140.0 || self.ppo_updates >= 200 {
+            12
+        } else if self.sensei_tier >= 2 || top_elo >= 1050.0 || self.ppo_updates >= 90 {
             8
-        } else if self.sensei_tier >= 2 || top_elo >= 1060.0 || self.ppo_updates >= 100 {
-            6
         } else {
             4
         }
@@ -1313,8 +1368,8 @@ impl LeagueManager {
             won: bool,
             dd: f32,
             dt: f32,
-            ru: [u32; 44],
-            ag_ru: [u32; 44],
+            ru: [u32; Rune::COUNT],
+            ag_ru: [u32; Rune::COUNT],
             sl: u64,
             sc: u64,
             wait_cnt: u32,
@@ -1341,7 +1396,7 @@ impl LeagueManager {
                 let mut h = [0.0_f32; GRU_DIM_V2];
                 let mut obs = SpatialObservation::default();
                 let mut inputs = [MageInput::default(); 2];
-                let mut ag_ru = [0u32; 44];
+                let mut ag_ru = [0u32; Rune::COUNT];
                 let mut wait_cnt = 0u32;
                 let mut clear_cnt = 0u32;
                 let mut cast_off_cnt = 0u32;
@@ -1440,8 +1495,8 @@ impl LeagueManager {
         let (mut l_w, mut r_w) = (0usize, 0usize);
         let mut tier_wins = [0usize; 4];
         let (mut dmg_dealt, mut dmg_taken) = (0.0_f32, 0.0_f32);
-        let mut rune_totals = [0u32; 44];
-        let mut ag_rune_totals = [0u32; 44];
+        let mut rune_totals = [0u32; Rune::COUNT];
+        let mut ag_rune_totals = [0u32; Rune::COUNT];
         let (mut slen, mut scasts) = (0u64, 0u64);
         let mut wait_by_t = [0u32; 4];
         let mut clear_by_t = [0u32; 4];
@@ -1461,7 +1516,7 @@ impl LeagueManager {
             }
             dmg_dealt += r.dd;
             dmg_taken += r.dt;
-            for k in 0..44 {
+            for k in 0..Rune::COUNT {
                 rune_totals[k] += r.ru[k];
                 ag_rune_totals[k] += r.ag_ru[k];
             }
@@ -1488,7 +1543,7 @@ impl LeagueManager {
                 manip_casts: manip_by_t[ti],
             }
         };
-        let build_top = |counts: &[u32; 44]| -> (usize, Vec<(Rune, u32, f32)>) {
+        let build_top = |counts: &[u32; Rune::COUNT]| -> (usize, Vec<(Rune, u32, f32)>) {
             let tot: u32 = counts.iter().sum();
             let mut list: Vec<(Rune, u32, f32)> = Rune::ALL
                 .iter()
@@ -1730,7 +1785,10 @@ impl LeagueManager {
                 self.sensei_pretrained = lp.meta.sensei_pretrained;
                 self.elo_history = lp.elo_history;
                 self.weave_totals = lp.weave_totals;
-                self.rune_usage_totals = [0; 44]; for (i, &v) in lp.rune_usage_totals.iter().take(44).enumerate() { self.rune_usage_totals[i] = v; }
+                self.rune_usage_totals = [0; Rune::COUNT];
+                for (i, &v) in lp.rune_usage_totals.iter().take(Rune::COUNT).enumerate() {
+                    self.rune_usage_totals[i] = v;
+                }
                 self.total_live_spell_len = lp.total_live_spell_len;
                 self.total_live_casts = lp.total_live_casts;
                 self.bo3_r1_wins = lp.bo3_r1_wins;
@@ -2125,7 +2183,7 @@ impl LeagueManager {
                     ids,
                     h: [[0.0_f32; GRU_DIM_V2]; 4],
                     h_critic: [[0.0_f32; CRITIC_DIM_V2]; 4],
-                    round_rune_counts: [[0; 45]; 4],
+                    round_rune_counts: [[0; crate::rl::spatial::RUNE_VOCAB_SIZE]; 4],
                     round_clear_counts: [0; 4],
                     rng: local_rng,
                     round_ticks: 0,
@@ -2167,7 +2225,7 @@ impl LeagueManager {
             is_live_pol: [bool; 4],
             elo_events: Vec<(usize, Option<usize>, f32, bool)>,
             weave_counts: [u32; 6],
-            rune_usage: [u32; 44],
+            rune_usage: [u32; Rune::COUNT],
             spell_len_sum: u64,
             spell_casts: u64,
             mage_weaves: [u32; 4],
@@ -2200,7 +2258,7 @@ impl LeagueManager {
                 is_live_pol: [false; 4],
                 elo_events: Vec::new(),
                 weave_counts: [0; 6],
-                rune_usage: [0; 44],
+                rune_usage: [0; Rune::COUNT],
                 spell_len_sum: 0,
                 spell_casts: 0,
                 mage_weaves: [0; 4],
@@ -2221,7 +2279,7 @@ impl LeagueManager {
             transitions: Vec<(usize, TransitionV2)>,
             elo_events: Vec<(usize, Option<usize>, f32, bool)>,
             weave_counts: [u32; 6],
-            rune_usage: [u32; 44],
+            rune_usage: [u32; Rune::COUNT],
             spell_len_sum: u64,
             spell_casts: u64,
             mage_weaves: [u32; 4],
@@ -2436,7 +2494,7 @@ impl LeagueManager {
                         if cur.weaves > st.snaps[slot].weaves {
                             let mut apply_rune_novelty = |tok: u8| -> f32 {
                                 let idx = tok as usize;
-                                if (1..=44).contains(&idx) {
+                                if (1..=Rune::COUNT).contains(&idx) {
                                     let c = env.round_rune_counts[slot][idx];
                                     env.round_rune_counts[slot][idx] = c.saturating_add(1);
                                     match c {
@@ -2511,7 +2569,7 @@ impl LeagueManager {
                         for k in 0..6 {
                             st.weave_counts[k] += env.sim.weave_counts[k];
                         }
-                        for k in 0..44 {
+                        for k in 0..Rune::COUNT {
                             st.rune_usage[k] += env.sim.rune_usage_counts[k];
                         }
                         st.spell_len_sum += env.sim.total_live_spell_len;
@@ -2568,7 +2626,7 @@ impl LeagueManager {
                         }
                         env.h = [[0.0_f32; GRU_DIM_V2]; 4];
                         env.h_critic = [[0.0_f32; CRITIC_DIM_V2]; 4];
-                        env.round_rune_counts = [[0; 45]; 4];
+                        env.round_rune_counts = [[0; crate::rl::spatial::RUNE_VOCAB_SIZE]; 4];
                         env.round_clear_counts = [0; 4];
                         env.round_ticks = 0;
                     }
@@ -2652,7 +2710,7 @@ impl LeagueManager {
             for k in 0..6 {
                 self.weave_totals[k] += res.weave_counts[k];
             }
-            for k in 0..44 {
+            for k in 0..Rune::COUNT {
                 self.rune_usage_totals[k] += res.rune_usage[k];
             }
             self.total_live_spell_len += res.spell_len_sum;

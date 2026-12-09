@@ -69,6 +69,7 @@ pub struct SpellZone {
     pub tail_segments: Vec<SpellSegment>,
     pub color: [f32; 3],
     pub cast_seq: u32,
+    pub is_leyline: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -96,6 +97,7 @@ pub struct MandalaEvent {
     pub dual_weave: bool,
     pub life: f32,
     pub max_life: f32,
+    pub primary_rune: Rune,
 }
 
 #[derive(Debug, Clone)]
@@ -183,6 +185,11 @@ impl SimState {
             if comp.runes.contains(&Rune::Cleanse) && (m.statuses.cleanse_cd > 0.0 || !m.statuses.has_any_debuff()) {
                 return false;
             }
+            if comp.runes.contains(&Rune::ManaFont)
+                && (m.statuses.mana_font_cd > 0.0 || m.statuses.overcharge_timer > 0.0)
+            {
+                return false;
+            }
             let mut dx = m.aim_x - m.x;
             let mut dy = m.aim_y - m.y;
             let len = (dx * dx + dy * dy).sqrt().max(1.0);
@@ -252,6 +259,9 @@ impl SimState {
             if compiled.runes.contains(&Rune::Cleanse) {
                 m.statuses.cleanse_cd = 4.5;
             }
+            if compiled.runes.contains(&Rune::ManaFont) {
+                m.statuses.mana_font_cd = 8.5;
+            }
             m.rune_buf.clear();
             m.rune_buf.global_cd = gcd;
             m.hand_glow = 1.0;
@@ -305,6 +315,11 @@ impl SimState {
             if m.mana < comp.mana_cost {
                 return false;
             }
+            if comp.runes.contains(&Rune::ManaFont)
+                && (m.statuses.mana_font_cd > 0.0 || m.statuses.overcharge_timer > 0.0)
+            {
+                return false;
+            }
             let mut dx = m.aim_x - m.x;
             let mut dy = m.aim_y - m.y;
             let len = (dx * dx + dy * dy).sqrt().max(1.0);
@@ -317,6 +332,9 @@ impl SimState {
             let m = &mut self.mages[mage_id];
             m.mana -= compiled.mana_cost;
             m.cooldowns[slot_idx] = compiled.cooldown;
+            if compiled.runes.contains(&Rune::ManaFont) {
+                m.statuses.mana_font_cd = 8.5;
+            }
             m.vx -= dir_x * compiled.recoil * 0.45;
             m.vy -= dir_y * compiled.recoil * 0.45;
             m.hand_glow = 1.0;
@@ -373,6 +391,7 @@ impl SimState {
                 dual_weave: true,
                 life: 0.45,
                 max_life: 0.45,
+                primary_rune: compiled.primary_effect,
             });
             self.execute_weave(mage_id, wt, origin_x, origin_y, dir_x, dir_y, target_x, target_y);
             self.push_event(
@@ -392,6 +411,7 @@ impl SimState {
                 dual_weave: false,
                 life: 0.25,
                 max_life: 0.25,
+                primary_rune: compiled.primary_effect,
             });
         }
 
@@ -575,6 +595,7 @@ x: ox + dx * 32.0,
                 dual_weave: true,
                 life: 0.30,
                 max_life: 0.30,
+                primary_rune: Rune::Warp,
             });
             (wx, wy)
         } else {
@@ -710,19 +731,35 @@ x: ox + dx * 32.0,
                 }
             }
             Rune::Zone => {
-                let life = 3.5 * seg.duration_mult();
+                let is_leyline = seg.effects.contains(&Rune::ManaFont);
+                let life = if is_leyline {
+                    (5.5 * (1.0 + 0.30 * seg.duration_count as f32)).min(10.0)
+                } else {
+                    3.5 * seg.duration_mult()
+                };
+                let radius = if is_leyline {
+                    90.0 * seg.aoe_mult()
+                } else {
+                    72.0 * seg.aoe_mult()
+                };
+                let z_color = if is_leyline {
+                    [0.45, 0.92, 1.0]
+                } else {
+                    color
+                };
                 self.zones.push(SpellZone {
                     owner,
                     x: tx.clamp(40.0, WORLD_W - 40.0),
                     y: ty.clamp(40.0, WORLD_H - 40.0),
-                    radius: 72.0 * seg.aoe_mult(),
+                    radius,
                     life,
                     max_life: life,
                     tick_timer: 0.05,
                     segment: seg,
                     tail_segments: tail,
-                    color,
+                    color: z_color,
                     cast_seq: self.active_cast_seq,
+                    is_leyline,
                 });
             }
             _ => {}
@@ -1021,6 +1058,22 @@ x: ox + dx * 32.0,
         dy: f32,
         direct_target: Option<usize>,
         power_bonus: f32,
+    ) {
+        self.apply_segment_effects_inner(owner, seg, x, y, dx, dy, direct_target, power_bonus, true);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_segment_effects_inner(
+        &mut self,
+        owner: usize,
+        seg: &SpellSegment,
+        x: f32,
+        y: f32,
+        dx: f32,
+        dy: f32,
+        direct_target: Option<usize>,
+        power_bonus: f32,
+        allow_leyline_spawn: bool,
     ) {
         let pwr = seg.power_mult() * power_bonus;
         let rad = 56.0 * seg.aoe_mult() * if seg.heavy_arc { 1.30 } else { 1.0 };
@@ -1357,11 +1410,13 @@ x,
                             x: ox, y: oy, radius: 28.0,
                             color_a: [0.56, 0.44, 1.0], color_b: [0.95, 0.85, 1.0],
                             dual_weave: false, life: 0.25, max_life: 0.25,
+                            primary_rune: Rune::Warp,
                         });
                         self.mandalas.push(MandalaEvent {
                             x: bx, y: by, radius: 34.0,
                             color_a: [0.56, 0.44, 1.0], color_b: [0.95, 0.85, 1.0],
                             dual_weave: true, life: 0.30, max_life: 0.30,
+                            primary_rune: Rune::Warp,
                         });
                         let (facing, m_col) = self.mages.get(owner)
                             .map(|mm| (if mm.aim_angle.cos() >= 0.0 { 1.0 } else { -1.0 }, mm.color))
@@ -1423,7 +1478,8 @@ x,
                         };
                         let (tx, ty) = self.mages.get(tid).map(|m| (m.x, m.y)).unwrap_or((x, y));
                         if let Some(c) = self.mages.get_mut(owner) {
-                            c.mana = (c.mana + drained * 0.6).min(crate::sim::MAGE_MAX_MANA);
+                            let max_mp = c.max_mana();
+                            c.mana = (c.mana + drained * 0.6).min(max_mp);
                             let (cx, cy) = (c.x, c.y);
                             for k in 0..6 {
                                 let t = (k as f32 + 0.5) / 6.0;
@@ -1438,6 +1494,58 @@ x,
                                 );
                             }
                         }
+                    }
+                }
+                Rune::ManaFont => {
+                    if direct_target == Some(owner) || seg.delivery == Some(Rune::SelfCast) {
+                        let oc_dur = (6.0 * (1.0 + 0.30 * seg.duration_count as f32)).min(10.0);
+                        let max_bonus = if seg.amplify_count > 0 { 85.0 } else { 60.0 };
+                        let mut mx = x;
+                        let mut my = y;
+                        if let Some(m) = self.mages.get_mut(owner) {
+                            m.statuses.overcharge_timer = m.statuses.overcharge_timer.max(oc_dur);
+                            m.statuses.overcharge_max_bonus = m.statuses.overcharge_max_bonus.max(max_bonus);
+                            m.statuses.mana_font_cd = m.statuses.mana_font_cd.max(8.5);
+                            let cap = m.max_mana();
+                            m.mana = (m.mana + 22.0).min(cap);
+                            mx = m.x;
+                            my = m.y;
+                        }
+                        self.push_popup(mx, my - 44.0, "OVERCHARGE!", [0.45, 0.92, 1.0], 1.12);
+                        for k in 0..10 {
+                            let a = (k as f32) * std::f32::consts::TAU / 10.0;
+                            self.fields.spawn_particle(
+                                mx + a.cos() * 14.0,
+                                my + a.sin() * 14.0,
+                                a.cos() * 65.0,
+                                a.sin() * 65.0 - 30.0,
+                                0.55,
+                                ParticleKind::Spark,
+                                owner as i8,
+                            );
+                        }
+                    } else if allow_leyline_spawn && seg.delivery != Some(Rune::Zone) {
+                        let life = (5.5 * (1.0 + 0.30 * seg.duration_count as f32)).min(10.0);
+                        let lx = x.clamp(40.0, WORLD_W - 40.0);
+                        let ly = y.clamp(40.0, WORLD_H - 40.0);
+                        self.zones.push(SpellZone {
+                            owner,
+                            x: lx,
+                            y: ly,
+                            radius: 90.0 * seg.aoe_mult(),
+                            life,
+                            max_life: life,
+                            tick_timer: 0.25,
+                            segment: seg.clone(),
+                            tail_segments: Vec::new(),
+                            color: [0.45, 0.92, 1.0],
+                            cast_seq: self.active_cast_seq,
+                            is_leyline: true,
+                        });
+                        if let Some(m) = self.mages.get_mut(owner) {
+                            m.statuses.mana_font_cd = m.statuses.mana_font_cd.max(8.5);
+                        }
+                        self.push_popup(lx, ly - 46.0, "LEY-LINE!", [0.45, 0.92, 1.0], 1.10);
                     }
                 }
                 Rune::Gather => {
@@ -1886,7 +1994,7 @@ x,
         }
         for z in zone_ticks {
             self.active_cast_seq = z.cast_seq;
-            self.apply_segment_effects(z.owner, &z.segment, z.x, z.y, 0.0, -1.0, None, 0.45);
+            self.apply_segment_effects_inner(z.owner, &z.segment, z.x, z.y, 0.0, -1.0, None, 0.45, false);
             self.active_cast_seq = 0;
         }
         for z in zone_expires {
@@ -2034,7 +2142,7 @@ x,
                 if p.pulse_timer <= 0.0 {
                     p.pulse_timer = 0.45;
                     self.active_cast_seq = p.cast_seq;
-                    self.apply_segment_effects(p.owner, &p.segment, p.x, p.y, 0.0, 0.0, None, p.power_bonus * 0.4);
+                    self.apply_segment_effects_inner(p.owner, &p.segment, p.x, p.y, 0.0, 0.0, None, p.power_bonus * 0.4, false);
                     self.active_cast_seq = 0;
                 }
             }

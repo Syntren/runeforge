@@ -19,8 +19,8 @@ pub const GLOBAL_FLAT: usize = GLOBAL_CH * GLOBAL_H * GLOBAL_W; // 768
 // 2x2 Max+Avg pooling: Local (9 x 6 x 8 = 432) + Global (6 x 4 x 8 = 192) = 624
 pub const SPATIAL_POOL_DIM: usize = 624;
 
-pub const RUNE_BUF_SLOTS: usize = 8;
-pub const RUNE_VOCAB_SIZE: usize = 45; // 0 = Empty, 1..44 = Rune as u8 + 1
+pub const RUNE_BUF_SLOTS: usize = 16;
+pub const RUNE_VOCAB_SIZE: usize = 46; // 0 = Empty, 1..45 = Rune as u8 + 1
 
 pub const MAX_OBS_PROJ: usize = 8;
 pub const PROJ_STRIDE: usize = 8;
@@ -85,7 +85,7 @@ pub fn compute_live_action_mask(sim: &SimState, mage_id: usize) -> LiveActionMas
     let mut rune = valid_rune_mask(
         &m.rune_buf,
         m.mana,
-        MAGE_MAX_MANA,
+        m.max_mana(),
         silenced,
         sim.max_live_buffer_len,
     );
@@ -107,6 +107,13 @@ pub fn compute_live_action_mask(sim: &SimState, mage_id: usize) -> LiveActionMas
         let cl_act = 3 + crate::runes::Rune::Cleanse as usize;
         rune[cl_act] = false;
         if m.rune_buf.runes.contains(&crate::runes::Rune::Cleanse) {
+            rune[1] = false;
+        }
+    }
+    if m.statuses.mana_font_cd > 0.0 || m.statuses.overcharge_timer > 0.0 {
+        let mf_act = 3 + crate::runes::Rune::ManaFont as usize;
+        rune[mf_act] = false;
+        if m.rune_buf.runes.contains(&crate::runes::Rune::ManaFont) {
             rune[1] = false;
         }
     }
@@ -393,8 +400,12 @@ pub fn build_spatial_observation_into(
     s[22..30].copy_from_slice(&rt);
     s[30] = me.rune_buf.channel_cd as f32 / 4.0;
     s[31] = (me.rune_buf.global_cd / 2.0).min(1.0);
-    s[32] = (me.rune_buf.estimated_mana() / MAGE_MAX_MANA).min(1.5);
-    s[33] = me.hand_glow;
+    s[32] = (me.rune_buf.estimated_mana() / MAGE_MAX_MANA).min(2.0);
+    s[33] = if me.statuses.overcharge_timer > 0.0 {
+        (me.statuses.overcharge_timer / 8.0).min(1.5)
+    } else {
+        (me.statuses.leyline_max_bonus / 100.0).min(1.0)
+    };
     for (slot, &r) in me.rune_buf.runes.iter().take(RUNE_BUF_SLOTS).enumerate() {
         out.rune_buf_ids[slot] = (r as u8) + 1;
     }
@@ -484,7 +495,12 @@ pub fn build_spatial_observation_into(
     for (slot, &(_, pi)) in proj_list[..pc.min(MAX_OBS_PROJ)].iter().enumerate() {
         let p = &sim.projectiles[pi];
         let b = PROJ_BASE + slot * PROJ_STRIDE;
-        let elem = p.segment.effects.first().map(|r| *r as u8 as f32 / 44.0).unwrap_or(0.5);
+        let elem = p
+            .segment
+            .effects
+            .first()
+            .map(|r| *r as u8 as f32 / crate::runes::Rune::COUNT as f32)
+            .unwrap_or(0.5);
         s[b + 0] = ((p.x - me.x) / 800.0).clamp(-2.0, 2.0);
         s[b + 1] = ((p.y - me.y) / 800.0).clamp(-2.0, 2.0);
         s[b + 2] = (p.vx / 900.0).clamp(-2.0, 2.0);
@@ -517,7 +533,7 @@ pub fn build_spatial_observation_into(
             0.0,
             0.0,
             (z.radius / 200.0).clamp(0.0, 2.0),
-            0.25, // Zone
+            if z.is_leyline { 0.15 } else { 0.25 }, // Zone (0.15 = Ley-Line, 0.25 = Standard)
             if z.owner == mage_id { -1.0 } else { 1.0 },
         ]);
     }

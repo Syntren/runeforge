@@ -4,7 +4,30 @@ use crate::rl::{
     CheckpointKind, FighterController, LeagueManager, LiveTournament, SpatialObservation,
     GRU_DIM_V2, LEAGUE_SIZE,
 };
-use crate::runes::Rune;
+use crate::runes::{Rune, RuneCategory};
+
+#[inline]
+fn rune_glyph_id(r: Rune) -> u32 {
+    match r {
+        Rune::Fire => 0,
+        Rune::Water => 1,
+        Rune::Ice => 2,
+        Rune::Lightning => 3,
+        Rune::Earth | Rune::Shatter => 4,
+        Rune::Wind | Rune::ForcePush => 5,
+        Rune::GravityWell => 6,
+        Rune::Acid | Rune::ManaDrain => 7,
+        Rune::Warp | Rune::Swap => 8,
+        Rune::Gather | Rune::Hurl | Rune::Transmute | Rune::Redirect => 9,
+        Rune::Shield | Rune::Reflect => 10,
+        Rune::Heal | Rune::Siphon | Rune::Cleanse | Rune::ManaFont => 11,
+        _ => match r.category() {
+            RuneCategory::Delivery => 12,
+            RuneCategory::Trigger => 13,
+            _ => 14,
+        },
+    }
+}
 use crate::sim::{
     ArenaMode, Biome, MageInput, Material, ParticleKind, ProjectileKind, SimState, TerrainGrid,
     TimeOfDay, VisualEvent, Weather, GRID_H, GRID_W, MAGE_MAX_HP, MAGE_MAX_MANA, WORLD_H, WORLD_W,
@@ -909,14 +932,36 @@ impl GpuState {
             self.instances.push(InstanceGpu {
                 pos: [z.x, z.y],
                 size: [z.radius * 2.0, z.radius * 2.0],
-                color_a: [z.color[0], z.color[1], z.color[2], 0.44],
+                color_a: [z.color[0], z.color[1], z.color[2], if z.is_leyline { 0.56 } else { 0.44 }],
                 color_b: [1.0; 4],
                 rot: sim.time,
                 kind: 4,
-                aux: 0.06,
+                aux: if z.is_leyline { 0.08 } else { 0.06 },
                 _pad: 0.0,
             });
-            push_light(z.x, z.y, z.radius * 2.0, 0.75, z.color);
+            if z.is_leyline {
+                self.instances.push(InstanceGpu {
+                    pos: [z.x, z.y],
+                    size: [z.radius * 1.45, z.radius * 1.45],
+                    color_a: [0.45, 0.92, 1.0, 0.55],
+                    color_b: [1.0, 0.88, 0.35, 0.72],
+                    rot: -sim.time * 1.5,
+                    kind: 2,
+                    aux: 1.0,
+                    _pad: 0.0,
+                });
+                self.instances.push(InstanceGpu {
+                    pos: [z.x, z.y],
+                    size: [28.0, 28.0],
+                    color_a: [0.45, 0.95, 1.0, 0.92],
+                    color_b: [1.0, 0.90, 0.42, 1.0],
+                    rot: 0.0,
+                    kind: 17,
+                    aux: rune_glyph_id(Rune::ManaFont) as f32,
+                    _pad: 0.0,
+                });
+            }
+            push_light(z.x, z.y, z.radius * 2.0, if z.is_leyline { 1.05 } else { 0.75 }, z.color);
         }
 
         // GravityWells: dark singularity core + bright accretion ring (kind 13, aux = 1.0)
@@ -1010,6 +1055,18 @@ impl GpuState {
                         aux: 6.0,
                         _pad: 0.0,
                     });
+                    if let Some(&prim_r) = p.segment.effects.first() {
+                        self.instances.push(InstanceGpu {
+                            pos: [p.x, p.y],
+                            size: [26.0, 26.0],
+                            color_a: [p.color[0], p.color[1], p.color[2], 0.94],
+                            color_b: [0.98, 0.96, 1.0, 1.0],
+                            rot: 0.0,
+                            kind: 17,
+                            aux: rune_glyph_id(prim_r) as f32,
+                            _pad: 0.0,
+                        });
+                    }
                 }
                 ProjectileKind::Orb => {
                     self.instances.push(InstanceGpu {
@@ -1098,6 +1155,16 @@ impl GpuState {
                 rot: 0.0,
                 kind: if man.dual_weave { 2 } else { 1 },
                 aux: 1.0,
+                _pad: 0.0,
+            });
+            self.instances.push(InstanceGpu {
+                pos: [man.x, man.y],
+                size: [man.radius * 0.95, man.radius * 0.95],
+                color_a: [man.color_a[0], man.color_a[1], man.color_a[2], alpha * 0.95],
+                color_b: [man.color_b[0], man.color_b[1], man.color_b[2], alpha],
+                rot: 0.0,
+                kind: 17,
+                aux: rune_glyph_id(man.primary_rune) as f32,
                 _pad: 0.0,
             });
             push_light(man.x, man.y, 240.0, 1.3 * alpha, man.color_b);
@@ -1221,66 +1288,168 @@ impl GpuState {
                 _pad: 0.0,
             });
 
-            // Animated Arcane Staff with cast recoil & buffer-colored crystal tip
+            // Ornate Carved Arcane Staff with Gold Crown Clasp, Faceted Levitating Crystal & Runic Notches
             let ca = m.aim_angle.cos();
             let sa = m.aim_angle.sin();
             let recoil_kick = m.hand_glow * 7.0;
-            let staff_cx = m.x + ca * (24.0 - recoil_kick) - sa * 8.0;
-            let staff_cy = m.y + sa * (24.0 - recoil_kick) + ca * 8.0 + run_bob * 0.6;
-            self.instances.push(InstanceGpu {
-                pos: [staff_cx, staff_cy],
-                size: [38.0, 5.5],
-                color_a: [0.46, 0.30, 0.18, 1.0],
-                color_b: [0.92, 0.78, 0.44, 1.0],
-                rot: m.aim_angle,
-                kind: 3,
-                aux: 0.12,
-                _pad: 0.0,
-            });
-            let staff_tip_x = m.x + ca * (42.0 - recoil_kick) - sa * 8.0;
-            let staff_tip_y = m.y + sa * (42.0 - recoil_kick) + ca * 8.0 + run_bob * 0.6;
+            let staff_cx = m.x + ca * (22.0 - recoil_kick) - sa * 8.0;
+            let staff_cy = m.y + sa * (22.0 - recoil_kick) + ca * 8.0 + run_bob * 0.6;
+            let is_overcharged = m.statuses.overcharge_timer > 0.0 || m.statuses.leyline_max_bonus > 0.0;
             let tip_col = m
                 .rune_buf
                 .runes
                 .last()
                 .map(|r| r.color())
-                .unwrap_or([1.0, 0.78, 0.32]);
+                .unwrap_or(if is_overcharged { [0.45, 0.94, 1.0] } else { [1.0, 0.78, 0.32] });
+
             self.instances.push(InstanceGpu {
-                pos: [staff_tip_x, staff_tip_y],
-                size: [15.0 + m.hand_glow * 14.0; 2],
-                color_a: [tip_col[0], tip_col[1], tip_col[2], 0.98],
-                color_b: [1.0; 4],
-                rot: sim.time * 2.5,
-                kind: 9,
-                aux: 1.4 + m.hand_glow * 2.0,
+                pos: [staff_cx, staff_cy],
+                size: [48.0, 12.0],
+                color_a: [0.30, 0.18, 0.10, 1.0],
+                color_b: [tip_col[0], tip_col[1], tip_col[2], 1.0],
+                rot: m.aim_angle,
+                kind: 15,
+                aux: m.hand_glow + if is_overcharged { 0.85 } else { 0.0 },
                 _pad: 0.0,
             });
 
-            // Orbiting live rune glyphs around Staff Tip
+            let float_off = (sim.time * 4.5 + m.id as f32).sin() * 2.2;
+            let staff_tip_x = m.x + ca * (47.0 - recoil_kick + float_off) - sa * 8.0;
+            let staff_tip_y = m.y + sa * (47.0 - recoil_kick + float_off) + ca * 8.0 + run_bob * 0.6;
+            let crystal_sz = 14.5 + m.hand_glow * 7.5 + (m.rune_buf.runes.len() as f32).min(16.0) * 0.35;
+            self.instances.push(InstanceGpu {
+                pos: [staff_tip_x, staff_tip_y],
+                size: [crystal_sz * 1.15, crystal_sz * 0.95],
+                color_a: [tip_col[0], tip_col[1], tip_col[2], 0.98],
+                color_b: if is_overcharged { [1.0, 0.94, 0.52, 1.0] } else { [0.98, 0.98, 1.0, 1.0] },
+                rot: m.aim_angle + (sim.time * 1.6).sin() * 0.18,
+                kind: 16,
+                aux: 1.2 + m.hand_glow * 1.8 + if is_overcharged { 0.7 } else { 0.0 },
+                _pad: 0.0,
+            });
+
+            if is_overcharged {
+                self.instances.push(InstanceGpu {
+                    pos: [m.x, m.y - 2.0],
+                    size: [74.0, 74.0],
+                    color_a: [0.45, 0.94, 1.0, 0.45],
+                    color_b: [1.0, 0.86, 0.38, 0.85],
+                    rot: sim.time * 2.2,
+                    kind: 4,
+                    aux: 0.07,
+                    _pad: 0.0,
+                });
+                push_light(m.x, m.y, 185.0, 0.90, [0.45, 0.92, 1.0]);
+            }
+
+            // Orbiting Unique Procedural Rune Glyphs + Energy Threads + Charge Escalation (4+, 8+, 12+)
             let n_r = m.rune_buf.runes.len();
             if n_r > 0 {
-                let orbit_r = 16.0 + (n_r as f32) * 3.0;
+                let orbit_r = 18.0 + (n_r as f32).min(16.0) * 1.95;
                 self.instances.push(InstanceGpu {
                     pos: [staff_tip_x, staff_tip_y],
-                    size: [orbit_r * 2.2, orbit_r * 2.2],
-                    color_a: [tip_col[0], tip_col[1], tip_col[2], 0.55],
+                    size: [orbit_r * 2.15, orbit_r * 2.15],
+                    color_a: [tip_col[0], tip_col[1], tip_col[2], 0.52],
                     color_b: [1.0; 4],
                     rot: 0.0,
                     kind: 1,
                     aux: 1.0,
                     _pad: 0.0,
                 });
-                for (k, &rune) in m.rune_buf.runes.iter().enumerate() {
-                    let ang = sim.time * 4.2 + (k as f32) * std::f32::consts::TAU / (n_r as f32);
-                    let rc = rune.color();
+                if n_r >= 4 {
                     self.instances.push(InstanceGpu {
-                        pos: [staff_tip_x + ang.cos() * orbit_r, staff_tip_y + ang.sin() * orbit_r],
-                        size: [11.0, 11.0],
-                        color_a: [rc[0], rc[1], rc[2], 0.96],
-                        color_b: [1.0; 4],
-                        rot: ang,
-                        kind: 9,
-                        aux: 1.8,
+                        pos: [staff_tip_x, staff_tip_y],
+                        size: [orbit_r * 2.65, orbit_r * 2.65],
+                        color_a: [tip_col[0], tip_col[1], tip_col[2], 0.44],
+                        color_b: [1.0, 0.88, 0.45, 0.65],
+                        rot: -sim.time * 2.6,
+                        kind: 1,
+                        aux: 1.1,
+                        _pad: 0.0,
+                    });
+                }
+                if n_r >= 8 {
+                    self.instances.push(InstanceGpu {
+                        pos: [staff_tip_x, staff_tip_y],
+                        size: [orbit_r * 3.15, orbit_r * 3.15],
+                        color_a: [tip_col[0], tip_col[1], tip_col[2], 0.58],
+                        color_b: [0.45, 0.94, 1.0, 0.85],
+                        rot: sim.time * 3.4,
+                        kind: 2,
+                        aux: 1.2,
+                        _pad: 0.0,
+                    });
+                    for sp in 0..4 {
+                        let sa2 = sim.time * 5.8 + (sp as f32) * std::f32::consts::FRAC_PI_2;
+                        let sr = orbit_r * 1.38;
+                        self.instances.push(InstanceGpu {
+                            pos: [staff_tip_x + sa2.cos() * sr, staff_tip_y + sa2.sin() * sr],
+                            size: [8.0, 8.0],
+                            color_a: [tip_col[0], tip_col[1], tip_col[2], 0.90],
+                            color_b: [1.0; 4],
+                            rot: 0.0,
+                            kind: 0,
+                            aux: 2.0,
+                            _pad: 0.0,
+                        });
+                    }
+                }
+                if n_r >= 12 {
+                    self.instances.push(InstanceGpu {
+                        pos: [staff_tip_x, staff_tip_y],
+                        size: [orbit_r * 3.75, orbit_r * 3.75],
+                        color_a: [1.0, 0.84, 0.32, 0.72],
+                        color_b: [1.0, 0.98, 0.90, 0.90],
+                        rot: -sim.time * 4.5,
+                        kind: 2,
+                        aux: 1.5,
+                        _pad: 0.0,
+                    });
+                    for sp in 0..6 {
+                        let sa3 = -sim.time * 7.2 + (sp as f32) * std::f32::consts::TAU / 6.0;
+                        let sr = orbit_r * 1.68;
+                        self.instances.push(InstanceGpu {
+                            pos: [staff_tip_x + sa3.cos() * sr, staff_tip_y + sa3.sin() * sr],
+                            size: [10.0, 10.0],
+                            color_a: [1.0, 0.90, 0.42, 0.96],
+                            color_b: [1.0; 4],
+                            rot: 0.0,
+                            kind: 0,
+                            aux: 2.6,
+                            _pad: 0.0,
+                        });
+                    }
+                    push_light(staff_tip_x, staff_tip_y, 260.0, 1.45, [1.0, 0.86, 0.40]);
+                }
+
+                for (k, &rune) in m.rune_buf.runes.iter().enumerate() {
+                    let ang = sim.time * 3.8 + (k as f32) * std::f32::consts::TAU / (n_r as f32);
+                    let rx = staff_tip_x + ang.cos() * orbit_r;
+                    let ry = staff_tip_y + ang.sin() * orbit_r;
+                    let rc = rune.color();
+                    let dx_t = rx - staff_tip_x;
+                    let dy_t = ry - staff_tip_y;
+                    let t_len = (dx_t * dx_t + dy_t * dy_t).sqrt().max(1.0);
+                    // Dynamic energy thread linking staff crystal to each woven rune
+                    self.instances.push(InstanceGpu {
+                        pos: [(staff_tip_x + rx) * 0.5, (staff_tip_y + ry) * 0.5],
+                        size: [t_len, 2.8],
+                        color_a: [rc[0], rc[1], rc[2], 0.65],
+                        color_b: [tip_col[0], tip_col[1], tip_col[2], 0.90],
+                        rot: dy_t.atan2(dx_t),
+                        kind: 3,
+                        aux: 1.5,
+                        _pad: 0.0,
+                    });
+                    // Crisp procedural SDF glyph inside thin light frame
+                    self.instances.push(InstanceGpu {
+                        pos: [rx, ry],
+                        size: [15.5, 15.5],
+                        color_a: [rc[0], rc[1], rc[2], 0.98],
+                        color_b: [0.96, 0.98, 1.0, 1.0],
+                        rot: 0.0,
+                        kind: 17,
+                        aux: rune_glyph_id(rune) as f32,
                         _pad: 0.0,
                     });
                 }
@@ -1395,7 +1564,10 @@ impl GpuState {
             });
 
             let hp_frac = (m.hp / MAGE_MAX_HP).clamp(0.0, 1.0);
-            let mana_frac = (m.mana / MAGE_MAX_MANA).clamp(0.0, 1.0);
+            let max_mp = m.max_mana();
+            let mana_frac = (m.mana / max_mp).clamp(0.0, 1.0);
+            let mp_overcharged = m.statuses.overcharge_timer > 0.0 || m.statuses.leyline_max_bonus > 0.0;
+            let bar_w = 54.0 + if max_mp > MAGE_MAX_MANA + 1.0 { 10.0 } else { 0.0 };
             let hp_col = if hp_frac > 0.6 {
                 [0.22, 0.92, 0.36, 0.96]
             } else if hp_frac > 0.3 {
@@ -1403,7 +1575,6 @@ impl GpuState {
             } else {
                 [0.95, 0.25, 0.22, 0.96]
             };
-            let bar_w = 54.0;
             self.instances.push(InstanceGpu {
                 pos: [m.x, m.y - 46.0],
                 size: [bar_w + 4.0, 14.0],
@@ -1427,7 +1598,11 @@ impl GpuState {
             self.instances.push(InstanceGpu {
                 pos: [m.x - bar_w * 0.5 * (1.0 - mana_frac), m.y - 42.5],
                 size: [bar_w * mana_frac, 4.0],
-                color_a: [0.22, 0.65, 1.0, 0.96],
+                color_a: if mp_overcharged {
+                    [0.42, 0.96, 1.0, 0.98]
+                } else {
+                    [0.22, 0.65, 1.0, 0.96]
+                },
                 color_b: [0.0; 4],
                 rot: 0.0,
                 kind: 5,

@@ -1,3 +1,5 @@
+pub mod golden_trace;
+
 use crate::rl::{
     build_spatial_observation_into, compute_live_action_mask, pool_spatial_features, sensei_action,
     DualHandAction, LiveActionMask, RlConfig, SpatialGRUActorCritic, SpatialObservation,
@@ -30,7 +32,7 @@ fn stats_ms(samples: &mut [f64]) -> (f64, f64) {
 
 fn bench_arena_chaos_4m(seed: u64, ticks: usize) -> f64 {
     let mut sim = SimState::new(seed, ArenaMode::Sandbox, Biome::GrandMageSpire);
-    sim.max_live_buffer_len = 8;
+    sim.max_live_buffer_len = crate::runes::MAX_SPELL_RUNES;
     let mut inputs = [MageInput::default(); 4];
     let t0 = Instant::now();
     for _ in 0..ticks {

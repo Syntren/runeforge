@@ -69,6 +69,13 @@ fn hex_dist(p_in: vec2<f32>) -> f32 {
     return max(dot(p, normalize(vec2<f32>(1.0, 1.73205))), p.x);
 }
 
+fn sd_seg(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
+    let pa = p - a;
+    let ba = b - a;
+    let h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-5), 0.0, 1.0);
+    return length(pa - ba * h);
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let r = length(in.uv);
@@ -340,6 +347,159 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let a = clamp(dark_core * 0.85 + acc_ring * 0.95 + swirl * 0.45, 0.0, 1.0) * in.color_a.a;
             return vec4<f32>(col, a);
         }
+    }
+
+    // kind 15: Ornate Carved Arcane Staff with Gold Crown Clasp & Glowing Runic Notches
+    if (in.kind == 15u) {
+        let x = in.uv.x;
+        let y = in.uv.y;
+        // Sculpted wooden shaft [-0.96..0.68] with slight grip flare & pommel
+        let shaft_hw = 0.24 + 0.07 * smoothstep(-0.3, 0.65, x) + 0.08 * smoothstep(-0.85, -0.96, x);
+        let in_shaft = step(-0.96, x) * step(x, 0.70) * smoothstep(shaft_hw + 0.08, shaft_hw - 0.02, abs(y));
+        // Etched glowing runic notches spiraling along shaft [-0.66..0.46]
+        let notch_wave = abs(y - 0.07 * sin(x * 14.0));
+        let notch_ticks = smoothstep(0.20, 0.04, abs(fract((x + 0.72) * 5.0) - 0.5)) * step(-0.68, x) * step(x, 0.48);
+        let notch_glow = notch_ticks * smoothstep(0.14, 0.02, notch_wave) * (0.85 + 0.35 * sin(cam.time * 6.0 + x * 8.0));
+
+        // Metallic/gold collar [0.52..0.68] + pommel [-0.98..-0.80]
+        let gold_col = vec3<f32>(0.96, 0.78, 0.30);
+        let dark_wood = vec3<f32>(0.24, 0.14, 0.09);
+        let wood_grain = 0.85 + 0.15 * sin(y * 12.0 + x * 4.0);
+        let collar = step(0.52, x) * step(x, 0.68) * smoothstep(0.46, 0.34, abs(y));
+        let pommel = step(-0.98, x) * step(x, -0.80) * smoothstep(0.40, 0.28, abs(y));
+
+        // Twin golden crown clasp prongs reaching around crystal [0.64..0.98]
+        let t_p = clamp((x - 0.64) / 0.34, 0.0, 1.0);
+        let prong_y = 0.28 + 0.44 * sin(t_p * 2.2);
+        let prongs = step(0.62, x) * step(x, 0.98) * smoothstep(0.16, 0.04, abs(abs(y) - prong_y));
+
+        let alpha = clamp(in_shaft + collar + pommel + prongs, 0.0, 1.0);
+        if (alpha < 0.05) { discard; }
+        let metal_mask = clamp(collar + pommel + prongs, 0.0, 1.0);
+        var col = mix(dark_wood * wood_grain, gold_col * (0.9 + 0.25 * (1.0 - abs(y))), metal_mask);
+        col = mix(col, in.color_b.rgb * (1.6 + in.aux), clamp(notch_glow * 0.9, 0.0, 1.0));
+        return vec4<f32>(col, alpha * in.color_a.a);
+    }
+
+    // kind 16: Faceted Levitating Crystal at Staff Tip
+    if (in.kind == 16u) {
+        if (r > 1.0) { discard; }
+        let p = in.uv;
+        let d = abs(p.x) * 0.88 + abs(p.y) * 1.18;
+        let halo = pow(max(0.0, 1.0 - r), 2.2) * 0.55;
+        if (d > 1.0) {
+            if (halo < 0.03) { discard; }
+            return vec4<f32>(in.color_a.rgb * (1.3 + in.aux * 0.4), halo * in.color_a.a);
+        }
+        let bevel = select(0.76, 1.24, p.x * 0.75 + p.y * 0.55 > 0.0) * select(0.86, 1.14, p.x * p.y > 0.0);
+        let ridge = smoothstep(0.09, 0.01, abs(p.x * 0.7 - p.y * 0.45)) * 0.45;
+        let core = smoothstep(0.55, 0.0, d);
+        let col = mix(in.color_a.rgb * bevel, in.color_b.rgb, clamp(core * 0.72 + ridge, 0.0, 1.0));
+        return vec4<f32>(col * (1.25 + in.aux * 0.5), clamp(0.94 + halo, 0.0, 1.0) * in.color_a.a);
+    }
+
+    // kind 17: Crisp Procedural SDF Rune Glyphs in Thin Light Frame
+    if (in.kind == 17u) {
+        if (r > 1.0) { discard; }
+        let gid = u32(round(in.aux));
+        let ring = smoothstep(0.085, 0.02, abs(r - 0.88));
+        let bg = smoothstep(0.90, 0.82, r) * 0.72;
+        let p = in.uv * 1.42;
+
+        var gd = 1.0;
+        if (gid == 0u) {
+            // Fire: crisp triangular flame chevron + inner spark
+            let c1 = min(sd_seg(p, vec2<f32>(-0.56, 0.44), vec2<f32>(0.0, -0.62)), sd_seg(p, vec2<f32>(0.0, -0.62), vec2<f32>(0.56, 0.44)));
+            let c2 = min(sd_seg(p, vec2<f32>(-0.28, 0.44), vec2<f32>(0.0, -0.10)), sd_seg(p, vec2<f32>(0.0, -0.10), vec2<f32>(0.28, 0.44)));
+            gd = min(c1, c2);
+        } else if (gid == 1u) {
+            // Water: double nested wave arcs
+            let clip_x = max(0.0, abs(p.x) - 0.60);
+            let w1 = abs(p.y + 0.22 - 0.14 * sin(p.x * 5.2));
+            let w2 = abs(p.y - 0.22 - 0.14 * sin(p.x * 5.2));
+            gd = length(vec2<f32>(clip_x, min(w1, w2)));
+        } else if (gid == 2u) {
+            // Ice: 6-pointed hex crystal
+            let hd = abs(hex_dist(p) - 0.54);
+            let sp1 = sd_seg(p, vec2<f32>(-0.62, 0.0), vec2<f32>(0.62, 0.0));
+            let sp2 = sd_seg(p, vec2<f32>(-0.31, -0.54), vec2<f32>(0.31, 0.54));
+            let sp3 = sd_seg(p, vec2<f32>(-0.31, 0.54), vec2<f32>(0.31, -0.54));
+            gd = min(hd, min(sp1, min(sp2, sp3)));
+        } else if (gid == 3u) {
+            // Lightning: sharp zigzag bolt
+            let s1 = sd_seg(p, vec2<f32>(0.24, -0.64), vec2<f32>(-0.36, 0.02));
+            let s2 = sd_seg(p, vec2<f32>(-0.36, 0.02), vec2<f32>(0.36, -0.02));
+            let s3 = sd_seg(p, vec2<f32>(0.36, -0.02), vec2<f32>(-0.24, 0.64));
+            gd = min(s1, min(s2, s3));
+        } else if (gid == 4u) {
+            // Earth / Shatter: crisp rhombus diamond + cross brace
+            let dia = abs(abs(p.x) + abs(p.y) - 0.62);
+            let bar = sd_seg(p, vec2<f32>(-0.36, 0.0), vec2<f32>(0.36, 0.0));
+            gd = min(dia, bar);
+        } else if (gid == 5u) {
+            // Wind / ForcePush: swept twin aero chevrons
+            let l1 = sd_seg(p, vec2<f32>(-0.56, -0.24), vec2<f32>(0.34, -0.24));
+            let l2 = sd_seg(p, vec2<f32>(-0.42, 0.18), vec2<f32>(0.54, 0.18));
+            let tip = sd_seg(p, vec2<f32>(0.24, -0.44), vec2<f32>(0.54, 0.18));
+            gd = min(l1, min(l2, tip));
+        } else if (gid == 6u) {
+            // GravityWell: orbital ring + singularity core
+            let orbit = abs(length(vec2<f32>(p.x * 0.72, p.y * 1.45)) - 0.50);
+            let dot_g = length(p) - 0.14;
+            gd = min(orbit, max(dot_g, 0.0));
+        } else if (gid == 7u) {
+            // Acid / ManaDrain: inverted alchemical crucible triangle
+            let s1 = sd_seg(p, vec2<f32>(-0.52, -0.42), vec2<f32>(0.52, -0.42));
+            let s2 = sd_seg(p, vec2<f32>(-0.52, -0.42), vec2<f32>(0.0, 0.56));
+            let s3 = sd_seg(p, vec2<f32>(0.52, -0.42), vec2<f32>(0.0, 0.56));
+            gd = min(s1, min(s2, s3));
+        } else if (gid == 8u) {
+            // Warp / Swap: double rift spiral loops
+            let sp = abs(length(p) - (0.14 + 0.18 * fract(ang / 3.14159 + length(p) * 1.6)));
+            let c_ring = abs(length(p) - 0.58);
+            gd = min(sp, c_ring);
+        } else if (gid == 9u) {
+            // Manipulators: directional vector arrow (+x)
+            let shaft = sd_seg(p, vec2<f32>(-0.56, 0.0), vec2<f32>(0.52, 0.0));
+            let h1 = sd_seg(p, vec2<f32>(0.06, -0.42), vec2<f32>(0.54, 0.0));
+            let h2 = sd_seg(p, vec2<f32>(0.06, 0.42), vec2<f32>(0.54, 0.0));
+            gd = min(shaft, min(h1, h2));
+        } else if (gid == 10u) {
+            // Shield / Reflect: heraldic polygon shield outline
+            let sh = max(abs(p.x) * 1.15, p.y * 0.95) + select(0.0, abs(p.x) * 0.35, p.y > 0.1);
+            gd = abs(sh - 0.56);
+        } else if (gid == 11u) {
+            // Heal / Cleanse / ManaFont: 8-point Arcane Star
+            let st1 = abs(min(abs(p.x) * 2.2 + abs(p.y), abs(p.y) * 2.2 + abs(p.x)) - 0.62);
+            let st2 = abs(length(p) - 0.24);
+            gd = min(st1, st2);
+        } else if (gid == 12u) {
+            // Deliveries: crosshair target square
+            let sq = abs(max(abs(p.x), abs(p.y)) - 0.46);
+            let cx = sd_seg(p, vec2<f32>(-0.62, 0.0), vec2<f32>(0.62, 0.0));
+            let cy = sd_seg(p, vec2<f32>(0.0, -0.62), vec2<f32>(0.0, 0.62));
+            gd = min(sq, min(cx, cy));
+        } else if (gid == 13u) {
+            // Triggers: interlocked link nodes
+            let n1 = abs(length(p - vec2<f32>(-0.22, 0.0)) - 0.30);
+            let n2 = abs(length(p - vec2<f32>(0.22, 0.0)) - 0.30);
+            gd = min(n1, n2);
+        } else {
+            // Modifiers: twin ascending chevrons
+            let u1 = min(sd_seg(p, vec2<f32>(-0.46, 0.04), vec2<f32>(0.0, -0.44)), sd_seg(p, vec2<f32>(0.0, -0.44), vec2<f32>(0.46, 0.04)));
+            let u2 = min(sd_seg(p, vec2<f32>(-0.46, 0.44), vec2<f32>(0.0, -0.04)), sd_seg(p, vec2<f32>(0.0, -0.04), vec2<f32>(0.46, 0.44)));
+            gd = min(u1, u2);
+        }
+
+        let glyph = smoothstep(0.115, 0.025, gd);
+        let frame_col = mix(in.color_a.rgb, in.color_b.rgb, 0.72) * 1.45;
+        let glyph_col = in.color_a.rgb * 1.95 + in.color_b.rgb * 0.35;
+        var out_col = vec3<f32>(0.05, 0.07, 0.13);
+        out_col = mix(out_col, frame_col, ring);
+        out_col = mix(out_col, glyph_col, glyph);
+        let out_a = clamp(bg * 0.78 + ring + glyph, 0.0, 1.0) * in.color_a.a;
+        if (out_a < 0.04) { discard; }
+        return vec4<f32>(out_col, out_a);
     }
 
     // kind 14: Multi-VFX (Manipulators, HexShield, ReflectArc, RuneTrap, FrozenCrystal, RunicCursor)

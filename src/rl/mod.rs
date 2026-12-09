@@ -97,8 +97,8 @@ mod tests {
 
         let mut obs = SpatialObservation::default();
         build_spatial_observation_into(&sim, 0, false, 0, 0, &mut obs);
-        // Opponent live telegraph in mage 0's obs: base + 16..24 (single-hand telegraph)
-        assert!(obs.scalar[OPP_BASE + 16] > 0.2, "Opponent live buffer len must be visible before CAST");
+        // Opponent live telegraph in mage 0's obs: base + 16..24 (single-hand telegraph, normalized by MAX_SPELL_RUNES=16)
+        assert!((obs.scalar[OPP_BASE + 16] - 2.0 / 16.0).abs() < 1e-6, "Opponent live buffer len must be visible before CAST");
         assert_eq!(obs.scalar[OPP_BASE + 18], 1.0, "Opponent Beam telegraph must be visible before CAST");
         assert_eq!(obs.scalar[OPP_BASE + 20], 1.0, "Opponent Lightning telegraph must be visible before CAST");
 
@@ -1169,16 +1169,11 @@ mod tests {
         let obs_m = mirror_spatial_obs(&obs);
 
         // 1. Exact ordered rune_buf_ids (+1 offset, 0 = empty) & mirror invariance
-        let expected_ids = [
-            crate::runes::Rune::Fire as u8 + 1,
-            crate::runes::Rune::Bolt as u8 + 1,
-            crate::runes::Rune::Homing as u8 + 1,
-            crate::runes::Rune::Amplify as u8 + 1,
-            0,
-            0,
-            0,
-            0,
-        ];
+        let mut expected_ids = [0u8; RUNE_BUF_SLOTS];
+        expected_ids[0] = crate::runes::Rune::Fire as u8 + 1;
+        expected_ids[1] = crate::runes::Rune::Bolt as u8 + 1;
+        expected_ids[2] = crate::runes::Rune::Homing as u8 + 1;
+        expected_ids[3] = crate::runes::Rune::Amplify as u8 + 1;
         assert_eq!(obs.rune_buf_ids, expected_ids);
         assert_eq!(obs_m.rune_buf_ids, expected_ids);
 
@@ -1370,20 +1365,26 @@ mod tests {
     #[test]
     fn test_exp9_ladder_curriculum_and_bc_smoothing() {
         use crate::rl::league::OppPool;
-        // 1. Auto curriculum unlocks 4 -> 6 -> 8 runes across sensei_tier / updates / Elo while obeying Fixed override
+        // 1. Auto curriculum unlocks 4 -> 8 -> 12 -> 16 runes across sensei_tier / updates / Elo while obeying Fixed override
         let mut league = LeagueManager::new(LEAGUE_SIZE, 909);
         assert_eq!(league.curriculum_max_runes(), 4);
         league.sensei_tier = 2;
-        assert_eq!(league.curriculum_max_runes(), 6);
+        assert_eq!(league.curriculum_max_runes(), 8);
         league.sensei_tier = 3;
-        assert_eq!(league.curriculum_max_runes(), 8);
+        assert_eq!(league.curriculum_max_runes(), 12);
+        league.sensei_tier = 4;
+        assert_eq!(league.curriculum_max_runes(), 16);
         league.sensei_tier = 1;
-        league.ppo_updates = 100;
-        assert_eq!(league.curriculum_max_runes(), 6);
-        league.ppo_updates = 240;
+        league.ppo_updates = 90;
         assert_eq!(league.curriculum_max_runes(), 8);
+        league.ppo_updates = 200;
+        assert_eq!(league.curriculum_max_runes(), 12);
+        league.ppo_updates = 340;
+        assert_eq!(league.curriculum_max_runes(), 16);
         league.curriculum_override = CurriculumOverride::Fixed(5);
         assert_eq!(league.curriculum_max_runes(), 5);
+        league.curriculum_override = CurriculumOverride::Fixed(16);
+        assert_eq!(league.curriculum_max_runes(), 16);
 
         // 2. Anti-forgetting opponent pool mixes past tiers (~35%) with current tier (~65%) when T >= 2
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(9090);
@@ -1439,5 +1440,205 @@ mod tests {
         league.run_parallel_training_round(2, 48);
         assert_eq!(league.persistent_envs.len(), 2);
         assert!(league.persistent_envs.iter().all(|e| e.round_rune_counts.iter().all(|arr| arr[0] == 0)));
+    }
+
+    #[test]
+    fn test_max_16_runes_grammar_and_encoding() {
+        use crate::rl::ppo_v2::FUSED_IN_DIM;
+        use crate::runes::{
+            compile_spell, estimate_partial_mana, valid_rune_mask, LiveRuneBuffer, Rune,
+            MAX_SPELL_RUNES, RUNE_ACTION_COUNT,
+        };
+
+        assert_eq!(MAX_SPELL_RUNES, 16);
+        assert_eq!(RUNE_BUF_SLOTS, 16);
+        assert_eq!(FUSED_IN_DIM, 388);
+
+        // 16-rune valid multi-segment combo using 3 triggers (4 segments)
+        let spell16 = [
+            Rune::Bolt,
+            Rune::Homing,
+            Rune::Fire,
+            Rune::OnHit,
+            Rune::Zone,
+            Rune::Aoe,
+            Rune::Acid,
+            Rune::OnExpire,
+            Rune::Orb,
+            Rune::Duration,
+            Rune::Lightning,
+            Rune::Pulse,
+            Rune::Bolt,
+            Rune::Accelerate,
+            Rune::Earth,
+            Rune::Shatter,
+        ];
+        assert_eq!(spell16.len(), 16);
+        let comp = compile_spell(&spell16).expect("16-rune multi-segment combo must compile");
+        assert_eq!(comp.segments.len(), 4);
+
+        // Verify 0.85x segment discount on seg >= 2 lowers deep chain cost cleanly
+        let partial = estimate_partial_mana(&spell16);
+        assert!((partial - comp.mana_cost).abs() < 1e-4);
+
+        // Step-wise grammar mask reaches 16 slots cleanly with higher Overcharge max_mana cap
+        let mut buf = LiveRuneBuffer::default();
+        for &r in &spell16 {
+            buf.channel_cd = 0;
+            let mask = valid_rune_mask(&buf, 220.0, 220.0, false, 16);
+            assert!(
+                mask[3 + r as usize],
+                "Rune {:?} should be legal at pos {} in 16-rune chain",
+                r,
+                buf.runes.len()
+            );
+            assert!(buf.push_rune(r, 16));
+        }
+        assert_eq!(buf.runes.len(), 16);
+        let mask_end = valid_rune_mask(&buf, 220.0, 220.0, false, 16);
+        assert!(mask_end[1], "Complete 16-rune chain must allow CAST");
+        for i in 3..RUNE_ACTION_COUNT {
+            assert!(!mask_end[i], "No runes may be pushed past slot 16");
+        }
+
+        // Verify compact 64-dim encoder distinguishes buffers with IDENTICAL last-4 tail
+        // but DIFFERENT early prefix (proving MaxPool+MeanPool captures slots 0..12!)
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(34016);
+        let pol = SpatialGRUActorCritic::new(&mut rng);
+        let mut obs_a = SpatialObservation::default();
+        let mut obs_b = SpatialObservation::default();
+        let shared_tail = [Rune::OnExpire as u8 + 1, Rune::Bolt as u8 + 1, Rune::Wind as u8 + 1, Rune::Shatter as u8 + 1];
+        obs_a.rune_buf_ids[..8].copy_from_slice(&[
+            Rune::Bolt as u8 + 1,
+            Rune::Fire as u8 + 1,
+            Rune::Earth as u8 + 1,
+            Rune::OnHit as u8 + 1,
+            shared_tail[0],
+            shared_tail[1],
+            shared_tail[2],
+            shared_tail[3],
+        ]);
+        obs_b.rune_buf_ids[..8].copy_from_slice(&[
+            Rune::Beam as u8 + 1,
+            Rune::Ice as u8 + 1,
+            Rune::Lightning as u8 + 1,
+            Rune::Chain as u8 + 1,
+            shared_tail[0],
+            shared_tail[1],
+            shared_tail[2],
+            shared_tail[3],
+        ]);
+        let h0 = [0.0_f32; GRU_DIM_V2];
+        let out_a = pol.forward_actor(&obs_a, &h0);
+        let out_b = pol.forward_actor(&obs_b, &h0);
+        let max_logit_diff: f32 = out_a
+            .logits_rune
+            .iter()
+            .zip(out_b.logits_rune.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f32::max);
+        assert!(
+            max_logit_diff > 1e-3,
+            "16-slot encoder MUST distinguish prefixes even when last-4 tail matches (diff={max_logit_diff})"
+        );
+    }
+
+    #[test]
+    fn test_mana_font_overcharge_leyline_and_antispam() {
+        use crate::runes::Rune;
+        use crate::sim::{ArenaMode, Biome, MageInput, SimState, MAGE_MAX_MANA};
+
+        // 1. Self -> ManaFont (Amplify -> Overcharge +85 Max MP, +22 instant, +22 MP/s, Duration -> 7.8s)
+        let mut sim = SimState::new(34045, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+        sim.max_live_buffer_len = 16;
+        sim.mages[0].mana = 40.0;
+        sim.mages[0].statuses.overcharge_timer = 0.0;
+        sim.mages[0].statuses.mana_font_cd = 0.0;
+
+        for r in [Rune::SelfCast, Rune::Amplify, Rune::Duration, Rune::ManaFont] {
+            sim.mages[0].rune_buf.channel_cd = 0;
+            assert!(sim.apply_live_rune_action(0, (r as u8) + 3, 16));
+        }
+        let cost = crate::runes::compile_spell(&sim.mages[0].rune_buf.runes)
+            .unwrap()
+            .mana_cost;
+        assert!(sim.apply_live_rune_action(0, 1, 16), "Self->Amplify->Duration->ManaFont must cast");
+
+        assert!(
+            (sim.mages[0].max_mana() - (MAGE_MAX_MANA + 85.0)).abs() < 1e-4,
+            "Amplified Overcharge must grant +85 Max MP (got {})",
+            sim.mages[0].max_mana()
+        );
+        assert!(
+            (sim.mages[0].statuses.overcharge_timer - 7.8).abs() < 1e-3,
+            "Duration must extend Overcharge from 6.0s to 7.8s (got {})",
+            sim.mages[0].statuses.overcharge_timer
+        );
+        assert!(
+            (sim.mages[0].statuses.mana_font_cd - 8.5).abs() < 1e-3,
+            "ManaFont must lock rigid 8.5s cooldown"
+        );
+        let expected_mana = 40.0 - cost + 22.0;
+        assert!(
+            (sim.mages[0].mana - expected_mana).abs() < 0.2,
+            "Instant +22 MP impulse expected {expected_mana}, got {}",
+            sim.mages[0].mana
+        );
+
+        // Anti-spam check: compute_live_action_mask MUST forbid ManaFont while overcharged or on cd
+        let mask_cd = compute_live_action_mask(&sim, 0);
+        // Empty buffer: after pushing SelfCast, ManaFont must still be masked out
+        sim.mages[0].rune_buf.channel_cd = 0;
+        assert!(sim.apply_live_rune_action(0, (Rune::SelfCast as u8) + 3, 16));
+        let mask_after_self = compute_live_action_mask(&sim, 0);
+        assert!(
+            !mask_after_self.rune[3 + Rune::ManaFont as usize],
+            "Anti-spam MUST mask ManaFont during Overcharge / cooldown"
+        );
+        assert!(mask_cd.rune[0]);
+
+        // Bonus +22 MP/s regen ticks cleanly above normal MAGE_MAX_MANA
+        sim.mages[0].rune_buf.clear();
+        sim.mages[0].mana = 160.0;
+        sim.mages[0].grounded = true;
+        let m_before = sim.mages[0].mana;
+        let idle = [MageInput::default(), MageInput::default()];
+        for _ in 0..30 {
+            sim.step_with_inputs(&idle);
+        }
+        // Over 0.5s with ground regen (22/s) + Overcharge (+22/s) -> ~+22 MP
+        assert!(
+            sim.mages[0].mana > m_before + 18.0 && sim.mages[0].mana > MAGE_MAX_MANA,
+            "Overcharge regen must sustain mana past base max_mana: {} -> {}",
+            m_before,
+            sim.mages[0].mana
+        );
+
+        // 2. Zone -> ManaFont spawns Ley-Line (r=90 px, +55 Max MP, +26 MP/s inside radius)
+        let mut sim2 = SimState::new(34046, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+        sim2.mages[0].mana = 60.0;
+        let mx = sim2.mages[0].x;
+        let my = sim2.mages[0].y;
+        sim2.mages[0].aim_x = mx;
+        sim2.mages[0].aim_y = my;
+        sim2.mages[0].rune_buf.channel_cd = 0;
+        sim2.apply_live_rune_action(0, (Rune::Zone as u8) + 3, 16);
+        sim2.mages[0].rune_buf.channel_cd = 0;
+        sim2.apply_live_rune_action(0, (Rune::ManaFont as u8) + 3, 16);
+        assert!(sim2.apply_live_rune_action(0, 1, 16), "Zone->ManaFont must cast");
+        assert_eq!(sim2.zones.len(), 1);
+        assert!(sim2.zones[0].is_leyline);
+        assert!((sim2.zones[0].radius - 90.0).abs() < 1e-4);
+
+        let idle2 = [MageInput::default(), MageInput::default()];
+        for _ in 0..10 {
+            sim2.step_with_inputs(&idle2);
+        }
+        assert_eq!(sim2.zones.len(), 1, "Ley-Line periodic ticks must NOT clone extra zones");
+        assert!(
+            (sim2.mages[0].max_mana() - (MAGE_MAX_MANA + 55.0)).abs() < 1e-3,
+            "Mage standing inside Ley-Line must get +55 Max MP (got {})",
+            sim2.mages[0].max_mana()
+        );
     }
 }

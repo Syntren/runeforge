@@ -1,8 +1,9 @@
 use crate::rl::obs::SingleHandAction;
 use crate::runes::{valid_rune_mask, RUNE_ACTION_COUNT};
 use crate::sim::{
-    ArenaMode, ElementalFields, Material, ParticleKind, SimState, CURSOR_MAX_RADIUS, FIELD_W,
-    GRID_H, GRID_W, MAGE_MAX_HP, MAGE_MAX_MANA, SUDDEN_DEATH_START, WORLD_H, WORLD_W,
+    ArenaMode, ElementalFields, Material, ParticleKind, SimState, CURSOR_MAX_RADIUS, FIELD_CELL,
+    FIELD_H, FIELD_W, GRID_H, GRID_W, MAGE_MAX_HP, MAGE_MAX_MANA, SUDDEN_DEATH_START, WORLD_H,
+    WORLD_W,
 };
 
 pub const LOCAL_W: usize = 16;
@@ -123,6 +124,23 @@ pub fn compute_live_action_mask(sim: &SimState, mage_id: usize) -> LiveActionMas
     LiveActionMask { rune }
 }
 
+#[inline(always)]
+fn local_cell_xy(
+    wx: f32,
+    wy: f32,
+    origin_x: f32,
+    origin_y: f32,
+    inv_local: f32,
+) -> Option<(usize, usize)> {
+    let rx = (wx - origin_x) * inv_local + 0.5;
+    let ry = (wy - origin_y) * inv_local + 0.5;
+    if rx >= 0.0 && ry >= 0.0 && rx < LOCAL_W as f32 && ry < LOCAL_H as f32 {
+        Some((rx as usize, ry as usize))
+    } else {
+        None
+    }
+}
+
 pub fn fill_arena_global_grid(sim: &SimState, out: &mut [f32; GLOBAL_FLAT]) {
     out.fill(0.0);
     let g_plane = GLOBAL_H * GLOBAL_W;
@@ -231,18 +249,21 @@ fn build_spatial_observation_inner(
     let plane = LOCAL_H * LOCAL_W;
 
     let cells = &sim.terrain.cells;
+    let wind_x = &sim.fields.wind_x;
+    let wind_y = &sim.fields.wind_y;
+    const INV_FIELD_CELL: f32 = 1.0 / FIELD_CELL;
     for ly in 0..LOCAL_H {
         let wy = origin_y + (ly as f32) * LOCAL_CELL_WORLD;
         let row_base = ly * LOCAL_W;
         if wy < 0.0 || wy >= WORLD_H || wy >= sim.void_level_y {
-            for lx in 0..LOCAL_W {
-                out.local_grid[row_base + lx] = 1.0;
-            }
+            out.local_grid[row_base..row_base + LOCAL_W].fill(1.0);
             continue;
         }
         let gcy = (wy * 0.25) as isize;
         let gy_a = (gcy - 3).clamp(0, (GRID_H - 1) as isize) as usize * GRID_W;
         let gy_b = (gcy + 3).clamp(0, (GRID_H - 1) as isize) as usize * GRID_W;
+        let fy = ((wy * INV_FIELD_CELL) as usize).min(FIELD_H - 1);
+        let wind_row = fy * FIELD_W;
 
         for lx in 0..LOCAL_W {
             let wx = origin_x + (lx as f32) * LOCAL_CELL_WORLD;
@@ -259,22 +280,24 @@ fn build_spatial_observation_inner(
             let m2 = cells[gy_b + gx_a];
             let m3 = cells[gy_b + gx_b];
 
-            let mut solid_hits = 0.0_f32;
-            let mut metal_hits = 0.0_f32;
-            for mat in [m0, m1, m2, m3] {
-                if mat != Material::Empty {
-                    solid_hits += 0.25;
-                    if mat == Material::Metal {
-                        metal_hits += 0.25;
-                    }
+            let solid_cnt = (m0 != Material::Empty) as u32
+                + (m1 != Material::Empty) as u32
+                + (m2 != Material::Empty) as u32
+                + (m3 != Material::Empty) as u32;
+            let cell_off = row_base + lx;
+            if solid_cnt > 0 {
+                out.local_grid[cell_off] = (solid_cnt as f32) * 0.25;
+                let metal_cnt = (m0 == Material::Metal) as u32
+                    + (m1 == Material::Metal) as u32
+                    + (m2 == Material::Metal) as u32
+                    + (m3 == Material::Metal) as u32;
+                if metal_cnt > 0 {
+                    out.local_grid[plane + cell_off] = (metal_cnt as f32) * 0.25;
                 }
             }
-            let cell_off = row_base + lx;
-            out.local_grid[cell_off] = solid_hits;
-            if metal_hits > 0.0 {
-                out.local_grid[plane + cell_off] = metal_hits;
-            }
-            let (f_wx, f_wy) = sim.fields.sample_wind(wx, wy);
+            let fx = ((wx * INV_FIELD_CELL) as usize).min(FIELD_W - 1);
+            let f_wx = wind_x[wind_row + fx];
+            let f_wy = wind_y[wind_row + fx];
             let w2 = f_wx * f_wx + f_wy * f_wy;
             if w2 > 1.0 {
                 out.local_grid[6 * plane + cell_off] = (w2.sqrt() * (1.0 / 600.0)).min(1.0);
@@ -364,10 +387,8 @@ fn build_spatial_observation_inner(
             ParticleKind::Acid | ParticleKind::Lava => (3, 2),
             _ => continue,
         };
-        let lx = ((px - origin_x) * inv_local + 0.5).floor() as isize;
-        let ly = ((py - origin_y) * inv_local + 0.5).floor() as isize;
-        if lx >= 0 && ly >= 0 && (lx as usize) < LOCAL_W && (ly as usize) < LOCAL_H {
-            let idx = local_idx(lch, ly as usize, lx as usize);
+        if let Some((lx, ly)) = local_cell_xy(px, py, origin_x, origin_y, inv_local) {
+            let idx = local_idx(lch, ly, lx);
             out.local_grid[idx] = (out.local_grid[idx] + 0.35).min(1.0);
         }
         if !has_global_cache {
@@ -383,20 +404,16 @@ fn build_spatial_observation_inner(
         if p.owner == mage_id {
             continue;
         }
-        let lx = ((p.x - origin_x) * inv_local + 0.5).floor() as isize;
-        let ly = ((p.y - origin_y) * inv_local + 0.5).floor() as isize;
-        if lx >= 0 && ly >= 0 && (lx as usize) < LOCAL_W && (ly as usize) < LOCAL_H {
-            out.local_grid[local_idx(4, ly as usize, lx as usize)] = 1.0;
+        if let Some((lx, ly)) = local_cell_xy(p.x, p.y, origin_x, origin_y, inv_local) {
+            out.local_grid[local_idx(4, ly, lx)] = 1.0;
         }
     }
     for z in &sim.zones {
         if z.owner == mage_id {
             continue;
         }
-        let lx = ((z.x - origin_x) * inv_local + 0.5).floor() as isize;
-        let ly = ((z.y - origin_y) * inv_local + 0.5).floor() as isize;
-        if lx >= 0 && ly >= 0 && (lx as usize) < LOCAL_W && (ly as usize) < LOCAL_H {
-            out.local_grid[local_idx(4, ly as usize, lx as usize)] = 1.0;
+        if let Some((lx, ly)) = local_cell_xy(z.x, z.y, origin_x, origin_y, inv_local) {
+            out.local_grid[local_idx(4, ly, lx)] = 1.0;
         }
     }
     for b in &sim.beams {
@@ -407,27 +424,21 @@ fn build_spatial_observation_inner(
             let t = step as f32 * 0.25;
             let bx = b.x0 + (b.x1 - b.x0) * t;
             let by = b.y0 + (b.y1 - b.y0) * t;
-            let lx = ((bx - origin_x) * inv_local + 0.5).floor() as isize;
-            let ly = ((by - origin_y) * inv_local + 0.5).floor() as isize;
-            if lx >= 0 && ly >= 0 && (lx as usize) < LOCAL_W && (ly as usize) < LOCAL_H {
-                out.local_grid[local_idx(4, ly as usize, lx as usize)] = 1.0;
+            if let Some((lx, ly)) = local_cell_xy(bx, by, origin_x, origin_y, inv_local) {
+                out.local_grid[local_idx(4, ly, lx)] = 1.0;
             }
         }
     }
 
     // Ch5: GravityWells and Boulders
     for g in &sim.gravity_wells {
-        let lx = ((g.x - origin_x) * inv_local + 0.5).floor() as isize;
-        let ly = ((g.y - origin_y) * inv_local + 0.5).floor() as isize;
-        if lx >= 0 && ly >= 0 && (lx as usize) < LOCAL_W && (ly as usize) < LOCAL_H {
-            out.local_grid[local_idx(5, ly as usize, lx as usize)] = 1.0;
+        if let Some((lx, ly)) = local_cell_xy(g.x, g.y, origin_x, origin_y, inv_local) {
+            out.local_grid[local_idx(5, ly, lx)] = 1.0;
         }
     }
     for b in &sim.boulders {
-        let lx = ((b.x - origin_x) * inv_local + 0.5).floor() as isize;
-        let ly = ((b.y - origin_y) * inv_local + 0.5).floor() as isize;
-        if lx >= 0 && ly >= 0 && (lx as usize) < LOCAL_W && (ly as usize) < LOCAL_H {
-            out.local_grid[local_idx(5, ly as usize, lx as usize)] = 1.0;
+        if let Some((lx, ly)) = local_cell_xy(b.x, b.y, origin_x, origin_y, inv_local) {
+            out.local_grid[local_idx(5, ly, lx)] = 1.0;
         }
     }
 
@@ -445,10 +456,8 @@ fn build_spatial_observation_inner(
         let gy = ((m.y * inv_gh) as usize).min(GLOBAL_H - 1);
         out.global_grid[global_idx(3, gy, gx)] = sign;
         if m.id != mage_id {
-            let lx = ((m.x - origin_x) * inv_local + 0.5).floor() as isize;
-            let ly = ((m.y - origin_y) * inv_local + 0.5).floor() as isize;
-            if lx >= 0 && ly >= 0 && (lx as usize) < LOCAL_W && (ly as usize) < LOCAL_H {
-                out.local_grid[local_idx(7, ly as usize, lx as usize)] = sign;
+            if let Some((lx, ly)) = local_cell_xy(m.x, m.y, origin_x, origin_y, inv_local) {
+                out.local_grid[local_idx(7, ly, lx)] = sign;
             }
         }
     }
@@ -574,7 +583,9 @@ fn build_spatial_observation_inner(
             pc += 1;
         }
     }
-    proj_list[..pc].sort_by(|a, b| a.0.total_cmp(&b.0));
+    if pc > 1 {
+        proj_list[..pc].sort_by(|a, b| a.0.total_cmp(&b.0));
+    }
     for (slot, &(_, pi)) in proj_list[..pc.min(MAX_OBS_PROJ)].iter().enumerate() {
         let p = &sim.projectiles[pi];
         let b = PROJ_BASE + slot * PROJ_STRIDE;
@@ -661,7 +672,9 @@ fn build_spatial_observation_inner(
             if gw.owner == mage_id { -1.0 } else { 1.0 },
         ]);
     }
-    ents[..ec].sort_by(|a, b| a.0.total_cmp(&b.0));
+    if ec > 1 {
+        ents[..ec].sort_by(|a, b| a.0.total_cmp(&b.0));
+    }
     for (slot, &(_, feat)) in ents[..ec.min(MAX_OBS_FIELD_ENT)].iter().enumerate() {
         let b = FIELD_ENT_BASE + slot * FIELD_ENT_STRIDE;
         s[b..b + FIELD_ENT_STRIDE].copy_from_slice(&feat);
@@ -681,7 +694,9 @@ fn build_spatial_observation_inner(
             oc += 1;
         }
     }
-    others[..oc].sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    if oc > 1 {
+        others[..oc].sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    }
 
     for (slot, &(_, _, oid)) in others[..oc.min(3)].iter().enumerate() {
         let o = &sim.mages[oid];
@@ -736,61 +751,75 @@ fn build_spatial_observation_inner(
     }
 }
 
-/// Crisp 2x2 Max+Avg spatial pooling:
-/// - LocalGrid (8 x 12 x 16) -> 2x2 pool -> 8 x 6 x 8 = 384 (MaxPool on walls/hazards/projectiles/beams/wells/mages!)
-/// - GlobalGrid (4 x 8 x 16) -> 2x2 pool -> 4 x 4 x 8 = 128 (MaxPool on mages & solid/metal!)
-pub fn pool_spatial_features(obs: &SpatialObservation, out: &mut [f32; SPATIAL_POOL_DIM]) {
-    let mut cursor = 0usize;
-    for ch in 0..LOCAL_CH {
-        let ch_off = ch * LOCAL_H * LOCAL_W;
-        let use_max = matches!(ch, 0 | 1 | 3 | 4 | 5 | 7);
-        for py in 0..6 {
-            let y0 = py * 2;
-            for px in 0..8 {
-                let x0 = px * 2;
-                let mut acc = 0.0_f32;
-                let mut max_abs = 0.0_f32;
-                let mut max_val = 0.0_f32;
-                for dy in 0..2 {
-                    let row = ch_off + (y0 + dy) * LOCAL_W + x0;
-                    for dx in 0..2 {
-                        let v = obs.local_grid[row + dx];
-                        acc += v;
-                        if v.abs() > max_abs {
-                            max_abs = v.abs();
-                            max_val = v;
-                        }
-                    }
-                }
-                out[cursor] = if use_max { max_val } else { acc * 0.25 };
-                cursor += 1;
-            }
+#[inline(always)]
+fn pool_2x2_plane_avg(plane: &[f32], h: usize, w: usize, dst: &mut [f32]) {
+    let pw = w / 2;
+    let ph = h / 2;
+    for py in 0..ph {
+        let r0 = &plane[(py * 2) * w..(py * 2 + 1) * w];
+        let r1 = &plane[(py * 2 + 1) * w..(py * 2 + 2) * w];
+        let out_row = &mut dst[py * pw..(py + 1) * pw];
+        for px in 0..pw {
+            let x0 = px * 2;
+            out_row[px] = (r0[x0] + r0[x0 + 1] + r1[x0] + r1[x0 + 1]) * 0.25;
         }
     }
-    for ch in 0..GLOBAL_CH {
-        let ch_off = ch * GLOBAL_H * GLOBAL_W;
-        for py in 0..4 {
-            let y0 = py * 2;
-            for px in 0..8 {
-                let x0 = px * 2;
-                let mut acc = 0.0_f32;
-                let mut max_abs = 0.0_f32;
-                let mut max_val = 0.0_f32;
-                for dy in 0..2 {
-                    let row = ch_off + (y0 + dy) * GLOBAL_W + x0;
-                    for dx in 0..2 {
-                        let v = obs.global_grid[row + dx];
-                        acc += v;
-                        if v.abs() > max_abs {
-                            max_abs = v.abs();
-                            max_val = v;
-                        }
-                    }
+}
+
+#[inline(always)]
+fn pool_2x2_plane_signed_max(plane: &[f32], h: usize, w: usize, dst: &mut [f32]) {
+    let pw = w / 2;
+    let ph = h / 2;
+    for py in 0..ph {
+        let r0 = &plane[(py * 2) * w..(py * 2 + 1) * w];
+        let r1 = &plane[(py * 2 + 1) * w..(py * 2 + 2) * w];
+        let out_row = &mut dst[py * pw..(py + 1) * pw];
+        for px in 0..pw {
+            let x0 = px * 2;
+            let vals = [r0[x0], r0[x0 + 1], r1[x0], r1[x0 + 1]];
+            let mut max_abs = 0.0_f32;
+            let mut max_val = 0.0_f32;
+            for v in vals {
+                let va = v.abs();
+                if va > max_abs {
+                    max_abs = va;
+                    max_val = v;
                 }
-                out[cursor] = if matches!(ch, 0 | 3 | 5) { max_val } else { acc * 0.25 };
-                cursor += 1;
             }
+            out_row[px] = max_val;
         }
+    }
+}
+
+/// Crisp 2x2 Max+Avg spatial pooling:
+/// - LocalGrid (9 x 12 x 16) -> 2x2 pool -> 9 x 6 x 8 = 432 (MaxPool on walls/hazards/projectiles/beams/wells/mages!)
+/// - GlobalGrid (6 x 8 x 16) -> 2x2 pool -> 6 x 4 x 8 = 192 (MaxPool on mages & solid/metal!)
+pub fn pool_spatial_features(obs: &SpatialObservation, out: &mut [f32; SPATIAL_POOL_DIM]) {
+    const LOCAL_PLANE: usize = LOCAL_H * LOCAL_W;
+    const LOCAL_OUT_PLANE: usize = (LOCAL_H / 2) * (LOCAL_W / 2);
+    const GLOBAL_PLANE: usize = GLOBAL_H * GLOBAL_W;
+    const GLOBAL_OUT_PLANE: usize = (GLOBAL_H / 2) * (GLOBAL_W / 2);
+
+    let mut cursor = 0usize;
+    for ch in 0..LOCAL_CH {
+        let plane = &obs.local_grid[ch * LOCAL_PLANE..(ch + 1) * LOCAL_PLANE];
+        let dst = &mut out[cursor..cursor + LOCAL_OUT_PLANE];
+        if matches!(ch, 0 | 1 | 3 | 4 | 5 | 7) {
+            pool_2x2_plane_signed_max(plane, LOCAL_H, LOCAL_W, dst);
+        } else {
+            pool_2x2_plane_avg(plane, LOCAL_H, LOCAL_W, dst);
+        }
+        cursor += LOCAL_OUT_PLANE;
+    }
+    for ch in 0..GLOBAL_CH {
+        let plane = &obs.global_grid[ch * GLOBAL_PLANE..(ch + 1) * GLOBAL_PLANE];
+        let dst = &mut out[cursor..cursor + GLOBAL_OUT_PLANE];
+        if matches!(ch, 0 | 3 | 5) {
+            pool_2x2_plane_signed_max(plane, GLOBAL_H, GLOBAL_W, dst);
+        } else {
+            pool_2x2_plane_avg(plane, GLOBAL_H, GLOBAL_W, dst);
+        }
+        cursor += GLOBAL_OUT_PLANE;
     }
 }
 

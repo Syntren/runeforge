@@ -30,14 +30,15 @@ pub use ppo_v2::{
     CRITIC_DIM_V2, GRU_DIM_V2,
 };
 pub use spatial::{
-    build_spatial_observation_into, compute_live_action_mask, decode_discrete_polar_aim,
-    decode_hybrid_aim, encode_discrete_polar_aim_target, encode_hybrid_aim_target,
-    extract_nearest_enemy_rel, global_idx, local_idx, mirror_action, mirror_discrete_polar_bin,
-    mirror_spatial_obs, pool_spatial_features, LiveActionMask, SpatialObservation,
-    AIM_RADIAL_REL_SPAN, CURSOR_BASE, EGO_DIST_FRACS, FIELD_ENT_BASE, GLOBAL_CH, GLOBAL_H,
-    GLOBAL_W, LOCAL_CELL_WORLD, LOCAL_CH, LOCAL_H, LOCAL_W, MATTER_BASE, MAX_REL_AIM_RAD,
-    N_DIST_BINS, N_EGO_ANG_BINS, N_REL_ANG_BINS, OPP_BASE, OPP_STRIDE, PROJ_BASE, REL_ANG_BINS_DEG,
-    REL_DIST_MULTS, RUNE_BUF_SLOTS, SCALAR_OBS_DIM, SPATIAL_POOL_DIM,
+    build_spatial_observation_cached, build_spatial_observation_into, compute_live_action_mask,
+    decode_discrete_polar_aim, decode_hybrid_aim, encode_discrete_polar_aim_target,
+    encode_hybrid_aim_target, extract_nearest_enemy_rel, fill_arena_global_grid, global_idx,
+    local_idx, mirror_action, mirror_discrete_polar_bin, mirror_spatial_obs, pool_spatial_features,
+    LiveActionMask, SpatialObservation, AIM_RADIAL_REL_SPAN, CURSOR_BASE, EGO_DIST_FRACS,
+    FIELD_ENT_BASE, GLOBAL_CH, GLOBAL_FLAT, GLOBAL_H, GLOBAL_W, LOCAL_CELL_WORLD, LOCAL_CH,
+    LOCAL_H, LOCAL_W, MATTER_BASE, MAX_REL_AIM_RAD, N_DIST_BINS, N_EGO_ANG_BINS, N_REL_ANG_BINS,
+    OPP_BASE, OPP_STRIDE, PROJ_BASE, REL_ANG_BINS_DEG, REL_DIST_MULTS, RUNE_BUF_SLOTS,
+    SCALAR_OBS_DIM, SPATIAL_POOL_DIM,
 };
 pub use ppo::{
     fast_tanh, sigmoid, softmax2, softmax3, ForwardOut, GruCache, GruCell, LinearLayer, PolicyNet,

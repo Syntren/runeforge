@@ -123,6 +123,58 @@ pub fn compute_live_action_mask(sim: &SimState, mage_id: usize) -> LiveActionMas
     LiveActionMask { rune }
 }
 
+pub fn fill_arena_global_grid(sim: &SimState, out: &mut [f32; GLOBAL_FLAT]) {
+    out.fill(0.0);
+    let g_plane = GLOBAL_H * GLOBAL_W;
+    out[0..g_plane].copy_from_slice(&sim.terrain.global_solid);
+    out[g_plane..2 * g_plane].copy_from_slice(&sim.terrain.global_metal);
+    const GW_STEP: f32 = WORLD_W / GLOBAL_W as f32;
+    const GH_STEP: f32 = WORLD_H / GLOBAL_H as f32;
+    for gy in 0..GLOBAL_H {
+        if ((gy + 1) as f32) * GH_STEP > sim.void_level_y {
+            let row = 5 * g_plane + gy * GLOBAL_W;
+            out[row..row + GLOBAL_W].fill(1.0);
+        }
+    }
+    let p_step = if sim.fields.particle_count() > 1600 { 2 } else { 1 };
+    let inv_gw = 1.0 / GW_STEP;
+    let inv_gh = 1.0 / GH_STEP;
+    for i in (0..sim.fields.particle_count()).step_by(p_step) {
+        let gch = match sim.fields.pkind[i] {
+            ParticleKind::Water => 4,
+            ParticleKind::Fire
+            | ParticleKind::BlueFire
+            | ParticleKind::Acid
+            | ParticleKind::Lava => 2,
+            _ => continue,
+        };
+        let gx = ((sim.fields.px[i] * inv_gw) as usize).min(GLOBAL_W - 1);
+        let gy = ((sim.fields.py[i] * inv_gh) as usize).min(GLOBAL_H - 1);
+        let gidx = global_idx(gch, gy, gx);
+        out[gidx] = (out[gidx] + 0.25).min(1.0);
+    }
+}
+
+pub fn build_spatial_observation_cached(
+    sim: &SimState,
+    mage_id: usize,
+    round_boundary: bool,
+    my_series_wins: u8,
+    opp_series_wins: u8,
+    cached_global: &[f32; GLOBAL_FLAT],
+    out: &mut SpatialObservation,
+) {
+    build_spatial_observation_inner(
+        sim,
+        mage_id,
+        round_boundary,
+        my_series_wins,
+        opp_series_wins,
+        Some(cached_global),
+        out,
+    );
+}
+
 /// Zero-allocation builder for v3.0 All-Seeing Spatial Vision:
 /// - 8-channel 16x12 LocalGrid (48px cells, Max-pooled to 8x6)
 /// - 4-channel 16x8 GlobalGrid (200px cells, Max-pooled to 8x4)
@@ -136,14 +188,40 @@ pub fn build_spatial_observation_into(
     opp_series_wins: u8,
     out: &mut SpatialObservation,
 ) {
+    build_spatial_observation_inner(
+        sim,
+        mage_id,
+        round_boundary,
+        my_series_wins,
+        opp_series_wins,
+        None,
+        out,
+    );
+}
+
+fn build_spatial_observation_inner(
+    sim: &SimState,
+    mage_id: usize,
+    round_boundary: bool,
+    my_series_wins: u8,
+    opp_series_wins: u8,
+    cached_global: Option<&[f32; GLOBAL_FLAT]>,
+    out: &mut SpatialObservation,
+) {
     out.local_grid.fill(0.0);
-    out.global_grid.fill(0.0);
     out.scalar.fill(0.0);
     out.rune_buf_ids.fill(0);
 
     let Some(me) = sim.mages.get(mage_id) else {
+        out.global_grid.fill(0.0);
         return;
     };
+
+    if let Some(cache) = cached_global {
+        out.global_grid.copy_from_slice(cache);
+    } else {
+        out.global_grid.fill(0.0);
+    }
 
     // 1. 8-Channel Local Egocentric Grid (8 x 16 x 12, cell = 48px)
     let half_w = (LOCAL_W as f32) * 0.5 - 0.5;
@@ -207,13 +285,16 @@ pub fn build_spatial_observation_into(
     // 2. Global Arena Overview Map (4 x 16 x 8)
     const GW_STEP: f32 = WORLD_W / GLOBAL_W as f32;
     const GH_STEP: f32 = WORLD_H / GLOBAL_H as f32;
-    let g_plane = GLOBAL_H * GLOBAL_W;
-    out.global_grid[0..g_plane].copy_from_slice(&sim.terrain.global_solid);
-    out.global_grid[g_plane..2 * g_plane].copy_from_slice(&sim.terrain.global_metal);
-    for gy in 0..GLOBAL_H {
-        if ((gy + 1) as f32) * GH_STEP > sim.void_level_y {
-            let row = 5 * g_plane + gy * GLOBAL_W;
-            out.global_grid[row..row + GLOBAL_W].fill(1.0);
+    let has_global_cache = cached_global.is_some();
+    if !has_global_cache {
+        let g_plane = GLOBAL_H * GLOBAL_W;
+        out.global_grid[0..g_plane].copy_from_slice(&sim.terrain.global_solid);
+        out.global_grid[g_plane..2 * g_plane].copy_from_slice(&sim.terrain.global_metal);
+        for gy in 0..GLOBAL_H {
+            if ((gy + 1) as f32) * GH_STEP > sim.void_level_y {
+                let row = 5 * g_plane + gy * GLOBAL_W;
+                out.global_grid[row..row + GLOBAL_W].fill(1.0);
+            }
         }
     }
 
@@ -289,10 +370,12 @@ pub fn build_spatial_observation_into(
             let idx = local_idx(lch, ly as usize, lx as usize);
             out.local_grid[idx] = (out.local_grid[idx] + 0.35).min(1.0);
         }
-        let gx = ((px * inv_gw) as usize).min(GLOBAL_W - 1);
-        let gy = ((py * inv_gh) as usize).min(GLOBAL_H - 1);
-        let gidx = global_idx(gch, gy, gx);
-        out.global_grid[gidx] = (out.global_grid[gidx] + 0.25).min(1.0);
+        if !has_global_cache {
+            let gx = ((px * inv_gw) as usize).min(GLOBAL_W - 1);
+            let gy = ((py * inv_gh) as usize).min(GLOBAL_H - 1);
+            let gidx = global_idx(gch, gy, gx);
+            out.global_grid[gidx] = (out.global_grid[gidx] + 0.25).min(1.0);
+        }
     }
 
     // Ch4: enemy projectiles, traps, SpellZones, and BeamEvents!

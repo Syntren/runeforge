@@ -13,7 +13,8 @@ use crate::rl::ppo_v2::{
     TransitionV2, CHECKPOINT_VERSION_V2, CRITIC_DIM_V2, GRU_DIM_V2,
 };
 use crate::rl::spatial::{
-    build_spatial_observation_into, compute_live_action_mask, LiveActionMask, SpatialObservation,
+    build_spatial_observation_cached, build_spatial_observation_into, compute_live_action_mask,
+    fill_arena_global_grid, LiveActionMask, SpatialObservation, GLOBAL_FLAT,
 };
 use crate::runes::{unique_mage_color, Grimoire, Rune, UniqueNameGen};
 use crate::sim::{ArenaMode, Biome, MageInput, SimState, MAGE_MAX_HP, WORLD_W};
@@ -2339,6 +2340,8 @@ impl LeagueManager {
                         st.inputs[slot] = MageInput::default();
                         st.sampled[slot] = None;
                     }
+                    let mut cached_global = [0.0_f32; GLOBAL_FLAT];
+                    let mut global_ready = false;
                     for slot in 0..n_slots {
                         if !env.sim.mages[slot].alive {
                             continue;
@@ -2360,7 +2363,11 @@ impl LeagueManager {
                                 }
                                 OppPool::HallOfFame(hi) => {
                                     let to = std::time::Instant::now();
-                                    build_spatial_observation_into(&env.sim, slot, false, 0, 0, &mut st.obs[slot]);
+                                    if !global_ready {
+                                        fill_arena_global_grid(&env.sim, &mut cached_global);
+                                        global_ready = true;
+                                    }
+                                    build_spatial_observation_cached(&env.sim, slot, false, 0, 0, &cached_global, &mut st.obs[slot]);
                                     let m = compute_live_action_mask(&env.sim, slot);
                                     st.obs_ms += to.elapsed().as_secs_f64() * 1000.0;
                                     let tf = std::time::Instant::now();
@@ -2382,7 +2389,11 @@ impl LeagueManager {
                             continue;
                         }
                         let to = std::time::Instant::now();
-                        build_spatial_observation_into(&env.sim, slot, false, 0, 0, &mut st.obs[slot]);
+                        if !global_ready {
+                            fill_arena_global_grid(&env.sim, &mut cached_global);
+                            global_ready = true;
+                        }
+                        build_spatial_observation_cached(&env.sim, slot, false, 0, 0, &cached_global, &mut st.obs[slot]);
                         st.privs[slot] = compute_critic_privileged_features(&env.sim, slot);
                         st.masks[slot] = compute_live_action_mask(&env.sim, slot);
                         st.obs_ms += to.elapsed().as_secs_f64() * 1000.0;
@@ -2512,6 +2523,8 @@ impl LeagueManager {
                     st.sim_ms += ts.elapsed().as_secs_f64() * 1000.0;
 
                     let round_ended = env.sim.round_over;
+                    let mut boot_global = [0.0_f32; GLOBAL_FLAT];
+                    let mut boot_global_ready = false;
                     for slot in 0..n_slots {
                         if !st.was_alive[slot] || is_ext_opp_fn(env.mode, env.opp, slot) {
                             continue;
@@ -2558,7 +2571,11 @@ impl LeagueManager {
                         let bootstrap_value = if truncated {
                             let to = std::time::Instant::now();
                             let mut boot_obs = SpatialObservation::default();
-                            build_spatial_observation_into(&env.sim, slot, false, 0, 0, &mut boot_obs);
+                            if !boot_global_ready {
+                                fill_arena_global_grid(&env.sim, &mut boot_global);
+                                boot_global_ready = true;
+                            }
+                            build_spatial_observation_cached(&env.sim, slot, false, 0, 0, &boot_global, &mut boot_obs);
                             let boot_priv = compute_critic_privileged_features(&env.sim, slot);
                             st.obs_ms += to.elapsed().as_secs_f64() * 1000.0;
                             let tf = std::time::Instant::now();

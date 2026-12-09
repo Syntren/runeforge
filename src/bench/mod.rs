@@ -1,9 +1,10 @@
 pub mod golden_trace;
 
 use crate::rl::{
-    build_spatial_observation_into, compute_live_action_mask, pool_spatial_features, sensei_action,
-    DualHandAction, LiveActionMask, RlConfig, SpatialGRUActorCritic, SpatialObservation,
-    TransitionV2, CRITIC_DIM_V2, GRU_DIM_V2, SPATIAL_POOL_DIM,
+    build_spatial_observation_cached, compute_live_action_mask, fill_arena_global_grid,
+    pool_spatial_features, sensei_action, DualHandAction, LiveActionMask, RlConfig,
+    SpatialGRUActorCritic, SpatialObservation, TransitionV2, CRITIC_DIM_V2, GLOBAL_FLAT,
+    GRU_DIM_V2, SPATIAL_POOL_DIM,
 };
 use crate::sim::{
     ArenaMode, Biome, MageInput, ParticleKind, SimState, Weather, FIXED_DT,
@@ -118,8 +119,10 @@ fn bench_parallel_rollout_bo3(seed: u64, total_arena_steps: usize) -> f64 {
             if sim.round_over {
                 *sim = SimState::new(seed + aid as u64 + sim.tick, ArenaMode::Ffa4, sim.biome);
             }
+            let mut shared_global = [0.0_f32; GLOBAL_FLAT];
+            fill_arena_global_grid(sim, &mut shared_global);
             for slot in 0..4 {
-                build_spatial_observation_into(sim, slot, false, 0, 0, &mut obs[slot]);
+                build_spatial_observation_cached(sim, slot, false, 0, 0, &shared_global, &mut obs[slot]);
                 masks[slot] = compute_live_action_mask(sim, slot);
             }
             let (acts, _lps, _vs, h_next) =
@@ -241,8 +244,10 @@ fn run_phase_profile_v2(seed: u64) {
         t_particles += t2.elapsed().as_secs_f64() * 1000.0;
 
         let t3 = Instant::now();
+        let mut shared_global = [0.0_f32; GLOBAL_FLAT];
+        fill_arena_global_grid(&sim, &mut shared_global);
         for m in 0..4 {
-            build_spatial_observation_into(&sim, m, false, 0, 0, &mut obs[m]);
+            build_spatial_observation_cached(&sim, m, false, 0, 0, &shared_global, &mut obs[m]);
         }
         t_spatial_grid += t3.elapsed().as_secs_f64() * 1000.0;
 

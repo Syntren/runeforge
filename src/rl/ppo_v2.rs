@@ -2590,9 +2590,9 @@ impl SpatialGRUActorCritic {
                 max_rl = out.logits_rune[i];
             }
         }
-        let inv_t_ctrl = 1.0 / 0.55;
-        let inv_t_rune = 1.0 / 0.66;
-        let inv_t_clear = 1.0 / 0.04;
+        let inv_t_ctrl = 1.0 / 0.54;
+        let inv_t_rune = 1.0 / 0.64;
+        let inv_t_clear = 1.0 / 0.025;
         let mut lr_scaled = [0.0_f32; RUNE_ACTION_COUNT];
         for i in 0..RUNE_ACTION_COUNT {
             let gap = out.logits_rune[i] - max_rl;
@@ -3539,8 +3539,7 @@ impl SpatialGRUActorCritic {
                     // drives multi-rune repertoire breadth (>=18/44) without adding Wait/Clear/aim jitter.
                     let n_valid_w = (3..RUNE_ACTION_COUNT).filter(|&i| tr.mask.rune[i]).count();
                     if n_valid_w >= 4 {
-                        let scale_w = if tr.action.rune_act >= 3 { 1.4 } else { 0.85 };
-                        let ent_w_weave = -(0.036 * scale_w * (n_valid_w as f32).ln() * inv_ln_rune) / count;
+                        let ent_w_weave = -(0.0415 * (n_valid_w as f32).ln() * inv_ln_rune) / count;
                         add_conditional_entropy_grad(&p_rune, &tr.mask.rune, 3, None, ent_w_weave, dr);
                     }
 

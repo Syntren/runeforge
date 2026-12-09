@@ -880,6 +880,7 @@ pub struct PersistentTrainEnv {
     pub h: [[f32; GRU_DIM_V2]; 4],
     pub h_critic: [[f32; CRITIC_DIM_V2]; 4],
     pub round_rune_counts: [[u8; 45]; 4],
+    pub round_clear_counts: [u8; 4],
     pub rng: Xoshiro256PlusPlus,
     pub round_ticks: usize,
 }
@@ -907,6 +908,7 @@ impl Clone for PersistentTrainEnv {
             h: self.h,
             h_critic: self.h_critic,
             round_rune_counts: [[0; 45]; 4],
+            round_clear_counts: [0; 4],
             rng: self.rng.clone(),
             round_ticks: 0,
         }
@@ -2022,7 +2024,7 @@ impl LeagueManager {
                 SenseiSetting::Auto => {
                     let cur_u8 = sensei_tier.clamp(1, 4);
                     // Past-tier replay prevents catastrophic forgetting as curriculum climbs T1->T2->T3->T4
-                    let past_p = if cur_u8 >= 3 { 0.45 } else { 0.35 };
+                    let past_p = if cur_u8 >= 3 { 0.45 } else { 0.40 };
                     if cur_u8 > 1 && r.gen_bool(past_p) {
                         OppPool::Sensei(SenseiTier::from_u8(r.gen_range(1..cur_u8)))
                     } else {
@@ -2124,6 +2126,7 @@ impl LeagueManager {
                     h: [[0.0_f32; GRU_DIM_V2]; 4],
                     h_critic: [[0.0_f32; CRITIC_DIM_V2]; 4],
                     round_rune_counts: [[0; 45]; 4],
+                    round_clear_counts: [0; 4],
                     rng: local_rng,
                     round_ticks: 0,
                 });
@@ -2421,6 +2424,15 @@ impl LeagueManager {
                         let won = env.sim.winner_team == Some(env.sim.mages[slot].team);
                         let draw = round_ended && env.sim.winner_team.is_none();
                         let mut reward = compute_step_reward(&st.snaps[slot], &cur, round_ended, won, draw);
+                        // Repeated CLEAR spam within the same round adds progressive training cost (-0.70 total on 3rd+)
+                        // while leaving 1st-2nd genuine resets untouched at -0.35.
+                        if cur.clear_cd > st.snaps[slot].clear_cd + 0.25 {
+                            let c_clr = env.round_clear_counts[slot];
+                            env.round_clear_counts[slot] = c_clr.saturating_add(1);
+                            if c_clr >= 2 {
+                                reward -= 0.35;
+                            }
+                        }
                         if cur.weaves > st.snaps[slot].weaves {
                             let mut apply_rune_novelty = |tok: u8| -> f32 {
                                 let idx = tok as usize;
@@ -2428,7 +2440,7 @@ impl LeagueManager {
                                     let c = env.round_rune_counts[slot][idx];
                                     env.round_rune_counts[slot][idx] = c.saturating_add(1);
                                     match c {
-                                        0 => 0.34,
+                                        0 => 0.17,
                                         _ => 0.0,
                                     }
                                 } else {
@@ -2557,6 +2569,7 @@ impl LeagueManager {
                         env.h = [[0.0_f32; GRU_DIM_V2]; 4];
                         env.h_critic = [[0.0_f32; CRITIC_DIM_V2]; 4];
                         env.round_rune_counts = [[0; 45]; 4];
+                        env.round_clear_counts = [0; 4];
                         env.round_ticks = 0;
                     }
                 });
@@ -2881,7 +2894,7 @@ impl LeagueManager {
             let blended_lr = 0.5 * self.agents[weak_id].rl_cfg.lr + 0.5 * best_lr;
             let blended_ent = 0.5 * self.agents[weak_id].rl_cfg.entropy_coef + 0.5 * best_ent;
             self.agents[weak_id].rl_cfg.lr = (blended_lr * lr_mult).clamp(5e-5, 4.5e-4);
-            self.agents[weak_id].rl_cfg.entropy_coef = (blended_ent * ent_mult).clamp(0.004, 0.04);
+            self.agents[weak_id].rl_cfg.entropy_coef = (blended_ent * ent_mult).clamp(0.004, 0.012);
         }
     }
 }

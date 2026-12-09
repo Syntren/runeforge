@@ -300,12 +300,12 @@ pub fn compute_step_reward(
     let d_weaves = curr.weaves.saturating_sub(prev.weaves);
     let d_manip = curr.manip_hits.saturating_sub(prev.manip_hits);
 
-    // Primary combat outcomes (strong anti-turtle offensive gradient: 25 dmg = +2.8, kill = +5.0, win = +5.0)
-    r += d_dealt * 0.112;
+    // Primary combat outcomes (strong anti-turtle offensive gradient: 25 dmg = +3.25, kill = +5.0, win = +5.0)
+    r += d_dealt * 0.130;
     r -= d_taken * 0.042;
     r += (d_kills as f32) * 5.0;
-    r += (d_reflects as f32) * 0.60;
-    r += (d_weaves as f32) * 0.05;
+    r += (d_reflects as f32) * 0.35;
+    r += (d_weaves as f32) * 0.025;
     r += (d_manip as f32) * 0.05;
 
     // Effective clutch heal only when genuinely low HP (no self-damage farming)
@@ -315,8 +315,8 @@ pub fn compute_step_reward(
 
     // Mild engagement & aiming signal so early updates have non-zero gradients before first kill
     if prev.alive && curr.alive {
-        // Gentle time pressure to discourage passive stalling + anti-CLEAR-spam penalty
-        r -= 0.0012;
+        // Anti-stalling time pressure + anti-CLEAR-spam penalty
+        r -= 0.0035;
         if curr.clear_cd > prev.clear_cd + 0.25 {
             r -= 0.35;
         }

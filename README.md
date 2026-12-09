@@ -1,10 +1,16 @@
-# RuneForge (v3.2.1)
+# RuneForge (v3.3.0)
 
 **RuneForge** is a high-performance 2D Deep RL elemental mage combat arena built from scratch in **100% stable Rust**. Mages weave custom spells **live during combat from all 44 physical runes** in a single focused weaving buffer, aim with **direct bounded 2D cursor control**, cancel spells instantaneously with tactical `CLEAR`, shatter platforms into **real material `TerrainChunk`s**, fight across a **4-Tier Sensei Ladder (`T1 Novice` → `T4 Grandmaster`)**, and render inside a **Dark Arcane** custom 4-pass `wgpu` WGSL pipeline.
 
 ---
 
-## Highlights (v2.0.0 – v3.2.1)
+## Highlights (v2.0.0 – v3.3.0)
+
+- **v3.3.0 Deep RL Brain Architecture Overhaul (`67.5% SenseiWR_40`, `0.0°` Aim Error, `T1→T4` Auto-Ladder, `19/44` Active Runes)**:
+  - **Structured Egocentric Vision (`305K` params, `CHECKPOINT_VERSION_V2 = 43`)**: `2×2` stride-2 `SpatialConv` with symmetric `(Top, Bot, Left, Right Max + GlobalAvg)` pooling (`LocalGrid 9×12×16` + `GlobalGrid 6×8×16`), permutation-invariant DeepSets entity encoders (`8` projectiles, `4` field chunks, `3` opponents), ordered positional `RuneBufSeq`, Pre/Post-`RMSNorm SwiGLU(128→192→128)` ResBlock, and 2-layer stacked residual `minGRU(128)` (`T-BPTT = 32`).
+  - **Autoregressive Discrete Polar Aim (`21×5` Relative + `16×5` Free-Ego)**: Conditioned on `aim_ctx + aim_rune_emb[rune_act]`, eliminating v3.2.1's `45.8°–58.8°` Cartesian aiming failure down to **`0.0°` mean angular error** (`119.6 / 52.9` damage dealt vs taken, exact `Left ↔ Right` symmetry).
+  - **Decoupled Asymmetric Privileged Critic & Auxiliary Predictive Head**: Independent `CriticNet` consuming `PRIV_CRITIC_DIM = 16` ground-truth combat channels into an `HL-Gauss` `31`-bin value distribution (`[-4.2, +4.2]`), paired with a 5-dim next-step opponent kinematics/impact predictor (`head_aux`).
+  - **Auto Sensei Ladder, Conditional Rune Entropy & GUI Parity**: Automatic `T1 → T2 → T3 → T4` progression (`75%` split-spawn gate) with `4 → 6 → 8` rune unlocking, `add_conditional_entropy_grad` over `[3..47)` excluding `CLEAR (2)`, once-per-round novelty (`round_rune_counts`) + progressive repeated-`CLEAR` spam penalty (`round_clear_counts`), decaying post-BC KL anchor (`T2–T4` BC warmup), and `ACTION_REPEAT = 4` `act_eval` GUI cadence (`cached_ai_inputs`).
 
 - **v3.2.1 Persistent RL Arenas, Exact Truncated GAE/T-BPTT, Masked `head_aim`, Anti-Spam `Cleanse`/`CLEAR` & Per-Biome Bedrock Clamp**:
   - **Persistent Training Arenas (`Vec<PersistentTrainEnv>`) & Exact GAE/T-BPTT**: 16 parallel arenas persist across PPO updates and reset only on true `sim.round_over`. GAE is computed per `(env, slot)` before merging, bootstrapping `V(s_T, h_T)` on rollout truncation (`truncated && !terminated`) and resetting to `0.0` on true termination, with zero cross-arena value or T-BPTT leakage.
@@ -58,14 +64,14 @@ cargo run --release -- --train --fresh --minutes 10 --sensei auto --save pro_v3
 cargo run --release -- --train --resume pro_v3 --updates 300 --profile-train --save pro_v3_cont
 cargo run --release -- --eval pro_v3
 
-# Run all 55 unit & GPU WGSL validation tests
-cargo test --release
+# Run all 61 unit & GPU WGSL validation tests
+RUSTFLAGS="-C target-cpu=native" cargo test --release
 
 # Build with native AVX2/FMA/AVX-512 optimizations & run benchmarks
 ./scripts/build_native.sh
 ```
 
-See **[RESEARCH_EXPERIMENTS.md](RESEARCH_EXPERIMENTS.md)** for the full R&D lab report and **[BENCHMARKS.md](BENCHMARKS.md)** for hardware & compiler benchmark tables.
+See **[RL_ARCHITECTURE_RESEARCH.md](RL_ARCHITECTURE_RESEARCH.md)** for the `v3.3.0` (`Exp 0–9y`) Deep RL architecture R&D report, **[AGENTS.md](AGENTS.md)** for contributor & agent invariants / optimization hotspots, **[RESEARCH_EXPERIMENTS.md](RESEARCH_EXPERIMENTS.md)** for the `v2.2.0` throughput R&D report, and **[BENCHMARKS.md](BENCHMARKS.md)** for hardware & compiler benchmark tables.
 
 ## License
 MIT License — see [LICENSE](LICENSE).

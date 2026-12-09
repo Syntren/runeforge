@@ -232,3 +232,43 @@ Measured on the same Intel Core i7-1165G7 (`RUSTFLAGS='-C target-cpu=native' car
   - **40-Match Gauntlet (`T1–T4`)**: **`SenseiWR_40 = 22.5%`** (`Left: 25.0% | Right: 20.0%`, `+5.0 pp` over Point A) | `T1 30.0% | T2 30.0% | T3 0.0% | T4 30.0%` | **`Mean Dmg Dealt/Tk = 13.2 / 157.3`** (**`2.03×` damage dealt** vs Point A `6.5`, lower damage taken)
   - **10-Match Telemetry vs `T1 Novice`**: `Wait = 63.3/match` (`-39%` vs Point A, `-57%` vs v3.2.0 `145.8`), `CLEAR = 4.9`, `Cleanse = 0.6` (`-85%` vs v3.2.0 `4.1`), `CAST_Off = 5.2` (`4.3×` vs v3.2.0 `1.2`), `mean_ang_err = 21.6°` (improved from `31.1°` in v3.2.0), `aim_y >= WORLD_H - 100: 0.0%`
 - **Unit & GPU WGSL Validation Tests**: **`55/55 passed`**, `0` compiler warnings.
+
+---
+
+## 13. RuneForge v3.3.0 Benchmarks (`Exp 9y`: Structured `2×2` Conv + DeepSets + Polar Aim + Asymmetric HL-Gauss + Auto-Ladder)
+
+See **[RL_ARCHITECTURE_RESEARCH.md](RL_ARCHITECTURE_RESEARCH.md)** for the complete `Exp 0 – Exp 9y` R&D report and **[AGENTS.md](AGENTS.md)** for architecture schemas and `v3.4.0` optimization targets.
+
+Measured on the same Intel Core i7-1165G7 (`RUSTFLAGS="-C target-cpu=native"` AVX2/FMA/AVX-512, commit `6a999b8`, `61/61` unit & GPU WGSL tests passing, `0` warnings):
+
+### 13.1 Deterministic Microbenchmark Harness (`./target/release/runeforge --bench --runs 5`, `seed = 42`)
+
+| Scenario / Phase | Median | p95 | Throughput / Share |
+| :--- | ---: | ---: | ---: |
+| **Arena_Chaos_4M** (4,000 ticks) | **`128.30 ms`** | `167.29 ms` | **`31,176 steps/s`** (`0.0321 ms/step`) |
+| **Elemental_Stress** (3,000 ticks) | **`215.80 ms`** | `227.97 ms` | **`13,902 steps/s`** (`0.0719 ms/step`) |
+| **Parallel_Rollout_Bo3** (2,000 steps) | **`262.92 ms`** | `361.23 ms` | **`7,607 steps/s`** (`0.1315 ms/step`) |
+| **PPO_Update_v2** (8,192 trans, `305K`-param Actor+Critic) | **`540.19 ms`** | `666.54 ms` | **`540.19 ms/update`** |
+| *Per-Phase (400 ticks, 4 mages)*: `gru_and_heads_fwd` | `0.1755 ms/step` | — | `44.9%` |
+| *Per-Phase*: `particles_physics` | `0.0875 ms/step` | — | `22.4%` |
+| *Per-Phase*: `spatial_grid_build` | `0.0826 ms/step` | — | `21.1%` |
+| *Per-Phase*: `terrain_grid` | `0.0262 ms/step` | — | `6.7%` |
+| *Per-Phase*: `fluid_wind_fields` | `0.0145 ms/step` | — | `3.7%` |
+| *Per-Phase*: `spatial_encoder_fwd` | `0.0047 ms/step` | — | `1.2%` |
+| *Per-Phase*: `grammar_masking` | `0.0001 ms/step` | — | `0.0%` |
+
+### 13.2 Real End-to-End `--train --fresh --profile-train` & 40-Match Gauntlet (`T1–T4`, `envs = 16`, `pop = 4`)
+
+- **3-Minute Uncontended Baseline (`Exp 8`, commit `32821b6`, `458` updates)**: `46,600` profiled / `43,800` end-to-end `agent_steps/s`, `SenseiWR_40 = 60.0% (L 60%|R 60%, T1 60%|T2 80%|T3 60%|T4 40%)`, `Mean Dmg 78.4 / 48.8`, `aim_err = 2.6° / 2.8°`.
+- **10-Minute Clean `--fresh` Verification Run (`Exp 9y`, commit `6a999b8`, `--bc-steps 8000 --bc-epochs 10 --minutes 10 --autosave-every 100 --profile-train`)**:
+  - **BC Pretrain (`8,000` Sighted Sensei v3 samples, `[T3,T4,T4,T2]`, 10 epochs)**: `13.91 s` | `BC_Loss = 1.6866` | `Rune_Acc = 95.6%` | `WR vs Sensei = 50.0% (L 75.0% / R 25.0%)`
+  - **PPO Training (`600.12 s` wall-clock, `752` updates, `4,332,096` env steps, `Sim 20h 5m`, under concurrent host browser CPU load)**:
+    - Profiled compute (`553,228.4 ms`): **`7,816 arena_steps/s`** | **`23,447 agent_steps/s`** (`7,205` / `21,615` e2e including BC & `--autosave-every 100`)
+    - Breakdown: `ppo_backward_and_optim` `208,305.30 ms` (`37.7%`), `sim_step` `170,459.76 ms` (`30.8%`), `policy_forward_rollout` `131,233.07 ms` (`23.7%`), `obs_and_spatial_grid` `36,816.58 ms` (`6.7%`), `checkpoint_compress_io` `3,555.80 ms` (`0.6%`), `sensei_eval_overhead` `2,857.92 ms` (`0.5%`)
+    - **Auto Sensei Ladder Promotions**: `T1 → T2` (`Upd 270`, `75.0% WR`) → `T3` (`Upd 420`, `75.0% WR`) → **`T4 Grandmaster`** (`Upd 720`, `75.0% WR`)
+  - **Post-Train 40-Match Gauntlet (`T1–T4`)**:
+    - **`SenseiWR_40`**: **`67.5%`** (`Left: 70.0% | Right: 65.0%`) | **Tiers**: **`T1 70.0% | T2 60.0% | T3 80.0% | T4 60.0%`**
+    - **`Elo`**: **`1202.1`** (peak **`1261.5`**) | **`Mean Dmg Dealt/Tk`**: **`119.6 / 52.9`**
+    - **`AvgSpellLen`**: `5.40` | **`AgentActiveRunes (>1%)`**: **`19/44`** (`SimTotal 22/44`) | **`Warp_Casts = 1`**, **`Manip_Casts = 27`**
+    - **Agent Top-10 Runes**: `Earth(20.0%), Beam(17.0%), Fire(9.6%), HeavyArc(5.5%), Split(5.2%), Chain(4.8%), Pierce(4.7%), OnHit(4.0%), Duration(3.6%), Wind(3.6%)`
+    - **10-Match Telemetry**: `T1` (`aim_err = 0.0°`, `hit_rate = 8.6%`, `Wait = 86.7/m`, `CLEAR = 0.20/m`, `CAST_Off = 3.4/m`) · `T2` (`aim_err = 0.0°`, `hit_rate = 17.2%`, `Wait = 78.7/m`, `CLEAR = 0.00/m`, `CAST_Off = 2.9/m`)

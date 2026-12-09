@@ -272,3 +272,37 @@ Measured on the same Intel Core i7-1165G7 (`RUSTFLAGS="-C target-cpu=native"` AV
     - **`AvgSpellLen`**: `5.40` | **`AgentActiveRunes (>1%)`**: **`19/44`** (`SimTotal 22/44`) | **`Warp_Casts = 1`**, **`Manip_Casts = 27`**
     - **Agent Top-10 Runes**: `Earth(20.0%), Beam(17.0%), Fire(9.6%), HeavyArc(5.5%), Split(5.2%), Chain(4.8%), Pierce(4.7%), OnHit(4.0%), Duration(3.6%), Wind(3.6%)`
     - **10-Match Telemetry**: `T1` (`aim_err = 0.0°`, `hit_rate = 8.6%`, `Wait = 86.7/m`, `CLEAR = 0.20/m`, `CAST_Off = 3.4/m`) · `T2` (`aim_err = 0.0°`, `hit_rate = 17.2%`, `Wait = 78.7/m`, `CLEAR = 0.00/m`, `CAST_Off = 2.9/m`)
+
+---
+
+## 14. RuneForge v3.4.0 Benchmarks & Optimization Sprint (`MaxRunes = 16`, 45 Runes / `ManaFont`, `Opt-Exp 0..10`)
+
+See **[OPTIMIZATION_v34_REPORT.md](OPTIMIZATION_v34_REPORT.md)** for the full `Opt-Exp 0..10` A/B sprint table and Golden-Trace verification. Measured on the same Intel Core i7-1165G7 (`RUSTFLAGS="-C target-cpu=native"`, `65/65` unit + GPU WGSL + Golden-Trace tests passing, `0` warnings):
+
+### 14.1 Phase 1 Baseline (`Opt-Exp 0`, `8b66148`) vs Optimized Final (`Opt-Exp 10`, `3c23a04`) — `--bench --runs 5` (`seed = 42`)
+
+| Scenario / Phase | Phase 1 (`Opt-Exp 0`) | Final (`Opt-Exp 10`) | Change / Throughput |
+| :--- | ---: | ---: | ---: |
+| **Arena_Chaos_4M** (4,000 ticks) | `115.63 ms` (p95 `121.38`) | **`107.36 ms`** (p95 `109.92`) | **`-7.2%`** (`37,258 steps/s`) |
+| **Elemental_Stress** (3,000 ticks) | `172.17 ms` (p95 `176.44`) | **`169.82 ms`** (p95 `171.02`) | **`-1.4%`** (`17,666 steps/s`) |
+| **Parallel_Rollout_Bo3** (2,000 steps) | `144.40 ms` (p95 `152.14`) | **`64.94 ms`** (p95 `148.27`) | **`-55.0%` (`2.22×`, `30,799 steps/s`)** |
+| **PPO_Update_v2** (8,192 trans, `v44`) | `348.35 ms` (p95 `359.49`) | **`276.51 ms`** (p95 `296.12`) | **`-20.6%`** |
+| *Per-Phase (400 ticks)*: `gru_and_heads_fwd` | `0.1144 ms/step` (`45.6%`) | **`0.0774 ms/step`** (`34.2%`) | **`-32.3%`** |
+| *Per-Phase*: `particles_physics` | `0.0556 ms/step` (`22.2%`) | `0.0641 ms/step` (`28.3%`) | *(Dense 16K path preserved)* |
+| *Per-Phase*: `spatial_grid_build` | `0.0523 ms/step` (`20.8%`) | **`0.0483 ms/step`** (`21.3%`) | **`-7.6%`** |
+| *Per-Phase*: `fluid_wind_fields` | `0.0090 ms/step` (`3.6%`) | **`0.0081 ms/step`** (`3.6%`) | **`-10.0%`** |
+
+### 14.2 Real `--train --profile-train` Verification (`envs = 16`, `pop = 4`)
+
+- **Steady-State 60-Update Benchmark (`--bc-steps 0 --updates 60 --autosave-every 0`)**:
+  - `Opt-Exp 0`: `27,579.5 ms` (`12,518 arena_st/s | 37,556 agent_st/s`)
+  - **`Opt-Exp 10`**: **`21,041.1 ms`** (**`16,408 arena_st/s | 49,228 agent_st/s`**, peak **`60,643 agent_st/s`**, **`+31.1%` active throughput**)
+  - Breakdown (`Opt-Exp 0 → Opt-Exp 10`): `sim_step` `8,865.67 → 6,739.75 ms` (`-24.0%`), `obs_and_spatial_grid` `1,831.92 → 1,469.49 ms` (`-19.8%`), `policy_forward_rollout` `5,579.09 → 3,960.86 ms` (`-29.0%`), `ppo_backward_and_optim` `11,302.85 → 8,870.98 ms` (`-21.5%`).
+- **Apples-to-Apples 150-Update Run (`--fresh --bc-steps 8000 --bc-epochs 10 --updates 150`)**:
+  - Wall-Clock Elapsed: `78.73 s` (`Opt-Exp 0`) → **`63.10 s`** (`Opt-Exp 10`, **`+24.8%` e2e**; active compute `74,566.6 → 58,207.0 ms` = **`+28.1%`**; `sim -19.7%`, `obs -15.4%`, `fwd -22.5%`, `ppo -24.3%`).
+  - Both `/tmp/v340_base.rfv2` evaluations pre/post Phase 2 matched identically: `SenseiWR_40 = 35.0%`, `Elo 1042.2`, `AvgSpellLen 2.99`.
+- **5-Minute Control Run (`--train --fresh --bc-steps 8000 --bc-epochs 10 --minutes 5 --save /tmp/v340_5min`)**:
+  - **Training (`300.36 s`, `723` updates, `4,164,305` env steps, `Sim 19h 18m`)**: **`15,036 arena_steps/s | 45,108 agent_steps/s`** profiled active (`13,838 / 41,513` e2e). Promoted **`T1 → T2` (Upd 150) → `T3` (Upd 360) → `T4 Grandmaster` (Upd 660)** with `MaxRunes 4 → 8 → 16`.
+  - **40-Match Gauntlet (`--eval /tmp/v340_5min`, `0.20 s`)**: **`SenseiWR_40 = 47.5%`** (`L 55.0% | R 40.0%`, `T1 50% | T2 50% | T3 40% | T4 50%`), `Elo = 1240.2`, `Mean Dmg 40.6 / 92.5`, **`AvgSpellLen = 6.56`**, **`AgentActiveRunes = 32/45`**, `aim_err = 0.4°`, `hit_rate(T2) = 13.6%`, `Manip_Casts = 44`, `Warp_Casts = 4`.
+- **GUI Smoke Test**: `timeout 4 ./target/release/runeforge` initialized Vulkan/Wayland cleanly (`GUI_EXIT=124`).
+

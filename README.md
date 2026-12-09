@@ -1,10 +1,15 @@
-# RuneForge (v3.3.0)
+# RuneForge (v3.4.0)
 
-**RuneForge** is a high-performance 2D Deep RL elemental mage combat arena built from scratch in **100% stable Rust**. Mages weave custom spells **live during combat from all 44 physical runes** in a single focused weaving buffer, aim with **direct bounded 2D cursor control**, cancel spells instantaneously with tactical `CLEAR`, shatter platforms into **real material `TerrainChunk`s**, fight across a **4-Tier Sensei Ladder (`T1 Novice` → `T4 Grandmaster`)**, and render inside a **Dark Arcane** custom 4-pass `wgpu` WGSL pipeline.
+**RuneForge** is a high-performance 2D Deep RL elemental mage combat arena built from scratch in **100% stable Rust**. Mages weave custom **2–16 rune** spells **live during combat from all 45 physical runes** in a single focused weaving buffer, aim with **direct bounded 2D cursor control**, cancel spells instantaneously with tactical `CLEAR`, shatter platforms into **real material `TerrainChunk`s**, fight across a **4-Tier Sensei Ladder (`T1 Novice` → `T4 Grandmaster`)**, and render inside a **Dark Arcane** custom 4-pass `wgpu` WGSL pipeline with ornate SDF crystal staves and 15 procedural rune glyphs.
 
 ---
 
-## Highlights (v2.0.0 – v3.3.0)
+## Highlights (v2.0.0 – v3.4.0)
+
+- **v3.4.0 Arcane Upgrade & Full Engine Optimization (`MaxRunes = 16`, 45th Rune `ManaFont`, Ornate SDF Staff/Glyphs, `49.2k` / Peak `60.6k agent_st/s`, `2.22×` Rollout Bench Speedup)**:
+  - **Ornate SDF Arcane Staff & Procedural Rune Glyphs (`effects.wgsl`)**: Multi-element carved SDF staff with golden/metallic claws, levitating faceted element-colored crystal, shaft rune notches, live energy weave tether to orbiting buffer runes, escalating charge mandala rings at `4+ / 8+ / 12+` runes, and 15 crisp SDF rune glyphs across orbital buffers, `RuneTrap`s, and cast mandalas (`0%` headless `--train` overhead).
+  - **Extended `MaxRunes = 16` & 45th Rune `ManaFont` (`CHECKPOINT_VERSION_V2 = 44`, `PRIV_CRITIC_DIM = 18`)**: Smooth `4 → 8 → 12 → 16` Sensei curriculum ladder with compact 64-dim `RuneBufSeq` (`4×8` tail + `MaxPool(16) + MeanPool(16)` preserving `FUSED_IN_DIM = 388`), dynamic mana cap (`cost <= max_mana * 0.95`), `0.85×` trigger-depth cost scaling from segment 3+, and `ManaFont` (`Self` Overcharge up to `185+ Max MP` with `+22 MP/s` + anti-spam lockout vs positioned `Ley-Line` `+55 Max MP` / `+26 MP/s` risk/reward field zone).
+  - **Horizon-Verified 10-Experiment Engine Optimization Sprint ([OPTIMIZATION_v34_REPORT.md](OPTIMIZATION_v34_REPORT.md))**: Zero-alloc `PpoScratch`/`PolGatherScratch`, sparse `active_fidxs` + L1 row-pipelined `ElementalFields`, `wide::f32x8` kernels (`AdamW`, `RMSNorm`, `SwiGLU`, `minGRU`, `m <= 16` direct GEMM microkernel), `Accum::Replace` `gw` GEMMs, per-arena shared `GlobalGrid` caching, and floor-free `local_cell_xy` — cutting `--train` 150-upd elapsed time `-19.8%` (`78.73s → 63.10s`, `+28.1%` active `agent_st/s`), `PPO_Update_v2` `-20.6%` (`348.35 → 276.51 ms`), and `Parallel_Rollout_Bo3` **`2.22×` faster** (`144.40 → 64.94 ms`) while passing **100% Differential Golden-Trace Parity** and achieving `T1 → T4 Grandmaster` (`47.5% SenseiWR_40`, `T4 50%`, `AvgSpellLen 6.56`, `32/45` active runes) in just 5 minutes (`723` updates).
 
 - **v3.3.0 Deep RL Brain Architecture Overhaul (`67.5% SenseiWR_40`, `0.0°` Aim Error, `T1→T4` Auto-Ladder, `19/44` Active Runes)**:
   - **Structured Egocentric Vision (`305K` params, `CHECKPOINT_VERSION_V2 = 43`)**: `2×2` stride-2 `SpatialConv` with symmetric `(Top, Bot, Left, Right Max + GlobalAvg)` pooling (`LocalGrid 9×12×16` + `GlobalGrid 6×8×16`), permutation-invariant DeepSets entity encoders (`8` projectiles, `4` field chunks, `3` opponents), ordered positional `RuneBufSeq`, Pre/Post-`RMSNorm SwiGLU(128→192→128)` ResBlock, and 2-layer stacked residual `minGRU(128)` (`T-BPTT = 32`).
@@ -31,9 +36,9 @@
 
 ---
 
-## Complete 44-Rune Specification
+## Complete 45-Rune Specification
 
-Grammar: `[Delivery] -> [Modifiers*] -> [Effect+ | Manipulation+] -> ([Trigger] -> [Delivery? -> Modifiers* -> Effect+ | Manipulation+])*` (`2–8` runes)
+Grammar: `[Delivery] -> [Modifiers*] -> [Effect+ | Manipulation+] -> ([Trigger] -> [Delivery? -> Modifiers* -> Effect+ | Manipulation+])*` (`2–16` runes)
 
 | Category | Count | Runes |
 | :--- | :---: | :--- |
@@ -41,7 +46,7 @@ Grammar: `[Delivery] -> [Modifiers*] -> [Effect+ | Manipulation+] -> ([Trigger] 
 | **2. Triggers** | 5 | `OnHit`, `OnExpire`, `Delay`, `Pulse`, `Chain` |
 | **3. Modifiers** | 9 | `Amplify`, `Aoe`, `Split`, `Accelerate`, `Homing`, `Bounce`, `Pierce`, `HeavyArc`, `Duration` |
 | **4. Elemental & Force** | 10 | `Fire`, `Water`, `Ice`, `Lightning`, `Earth`, `Wind`, `GravityWell`, `Acid`, `Shatter`, `ForcePush` |
-| **5. Arcane & Sustain** | 8 | `Heal`, `Siphon`, `Shield`, `Reflect`, `Cleanse`, `Warp`, `Swap`, `ManaDrain` |
+| **5. Arcane & Sustain** | 9 | `Heal`, `Siphon`, `Shield`, `Reflect`, `Cleanse`, `Warp`, `Swap`, `ManaDrain`, `ManaFont` |
 | **6. Physical Manipulation** | 4 | `Gather`, `Hurl`, `Transmute`, `Redirect` |
 
 ---
@@ -64,14 +69,14 @@ cargo run --release -- --train --fresh --minutes 10 --sensei auto --save pro_v3
 cargo run --release -- --train --resume pro_v3 --updates 300 --profile-train --save pro_v3_cont
 cargo run --release -- --eval pro_v3
 
-# Run all 61 unit & GPU WGSL validation tests
+# Run all 65 unit, Golden-Trace & GPU WGSL validation tests
 RUSTFLAGS="-C target-cpu=native" cargo test --release
 
 # Build with native AVX2/FMA/AVX-512 optimizations & run benchmarks
 ./scripts/build_native.sh
 ```
 
-See **[RL_ARCHITECTURE_RESEARCH.md](RL_ARCHITECTURE_RESEARCH.md)** for the `v3.3.0` (`Exp 0–9y`) Deep RL architecture R&D report, **[AGENTS.md](AGENTS.md)** for contributor & agent invariants / optimization hotspots, **[RESEARCH_EXPERIMENTS.md](RESEARCH_EXPERIMENTS.md)** for the `v2.2.0` throughput R&D report, and **[BENCHMARKS.md](BENCHMARKS.md)** for hardware & compiler benchmark tables.
+See **[OPTIMIZATION_v34_REPORT.md](OPTIMIZATION_v34_REPORT.md)** for the `v3.4.0` optimization sprint (`Opt-Exp 0..10`) & Golden-Trace parity report, **[RL_ARCHITECTURE_RESEARCH.md](RL_ARCHITECTURE_RESEARCH.md)** for the `v3.3.0` (`Exp 0–9y`) Deep RL architecture R&D report, **[AGENTS.md](AGENTS.md)** for contributor & agent invariants / optimization schemas, **[RESEARCH_EXPERIMENTS.md](RESEARCH_EXPERIMENTS.md)** for the `v2.2.0` throughput R&D report, and **[BENCHMARKS.md](BENCHMARKS.md)** for hardware & compiler benchmark tables.
 
 ## License
 MIT License — see [LICENSE](LICENSE).

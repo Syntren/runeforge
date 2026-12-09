@@ -16,6 +16,7 @@ use rand::Rng;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::path::Path;
+use wide::{f32x8, CmpEq};
 
 pub const CHECKPOINT_VERSION_V2: u32 = 44; // v3.4.0: Ornate staff/glyphs, 16-rune cap, 45th rune ManaFont, 16-slot compact RuneBufSeq
 pub const AUX_DIM: usize = 5; // [Δopp_x, Δopp_y, next_opp_vx, next_opp_vy, net_step_dmg_signal]
@@ -3263,7 +3264,7 @@ impl SpatialGRUActorCritic {
                     &a_offs,
                     &mut grads_a,
                 );
-                let gnorm_a = grads_a.iter().map(|g| g * g).sum::<f32>().sqrt();
+                let gnorm_a = l2_norm_f32(&grads_a);
                 let clip_a = if gnorm_a > 3.0 && gnorm_a > 0.0 {
                     3.0 / gnorm_a
                 } else {
@@ -3298,7 +3299,7 @@ impl SpatialGRUActorCritic {
                     &c_offs,
                     &mut grads_c,
                 );
-                let gnorm_c = grads_c.iter().map(|g| g * g).sum::<f32>().sqrt();
+                let gnorm_c = l2_norm_f32(&grads_c);
                 let clip_c = if gnorm_c > 1.5 && gnorm_c > 0.0 {
                     1.5 / gnorm_c
                 } else {
@@ -3782,7 +3783,7 @@ impl SpatialGRUActorCritic {
                         &a_offs,
                         &mut grads_a[..a_offs.total],
                     );
-                    let gnorm_a = grads_a[..a_offs.total].iter().map(|g| g * g).sum::<f32>().sqrt();
+                    let gnorm_a = l2_norm_f32(&grads_a[..a_offs.total]);
                     let clip_a = if gnorm_a > cfg.max_grad_norm && gnorm_a > 0.0 {
                         cfg.max_grad_norm / gnorm_a
                     } else {
@@ -3820,7 +3821,7 @@ impl SpatialGRUActorCritic {
                         &c_offs,
                         &mut grads_c[..c_offs.total],
                     );
-                    let gnorm_c = grads_c[..c_offs.total].iter().map(|g| g * g).sum::<f32>().sqrt();
+                    let gnorm_c = l2_norm_f32(&grads_c[..c_offs.total]);
                     let clip_c = if gnorm_c > cfg.max_grad_norm && gnorm_c > 0.0 {
                         cfg.max_grad_norm / gnorm_c
                     } else {
@@ -3940,6 +3941,29 @@ impl SpatialGRUActorCritic {
 }
 
 #[inline]
+fn l2_norm_f32(s: &[f32]) -> f32 {
+    let mut acc0 = f32x8::ZERO;
+    let mut acc1 = f32x8::ZERO;
+    let mut chunks = s.chunks_exact(16);
+    for c in &mut chunks {
+        let a = f32x8::new([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+        let b = f32x8::new([c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15]]);
+        acc0 = a.mul_add(a, acc0);
+        acc1 = b.mul_add(b, acc1);
+    }
+    let mut total = (acc0 + acc1).reduce_add();
+    let mut rem8 = chunks.remainder().chunks_exact(8);
+    for c in &mut rem8 {
+        let a = f32x8::new([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+        total += (a * a).reduce_add();
+    }
+    for &x in rem8.remainder() {
+        total += x * x;
+    }
+    total.sqrt()
+}
+
+#[inline]
 fn adamw_apply(
     adam_m: &mut [f32],
     adam_v: &mut [f32],
@@ -3952,27 +3976,77 @@ fn adamw_apply(
 ) {
     let b1 = 0.9_f32;
     let b2 = 0.999_f32;
+    let one_m_b1 = 1.0_f32 - b1;
+    let one_m_b2 = 1.0_f32 - b2;
     let eps = 1e-8_f32;
-    let bc1 = 1.0 - b1.powi(adam_t as i32);
-    let bc2 = 1.0 - b2.powi(adam_t as i32);
+    let inv_bc1 = 1.0_f32 / (1.0 - b1.powi(adam_t as i32));
+    let inv_bc2 = 1.0_f32 / (1.0 - b2.powi(adam_t as i32));
+
+    let v_b1 = f32x8::splat(b1);
+    let v_1mb1 = f32x8::splat(one_m_b1);
+    let v_b2 = f32x8::splat(b2);
+    let v_1mb2 = f32x8::splat(one_m_b2);
+    let v_clip = f32x8::splat(clip_scale);
+    let v_inv_bc1 = f32x8::splat(inv_bc1);
+    let v_inv_bc2 = f32x8::splat(inv_bc2);
+    let v_lr = f32x8::splat(lr);
+    let v_eps = f32x8::splat(eps);
+    let v_zero = f32x8::ZERO;
+
     let mut idx = 0usize;
     for (params, apply_wd) in slices.iter_mut() {
-        for p in params.iter_mut() {
-            let g = grads[idx] * clip_scale;
-            if g.is_finite() {
-                let m = b1 * adam_m[idx] + (1.0 - b1) * g;
-                let v = b2 * adam_v[idx] + (1.0 - b2) * g * g;
-                adam_m[idx] = m;
-                adam_v[idx] = v;
-                let m_hat = m / bc1;
-                let v_hat = v / bc2;
-                if *apply_wd {
-                    *p *= 1.0 - lr * wd;
-                }
-                *p -= lr * m_hat / (v_hat.sqrt() + eps);
-            }
-            idx += 1;
+        let len = params.len();
+        let m_slice = &mut adam_m[idx..idx + len];
+        let v_slice = &mut adam_v[idx..idx + len];
+        let g_slice = &grads[idx..idx + len];
+        let decay = if *apply_wd { 1.0 - lr * wd } else { 1.0 };
+        let v_decay = f32x8::splat(decay);
+
+        let simd_len = len & !15;
+        let mut i = 0usize;
+        while i < simd_len {
+            let p0 = f32x8::new(params[i..i + 8].try_into().unwrap());
+            let p1 = f32x8::new(params[i + 8..i + 16].try_into().unwrap());
+            let m0 = f32x8::new(m_slice[i..i + 8].try_into().unwrap());
+            let m1 = f32x8::new(m_slice[i + 8..i + 16].try_into().unwrap());
+            let v0 = f32x8::new(v_slice[i..i + 8].try_into().unwrap());
+            let v1 = f32x8::new(v_slice[i + 8..i + 16].try_into().unwrap());
+            let g0 = f32x8::new(g_slice[i..i + 8].try_into().unwrap()) * v_clip;
+            let g1 = f32x8::new(g_slice[i + 8..i + 16].try_into().unwrap()) * v_clip;
+
+            let fin0 = (g0 - g0).cmp_eq(v_zero);
+            let fin1 = (g1 - g1).cmp_eq(v_zero);
+
+            let m0_n = v_b1.mul_add(m0, v_1mb1 * g0);
+            let m1_n = v_b1.mul_add(m1, v_1mb1 * g1);
+            let v0_n = v_b2.mul_add(v0, v_1mb2 * (g0 * g0));
+            let v1_n = v_b2.mul_add(v1, v_1mb2 * (g1 * g1));
+
+            let p0_upd = p0 * v_decay - v_lr * (m0_n * v_inv_bc1) / ((v0_n * v_inv_bc2).sqrt() + v_eps);
+            let p1_upd = p1 * v_decay - v_lr * (m1_n * v_inv_bc1) / ((v1_n * v_inv_bc2).sqrt() + v_eps);
+
+            m_slice[i..i + 8].copy_from_slice(&fin0.blend(m0_n, m0).to_array());
+            m_slice[i + 8..i + 16].copy_from_slice(&fin1.blend(m1_n, m1).to_array());
+            v_slice[i..i + 8].copy_from_slice(&fin0.blend(v0_n, v0).to_array());
+            v_slice[i + 8..i + 16].copy_from_slice(&fin1.blend(v1_n, v1).to_array());
+            params[i..i + 8].copy_from_slice(&fin0.blend(p0_upd, p0).to_array());
+            params[i + 8..i + 16].copy_from_slice(&fin1.blend(p1_upd, p1).to_array());
+            i += 16;
         }
+        while i < len {
+            let g = g_slice[i] * clip_scale;
+            if g.is_finite() {
+                let m = b1 * m_slice[i] + one_m_b1 * g;
+                let v = b2 * v_slice[i] + one_m_b2 * g * g;
+                m_slice[i] = m;
+                v_slice[i] = v;
+                let m_hat = m * inv_bc1;
+                let v_hat = v * inv_bc2;
+                params[i] = params[i] * decay - lr * m_hat / (v_hat.sqrt() + eps);
+            }
+            i += 1;
+        }
+        idx += len;
     }
     debug_assert_eq!(idx, grads.len());
 }

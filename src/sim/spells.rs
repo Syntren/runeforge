@@ -394,12 +394,14 @@ impl SimState {
                 primary_rune: compiled.primary_effect,
             });
             self.execute_weave(mage_id, wt, origin_x, origin_y, dir_x, dir_y, target_x, target_y);
-            self.push_event(
-                format!("{} FUSION: {}!", self.mages[mage_id].name, wt.name()),
-                col_b,
-            );
             self.weave_counts[(wt as usize).min(5)] += 1;
-            self.push_popup(origin_x, origin_y - 52.0, format!("{}!", wt.name().to_uppercase()), col_b, 1.32);
+            if self.record_visual_events {
+                self.push_event(
+                    format!("{} FUSION: {}!", self.mages[mage_id].name, wt.name()),
+                    col_b,
+                );
+                self.push_popup(origin_x, origin_y - 52.0, format!("{}!", wt.name().to_uppercase()), col_b, 1.32);
+            }
             self.add_shake(6.0);
         } else {
             self.mandalas.push(MandalaEvent {
@@ -841,13 +843,15 @@ x: ox + dx * 32.0,
                     other.x1 = ix;
                     other.y1 = iy;
                 }
-                self.clash_flashes.push(ClashFlash {
-                    x: ix,
-                    y: iy,
-                    radius: 42.0,
-                    color: [1.0, 0.96, 0.72],
-                    life: 0.35,
-                });
+                if self.record_visual_events {
+                    self.clash_flashes.push(ClashFlash {
+                        x: ix,
+                        y: iy,
+                        radius: 42.0,
+                        color: [1.0, 0.96, 0.72],
+                        life: 0.35,
+                    });
+                }
                 self.fields.add_wind_impulse(ix, iy, 120.0, 0.0, 0.0, 240.0);
                 for k in 0..10 {
                     let a = (k as f32) * std::f32::consts::TAU / 10.0;
@@ -886,15 +890,17 @@ x: ox + dx * 32.0,
             if let Some(m) = self.mages.get_mut(ref_id) {
                 m.reflects += 1;
             }
-            let rname = self
-                .mages
-                .get(ref_id)
-                .map(|m| m.name.clone())
-                .unwrap_or_else(|| format!("M{}", ref_id + 1));
-            self.push_event(
-                format!("{rname} REFLECTED BEAM!"),
-                [0.9, 0.96, 1.0],
-            );
+            if self.record_visual_events {
+                let rname = self
+                    .mages
+                    .get(ref_id)
+                    .map(|m| m.name.clone())
+                    .unwrap_or_else(|| format!("M{}", ref_id + 1));
+                self.push_event(
+                    format!("{rname} REFLECTED BEAM!"),
+                    [0.9, 0.96, 1.0],
+                );
+            }
             // Mirror beam back toward original caster (bounded to prevent Reflect<->Reflect infinite ping-pong!)
             if reflects_left > 0 {
                 self.fire_beam(ref_id, seg, &[], ex, ey, -dx, -dy, power_bonus * 1.1, color, reflects_left - 1);
@@ -926,7 +932,9 @@ x: ox + dx * 32.0,
                     self.spell_clashes += 1;
                 } else if matches!(pe, Rune::Fire | Rune::Acid) {
                     beam_proj_remove.push(pi);
-                    self.clash_flashes.push(ClashFlash { x: cx, y: cy, radius: 34.0, color: p.color, life: 0.25 });
+                    if self.record_visual_events {
+                        self.clash_flashes.push(ClashFlash { x: cx, y: cy, radius: 34.0, color: p.color, life: 0.25 });
+                    }
                     self.spell_clashes += 1;
                 } else {
                     p.vx += dx * 280.0;
@@ -1925,88 +1933,105 @@ x,
     /// Steps all active projectiles, zones, delayed triggers, beams, mandalas, and Mid-Air Spell Clashing!
     pub fn step_spells(&mut self) {
         // 1. Decay visual beams, mandalas, clash flashes
-        self.beams.retain_mut(|b| {
-            b.life -= FIXED_DT;
-            b.life > 0.0
-        });
-        self.mandalas.retain_mut(|m| {
-            m.life -= FIXED_DT;
-            m.life > 0.0
-        });
-        self.clash_flashes.retain_mut(|f| {
-            f.life -= FIXED_DT;
-            f.life > 0.0
-        });
+        if !self.beams.is_empty() {
+            self.beams.retain_mut(|b| {
+                b.life -= FIXED_DT;
+                b.life > 0.0
+            });
+        }
+        if !self.mandalas.is_empty() {
+            self.mandalas.retain_mut(|m| {
+                m.life -= FIXED_DT;
+                m.life > 0.0
+            });
+        }
+        if !self.clash_flashes.is_empty() {
+            self.clash_flashes.retain_mut(|f| {
+                f.life -= FIXED_DT;
+                f.life > 0.0
+            });
+        }
 
         // 2. Step delayed & pulse triggers
-        let mut ready_delayed = Vec::new();
-        let mut i = 0;
-        while i < self.delayed.len() {
-            self.delayed[i].delay -= FIXED_DT;
-            if self.delayed[i].delay <= 0.0 {
-                let d = self.delayed[i].clone();
-                ready_delayed.push(d.clone());
-                if self.delayed[i].repeats_left > 1 {
-                    self.delayed[i].repeats_left -= 1;
-                    self.delayed[i].delay = self.delayed[i].repeat_interval;
-                    i += 1;
+        if !self.delayed.is_empty() {
+            let mut ready_delayed = Vec::new();
+            let mut i = 0;
+            while i < self.delayed.len() {
+                self.delayed[i].delay -= FIXED_DT;
+                if self.delayed[i].delay <= 0.0 {
+                    let d = self.delayed[i].clone();
+                    ready_delayed.push(d);
+                    if self.delayed[i].repeats_left > 1 {
+                        self.delayed[i].repeats_left -= 1;
+                        self.delayed[i].delay = self.delayed[i].repeat_interval;
+                        i += 1;
+                    } else {
+                        self.delayed.swap_remove(i);
+                    }
                 } else {
-                    self.delayed.swap_remove(i);
+                    i += 1;
                 }
-            } else {
-                i += 1;
             }
-        }
-        for d in ready_delayed {
-            self.active_cast_seq = d.cast_seq;
-            self.execute_segment(
-                d.owner,
-                d.segment,
-                d.tail_segments,
-                d.x,
-                d.y,
-                d.dir_x,
-                d.dir_y,
-                d.x + d.dir_x * 60.0,
-                d.y + d.dir_y * 60.0,
-                1.0,
-            );
-            self.active_cast_seq = 0;
+            for d in ready_delayed {
+                self.active_cast_seq = d.cast_seq;
+                self.execute_segment(
+                    d.owner,
+                    d.segment,
+                    d.tail_segments,
+                    d.x,
+                    d.y,
+                    d.dir_x,
+                    d.dir_y,
+                    d.x + d.dir_x * 60.0,
+                    d.y + d.dir_y * 60.0,
+                    1.0,
+                );
+                self.active_cast_seq = 0;
+            }
         }
 
         // 3. Step stationary Zones
-        let mut zone_ticks = Vec::new();
-        let mut zone_expires = Vec::new();
-        let mut zi = 0;
-        while zi < self.zones.len() {
-            self.zones[zi].life -= FIXED_DT;
-            self.zones[zi].tick_timer -= FIXED_DT;
-            if self.zones[zi].tick_timer <= 0.0 {
-                self.zones[zi].tick_timer = 0.45;
-                zone_ticks.push(self.zones[zi].clone());
+        if !self.zones.is_empty() {
+            let mut zone_ticks = Vec::new();
+            let mut zone_expires = Vec::new();
+            let mut zi = 0;
+            while zi < self.zones.len() {
+                self.zones[zi].life -= FIXED_DT;
+                self.zones[zi].tick_timer -= FIXED_DT;
+                if self.zones[zi].tick_timer <= 0.0 {
+                    self.zones[zi].tick_timer = 0.45;
+                    zone_ticks.push(self.zones[zi].clone());
+                }
+                if self.zones[zi].life <= 0.0 {
+                    let z = self.zones.swap_remove(zi);
+                    zone_expires.push(z);
+                } else {
+                    zi += 1;
+                }
             }
-            if self.zones[zi].life <= 0.0 {
-                let z = self.zones.swap_remove(zi);
-                zone_expires.push(z);
-            } else {
-                zi += 1;
+            for z in zone_ticks {
+                self.active_cast_seq = z.cast_seq;
+                self.apply_segment_effects_inner(z.owner, &z.segment, z.x, z.y, 0.0, -1.0, None, 0.45, false);
+                self.active_cast_seq = 0;
+            }
+            for z in zone_expires {
+                self.active_cast_seq = z.cast_seq;
+                self.dispatch_tail_triggers(z.owner, &z.tail_segments, z.x, z.y, 0.0, -1.0, true, 1.0);
+                self.active_cast_seq = 0;
             }
         }
-        for z in zone_ticks {
-            self.active_cast_seq = z.cast_seq;
-            self.apply_segment_effects_inner(z.owner, &z.segment, z.x, z.y, 0.0, -1.0, None, 0.45, false);
-            self.active_cast_seq = 0;
-        }
-        for z in zone_expires {
-            self.active_cast_seq = z.cast_seq;
-            self.dispatch_tail_triggers(z.owner, &z.tail_segments, z.x, z.y, 0.0, -1.0, true, 1.0);
-            self.active_cast_seq = 0;
+
+        if self.projectiles.is_empty() {
+            return;
         }
 
         // 4. Mid-Air Projectile-vs-Projectile Clashing!
         self.resolve_mid_air_clashes();
 
         // 5. Step projectiles (with GravityWell capture, Wind drift, Homing, Bounce, Pierce, Reflect)
+        if self.projectiles.is_empty() {
+            return;
+        }
         let mut impacts: Vec<(Projectile, Option<usize>, bool)> = Vec::new();
         let mut pi = 0;
         while pi < self.projectiles.len() {
@@ -2180,19 +2205,21 @@ x,
                 if let Some(m) = self.mages.get_mut(ref_id) {
                     m.reflects += 1;
                 }
-                self.clash_flashes.push(ClashFlash {
-                    x: p.x,
-                    y: p.y,
-                    radius: 28.0,
-                    color: [0.92, 0.96, 1.0],
-                    life: 0.25,
-                });
-                let rname = self
-                    .mages
-                    .get(ref_id)
-                    .map(|m| m.name.clone())
-                    .unwrap_or_else(|| format!("M{}", ref_id + 1));
-                self.push_event(format!("{rname} REFLECTED!"), [0.9, 0.96, 1.0]);
+                if self.record_visual_events {
+                    self.clash_flashes.push(ClashFlash {
+                        x: p.x,
+                        y: p.y,
+                        radius: 28.0,
+                        color: [0.92, 0.96, 1.0],
+                        life: 0.25,
+                    });
+                    let rname = self
+                        .mages
+                        .get(ref_id)
+                        .map(|m| m.name.clone())
+                        .unwrap_or_else(|| format!("M{}", ref_id + 1));
+                    self.push_event(format!("{rname} REFLECTED!"), [0.9, 0.96, 1.0]);
+                }
                 self.projectiles[pi] = p;
                 pi += 1;
                 continue;
@@ -2242,7 +2269,14 @@ x,
         if n < 2 {
             return;
         }
-        let mut to_remove = vec![false; n];
+        let mut stack_rm = [false; 64];
+        let mut heap_rm = Vec::new();
+        let to_remove: &mut [bool] = if n <= 64 {
+            &mut stack_rm[..n]
+        } else {
+            heap_rm.resize(n, false);
+            &mut heap_rm[..n]
+        };
         for i in 0..n {
             if to_remove[i] {
                 continue;
@@ -2319,13 +2353,15 @@ x,
                     to_remove[j] = true;
                     self.spell_clashes += 1;
                 }
-                self.clash_flashes.push(ClashFlash {
-                    x: mx,
-                    y: my,
-                    radius: 30.0,
-                    color: [1.0, 0.92, 0.72],
-                    life: 0.25,
-                });
+                if self.record_visual_events {
+                    self.clash_flashes.push(ClashFlash {
+                        x: mx,
+                        y: my,
+                        radius: 30.0,
+                        color: [1.0, 0.92, 0.72],
+                        life: 0.25,
+                    });
+                }
             }
         }
         // Boulder vs Projectile mid-air clashing!
@@ -2358,13 +2394,15 @@ x,
                             destroyed_b = true;
                         }
                     }
-                    self.clash_flashes.push(ClashFlash {
-                        x: p.x,
-                        y: p.y,
-                        radius: 26.0,
-                        color: [0.95, 0.85, 0.65],
-                        life: 0.22,
-                    });
+                    if self.record_visual_events {
+                        self.clash_flashes.push(ClashFlash {
+                            x: p.x,
+                            y: p.y,
+                            radius: 26.0,
+                            color: [0.95, 0.85, 0.65],
+                            life: 0.22,
+                        });
+                    }
                     if destroyed_b {
                         break;
                     }
@@ -2385,6 +2423,9 @@ x,
     }
 
     pub fn push_event(&mut self, text: String, color: [f32; 3]) {
+        if !self.record_visual_events {
+            return;
+        }
         if self.combat_log.len() >= 40 {
             self.combat_log.remove(0);
         }

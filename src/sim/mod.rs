@@ -384,39 +384,41 @@ impl SimState {
                 }
             }
         }
-        let target_name = self
-            .mages
-            .get(target_id)
-            .map(|m| m.name.clone())
-            .unwrap_or_else(|| format!("M{}", target_id + 1));
-        if died {
-            let msg = if let Some(att) = attacker_id {
-                if att != target_id {
-                    let att_name = self
-                        .mages
-                        .get(att)
-                        .map(|m| m.name.clone())
-                        .unwrap_or_else(|| format!("M{}", att + 1));
-                    format!("{att_name} ELIMINATED {target_name}!")
+        if self.record_visual_events {
+            let target_name = self
+                .mages
+                .get(target_id)
+                .map(|m| m.name.clone())
+                .unwrap_or_else(|| format!("M{}", target_id + 1));
+            if died {
+                let msg = if let Some(att) = attacker_id {
+                    if att != target_id {
+                        let att_name = self
+                            .mages
+                            .get(att)
+                            .map(|m| m.name.clone())
+                            .unwrap_or_else(|| format!("M{}", att + 1));
+                        format!("{att_name} ELIMINATED {target_name}!")
+                    } else {
+                        format!("{target_name} ELIMINATED!")
+                    }
                 } else {
                     format!("{target_name} ELIMINATED!")
-                }
-            } else {
-                format!("{target_name} ELIMINATED!")
-            };
-            self.push_event(msg, [1.0, 0.35, 0.30]);
-        } else if dmg >= 8.0 {
-            if let Some(att) = attacker_id {
-                if att != target_id {
-                    let (att_name, att_col) = self
-                        .mages
-                        .get(att)
-                        .map(|m| (m.name.clone(), m.color))
-                        .unwrap_or_else(|| (format!("M{}", att + 1), [1.0, 0.78, 0.4]));
-                    self.push_event(
-                        format!("{att_name} hit {target_name} (-{dmg:.0} HP)"),
-                        att_col,
-                    );
+                };
+                self.push_event(msg, [1.0, 0.35, 0.30]);
+            } else if dmg >= 8.0 {
+                if let Some(att) = attacker_id {
+                    if att != target_id {
+                        let (att_name, att_col) = self
+                            .mages
+                            .get(att)
+                            .map(|m| (m.name.clone(), m.color))
+                            .unwrap_or_else(|| (format!("M{}", att + 1), [1.0, 0.78, 0.4]));
+                        self.push_event(
+                            format!("{att_name} hit {target_name} (-{dmg:.0} HP)"),
+                            att_col,
+                        );
+                    }
                 }
             }
         }
@@ -554,17 +556,23 @@ impl SimState {
                             -1,
                         );
                     }
-                    self.clash_flashes.push(ClashFlash {
-                        x: ch.x,
-                        y: ch.y,
-                        radius: ch.radius * 1.4,
-                        color: [0.85, 0.80, 0.72],
-                        life: 0.25,
-                    });
+                    if self.record_visual_events {
+                        self.clash_flashes.push(ClashFlash {
+                            x: ch.x,
+                            y: ch.y,
+                            radius: ch.radius * 1.4,
+                            color: [0.85, 0.80, 0.72],
+                            life: 0.25,
+                        });
+                    }
                 }
-                self.push_event("STRUCTURE COLLAPSED!".to_string(), [0.95, 0.78, 0.45]);
-                if let Some(first) = self.boulders.last() {
-                    self.push_popup(first.x, first.y - 24.0, "COLLAPSE!", [1.0, 0.80, 0.35], 1.35);
+                if self.record_visual_events {
+                    self.push_event("STRUCTURE COLLAPSED!".to_string(), [0.95, 0.78, 0.45]);
+                    if let Some(first) = self.boulders.last() {
+                        self.push_popup(first.x, first.y - 24.0, "COLLAPSE!", [1.0, 0.80, 0.35], 1.35);
+                    }
+                }
+                if !self.boulders.is_empty() {
                     self.add_shake(13.0);
                 }
             }
@@ -595,6 +603,9 @@ impl SimState {
     }
 
     fn step_gravity_wells(&mut self) {
+        if self.gravity_wells.is_empty() {
+            return;
+        }
         let mut i = 0;
         while i < self.gravity_wells.len() {
             self.gravity_wells[i].life -= FIXED_DT;
@@ -622,7 +633,7 @@ impl SimState {
                 let dx = gw.x - b.x;
                 let dy = gw.y - b.y;
                 let d2 = dx * dx + dy * dy;
-                if d2 < gw.radius * gw.radius {
+                if d2 < r2 {
                     let d = d2.sqrt().max(1.0);
                     let f = (gw.strength * 2200.0) / ((d2 + eps) * b.mass.max(0.5));
                     b.vx += ((dx / d) * f - (dy / d) * f * 0.3) * FIXED_DT;
@@ -630,7 +641,8 @@ impl SimState {
                 }
             }
 
-            let mut gw_core_hits: Vec<(usize, usize)> = Vec::new();
+            let mut gw_core_hits = [(0usize, 0usize); 8];
+            let mut gw_hits_n = 0usize;
             for m in &mut self.mages {
                 if !m.alive || m.id == gw.owner {
                     continue;
@@ -638,19 +650,20 @@ impl SimState {
                 let dx = gw.x - m.x;
                 let dy = gw.y - m.y;
                 let d2 = dx * dx + dy * dy;
-                if d2 < gw.radius * gw.radius {
+                if d2 < r2 {
                     let d = d2.sqrt().max(1.0);
                     let f = (gw.strength * 3800.0) / (d2 + eps);
                     m.vx += (dx / d) * f * FIXED_DT;
                     m.vy += (dy / d) * f * FIXED_DT;
                     m.last_knockback_time = self.time;
                     m.last_hit_by = Some(gw.owner);
-                    if d < 75.0 {
-                        gw_core_hits.push((m.id, gw.owner));
+                    if d < 75.0 && gw_hits_n < 8 {
+                        gw_core_hits[gw_hits_n] = (m.id, gw.owner);
+                        gw_hits_n += 1;
                     }
                 }
             }
-            for (tid, att) in gw_core_hits {
+            for &(tid, att) in &gw_core_hits[..gw_hits_n] {
                 self.apply_damage(tid, Some(att), 14.0 * FIXED_DT);
             }
             i += 1;
@@ -658,6 +671,9 @@ impl SimState {
     }
 
     fn step_boulders(&mut self) {
+        if self.boulders.is_empty() {
+            return;
+        }
         let mut debris = Vec::new();
         let mut spawned_shards: Vec<TerrainChunk> = Vec::new();
         let n_cur = self.boulders.len();
@@ -826,16 +842,17 @@ impl SimState {
             }
 
             let mut hit_mage = None;
-            for m in &self.mages {
-                if !m.alive || m.id == b.owner {
-                    continue;
-                }
-                let dx = m.x - b.x;
-                let dy = m.y - b.y;
-                let rad = MAGE_RADIUS + b.radius;
-                if dx * dx + dy * dy < rad * rad {
-                    let speed = (b.vx * b.vx + b.vy * b.vy).sqrt();
-                    if speed > 105.0 {
+            let spd2 = b.vx * b.vx + b.vy * b.vy;
+            if spd2 > 11025.0 {
+                let speed = spd2.sqrt();
+                for m in &self.mages {
+                    if !m.alive || m.id == b.owner {
+                        continue;
+                    }
+                    let dx = m.x - b.x;
+                    let dy = m.y - b.y;
+                    let rad = MAGE_RADIUS + b.radius;
+                    if dx * dx + dy * dy < rad * rad {
                         hit_mage = Some((m.id, speed));
                         break;
                     }
@@ -1131,18 +1148,22 @@ impl SimState {
                     -1,
                 );
             }
-            self.clash_flashes.push(ClashFlash {
-                x: sx,
-                y: sy,
-                radius: 32.0,
-                color: [1.0, 0.72, 0.35],
-                life: 0.25,
-            });
+            if self.record_visual_events {
+                self.clash_flashes.push(ClashFlash {
+                    x: sx,
+                    y: sy,
+                    radius: 32.0,
+                    color: [1.0, 0.72, 0.35],
+                    life: 0.25,
+                });
+                if dealt >= 1.0 {
+                    let tname = self.mages.get(tid).map(|m| m.name.clone()).unwrap_or_else(|| format!("M{}", tid + 1));
+                    self.push_event(format!("{tname} WALL SLAM! (-{dealt:.0} HP)"), [1.0, 0.58, 0.22]);
+                    let (wx, wy) = (self.mages[tid].x, self.mages[tid].y - 44.0);
+                    self.push_popup(wx, wy, "WALL SLAM!", [1.0, 0.62, 0.18], 1.28);
+                }
+            }
             if dealt >= 1.0 {
-                let tname = self.mages.get(tid).map(|m| m.name.clone()).unwrap_or_else(|| format!("M{}", tid + 1));
-                self.push_event(format!("{tname} WALL SLAM! (-{dealt:.0} HP)"), [1.0, 0.58, 0.22]);
-                let (wx, wy) = (self.mages[tid].x, self.mages[tid].y - 44.0);
-                self.push_popup(wx, wy, "WALL SLAM!", [1.0, 0.62, 0.18], 1.28);
                 self.add_shake(10.0);
             }
         }

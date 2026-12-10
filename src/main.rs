@@ -5,7 +5,7 @@ use clap::Parser;
 use runeforge::bench::{run_benchmarks, BenchConfig};
 use runeforge::render::run_app;
 use runeforge::rl::{
-    find_best_checkpoint_in_dir, resolve_model_path, run_cli_eval, run_cli_migrate_v44, run_cli_training,
+    find_best_checkpoint_in_dir, resolve_model_path, run_cli_eval, run_cli_migrate_v44, run_cli_migrate_v45, run_cli_training,
     CliTrainConfig, SenseiSetting, SenseiTier, TrainMode,
 };
 use std::path::PathBuf;
@@ -17,6 +17,10 @@ use std::path::PathBuf;
     about = "RuneForge v3.6.0: Smart Heal, Multi-Map/Multi-Mode RL, Continuous Fluids, All-Biomes Tournament & 69-Rune Live Weaving"
 )]
 struct Cli {
+    /// Migrate a v45 (69-rune) checkpoint to v46 (84-rune + FieldEnc 10x10) preserving all weights & SimTime
+    #[arg(long = "migrate-v45", num_args = 2, value_names = ["SRC_V45", "DST_V46"])]
+    migrate_v45: Option<Vec<String>>,
+
     /// Migrate a v44 (45-rune) checkpoint to v45 (69-rune) preserving all weights & SimTime
     #[arg(long = "migrate-v44", num_args = 2, value_names = ["SRC_V44", "DST_V45"])]
     migrate_v44: Option<Vec<String>>,
@@ -100,7 +104,14 @@ struct Cli {
 
 fn main() {
     let cli = Cli::parse();
-    if let Some(ref paths) = cli.migrate_v44 {
+    if let Some(ref paths) = cli.migrate_v45 {
+        let src = resolve_model_path(&paths[0]);
+        let dst = resolve_model_path(&paths[1]);
+        if let Err(err) = run_cli_migrate_v45(&src, &dst) {
+            eprintln!("RuneForge v45->v46 migration error: {err}");
+            std::process::exit(1);
+        }
+    } else if let Some(ref paths) = cli.migrate_v44 {
         let src = resolve_model_path(&paths[0]);
         let dst = resolve_model_path(&paths[1]);
         if let Err(err) = run_cli_migrate_v44(&src, &dst) {

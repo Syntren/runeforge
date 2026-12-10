@@ -12,7 +12,7 @@ pub use checkpoint::{
     CheckpointMeta, CheckpointPayload, FullLeaguePayload, MigrationReport, SingleModelPayload,
     format_sim_time, format_sim_time_long, CHECKPOINT_VERSION_V21, CHECKPOINT_VERSION_V3,
 };
-pub use cli_train::{run_cli_eval, run_cli_migrate_v44, run_cli_training, CliTrainConfig};
+pub use cli_train::{run_cli_eval, run_cli_migrate_v44, run_cli_migrate_v45, run_cli_training, CliTrainConfig};
 pub use league::{
     scan_models_dir, sensei_action, sensei_action_tier, CurriculumOverride, EvalReport, FighterController, HallOfFameEntry, SenseiSetting, SenseiTier, LEAGUE_SIZE, TrainStepProfile,
     LeagueAgent, LeagueManager, LiveTournament, ModelSnapshot, TournamentMatch, TrainMetricPoint,
@@ -1453,7 +1453,7 @@ mod tests {
 
         assert_eq!(MAX_SPELL_RUNES, 16);
         assert_eq!(RUNE_BUF_SLOTS, 16);
-        assert_eq!(FUSED_IN_DIM, 388);
+        assert_eq!(FUSED_IN_DIM, 400);
 
         // 16-rune valid multi-segment combo using 3 triggers (4 segments)
         let spell16 = [

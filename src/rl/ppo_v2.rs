@@ -18,7 +18,7 @@ use std::cell::RefCell;
 use std::path::Path;
 use wide::{f32x8, CmpEq};
 
-pub const CHECKPOINT_VERSION_V2: u32 = 45; // v3.5.0: True Continuous Fluids, 69 runes (vocab 70, act 72), Smoke stealth vision
+pub const CHECKPOINT_VERSION_V2: u32 = 46; // v3.7.0: 84 Mythic runes (vocab 85, act 87), FieldEnc 10x10, +12 self-awareness scalars
 pub const AUX_DIM: usize = 5; // [Δopp_x, Δopp_y, next_opp_vx, next_opp_vy, net_step_dmg_signal]
 pub const LOCAL_POOL_H: usize = 6;
 pub const LOCAL_POOL_W: usize = 8;
@@ -36,7 +36,7 @@ pub const FIELD_ENC_DIM: usize = 12; // DeepSets Max+Mean -> 24
 pub const OPP_ENC_DIM: usize = 24; // DeepSets Max+Mean -> 48
 pub const ENTITY_POOL_DIM: usize = 2 * (PROJ_ENC_DIM + FIELD_ENC_DIM + OPP_ENC_DIM); // 104
 
-pub const CORE_SCALAR_DIM: usize = 60; // scalar[0..60]
+pub const CORE_SCALAR_DIM: usize = 72; // scalar[0..72] (60 v45 + 12 v46 Mythic self-awareness)
 pub const TARGET0_RAW_DIM: usize = 40; // scalar[OPP_BASE..OPP_BASE+40]
 pub const BUF_TOKEN_DIM: usize = 8;
 pub const BUF_TAIL_SLOTS: usize = 4;
@@ -803,6 +803,7 @@ impl EntityWorkspace {
         max_k: usize,
         stride: usize,
         presence_col: usize,
+        presence_thresh: f32,
         out_dim: usize,
         m: usize,
         layer: &LinearLayer,
@@ -819,7 +820,7 @@ impl EntityWorkspace {
             let s_row = &scalars[s * SCALAR_OBS_DIM..(s + 1) * SCALAR_OBS_DIM];
             for k in 0..max_k {
                 let b = base + k * stride;
-                if s_row[b + presence_col].abs() > 0.5 {
+                if s_row[b + presence_col].abs() > presence_thresh {
                     self.ent_in.extend_from_slice(&s_row[b..b + stride]);
                     self.sample_idx.push(s as u32);
                     self.counts[s] += 1;
@@ -1099,6 +1100,7 @@ impl StructuredEncoder {
             MAX_OBS_PROJ,
             PROJ_STRIDE,
             5,
+            0.5,
             PROJ_ENC_DIM,
             m,
             &self.proj_enc,
@@ -1109,7 +1111,8 @@ impl StructuredEncoder {
             FIELD_ENT_BASE,
             MAX_OBS_FIELD_ENT,
             FIELD_ENT_STRIDE,
-            6,
+            5,
+            0.05,
             FIELD_ENC_DIM,
             m,
             &self.field_enc,
@@ -1121,6 +1124,7 @@ impl StructuredEncoder {
             3,
             OPP_STRIDE,
             9,
+            0.5,
             OPP_ENC_DIM,
             m,
             &self.opp_enc,
@@ -5461,6 +5465,247 @@ pub fn migrate_policy_v44_to_v45(
     policy.head_rune.b = new_b;
 
     // 4. Clear stale v44 kl_anchor, bump version to v45, and reset AdamW moments
+    policy.kl_anchor = None;
+    policy.version = CHECKPOINT_VERSION_V2;
+    policy.reset_adam();
+
+    let new_params = policy.param_count();
+    Ok((old_params, new_params))
+}
+
+pub const OLD_V45_RUNE_COUNT: usize = 69;
+pub const OLD_V45_VOCAB_SIZE: usize = 70;
+pub const OLD_V45_ACTION_COUNT: usize = 72;
+pub const OLD_V45_FIELD_ENT_STRIDE: usize = 7;
+pub const OLD_V45_CORE_SCALAR_DIM: usize = 60;
+pub const OLD_V45_FUSED_IN_DIM: usize = 388;
+pub const OLD_V45_CRITIC_FUSED_IN_DIM: usize = 406;
+
+fn expand_rune_embedding_table_v45_to_v46(
+    old_table: &[f32],
+    old_rows: usize,
+    new_rows: usize,
+    dim: usize,
+    rune_row_offset: usize,
+    std: f32,
+    seed_id: u64,
+    table_salt: u64,
+) -> Result<Vec<f32>, String> {
+    if old_table.len() != old_rows * dim {
+        return Err(format!(
+            "v45 embedding table size mismatch: expected {} ({}x{}), got {}",
+            old_rows * dim,
+            old_rows,
+            dim,
+            old_table.len()
+        ));
+    }
+    let mut new_table = vec![0.0_f32; new_rows * dim];
+    new_table[..old_rows * dim].copy_from_slice(old_table);
+
+    for r_idx in OLD_V45_RUNE_COUNT..crate::runes::Rune::COUNT {
+        let new_rune = crate::runes::Rune::ALL[r_idx];
+        let cat = new_rune.category();
+        let mut mean = vec![0.0_f32; dim];
+        let mut cnt = 0usize;
+        for old_r in 0..OLD_V45_RUNE_COUNT {
+            if crate::runes::Rune::ALL[old_r].category() == cat {
+                let row = rune_row_offset + old_r;
+                let src = &old_table[row * dim..(row + 1) * dim];
+                for d in 0..dim {
+                    mean[d] += src[d];
+                }
+                cnt += 1;
+            }
+        }
+        if cnt > 0 {
+            let inv = 1.0 / (cnt as f32);
+            for m in &mut mean {
+                *m *= inv;
+            }
+        }
+        let seed = seed_id
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ ((r_idx as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9))
+            ^ (table_salt.wrapping_mul(0x94D0_49BB_1331_11EB))
+            ^ 0x5634_3536_5634_3601;
+        let mut rng = <rand_xoshiro::Xoshiro256PlusPlus as rand::SeedableRng>::seed_from_u64(seed);
+        let dst_row = rune_row_offset + r_idx;
+        let dst = &mut new_table[dst_row * dim..(dst_row + 1) * dim];
+        for d in 0..dim {
+            dst[d] = mean[d] + det_gauss_noise(&mut rng, std);
+        }
+    }
+    Ok(new_table)
+}
+
+fn expand_linear_in_cols_zero_pad(
+    layer: &mut LinearLayer,
+    old_in: usize,
+    new_in: usize,
+    insert_at: usize,
+    label: &str,
+) -> Result<(), String> {
+    if layer.in_dim != old_in || layer.w.len() != layer.out_dim * old_in {
+        return Err(format!(
+            "Unexpected v45 {label} shape {}x{} (expected {}x{})",
+            layer.out_dim, layer.in_dim, layer.out_dim, old_in
+        ));
+    }
+    let pad = new_in - old_in;
+    let out_dim = layer.out_dim;
+    let mut new_w = vec![0.0_f32; out_dim * new_in];
+    for o in 0..out_dim {
+        let old_row = &layer.w[o * old_in..(o + 1) * old_in];
+        let new_row = &mut new_w[o * new_in..(o + 1) * new_in];
+        new_row[..insert_at].copy_from_slice(&old_row[..insert_at]);
+        // new_row[insert_at..insert_at + pad] stays 0.0 (bit-exact old logits at t=0!)
+        new_row[insert_at + pad..].copy_from_slice(&old_row[insert_at..]);
+    }
+    layer.in_dim = new_in;
+    layer.w = new_w;
+    Ok(())
+}
+
+fn migrate_structured_encoder_v45_to_v46(
+    enc: &mut StructuredEncoder,
+    agent_seed: u64,
+    enc_salt: u64,
+) -> Result<(), String> {
+    // Expand field_enc: 7 -> 10 (zero-init cols 7..10 for bit-exact old logits)
+    expand_linear_in_cols_zero_pad(
+        &mut enc.field_enc,
+        OLD_V45_FIELD_ENT_STRIDE,
+        FIELD_ENT_STRIDE,
+        OLD_V45_FIELD_ENT_STRIDE,
+        "field_enc",
+    )?;
+    // Expand buf_emb & buf_pool_emb: 70 -> 85
+    enc.buf_emb = expand_rune_embedding_table_v45_to_v46(
+        &enc.buf_emb,
+        OLD_V45_VOCAB_SIZE,
+        RUNE_VOCAB_SIZE,
+        BUF_TOKEN_DIM,
+        1,
+        0.02,
+        agent_seed,
+        enc_salt * 10 + 1,
+    )?;
+    enc.buf_pool_emb = expand_rune_embedding_table_v45_to_v46(
+        &enc.buf_pool_emb,
+        OLD_V45_VOCAB_SIZE,
+        RUNE_VOCAB_SIZE,
+        BUF_POOL_DIM,
+        1,
+        0.02,
+        agent_seed,
+        enc_salt * 10 + 2,
+    )?;
+    Ok(())
+}
+
+/// Seamless weight migration of a `SpatialGRUActorCritic` from `v45` (69 runes, FieldEnc 4x7, CORE_SCALAR 60)
+/// to `v46` (84 runes, FieldEnc 10x10, CORE_SCALAR 72).
+///
+/// Zero-initializes newly added input columns in `field_enc` (cols 7..10), Actor `fc_fused` (cols 60..72),
+/// and Critic `fc_fused` (cols 60..72) so all existing v45 action logits (`0..72`) and value predictions
+/// are preserved **bit-exact** at `t = 0`. New rune embeddings (`69..84`) use category-mean + deterministic
+/// noise (`std = 0.02`); new `head_rune` rows use zero-mean deterministic noise (`std = 0.03`) with
+/// bias `mean(b[3..72]) - 0.65`. `kl_anchor` is cleared and AdamW moments are reset.
+pub fn migrate_policy_v45_to_v46(
+    policy: &mut SpatialGRUActorCritic,
+    agent_seed: u64,
+) -> Result<(usize, usize), String> {
+    if policy.version != 45 {
+        return Err(format!(
+            "Expected v45 policy for migration, found version {}",
+            policy.version
+        ));
+    }
+    if policy.head_rune.in_dim != ACTOR_GRU_DIM || policy.head_rune.out_dim != OLD_V45_ACTION_COUNT {
+        return Err(format!(
+            "Unexpected v45 head_rune shape {}x{} (expected {}x{})",
+            policy.head_rune.out_dim,
+            policy.head_rune.in_dim,
+            OLD_V45_ACTION_COUNT,
+            ACTOR_GRU_DIM
+        ));
+    }
+    if policy.head_rune.w.len() != OLD_V45_ACTION_COUNT * ACTOR_GRU_DIM
+        || policy.head_rune.b.len() != OLD_V45_ACTION_COUNT
+    {
+        return Err("Corrupted v45 head_rune weights/biases length".to_string());
+    }
+    let old_params = policy.param_count();
+
+    // 1. Expand Actor & Critic StructuredEncoder (field_enc 7->10 zero-pad, buf_emb & buf_pool_emb 70->85)
+    migrate_structured_encoder_v45_to_v46(&mut policy.enc, agent_seed, 1)?;
+    migrate_structured_encoder_v45_to_v46(&mut policy.critic.enc, agent_seed, 2)?;
+
+    // 2. Expand Actor fc_fused (388->400) & Critic fc_fused (406->418) inserting 12 zero-init cols at [60..72]
+    expand_linear_in_cols_zero_pad(
+        &mut policy.fc_fused,
+        OLD_V45_FUSED_IN_DIM,
+        FUSED_IN_DIM,
+        OLD_V45_CORE_SCALAR_DIM,
+        "actor.fc_fused",
+    )?;
+    expand_linear_in_cols_zero_pad(
+        &mut policy.critic.fc_fused,
+        OLD_V45_CRITIC_FUSED_IN_DIM,
+        CRITIC_FUSED_IN_DIM,
+        OLD_V45_CORE_SCALAR_DIM,
+        "critic.fc_fused",
+    )?;
+
+    // 3. Expand aim_rune_emb (72 -> 87)
+    policy.aim_rune_emb = expand_rune_embedding_table_v45_to_v46(
+        &policy.aim_rune_emb,
+        OLD_V45_ACTION_COUNT,
+        RUNE_ACTION_COUNT,
+        AIM_HIDDEN_DIM,
+        3,
+        0.02,
+        agent_seed,
+        41,
+    )?;
+
+    // 4. Expand head_rune (128 -> 72 into 128 -> 87)
+    let mut new_w = vec![0.0_f32; RUNE_ACTION_COUNT * ACTOR_GRU_DIM];
+    new_w[..OLD_V45_ACTION_COUNT * ACTOR_GRU_DIM].copy_from_slice(&policy.head_rune.w);
+    let mut new_b = vec![0.0_f32; RUNE_ACTION_COUNT];
+    new_b[..OLD_V45_ACTION_COUNT].copy_from_slice(&policy.head_rune.b);
+
+    let old_rune_bias_mean =
+        policy.head_rune.b[3..OLD_V45_ACTION_COUNT].iter().sum::<f32>() / (OLD_V45_RUNE_COUNT as f32);
+    let new_rune_bias = old_rune_bias_mean - 0.65;
+
+    for r_idx in OLD_V45_RUNE_COUNT..crate::runes::Rune::COUNT {
+        let act = 3 + r_idx;
+        let seed = agent_seed
+            .wrapping_mul(0xD1B5_4A32_D192_ED03)
+            ^ ((r_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+            ^ 0x4845_4144_5634_3645;
+        let mut rng = <rand_xoshiro::Xoshiro256PlusPlus as rand::SeedableRng>::seed_from_u64(seed);
+        let row = &mut new_w[act * ACTOR_GRU_DIM..(act + 1) * ACTOR_GRU_DIM];
+        let mut sum = 0.0_f32;
+        for v in row.iter_mut() {
+            let g = det_gauss_noise(&mut rng, 0.03);
+            *v = g;
+            sum += g;
+        }
+        let mean = sum / (ACTOR_GRU_DIM as f32);
+        for v in row.iter_mut() {
+            *v -= mean;
+        }
+        new_b[act] = new_rune_bias;
+    }
+
+    policy.head_rune.out_dim = RUNE_ACTION_COUNT;
+    policy.head_rune.w = new_w;
+    policy.head_rune.b = new_b;
+
+    // 5. Clear stale v45 kl_anchor, bump version to v46, and reset AdamW moments
     policy.kl_anchor = None;
     policy.version = CHECKPOINT_VERSION_V2;
     policy.reset_adam();

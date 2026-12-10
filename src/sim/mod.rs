@@ -3913,4 +3913,116 @@ x: 1000.0, y: 700.0, vx: 200.0, vy: 0.0, radius: 18.0, mass: 2.0,
             "Casting 16-rune Mythic+Beam must spawn an ActiveBeam"
         );
     }
+    #[test]
+    fn test_v372_projectile_mid_iteration_removal_and_multi_beam_clash_no_panic() {
+        use crate::runes::SpellFormula;
+
+        // 1. Exact regression for spells.rs:5313 panic (`len is 2, index is 2`):
+        //    When projectile at index pi=2 is an Orb with Dispel or Solidify,
+        //    pulsing inside step_projectiles must NOT shrink self.projectiles before writeback.
+        for &disruptor in &[Rune::Dispel, Rune::Solidify] {
+            let mut sim = SimState::new(37201, ArenaMode::Duel1v1, Biome::ShatteredSkyIslands);
+            sim.mages[0].x = 700.0;
+            sim.mages[0].y = 420.0;
+            sim.mages[0].aim_x = 1100.0;
+            sim.mages[0].aim_y = 420.0;
+            sim.mages[0].mana = 200.0;
+            sim.mages[1].x = 1300.0;
+            sim.mages[1].y = 420.0;
+            sim.mages[1].aim_x = 700.0;
+            sim.mages[1].aim_y = 420.0;
+            sim.mages[1].mana = 200.0;
+
+            // Enemy mage 1 spawns two RuneTrap / Orbit projectiles (indices 0 and 1)
+            sim.mages[1].grimoire.slots[0] = SpellFormula::new(vec![Rune::Orbit, Rune::Fire]);
+            assert!(sim.cast_spell(1, 0));
+            sim.mages[1].rune_buf.global_cd = 0.0;
+            sim.mages[1].grimoire.slots[1] = SpellFormula::new(vec![Rune::RuneTrap, Rune::Ice]);
+            assert!(sim.cast_spell(1, 1));
+
+            // Place enemy projectiles near (820, 420) so mage 0's Orb Dispel/Solidify removes them
+            for p in &mut sim.projectiles {
+                p.x = 820.0;
+                p.y = 420.0;
+                p.vx = 0.0;
+                p.vy = 0.0;
+            }
+            let enemy_before = sim.projectiles.len();
+            assert!(enemy_before >= 2, "Expected at least 2 enemy projectiles before Orb cast");
+
+            // Mage 0 casts Orb + Dispel/Solidify (lands at index pi >= 2)
+            sim.mages[0].aim_x = 820.0;
+            sim.mages[0].aim_y = 420.0;
+            sim.mages[0].grimoire.slots[0] = SpellFormula::new(vec![Rune::Orb, disruptor]);
+            assert!(sim.cast_spell(0, 0));
+            if let Some(last) = sim.projectiles.last_mut() {
+                last.x = 820.0;
+                last.y = 420.0;
+                last.pulse_timer = 0.0; // Force immediate Orb pulse on very next tick!
+            }
+
+            // Stepping must never panic with `index out of bounds`
+            for _ in 0..20 {
+                sim.step();
+            }
+        }
+
+        // 2. Multi-beam clash & removal in 1v1 (2+ active beams)
+        {
+            let mut sim = SimState::new(37202, ArenaMode::Duel1v1, Biome::ShatteredSkyIslands);
+            sim.mages[0].x = 760.0;
+            sim.mages[0].y = 400.0;
+            sim.mages[0].aim_x = 1240.0;
+            sim.mages[0].aim_y = 400.0;
+            sim.mages[0].mana = 200.0;
+            sim.mages[1].x = 1000.0;
+            sim.mages[1].y = 220.0;
+            sim.mages[1].aim_x = 1000.0;
+            sim.mages[1].aim_y = 620.0;
+            sim.mages[1].mana = 200.0;
+
+            sim.mages[0].grimoire.slots[0] = SpellFormula::new(vec![Rune::Beam, Rune::Fire, Rune::Dispel]);
+            sim.mages[1].grimoire.slots[0] = SpellFormula::new(vec![Rune::Beam, Rune::Ice, Rune::Solidify]);
+            assert!(sim.cast_spell(0, 0));
+            assert!(sim.cast_spell(1, 0));
+            assert!(sim.active_beams.len() >= 2);
+
+            for _ in 0..35 {
+                sim.step();
+            }
+            assert!(sim.beam_clashes >= 1, "1v1 crossing beams must clash without panic");
+        }
+
+        // 3. 4-Mage FFA multi-beam clash (4 crossing ActiveBeams + OnHit->Beam + Dispel/Solidify)
+        {
+            let mut sim = SimState::new(37203, ArenaMode::Ffa4, Biome::ShatteredSkyIslands);
+            let coords = [
+                (760.0, 400.0, 1240.0, 400.0),
+                (1240.0, 400.0, 760.0, 400.0),
+                (1000.0, 220.0, 1000.0, 620.0),
+                (1000.0, 620.0, 1000.0, 220.0),
+            ];
+            let formulas = [
+                vec![Rune::Beam, Rune::Amplify, Rune::Fire, Rune::Dispel],
+                vec![Rune::Beam, Rune::Ice, Rune::Solidify],
+                vec![Rune::Beam, Rune::Lightning, Rune::OnHit, Rune::Beam, Rune::Fire],
+                vec![Rune::Beam, Rune::Amplify, Rune::Acid],
+            ];
+            for (idx, (&(x, y, ax, ay), f)) in coords.iter().zip(formulas.iter()).enumerate() {
+                sim.mages[idx].x = x;
+                sim.mages[idx].y = y;
+                sim.mages[idx].aim_x = ax;
+                sim.mages[idx].aim_y = ay;
+                sim.mages[idx].mana = 200.0;
+                sim.mages[idx].grimoire.slots[0] = SpellFormula::new(f.clone());
+                assert!(sim.cast_spell(idx, 0));
+            }
+            assert!(sim.active_beams.len() >= 4, "All 4 FFA mages must spawn ActiveBeams");
+
+            for _ in 0..45 {
+                sim.step();
+            }
+            assert!(sim.beam_clashes >= 1, "4-Mage FFA crossing beams must clash and expire cleanly");
+        }
+    }
 }

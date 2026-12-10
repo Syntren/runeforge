@@ -1726,14 +1726,21 @@ x: ox + dx * 32.0,
 
         // Phase B: Physical Beam Clash between active enemy beams BEFORE target damage!
         let mut clash_payloads: Vec<(usize, SpellSegment, f32, f32, f32, f32, f32)> = Vec::new();
-        for i in 0..n {
+        let n_b = self.active_beams.len();
+        for i in 0..n_b {
+            if i >= self.active_beams.len() {
+                break;
+            }
             if self.active_beams[i].is_telegraph()
                 || self.active_beams[i].active_left <= 0.0
                 || self.active_beams[i].clashed
             {
                 continue;
             }
-            for j in (i + 1)..n {
+            for j in (i + 1)..n_b {
+                if j >= self.active_beams.len() || i >= self.active_beams.len() {
+                    break;
+                }
                 if self.active_beams[j].is_telegraph()
                     || self.active_beams[j].active_left <= 0.0
                     || self.active_beams[j].clashed
@@ -1775,13 +1782,15 @@ x: ox + dx * 32.0,
                     if (p1 - p2).abs() <= p_max * 0.20 {
                         // Mutual annihilation: both beams cut off at (cx, cy), no hits behind!
                         for &idx in &[i, j] {
-                            self.active_beams[idx].clashed = true;
-                            self.active_beams[idx].annihilated = true;
-                            self.active_beams[idx].clash_x = cx;
-                            self.active_beams[idx].clash_y = cy;
-                            self.active_beams[idx].x1 = cx;
-                            self.active_beams[idx].y1 = cy;
-                            self.active_beams[idx].hit_world_done = true;
+                            if let Some(b) = self.active_beams.get_mut(idx) {
+                                b.clashed = true;
+                                b.annihilated = true;
+                                b.clash_x = cx;
+                                b.clash_y = cy;
+                                b.x1 = cx;
+                                b.y1 = cy;
+                                b.hit_world_done = true;
+                            }
                         }
                         clash_payloads.push((
                             o1,
@@ -1869,7 +1878,11 @@ x: ox + dx * 32.0,
 
         // Phase C: Resolve active beam interactions (targets hit at most once per cast)
         let mut spawned_children: Vec<ActiveBeam> = Vec::new();
-        for i in 0..n {
+        let n_c = self.active_beams.len();
+        for i in 0..n_c {
+            if i >= self.active_beams.len() {
+                break;
+            }
             if self.active_beams[i].is_telegraph()
                 || self.active_beams[i].active_left <= 0.0
                 || self.active_beams[i].annihilated
@@ -2145,7 +2158,9 @@ x: ox + dx * 32.0,
                 }
             }
             for pi in beam_proj_remove.into_iter().rev() {
-                self.projectiles.swap_remove(pi);
+                if pi < self.projectiles.len() {
+                    self.projectiles.swap_remove(pi);
+                }
             }
 
             if let Some(did) = devoured_by {
@@ -2336,14 +2351,18 @@ x: ox + dx * 32.0,
 
             if hit_crystal && !hit_world_done {
                 self.damage_arcane_crystal(Some(owner), 24.0 * my_power);
-                self.active_beams[i].hit_world_done = true;
+                if let Some(b) = self.active_beams.get_mut(i) {
+                    b.hit_world_done = true;
+                }
             }
             if let Some(gi) = hit_golem_idx {
                 if !hit_world_done {
                     if let Some(g) = self.golems.get_mut(gi) {
                         g.hp -= (24.0 * my_power).clamp(10.0, 55.0);
                     }
-                    self.active_beams[i].hit_world_done = true;
+                    if let Some(b) = self.active_beams.get_mut(i) {
+                        b.hit_world_done = true;
+                    }
                 }
             }
             if let Some(oi) = hit_obelisk_idx {
@@ -2351,16 +2370,25 @@ x: ox + dx * 32.0,
                     if let Some(ob) = self.obelisks.get_mut(oi) {
                         ob.hp -= (24.0 * my_power).clamp(10.0, 55.0);
                     }
-                    self.active_beams[i].hit_world_done = true;
+                    if let Some(b) = self.active_beams.get_mut(i) {
+                        b.hit_world_done = true;
+                    }
                 }
             }
 
             // Apply damage to newly hit mages (strictly max 1 hit per mage per cast!)
             if !hit_mages_this_tick.is_empty() {
-                let seg = self.active_beams[i].segment.clone();
-                let tail = self.active_beams[i].tail_segments.clone();
+                let Some((seg, tail)) = self
+                    .active_beams
+                    .get(i)
+                    .map(|b| (b.segment.clone(), b.tail_segments.clone()))
+                else {
+                    continue;
+                };
                 for (mid, hx, hy) in hit_mages_this_tick {
-                    self.active_beams[i].hit_mages_mask |= 1u8 << (mid.min(7));
+                    if let Some(b) = self.active_beams.get_mut(i) {
+                        b.hit_mages_mask |= 1u8 << (mid.min(7));
+                    }
                     let hit_def = self.apply_segment_effects(
                         owner,
                         &seg,
@@ -2371,19 +2399,30 @@ x: ox + dx * 32.0,
                         Some(mid),
                         power_bonus * 0.85,
                     );
-                    if !self.active_beams[i].hit_world_done {
-                        self.active_beams[i].hit_world_done = true;
+                    let trigger_tail = if let Some(b) = self.active_beams.get_mut(i) {
+                        if !b.hit_world_done {
+                            b.hit_world_done = true;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if trigger_tail {
                         let sticky_m = if sticky { Some(mid) } else { None };
                         self.dispatch_tail_triggers_full(
                             owner, &tail, hx, hy, dx, dy, false, hit_def, sticky_m, power_bonus,
                         );
                     }
                 }
-            } else if !self.active_beams[i].hit_world_done {
+            } else if self.active_beams.get(i).map(|b| !b.hit_world_done).unwrap_or(false) {
                 // World/terrain endpoint detonation once when beam activates
-                let seg = self.active_beams[i].segment.clone();
-                let tail = self.active_beams[i].tail_segments.clone();
-                self.active_beams[i].hit_world_done = true;
+                let (seg, tail) = {
+                    let b = &mut self.active_beams[i];
+                    b.hit_world_done = true;
+                    (b.segment.clone(), b.tail_segments.clone())
+                };
                 let hit_def = self.apply_segment_effects(
                     owner,
                     &seg,
@@ -2739,7 +2778,9 @@ x: ox + dx * 32.0,
                                 .map(move |m| (b.x, b.y, m.id))
                         }).collect();
                     for (mx, my, tid) in metal_arcs {
-                        let (tx, ty) = (self.mages[tid].x, self.mages[tid].y);
+                        let Some((tx, ty)) = self.mages.get(tid).map(|m| (m.x, m.y)) else {
+                            continue;
+                        };
                         self.fields.lightning_arcs.push(crate::sim::LightningArc { x0: mx, y0: my, x1: tx, y1: ty, life: 0.22, intensity: 1.0 });
                         self.apply_damage(tid, Some(owner), 16.0 * dmg_pwr);
                     }
@@ -4729,6 +4770,11 @@ x,
             return;
         }
         let mut impacts: Vec<(Projectile, Option<usize>, bool, bool)> = Vec::new();
+        let mut deferred_wall_effects: Vec<(u32, usize, SpellSegment, f32, f32, f32, f32, f32)> =
+            Vec::new();
+        let mut deferred_orb_pulses: Vec<(u32, usize, SpellSegment, f32, f32, f32)> = Vec::new();
+        let mut deferred_reflect_tails: Vec<(u32, usize, Vec<SpellSegment>, f32, f32, f32, f32, f32)> =
+            Vec::new();
         let mut pi = 0;
         while pi < self.projectiles.len() {
             let mut p = self.projectiles[pi].clone();
@@ -4982,18 +5028,16 @@ x,
                         });
                         if has_wall_eff {
                             let spd = (p.vx * p.vx + p.vy * p.vy).sqrt().max(1.0);
-                            self.active_cast_seq = p.cast_seq;
-                            self.apply_segment_effects(
+                            deferred_wall_effects.push((
+                                p.cast_seq,
                                 p.owner,
-                                &p.segment,
+                                p.segment.clone(),
                                 nx,
                                 ny,
                                 p.vx / spd,
                                 p.vy / spd,
-                                None,
                                 p.power_bonus * 0.45,
-                            );
-                            self.active_cast_seq = 0;
+                            ));
                         }
                         if self.terrain.is_solid_world(nx, p.y) {
                             p.vx = -p.vx * 0.88;
@@ -5012,14 +5056,19 @@ x,
                 }
             }
 
-            // Orb periodic pulse
+            // Orb periodic pulse (deferred until after projectile loop so Dispel/Solidify cannot shrink self.projectiles mid-iteration!)
             if p.kind == ProjectileKind::Orb {
                 p.pulse_timer -= dt_p;
                 if p.pulse_timer <= 0.0 {
                     p.pulse_timer = 0.45;
-                    self.active_cast_seq = p.cast_seq;
-                    self.apply_segment_effects_inner(p.owner, &p.segment, p.x, p.y, 0.0, 0.0, None, p.power_bonus * 0.4, false);
-                    self.active_cast_seq = 0;
+                    deferred_orb_pulses.push((
+                        p.cast_seq,
+                        p.owner,
+                        p.segment.clone(),
+                        p.x,
+                        p.y,
+                        p.power_bonus * 0.4,
+                    ));
                 }
             }
 
@@ -5141,6 +5190,10 @@ x,
                     if cdx * cdx + cdy * cdy <= crr * crr {
                         let dmg = 20.0 * p.segment.power_mult() * p.power_bonus;
                         self.damage_arcane_crystal(Some(p.owner), dmg);
+                        if pi < self.projectiles.len() {
+                            self.projectiles.swap_remove(pi);
+                        }
+                        impacts.push((p, None, false, false));
                         continue;
                     }
                 }
@@ -5166,8 +5219,12 @@ x,
                 }
                 if let Some(gi) = g_hit {
                     let dmg = (20.0 * p.segment.power_mult() * p.power_bonus).clamp(8.0, 48.0);
-                    self.golems[gi].hp -= dmg;
-                    self.projectiles.swap_remove(pi);
+                    if let Some(g) = self.golems.get_mut(gi) {
+                        g.hp -= dmg;
+                    }
+                    if pi < self.projectiles.len() {
+                        self.projectiles.swap_remove(pi);
+                    }
                     impacts.push((p, None, false, false));
                     continue;
                 }
@@ -5186,8 +5243,12 @@ x,
                 }
                 if let Some(oi) = o_hit {
                     let dmg = (20.0 * p.segment.power_mult() * p.power_bonus).clamp(8.0, 48.0);
-                    self.obelisks[oi].hp -= dmg;
-                    self.projectiles.swap_remove(pi);
+                    if let Some(ob) = self.obelisks.get_mut(oi) {
+                        ob.hp -= dmg;
+                    }
+                    if pi < self.projectiles.len() {
+                        self.projectiles.swap_remove(pi);
+                    }
                     impacts.push((p, None, false, false));
                     continue;
                 }
@@ -5211,25 +5272,21 @@ x,
             }
 
             if let Some(ref_id) = reflected_by {
-                // Fire OnShieldBreak trigger before reflecting projectile!
+                // Defer OnShieldBreak trigger until after projectile loop so it cannot mutate self.projectiles mid-iteration!
                 if !p.tail_segments.is_empty()
                     && p.tail_segments[0].trigger == Some(Rune::OnShieldBreak)
                 {
                     let spd = (p.vx * p.vx + p.vy * p.vy).sqrt().max(1.0);
-                    self.active_cast_seq = p.cast_seq;
-                    self.dispatch_tail_triggers_full(
+                    deferred_reflect_tails.push((
+                        p.cast_seq,
                         p.owner,
-                        &p.tail_segments,
+                        p.tail_segments.clone(),
                         p.x,
                         p.y,
                         p.vx / spd,
                         p.vy / spd,
-                        false,
-                        true,
-                        None,
                         p.power_bonus,
-                    );
-                    self.active_cast_seq = 0;
+                    ));
                 }
                 // Exact mirror reflection with owner flip!
                 p.owner = ref_id;
@@ -5255,21 +5312,27 @@ x,
                         .unwrap_or_else(|| format!("M{}", ref_id + 1));
                     self.push_event(format!("{rname} REFLECTED!"), [0.9, 0.96, 1.0]);
                 }
-                self.projectiles[pi] = p;
+                if let Some(slot) = self.projectiles.get_mut(pi) {
+                    *slot = p;
+                }
                 pi += 1;
                 continue;
             }
 
             if let Some(tid) = hit_mage {
                 if p.kind == ProjectileKind::Tether {
-                    self.projectiles.swap_remove(pi);
+                    if pi < self.projectiles.len() {
+                        self.projectiles.swap_remove(pi);
+                    }
                     self.attach_tether(&p, Some(tid), None, None);
                     impacts.push((p, Some(tid), false, false));
                     continue;
                 }
                 if p.kind == ProjectileKind::Boomerang {
                     p.boomerang_hit_mask |= 1u8 << (tid.min(7) as u8);
-                    self.projectiles[pi] = p.clone();
+                    if let Some(slot) = self.projectiles.get_mut(pi) {
+                        *slot = p.clone();
+                    }
                     impacts.push((p, Some(tid), false, false));
                     pi += 1;
                     continue;
@@ -5286,32 +5349,58 @@ x,
                             Some(Rune::Delay | Rune::OnExpire | Rune::Pulse)
                         )
                     {
-                        self.projectiles.swap_remove(pi);
+                        if pi < self.projectiles.len() {
+                            self.projectiles.swap_remove(pi);
+                        }
                         impacts.push((p, Some(tid), false, false));
                         continue;
                     } else {
                         // Stick projectile onto mage for 0.55s walking bomb before detonate!
                         p.life = p.life.min(0.55);
                         p.segment.sticky = false;
-                        self.projectiles[pi] = p;
+                        if let Some(slot) = self.projectiles.get_mut(pi) {
+                            *slot = p;
+                        }
                         pi += 1;
                         continue;
                     }
                 }
                 if p.pierce_left > 0 {
                     p.pierce_left -= 1;
-                    self.projectiles[pi] = p.clone();
+                    if let Some(slot) = self.projectiles.get_mut(pi) {
+                        *slot = p.clone();
+                    }
                     impacts.push((p, Some(tid), false, false));
                     pi += 1;
                 } else {
-                    self.projectiles.swap_remove(pi);
+                    if pi < self.projectiles.len() {
+                        self.projectiles.swap_remove(pi);
+                    }
                     impacts.push((p, Some(tid), false, false));
                 }
                 continue;
             }
 
-            self.projectiles[pi] = p;
+            if let Some(slot) = self.projectiles.get_mut(pi) {
+                *slot = p;
+            }
             pi += 1;
+        }
+
+        for (cast_seq, owner, seg, wx, wy, dx, dy, pwr) in deferred_wall_effects {
+            self.active_cast_seq = cast_seq;
+            self.apply_segment_effects(owner, &seg, wx, wy, dx, dy, None, pwr);
+            self.active_cast_seq = 0;
+        }
+        for (cast_seq, owner, seg, ox, oy, pwr) in deferred_orb_pulses {
+            self.active_cast_seq = cast_seq;
+            self.apply_segment_effects_inner(owner, &seg, ox, oy, 0.0, 0.0, None, pwr, false);
+            self.active_cast_seq = 0;
+        }
+        for (cast_seq, owner, tail, rx, ry, dx, dy, pwr) in deferred_reflect_tails {
+            self.active_cast_seq = cast_seq;
+            self.dispatch_tail_triggers_full(owner, &tail, rx, ry, dx, dy, false, true, None, pwr);
+            self.active_cast_seq = 0;
         }
 
         for (p, target, expired, barrier_hit) in impacts {
@@ -5519,7 +5608,7 @@ x,
         }
 
         for idx in (0..n).rev() {
-            if to_remove[idx] {
+            if to_remove[idx] && idx < self.projectiles.len() {
                 self.projectiles.swap_remove(idx);
             }
         }
@@ -5825,12 +5914,15 @@ x,
                         m.last_knockback_time = self.time;
                         m.last_hit_by = Some(nw.owner);
                     }
+                    let Some((tx, ty)) = self.mages.get(tid).map(|m| (m.x, m.y)) else {
+                        continue;
+                    };
                     self.active_cast_seq = nw.cast_seq;
                     let hit_def = self.apply_segment_effects(
                         nw.owner,
                         &nw.segment,
-                        self.mages[tid].x,
-                        self.mages[tid].y,
+                        tx,
+                        ty,
                         ndx,
                         ndy,
                         Some(tid),
@@ -5838,11 +5930,12 @@ x,
                     );
                     let tail = nw.tail_segments.clone();
                     let sm = if nw.segment.sticky { Some(tid) } else { None };
+                    let (tx2, ty2) = self.mages.get(tid).map(|m| (m.x, m.y)).unwrap_or((tx, ty));
                     self.dispatch_tail_triggers_full(
                         nw.owner,
                         &tail,
-                        self.mages[tid].x,
-                        self.mages[tid].y,
+                        tx2,
+                        ty2,
                         ndx,
                         ndy,
                         false,

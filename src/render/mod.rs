@@ -2626,7 +2626,7 @@ impl ApplicationHandler for RuneForgeApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gpu.is_none() {
             let attrs = Window::default_attributes()
-                .with_title("RuneForge v3.3.0 — Structured RL Brain, Discrete Polar Aim & Auto Sensei Ladder")
+                .with_title("RuneForge v3.4.0 — Ornate Staff & Rune Glyphs, 16-Rune Cap, ManaFont & SIMD Opt")
                 .with_inner_size(LogicalSize::new(1440.0, 860.0));
             let window = Arc::new(
                 event_loop

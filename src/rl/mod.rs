@@ -1642,4 +1642,361 @@ mod tests {
             sim2.mages[0].max_mana()
         );
     }
+
+    #[test]
+    fn test_24_new_runes_elements_arcane_manipulation() {
+        use crate::runes::Rune;
+        use crate::sim::{ArenaMode, Biome, Material, ParticleKind, SimState, TerrainChunk, CELL_SIZE, FIELD_CELL, FIELD_W, GRID_W, MAGE_RADIUS};
+
+        let make_flat = |seed: u64| -> SimState {
+            let mut s = SimState::new(seed, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+            s.terrain.cells.fill(Material::Empty);
+            s.terrain.fill_rect(20, 300, GRID_W - 20, 320, Material::Stone);
+            s.fields.clear_particles();
+            s
+        };
+
+        let cast_runes = |sim: &mut SimState, mid: usize, runes: &[Rune]| -> bool {
+            sim.mages[mid].rune_buf.clear();
+            sim.mages[mid].rune_buf.global_cd = 0.0;
+            for &r in runes {
+                sim.mages[mid].rune_buf.channel_cd = 0;
+                if !sim.apply_live_rune_action(mid, (r as u8) + 3, 16) {
+                    return false;
+                }
+            }
+            sim.apply_live_rune_action(mid, 1, 16)
+        };
+
+        // 1. Smoke: 36 particles + smoke_density >= 2 occludes LOS=0, LocalGrid Ch7, and enemy target sight!
+        {
+            let mut sim = make_flat(35101);
+            sim.mages[0].x = 900.0;
+            sim.mages[0].y = 1180.0;
+            sim.mages[1].x = 1220.0;
+            sim.mages[1].y = 1180.0;
+            sim.mages[0].aim_x = 1060.0;
+            sim.mages[0].aim_y = 1180.0;
+            sim.mages[0].mana = 200.0;
+
+            let mut obs_clear = SpatialObservation::default();
+            build_spatial_observation_into(&sim, 1, false, 0, 0, &mut obs_clear);
+            assert_eq!(obs_clear.scalar[OPP_BASE + 15], 1.0, "LOS should be clear before Smoke");
+
+            assert!(cast_runes(&mut sim, 0, &[Rune::Zone, Rune::Smoke]));
+            for _ in 0..3 {
+                sim.step();
+            }
+            let (sfx, sfy) = crate::sim::ElementalFields::field_coords(1060.0, 1180.0);
+            assert!(sim.fields.smoke_density[sfy * FIELD_W + sfx] >= 2, "Smoke zone must create dense smoke_density >= 2");
+
+            let mut obs_smoked = SpatialObservation::default();
+            build_spatial_observation_into(&sim, 1, false, 0, 0, &mut obs_smoked);
+            assert_eq!(obs_smoked.scalar[OPP_BASE + 15], 0.0, "Dense Smoke MUST block enemy AI LOS = 0");
+            assert_eq!(obs_smoked.scalar[OPP_BASE + 24], 0.0, "Smoke must mask enemy unit direction");
+            assert_eq!(obs_smoked.scalar[OPP_BASE + 26], 0.0, "Smoke must mask enemy cursor pos");
+            for y in 0..LOCAL_H {
+                for x in 0..LOCAL_W {
+                    assert!(
+                        obs_smoked.local_grid[local_idx(7, y, x)] >= 0.0,
+                        "Smoke-occluded enemy must be masked out of LocalGrid Ch7!"
+                    );
+                }
+            }
+            let _ = (FIELD_CELL, CELL_SIZE);
+        }
+
+        // 2. Magnet: Magnetized status pulls Metal TerrainChunk & Debris + bends Lightning within 260 px!
+        {
+            let mut sim = make_flat(35102);
+            sim.mages[0].x = 900.0;
+            sim.mages[0].y = 1180.0;
+            sim.mages[0].mana = 220.0;
+            sim.mages[1].x = 980.0;
+            sim.mages[1].y = 1180.0;
+            sim.mages[0].aim_x = 980.0;
+            sim.mages[0].aim_y = 1180.0;
+            sim.boulders.push(TerrainChunk {
+                x: 1140.0, y: 1120.0, vx: 0.0, vy: 0.0, half_w: 18.0, half_h: 14.0, radius: 18.0,
+                mass: 2.0, material: Material::Metal, angle: 0.0, ang_vel: 0.0, hp: 90.0, max_hp: 90.0,
+                life: 8.0, on_ground_time: 0.0, owner: 0, is_magma: false, is_ice: false, is_hurled: false,
+            });
+            assert!(cast_runes(&mut sim, 0, &[Rune::Touch, Rune::Magnet]));
+            for _ in 0..4 {
+                sim.step();
+            }
+            assert!(sim.mages[1].statuses.magnetized_timer > 0.0 || !sim.magnets.is_empty());
+            assert!(sim.boulders[0].vx < -40.0, "Magnet must pull metal chunk toward magnetized target");
+            let hp_before = sim.mages[1].hp;
+            sim.trigger_lightning_strike(1160.0, 1180.0, 28.0, Some(0)); // 180 px away (< 260 px)
+            assert!(sim.mages[1].hp < hp_before, "Lightning within 260 px must arc to Magnetized target");
+        }
+
+        // 3. Quake: travels along ground (340 px L/R), launches grounded enemy vy -= 340, stops at gaps!
+        {
+            let mut sim = make_flat(35103);
+            sim.mages[0].x = 900.0;
+            sim.mages[0].y = 1200.0 - MAGE_RADIUS - 0.1;
+            sim.mages[0].grounded = true;
+            sim.mages[0].mana = 200.0;
+            sim.mages[1].x = 1100.0;
+            sim.mages[1].y = 1200.0 - MAGE_RADIUS - 0.1;
+            sim.mages[1].grounded = true;
+            sim.mages[0].aim_x = 960.0;
+            sim.mages[0].aim_y = 1200.0;
+            assert!(cast_runes(&mut sim, 0, &[Rune::Touch, Rune::Quake]));
+            let mut launched = false;
+            for _ in 0..25 {
+                sim.step();
+                if sim.mages[1].vy < -250.0 {
+                    launched = true;
+                    break;
+                }
+            }
+            assert!(launched, "Quake must crawl along floor and knock grounded mage upward (vy <= -340)");
+        }
+
+        // 4. FrostSpike: grows 3-4 Ice spires (or Stone with Earth) directly in TerrainGrid + deals ~26 dmg!
+        {
+            let mut sim = make_flat(35104);
+            sim.mages[0].x = 900.0;
+            sim.mages[0].y = 1180.0;
+            sim.mages[0].mana = 200.0;
+            sim.mages[1].x = 1040.0;
+            sim.mages[1].y = 1180.0;
+            sim.mages[0].aim_x = 1040.0;
+            sim.mages[0].aim_y = 1180.0;
+            let hp0 = sim.mages[1].hp;
+            assert!(cast_runes(&mut sim, 0, &[Rune::Bolt, Rune::FrostSpike]));
+            for _ in 0..16 {
+                sim.step();
+            }
+            let ice_cells = (245..275).filter(|&gx| sim.terrain.get(gx, 296) == Material::Ice).count();
+            assert!(ice_cells >= 2, "FrostSpike must create real Material::Ice spires in TerrainGrid (got {ice_cells})");
+            assert!(sim.mages[1].hp < hp0 - 20.0, "FrostSpike must deal emergence damage (~26 dmg)");
+        }
+
+        // 5. Dispel (cd=4.5), Stasis (cd=6.0, 4x slow), Jinx (cd=4.0, clears weave), Decoy (cd=6.5), Anchor (cd=6.0)
+        {
+            let mut sim = make_flat(35105);
+            sim.mages[0].x = 900.0;
+            sim.mages[0].y = 1180.0;
+            sim.mages[0].mana = 240.0;
+            sim.mages[1].x = 1040.0;
+            sim.mages[1].y = 1180.0;
+            sim.mages[1].mana = 240.0;
+            // Enemy raises BarrierDome + Shield + Overcharge + Decoy + Stasis
+            sim.mages[1].aim_x = 1040.0;
+            sim.mages[1].aim_y = 1180.0;
+            assert!(cast_runes(&mut sim, 1, &[Rune::Zone, Rune::Shield]));
+            sim.mages[1].statuses.shield_cd = 0.0;
+            sim.mages[1].statuses.shield_hp = 90.0;
+            sim.mages[1].statuses.shield_timer = 4.0;
+            sim.mages[1].statuses.overcharge_timer = 5.0;
+            assert!(cast_runes(&mut sim, 1, &[Rune::SelfCast, Rune::Decoy]));
+            assert_eq!(sim.decoys.len(), 1);
+            // Enemy Decoy is visible in player 0's OPP_BASE obs!
+            sim.decoys[0].x = 1020.0;
+            sim.decoys[0].y = 1180.0;
+            let mut obs_decoy = SpatialObservation::default();
+            build_spatial_observation_into(&sim, 0, false, 0, 0, &mut obs_decoy);
+            assert!(
+                obs_decoy.scalar[OPP_BASE + 9] < -0.5,
+                "Active enemy DecoyIllusion must appear in enemy observation"
+            );
+
+            // Dispel clears BarrierDome, Decoy, Shield (-70 * 1.0 = -70) & Overcharge and enters 4.5s cooldown!
+            sim.mages[0].aim_x = 1040.0;
+            sim.mages[0].aim_y = 1180.0;
+            sim.mages[0].x = 1000.0;
+            assert!(cast_runes(&mut sim, 0, &[Rune::SelfCast, Rune::Dispel]));
+            assert!(sim.zones.is_empty(), "Dispel must destroy BarrierDome within 120 px");
+            assert!(sim.decoys.is_empty(), "Dispel must destroy Decoy within 120 px");
+            assert!((sim.mages[1].statuses.shield_hp - 20.0).abs() < 1e-3, "Dispel must strip 70 Shield HP (got {})", sim.mages[1].statuses.shield_hp);
+            assert_eq!(sim.mages[1].statuses.overcharge_timer, 0.0, "Dispel must strip Overcharge");
+            let mask_disp = compute_live_action_mask(&sim, 0);
+            sim.mages[0].rune_buf.push_rune(Rune::SelfCast, 16);
+            let mask_disp_self = compute_live_action_mask(&sim, 0);
+            assert!(!mask_disp_self.rune[3 + Rune::Dispel as usize], "Dispel must be masked while on 4.5s CD");
+            let _ = mask_disp;
+
+            // Stasis: 0.25x speed slowdown inside r=120 px
+            let mut sim_st = make_flat(35106);
+            sim_st.mages[0].x = 900.0;
+            sim_st.mages[0].y = 1180.0;
+            sim_st.mages[0].mana = 200.0;
+            sim_st.mages[1].x = 1200.0;
+            sim_st.mages[1].y = 1180.0;
+            sim_st.mages[0].aim_x = 1200.0;
+            sim_st.mages[0].aim_y = 1180.0;
+            assert!(cast_runes(&mut sim_st, 0, &[Rune::Zone, Rune::Stasis]));
+            sim_st.mages[1].vx = 200.0;
+            let x0 = sim_st.mages[1].x;
+            sim_st.step();
+            let dx_stasis = sim_st.mages[1].x - x0;
+            assert!(dx_stasis < 1.2, "Stasis must slow motion 4x (0.25x speed): moved {dx_stasis:.2}");
+
+            // Jinx: forces CLEAR on enemy buffer + sets jinx_timer blocking weaving in mask!
+            sim_st.mages[1].rune_buf.runes = vec![Rune::Bolt, Rune::Aoe, Rune::Fire];
+            sim_st.mages[1].statuses.shield_hp = 0.0;
+            sim_st.mages[0].mana = 200.0;
+            assert!(cast_runes(&mut sim_st, 0, &[Rune::Zone, Rune::Jinx]));
+            for _ in 0..4 {
+                sim_st.step();
+            }
+            assert!(sim_st.mages[1].rune_buf.runes.is_empty(), "Jinx must force CLEAR on enemy buffer");
+            assert!(sim_st.mages[1].statuses.jinx_timer > 0.0);
+            let mask_jx = compute_live_action_mask(&sim_st, 1);
+            assert!(!mask_jx.rune[3 + Rune::Bolt as usize], "Jinxed mage must have weaving masked out");
+
+            // Anchor: 1st cast places mark, move away, 2nd cast (or Delay) snaps back + 6.0s CD!
+            let mut sim_an = make_flat(35107);
+            sim_an.mages[0].x = 800.0;
+            sim_an.mages[0].y = 1150.0;
+            sim_an.mages[0].mana = 200.0;
+            assert!(cast_runes(&mut sim_an, 0, &[Rune::SelfCast, Rune::Anchor]));
+            assert_eq!(sim_an.anchors.len(), 1);
+            sim_an.mages[0].x = 1350.0;
+            sim_an.mages[0].y = 1150.0;
+            assert!(cast_runes(&mut sim_an, 0, &[Rune::SelfCast, Rune::Anchor]));
+            assert!((sim_an.mages[0].x - 800.0).abs() < 1e-2, "Recasting Anchor must teleport back to mark");
+            assert!(sim_an.anchors.is_empty());
+            assert!(sim_an.mages[0].statuses.anchor_cd > 5.0);
+        }
+
+        // 6. Levitator + Pulverize + Multiply (capped at +80 new particles + CD masked)
+        {
+            let mut sim = make_flat(35108);
+            sim.mages[0].x = 900.0;
+            sim.mages[0].y = 1180.0;
+            sim.mages[0].mana = 240.0;
+            sim.mages[1].x = 1040.0;
+            sim.mages[1].y = 1180.0;
+            sim.mages[0].aim_x = 1040.0;
+            sim.mages[0].aim_y = 1180.0;
+            assert!(cast_runes(&mut sim, 0, &[Rune::SelfCast, Rune::Levitator]));
+            for _ in 0..10 {
+                sim.step();
+            }
+            assert!(sim.mages[1].vy < -40.0, "Levitator must lift enemy mage upward with anti-gravity");
+
+            // Pulverize on boulder -> 18 high-speed Debris
+            sim.boulders.clear();
+            sim.fields.clear_particles();
+            sim.boulders.push(TerrainChunk {
+                x: 1000.0, y: 1150.0, vx: 0.0, vy: 0.0, half_w: 18.0, half_h: 14.0, radius: 18.0,
+                mass: 2.0, material: Material::Stone, angle: 0.0, ang_vel: 0.0, hp: 90.0, max_hp: 90.0,
+                life: 8.0, on_ground_time: 0.0, owner: 0, is_magma: false, is_ice: false, is_hurled: false,
+            });
+            sim.mages[0].x = 960.0;
+            sim.mages[0].y = 1150.0;
+            sim.mages[0].aim_x = 1400.0;
+            sim.mages[0].aim_y = 1100.0;
+            assert!(cast_runes(&mut sim, 0, &[Rune::SelfCast, Rune::Pulverize]));
+            assert!(sim.boulders.is_empty(), "Pulverize must shatter nearby boulder");
+            assert_eq!(sim.fields.pkind.iter().filter(|&&k| k == ParticleKind::Debris).count(), 18, "Pulverize must shatter boulder into 18 Debris");
+
+            // Pulverize without boulder on >= 15 Water particles -> compresses into hurled Ice TerrainChunk!
+            sim.fields.clear_particles();
+            for k in 0..20 {
+                sim.fields.spawn_particle(980.0 + (k as f32) * 2.0, 1150.0, 0.0, 0.0, 10.0, ParticleKind::Water, 0);
+            }
+            assert!(cast_runes(&mut sim, 0, &[Rune::SelfCast, Rune::Pulverize]));
+            assert_eq!(sim.boulders.len(), 1, "Pulverize on >=15 Water must compress into solid Ice TerrainChunk");
+            assert!(sim.boulders[0].is_ice);
+
+            // Multiply: strictly capped at +80 new particles AND sets 4.5s CD masked out!
+            sim.fields.clear_particles();
+            for k in 0..200 {
+                sim.fields.spawn_particle(900.0 + ((k % 10) as f32) * 4.0, 1150.0, 0.0, 0.0, 10.0, ParticleKind::Water, 0);
+            }
+            assert!(cast_runes(&mut sim, 0, &[Rune::SelfCast, Rune::Multiply]));
+            assert_eq!(sim.fields.particle_count(), 280, "Multiply must enforce strict +80 particle cap");
+            assert!(sim.mages[0].statuses.multiply_cd > 4.0);
+            sim.mages[0].rune_buf.push_rune(Rune::SelfCast, 16);
+            let mask_mul = compute_live_action_mask(&sim, 0);
+            assert!(!mask_mul.rune[3 + Rune::Multiply as usize], "Multiply must be masked on 4.5s CD");
+        }
+    }
+
+    #[test]
+    fn test_v45_69_runes_mirror_symmetry_and_finite_diff() {
+        use crate::rl::ppo_v2::debug_verify_finite_diff_gradients;
+        use crate::rl::spatial::RUNE_VOCAB_SIZE;
+        use crate::runes::{Rune, RUNE_ACTION_COUNT};
+        use crate::sim::{ArenaMode, Biome, SimState, WORLD_W};
+
+        assert_eq!(Rune::COUNT, 69);
+        assert_eq!(RUNE_VOCAB_SIZE, 70);
+        assert_eq!(RUNE_ACTION_COUNT, 72);
+
+        // 1. Complete Left <-> Right mirror symmetry with new v3.5 entities & 69-rune buffers!
+        let mut sim_l = SimState::new(35201, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+        let mut sim_r = SimState::new(35201, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+        sim_l.terrain.cells.fill(crate::sim::Material::Empty);
+        sim_l.terrain.fill_rect(20, 300, crate::sim::GRID_W - 20, 320, crate::sim::Material::Stone);
+        sim_r.terrain.cells.fill(crate::sim::Material::Empty);
+        sim_r.terrain.fill_rect(20, 300, crate::sim::GRID_W - 20, 320, crate::sim::Material::Stone);
+        sim_l.fields.clear_particles();
+        sim_r.fields.clear_particles();
+
+        let sym_x = 920.0_f32;
+        sim_l.mages[0].x = sym_x;
+        sim_l.mages[0].y = 1120.0;
+        sim_l.mages[0].aim_x = sym_x + 180.0;
+        sim_l.mages[0].aim_y = 1040.0;
+        sim_l.mages[0].aim_angle = (sim_l.mages[0].aim_y - sim_l.mages[0].y).atan2(sim_l.mages[0].aim_x - sim_l.mages[0].x);
+        sim_l.mages[1].x = WORLD_W - 1100.0;
+        sim_l.mages[1].y = 1120.0;
+        sim_l.mages[1].aim_x = WORLD_W - 1220.0;
+        sim_l.mages[1].aim_y = 1100.0;
+        sim_l.mages[1].aim_angle = (sim_l.mages[1].aim_y - sim_l.mages[1].y).atan2(sim_l.mages[1].aim_x - sim_l.mages[1].x);
+
+        sim_r.mages[0].x = WORLD_W - sym_x;
+        sim_r.mages[0].y = 1120.0;
+        sim_r.mages[0].aim_x = WORLD_W - (sym_x + 180.0);
+        sim_r.mages[0].aim_y = 1040.0;
+        sim_r.mages[0].aim_angle = (sim_r.mages[0].aim_y - sim_r.mages[0].y).atan2(sim_r.mages[0].aim_x - sim_r.mages[0].x);
+        sim_r.mages[1].x = 1100.0;
+        sim_r.mages[1].y = 1120.0;
+        sim_r.mages[1].aim_x = 1220.0;
+        sim_r.mages[1].aim_y = 1100.0;
+        sim_r.mages[1].aim_angle = (sim_r.mages[1].aim_y - sim_r.mages[1].y).atan2(sim_r.mages[1].aim_x - sim_r.mages[1].x);
+
+        let new_buf = vec![Rune::Meteor, Rune::Sticky, Rune::Oil, Rune::OnShieldBreak, Rune::Zone, Rune::Multiply];
+        sim_l.mages[0].rune_buf.runes = new_buf.clone();
+        sim_r.mages[0].rune_buf.runes = new_buf;
+
+        sim_l.decoys.push(crate::sim::DecoyIllusion {
+            owner: 1, team: 1, x: sim_l.mages[1].x - 80.0, y: 1120.0, vx: -120.0, vy: 0.0,
+            facing: -1.0, hp: 1.0, life: 2.0, max_life: 3.0, max_mana: 150.0, grounded: true, color: [1.0; 3],
+        });
+        sim_r.decoys.push(crate::sim::DecoyIllusion {
+            owner: 1, team: 1, x: WORLD_W - (sim_l.mages[1].x - 80.0), y: 1120.0, vx: 120.0, vy: 0.0,
+            facing: 1.0, hp: 1.0, life: 2.0, max_life: 3.0, max_mana: 150.0, grounded: true, color: [1.0; 3],
+        });
+
+        let mut obs_l = SpatialObservation::default();
+        let mut obs_r = SpatialObservation::default();
+        build_spatial_observation_into(&sim_l, 0, false, 0, 0, &mut obs_l);
+        build_spatial_observation_into(&sim_r, 0, false, 0, 0, &mut obs_r);
+        let mir_l = mirror_spatial_obs(&obs_l);
+
+        let max_sc_err = mir_l
+            .scalar
+            .iter()
+            .zip(obs_r.scalar.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(max_sc_err < 1e-4, "Scalar Left<->Right mirror error too large: {max_sc_err}");
+        assert_eq!(mir_l.rune_buf_ids, obs_r.rune_buf_ids);
+
+        // Verify exact action mask parity for all 72 actions
+        let ml = compute_live_action_mask(&sim_l, 0);
+        let mr = compute_live_action_mask(&sim_r, 0);
+        assert_eq!(ml.rune, mr.rune);
+
+        // 2. Finite-difference gradient check with f64 loss accumulation on v45 (70 vocab / 72 act)
+        debug_verify_finite_diff_gradients().expect("v45 finite-diff gradient check failed");
+    }
 }

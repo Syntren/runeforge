@@ -1,10 +1,21 @@
-# RuneForge (v3.4.0)
+# RuneForge (v3.5.0)
 
-**RuneForge** is a high-performance 2D Deep RL elemental mage combat arena built from scratch in **100% stable Rust**. Mages weave custom **2–16 rune** spells **live during combat from all 45 physical runes** in a single focused weaving buffer, aim with **direct bounded 2D cursor control**, cancel spells instantaneously with tactical `CLEAR`, shatter platforms into **real material `TerrainChunk`s**, fight across a **4-Tier Sensei Ladder (`T1 Novice` → `T4 Grandmaster`)**, and render inside a **Dark Arcane** custom 4-pass `wgpu` WGSL pipeline with ornate SDF crystal staves and 15 procedural rune glyphs.
+**RuneForge** is a high-performance 2D Deep RL elemental mage combat arena built from scratch in **100% stable Rust**. Mages weave custom **2–16 rune** spells **live during combat from all 69 physical runes** in a single focused weaving buffer, aim with **direct bounded 2D cursor control**, cancel spells instantaneously with tactical `CLEAR`, pour continuous PIC/FLIP-lite fluids rendered via **Screen-Space Metaball Iso-Surfaces**, hide behind stealth `Smoke` screens, shatter platforms into **real material `TerrainChunk`s**, fight across a **4-Tier Sensei Ladder (`T1 Novice` → `T4 Grandmaster`)**, and render inside a **Dark Arcane** custom `wgpu` WGSL pipeline with ornate SDF crystal staves and 39 procedural rune glyphs.
 
 ---
 
-## Highlights (v2.0.0 – v3.4.0)
+## Highlights (v2.0.0 – v3.5.0)
+
+- **v3.5.0 True Continuous Fluids + 24-Rune Mega-Expansion (`69` Runes Total, Screen-Space Metaball WGSL Pipeline, Smoke Stealth Vision, `CHECKPOINT_VERSION_V2 = 45`)**:
+  - **Continuous PIC/FLIP-Lite Fluids & Gases (`src/sim/fields.rs`, `oil_density`, `smoke_density`)**: Cell-level pressure equalization across 4+ neighbors, overflow upward lift (incompressibility), per-fluid velocity cohesion, and distinct rheology for **`Water`** (fast pooling), **`Acid`** (terrain corrosion), **`Lava`** (viscous magma that solidifies on contact with `Water` into `Material::Stone` + `Steam`), **`Oil`** (heavy tar slowing movement/jumps `0.48× / 0.60×` with **chain fire detonation** on sparks/flame/lightning), and buoyant **`Smoke`** (wind-swept stealth cloud).
+  - **Screen-Space Metaball Fluid Pipeline (`src/render/fluid_resolve.wgsl`, `0%` Headless Overhead)**: Additive Gaussian splats (`fluid_tex_a` for `Water/Acid/Lava/Oil`, `fluid_tex_b` for `Smoke/Steam/Fire_glow/Foam`, `Rgba16Float`) resolved via smooth iso-surface thresholding (`smoothstep(0.36, 0.50)`), 2D finite-difference surface normals, glossy specular meniscus, boiling magma HDR glow into Dual-Kawase Bloom, and layered volumetric smoke clouds.
+  - **24 Physical New Runes (`45 → 69` Total) & Sensei `T2–T4` Combos**:
+    - *Delivery (`+5`)*: `Meteor` (sky barrage over walls), `Tether` (elastic harpoon conducting `Lightning` & `Fire`), `Nova` (360° shockwave), `Boomerang` (outbound + hover + curved return with `Gather`), `Prism` (crystal node splitting incoming `Beam`s into 3 refracted beams).
+    - *Modifiers (`+5`) & Trigger (`+1`)*: `Sticky` (attaches bomb/effect to moving mage/chunk), `Proximity` (`<= 55 px` fuse), `Phase` (pierces solid terrain at `0.75×` dmg), `Cluster` (`4` falling sub-munitions), `Sacrifice` (`-15 HP` ignoring Shield for `-45%` mana & `+35%` power, masked at `hp <= 30`), `OnShieldBreak` (counters `Shield`/`BarrierDome`/`Reflect`).
+    - *Elemental & Force (`+5`)*: `Oil`, `Smoke` (real RL stealth: occludes enemy `LOS = 0` & masks `LocalGrid Ch7` when `smoke_density >= 2`), `Magnet` (pulls metallic chunks & lightning arcs), `Quake` (ground-hugging tremor up to `340 px`), `FrostSpike` (grows destructible `Ice`/`Stone` spikes).
+    - *Arcane & Control (`+5`)*: `Dispel` (strips enemy `BarrierDome`, `ManaFont`, `Zone`, `RuneTrap`, `GravityWell`, `Stasis`, `Prism`, `Decoy`, `Shield`, `Overcharge`), `Stasis` (`4×` chrono slowdown dome), `Jinx` (forces enemy `CLEAR` + `0.70s` weave lock), `Decoy` (mimics mage in enemy obs until hit), `Anchor` (spatial recall mark with `0.15s` i-frames).
+    - *Manipulation (`+3`)*: `Levitator` (anti-gravity lift field), `Pulverize` (shatters `TerrainChunk`s into `18` `Debris` shards or compresses `>= 15` particles into a chunk), `Multiply` (doubles local particles up to `+80` cap).
+  - **Verified `v3.5.0` Performance & Convergence**: `Elemental_Stress = 160.73 ms` (`18,665 steps/s`, faster than `v3.4.0`), `39,776 agent_st/s` active `--train` throughput, `27/69` active runes and `T1 → T3` promotion in 3 minutes, exact `Left ↔ Right` symmetry, and `72/72` tests passing (`0` warnings, zero `unsafe`).
 
 - **v3.4.0 Arcane Upgrade & Full Engine Optimization (`MaxRunes = 16`, 45th Rune `ManaFont`, Ornate SDF Staff/Glyphs, `49.2k` / Peak `60.6k agent_st/s`, `2.22×` Rollout Bench Speedup)**:
   - **Ornate SDF Arcane Staff & Procedural Rune Glyphs (`effects.wgsl`)**: Multi-element carved SDF staff with golden/metallic claws, levitating faceted element-colored crystal, shaft rune notches, live energy weave tether to orbiting buffer runes, escalating charge mandala rings at `4+ / 8+ / 12+` runes, and 15 crisp SDF rune glyphs across orbital buffers, `RuneTrap`s, and cast mandalas (`0%` headless `--train` overhead).
@@ -36,18 +47,18 @@
 
 ---
 
-## Complete 45-Rune Specification
+## Complete 69-Rune Specification
 
-Grammar: `[Delivery] -> [Modifiers*] -> [Effect+ | Manipulation+] -> ([Trigger] -> [Delivery? -> Modifiers* -> Effect+ | Manipulation+])*` (`2–16` runes)
+Grammar: `[Delivery] -> [Modifiers*] -> [Effect+ | Manipulation+] -> ([Trigger] -> [Delivery? -> Modifiers* -> Effect+ | Manipulation+])*` (`2–16` runes, `RUNE_ACTION_COUNT = 72`)
 
 | Category | Count | Runes |
 | :--- | :---: | :--- |
-| **1. Delivery** | 8 | `Self`, `Touch`, `Bolt`, `Beam`, `Orb`, `Zone`, `Orbit`, `RuneTrap` |
-| **2. Triggers** | 5 | `OnHit`, `OnExpire`, `Delay`, `Pulse`, `Chain` |
-| **3. Modifiers** | 9 | `Amplify`, `Aoe`, `Split`, `Accelerate`, `Homing`, `Bounce`, `Pierce`, `HeavyArc`, `Duration` |
-| **4. Elemental & Force** | 10 | `Fire`, `Water`, `Ice`, `Lightning`, `Earth`, `Wind`, `GravityWell`, `Acid`, `Shatter`, `ForcePush` |
-| **5. Arcane & Sustain** | 9 | `Heal`, `Siphon`, `Shield`, `Reflect`, `Cleanse`, `Warp`, `Swap`, `ManaDrain`, `ManaFont` |
-| **6. Physical Manipulation** | 4 | `Gather`, `Hurl`, `Transmute`, `Redirect` |
+| **1. Delivery** | 13 | `Self`, `Touch`, `Bolt`, `Beam`, `Orb`, `Zone`, `Orbit`, `RuneTrap`, `Meteor`, `Tether`, `Nova`, `Boomerang`, `Prism` |
+| **2. Triggers** | 6 | `OnHit`, `OnExpire`, `Delay`, `Pulse`, `Chain`, `OnShieldBreak` |
+| **3. Modifiers** | 14 | `Amplify`, `Aoe`, `Split`, `Accelerate`, `Homing`, `Bounce`, `Pierce`, `HeavyArc`, `Duration`, `Sticky`, `Proximity`, `Phase`, `Cluster`, `Sacrifice` |
+| **4. Elemental & Force** | 15 | `Fire`, `Water`, `Ice`, `Lightning`, `Earth`, `Wind`, `GravityWell`, `Acid`, `Shatter`, `ForcePush`, `Oil`, `Smoke`, `Magnet`, `Quake`, `FrostSpike` |
+| **5. Arcane & Sustain** | 14 | `Heal`, `Siphon`, `Shield`, `Reflect`, `Cleanse`, `Warp`, `Swap`, `ManaDrain`, `ManaFont`, `Dispel`, `Stasis`, `Jinx`, `Decoy`, `Anchor` |
+| **6. Physical Manipulation** | 7 | `Gather`, `Hurl`, `Transmute`, `Redirect`, `Levitator`, `Pulverize`, `Multiply` |
 
 ---
 
@@ -69,7 +80,7 @@ cargo run --release -- --train --fresh --minutes 10 --sensei auto --save pro_v3
 cargo run --release -- --train --resume pro_v3 --updates 300 --profile-train --save pro_v3_cont
 cargo run --release -- --eval pro_v3
 
-# Run all 65 unit, Golden-Trace & GPU WGSL validation tests
+# Run all 72 unit, Golden-Trace & GPU WGSL validation tests
 RUSTFLAGS="-C target-cpu=native" cargo test --release
 
 # Build with native AVX2/FMA/AVX-512 optimizations & run benchmarks

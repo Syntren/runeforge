@@ -306,3 +306,45 @@ See **[OPTIMIZATION_v34_REPORT.md](OPTIMIZATION_v34_REPORT.md)** for the full `O
   - **40-Match Gauntlet (`--eval /tmp/v340_5min`, `0.20 s`)**: **`SenseiWR_40 = 47.5%`** (`L 55.0% | R 40.0%`, `T1 50% | T2 50% | T3 40% | T4 50%`), `Elo = 1240.2`, `Mean Dmg 40.6 / 92.5`, **`AvgSpellLen = 6.56`**, **`AgentActiveRunes = 32/45`**, `aim_err = 0.4°`, `hit_rate(T2) = 13.6%`, `Manip_Casts = 44`, `Warp_Casts = 4`.
 - **GUI Smoke Test**: `timeout 4 ./target/release/runeforge` initialized Vulkan/Wayland cleanly (`GUI_EXIT=124`).
 
+
+---
+
+## 15. `v3.5.0` — Continuous PIC/FLIP-Lite Fluids, Screen-Space Metaball WGSL Pipeline & 69-Rune Mega-Expansion
+
+Measured on `research/v3.5-fluids-69runes` with `RUSTFLAGS="-C target-cpu=native"` (`CHECKPOINT_VERSION_V2 = 45`, `RUNE_COUNT = 69`, `RUNE_ACTION_COUNT = 72`, `RUNE_VOCAB_SIZE = 70`, `72/72` tests passing, `0` warnings, zero `unsafe`).
+
+### 15.1 Hardware & Kernel Microbenchmarks (`./target/release/runeforge --bench --runs 5`)
+
+| Benchmark | Median Time | p95 Time | Throughput | Latency / Step |
+| :--- | :---: | :---: | :---: | :---: |
+| **`Arena_Chaos_4M`** (`4000 ticks`) | `118.03 ms` | `118.60 ms` | `33,890 steps/s` | `0.0295 ms/step` |
+| **`Elemental_Stress`** (`3000 ticks`) | **`160.73 ms`** | `173.86 ms` | **`18,665 steps/s`** | `0.0536 ms/step` |
+| **`Parallel_Rollout_Bo3`** (`2000 steps`) | `76.23 ms` | `147.99 ms` | `26,235 steps/s` | `0.0381 ms/step` |
+| **`PPO_Update_v2`** (`8192 trans`) | `299.54 ms` | `308.20 ms` | — | `299.54 ms/update` |
+
+*Per-phase profile (`400` ticks, `4` mages):*
+- `gru_and_heads_fwd`: `0.0788 ms/step` (`32.2%`)
+- `particles_physics`: `0.0735 ms/step` (`30.1%`)
+- `spatial_grid_build`: `0.0588 ms/step` (`24.1%`)
+- `terrain_grid`: `0.0149 ms/step` (`6.1%`)
+- `spatial_encoder_fwd`: `0.0102 ms/step` (`4.2%`)
+- `fluid_wind_fields`: `0.0080 ms/step` (`3.3%`)
+- `grammar_masking`: `0.0002 ms/step` (`0.1%`)
+
+### 15.2 Fresh 3-Minute Headless `--train --profile-train` (`16` envs, `8000`-step `BC`, Sensei Auto-Ladder)
+
+- **BC Pretrain (`8000` samples, `10` epochs)**: `9.97 s`, `BC_Loss = 1.3338`, `Rune_Acc = 95.2%`, `WR vs Sensei = 62.5%` (`Left 75.0% / Right 50.0%`).
+- **Auto-Ladder & Updates**: `383` PPO updates (`2,210,645` env steps, `10h 16m` simulated combat) in `180.17 s` wall-clock; promoted `T1 -> T2` (upd 85, `WR 75.0%`) and `T2 -> T3` (upd 295, `WR 83.3%`) and reached `MaxRunes = 16` (upd 340).
+- **Throughput**: **`39,776 agent_steps/s`** active (`13,258 arena_steps/s`, `166,131.8 ms` active time; `36,677 agent_steps/s` wall-clock).
+  - `ppo_backward_and_optim`: `66,585.89 ms` (`40.1%`)
+  - `sim_step`: `52,828.52 ms` (`31.8%`)
+  - `policy_forward_rollout`: `32,826.52 ms` (`19.8%`)
+  - `obs_and_spatial_grid`: `11,859.67 ms` (`7.1%`)
+  - `sensei_eval_overhead`: `1,166.28 ms` (`0.7%`)
+  - `checkpoint_compress_io`: `864.90 ms` (`0.5%`)
+
+### 15.3 40-Match Gauntlet Evaluation (`--eval /tmp/v350_3min.rfv2`, `0.51 s`)
+
+- **Score**: `SenseiWR_40 = 37.5%` (`Left 40.0% | Right 35.0%`), Tiers `T1 50.0% | T2 20.0% | T3 40.0% | T4 40.0%`, `Elo = 1041.9`, `Mean Dmg Dealt/Tk = 55.3 / 111.9`.
+- **Arsenal Usage (`69` Runes)**: `AvgSpellLen = 3.71`, **`AgentActiveRunes (>1%) = 27 / 69`** (`SimTotal 26 / 69`), with new v3.5.0 rune **`Sacrifice`** already entering Top-10 (`Self 11.4%, Wind 11.3%, Redirect 7.8%, Bolt 6.1%, Hurl 4.6%, Fire 4.4%, Zone 2.8%, HeavyArc 2.7%, Lightning 2.2%, Sacrifice 2.1%`).
+- **GUI Smoke Test (`timeout 4 ./target/release/runeforge`)**: Clean Vulkan/Wayland initialization, `fluid_resolve.wgsl` + all `effects.wgsl` shaders validated (`EXIT_CODE = 124`, zero `wgpu` validation errors).

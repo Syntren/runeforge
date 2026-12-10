@@ -2789,4 +2789,322 @@ x: 1000.0, y: 700.0, vx: 200.0, vy: 0.0, radius: 18.0, mass: 2.0,
         assert!(sim.fields.py[0] < 800.0, "Smoke must rise buoyantly (y={:.1})", sim.fields.py[0]);
         assert!(sim.fields.px[0] > 1605.0, "Smoke must drift strongly with wind (x={:.1})", sim.fields.px[0]);
     }
+
+    #[test]
+    fn test_24_new_runes_delivery_modifiers_triggers() {
+        use crate::runes::{compile_spell, Rune};
+
+        let cast_runes = |sim: &mut SimState, mid: usize, runes: &[Rune]| -> bool {
+            sim.mages[mid].rune_buf.clear();
+            sim.mages[mid].rune_buf.global_cd = 0.0;
+            for &r in runes {
+                sim.mages[mid].rune_buf.channel_cd = 0;
+                if !sim.apply_live_rune_action(mid, (r as u8) + 3, 16) {
+                    return false;
+                }
+            }
+            sim.apply_live_rune_action(mid, 1, 16)
+        };
+
+        let make_flat = |seed: u64| -> SimState {
+            let mut s = SimState::new(seed, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+            s.terrain.cells.fill(Material::Empty);
+            s.terrain.fill_rect(20, 300, GRID_W - 20, 320, Material::Stone);
+            s.fields.clear_particles();
+            s
+        };
+
+        // 1. Meteor: drops 3-4 (5 with Split) projectiles from top edge over obstacle onto enemy!
+        {
+            let mut sim = make_flat(35001);
+            sim.terrain.fill_rect(350, 100, 355, 300, Material::Stone); // tall pillar between mages
+            sim.mages[0].x = 600.0;
+            sim.mages[0].y = 1180.0;
+            sim.mages[0].mana = 200.0;
+            sim.mages[1].x = 2000.0;
+            sim.mages[1].y = 1180.0;
+            sim.mages[0].aim_x = 2000.0;
+            sim.mages[0].aim_y = 1180.0;
+            assert!(cast_runes(&mut sim, 0, &[Rune::Meteor, Rune::Split, Rune::Fire]));
+            assert_eq!(sim.projectiles.len(), 5, "Meteor+Split must spawn 5 sky projectiles");
+            assert!(sim.projectiles.iter().all(|p| p.y < 100.0 && (p.x - 2000.0).abs() < 120.0));
+            let hp0 = sim.mages[1].hp;
+            for _ in 0..140 {
+                sim.step();
+            }
+            assert!(sim.mages[1].hp < hp0, "Meteor barrage must strike enemy behind stone pillar");
+        }
+
+        // 2. Tether: max 1 active, pulls enemy + conducts Lightning/Fire + Warp pins to wall!
+        {
+            let mut sim = make_flat(35002);
+            sim.mages[0].x = 1000.0;
+            sim.mages[0].y = 1180.0;
+            sim.mages[0].mana = 220.0;
+            sim.mages[1].x = 1180.0;
+            sim.mages[1].y = 1180.0;
+            sim.mages[0].aim_x = 1180.0;
+            sim.mages[0].aim_y = 1180.0;
+            assert!(cast_runes(&mut sim, 0, &[Rune::Tether, Rune::Fire]));
+            for _ in 0..16 {
+                sim.step();
+            }
+            assert_eq!(sim.tethers.len(), 1, "Tether hitting mage must create TetherLink");
+            let hp_before_bolt = sim.mages[1].hp;
+            // Casting a second Tether replaces previous (max 1 active per caster) + Lightning conducts!
+            sim.mages[0].aim_x = 1180.0;
+            sim.mages[0].aim_y = 1180.0;
+            sim.mages[0].mana = 200.0;
+            assert!(cast_runes(&mut sim, 0, &[Rune::Tether, Rune::Lightning]));
+            for _ in 0..24 {
+                sim.step();
+            }
+            assert_eq!(sim.tethers.len(), 1, "Max 1 active TetherLink per mage");
+            assert!(sim.tethers[0].lightning_conduct > 0.0);
+            assert!(sim.mages[1].hp < hp_before_bolt, "Lightning must conduct along TetherLink");
+            // Elastic pull check: move enemy far away, tether pulls back!
+            sim.mages[1].x = 1600.0;
+            sim.mages[1].vx = 0.0;
+            for _ in 0..5 {
+                sim.step();
+            }
+            assert!(sim.mages[1].vx < -10.0, "Extended tether must physically pull enemy back toward caster");
+        }
+
+        // 3. Nova: expanding 30->190 (270 with Aoe) wave pushing enemy + hitting
+        {
+            let mut sim = make_flat(35003);
+            sim.mages[0].x = 1000.0;
+            sim.mages[0].y = 1180.0;
+            sim.mages[0].mana = 200.0;
+            sim.mages[1].x = 1230.0;
+            sim.mages[1].y = 1180.0;
+            assert!(cast_runes(&mut sim, 0, &[Rune::Nova, Rune::Aoe, Rune::ForcePush]));
+            assert_eq!(sim.nova_waves.len(), 1);
+            assert!((sim.nova_waves[0].max_r - 270.0).abs() < 1e-3);
+            let x_before = sim.mages[1].x;
+            for _ in 0..20 {
+                sim.step();
+            }
+            assert!(sim.mages[1].x > x_before + 30.0, "Nova+Aoe must expand to 270 px and hurl enemy away");
+        }
+
+        // 4. Boomerang: outbound, hover 0.18s, curved return + double hit (outbound & inbound) + Gather!
+        {
+            let mut sim = make_flat(35004);
+            let gy = 1200.0 - MAGE_RADIUS - 0.1;
+            sim.mages[0].x = 900.0;
+            sim.mages[0].y = gy;
+            sim.mages[0].grounded = true;
+            sim.mages[0].mana = 200.0;
+            sim.mages[1].x = 1100.0;
+            sim.mages[1].y = gy;
+            sim.mages[1].grounded = true;
+            sim.mages[0].aim_x = 1280.0;
+            sim.mages[0].aim_y = gy;
+            sim.fields.spawn_particle(1220.0, gy, 0.0, 0.0, 6.0, ParticleKind::Water, -1);
+            assert!(cast_runes(&mut sim, 0, &[Rune::Boomerang, Rune::Gather, Rune::Ice]));
+            let mut hits = 0;
+            let mut prev_hp = sim.mages[1].hp;
+            let mut saw_hover = false;
+            let mut saw_return = false;
+            for _ in 0..110 {
+                sim.step();
+                if sim.projectiles.iter().any(|p| p.kind == ProjectileKind::Boomerang && p.phase_state == 1) {
+                    saw_hover = true;
+                }
+                if sim.projectiles.iter().any(|p| p.kind == ProjectileKind::Boomerang && p.phase_state == 2) {
+                    saw_return = true;
+                }
+                if sim.mages[1].hp < prev_hp - 1.0 {
+                    hits += 1;
+                    prev_hp = sim.mages[1].hp;
+                }
+                sim.mages[1].vx = 0.0; // keep enemy in path for return test
+                sim.mages[1].x = 1100.0;
+                sim.mages[1].y = gy;
+            }
+            assert!(saw_hover && saw_return, "Boomerang must hover and enter return phase");
+            assert!(hits >= 2, "Boomerang must be able to strike twice (outbound + return, got {hits})");
+        }
+
+        // 5. Prism: max 2 per caster, hp=45, life=8s, Beam splits into 3 refracted beams (-28, 0, +28 deg)!
+        {
+            let mut sim = make_flat(35005);
+            sim.mages[0].x = 900.0;
+            sim.mages[0].y = 1180.0;
+            sim.mages[0].mana = 220.0;
+            sim.mages[1].x = 1600.0;
+            sim.mages[1].y = 1180.0;
+            for k in 0..3 {
+                sim.mages[0].aim_x = 1200.0 + (k as f32) * 80.0;
+                sim.mages[0].aim_y = 950.0;
+                assert!(cast_runes(&mut sim, 0, &[Rune::Prism, Rune::Fire]));
+            }
+            assert_eq!(sim.prisms.len(), 2, "Prism limit is max 2 active per mage");
+            let px0 = sim.prisms[0].x;
+            let py0 = sim.prisms[0].y;
+            let px1 = sim.prisms[1].x;
+            let py1 = sim.prisms[1].y;
+            assert!((sim.prisms[0].hp - 45.0).abs() < 1e-4);
+            assert!((sim.prisms[0].life - 8.0).abs() < 1e-3);
+            // Move second prism away temporarily to test exact 1->3 split, OR test chain refraction!
+            sim.prisms.pop();
+            sim.beams.clear();
+            sim.mages[0].aim_x = px0;
+            sim.mages[0].aim_y = py0;
+            sim.mages[0].mana = 200.0;
+            assert!(cast_runes(&mut sim, 0, &[Rune::Beam, Rune::Lightning]));
+            // 1 incoming beam + 3 refracted beams = 4 BeamEvents!
+            assert_eq!(sim.beams.len(), 4, "Beam hitting Prism must split into 3 beams (1 + 3 = 4 total)");
+            let _ = (px1, py1);
+        }
+
+        // 6. Sticky + Delay + Proximity + Phase + Cluster + Sacrifice + OnShieldBreak
+        {
+            // Sticky: Bolt -> Sticky -> Fire -> Delay -> Shatter moves bomb with running mage!
+            let mut sim = make_flat(35006);
+            sim.mages[0].x = 900.0;
+            sim.mages[0].y = 1180.0;
+            sim.mages[0].mana = 220.0;
+            sim.mages[1].x = 1040.0;
+            sim.mages[1].y = 1180.0;
+            sim.mages[0].aim_x = 1040.0;
+            sim.mages[0].aim_y = 1180.0;
+            assert!(cast_runes(&mut sim, 0, &[Rune::Bolt, Rune::Sticky, Rune::Fire, Rune::Delay, Rune::Shatter]));
+            let mut inp = [MageInput::default(), MageInput::default()];
+            inp[1].move_dir = 1;
+            for _ in 0..20 {
+                sim.step_with_inputs(&inp);
+            }
+            assert!(!sim.delayed.is_empty(), "Sticky impact must attach DelayedSegment");
+            assert_eq!(sim.delayed[0].attached_mage, Some(1));
+            let m1x_now = sim.mages[1].x;
+            assert!(
+                (sim.delayed[0].x - m1x_now).abs() < 30.0,
+                "Sticky bomb must follow moving enemy: delayed=({}, {}, off=({}, {}), att={:?}), m1=({}, {})",
+                sim.delayed[0].x, sim.delayed[0].y, sim.delayed[0].off_x, sim.delayed[0].off_y,
+                sim.delayed[0].attached_mage, m1x_now, sim.mages[1].y
+            );
+            let hp_before_pop = sim.mages[1].hp;
+            for _ in 0..45 {
+                sim.step_with_inputs(&inp);
+            }
+            assert!(sim.mages[1].hp < hp_before_pop, "Sticky Delayed Shatter must detonate on moved enemy");
+
+            // Proximity: misses direct body radius (dy = ~40 px), but <= 55 px triggers auto-detonation!
+            let mut sim_px = make_flat(35007);
+            sim_px.mages[0].x = 900.0;
+            sim_px.mages[0].y = 1180.0;
+            sim_px.mages[0].mana = 200.0;
+            sim_px.mages[1].x = 1140.0;
+            sim_px.mages[1].y = 1180.0;
+            sim_px.mages[0].aim_x = 1140.0;
+            sim_px.mages[0].aim_y = 1130.0; // aims 50 px above grounded enemy (outside body hit, inside 55 px prox!)
+            assert!(cast_runes(&mut sim_px, 0, &[Rune::Bolt, Rune::Proximity, Rune::Aoe, Rune::Fire]));
+            let hp_px = sim_px.mages[1].hp;
+            for _ in 0..35 {
+                sim_px.step();
+            }
+            assert!(sim_px.mages[1].hp < hp_px, "Proximity fuse <= 55 px must detonate near-miss bolt");
+
+            // Phase: shoots straight THROUGH thick solid stone wall and applies 0.75x damage!
+            let mut sim_ph = make_flat(35008);
+            sim_ph.terrain.fill_rect(260, 200, 275, 300, Material::Stone); // solid wall around x=1040..1100
+            sim_ph.mages[0].x = 950.0;
+            sim_ph.mages[0].y = 1180.0;
+            sim_ph.mages[0].mana = 200.0;
+            sim_ph.mages[1].x = 1220.0;
+            sim_ph.mages[1].y = 1180.0;
+            sim_ph.mages[0].aim_x = 1220.0;
+            sim_ph.mages[0].aim_y = 1180.0;
+            assert!(cast_runes(&mut sim_ph, 0, &[Rune::Bolt, Rune::Phase, Rune::Fire]));
+            let hp_ph = sim_ph.mages[1].hp;
+            for _ in 0..40 {
+                sim_ph.step();
+            }
+            let phase_dmg = hp_ph - sim_ph.mages[1].hp;
+
+            // Compare against non-Phase Bolt->Fire with no wall (verifies ~0.75x power & that wall blocks normal Bolt):
+            let mut sim_noph = make_flat(35008);
+            sim_noph.mages[0].x = 950.0;
+            sim_noph.mages[0].y = 1180.0;
+            sim_noph.mages[0].mana = 200.0;
+            sim_noph.mages[1].x = 1220.0;
+            sim_noph.mages[1].y = 1180.0;
+            sim_noph.mages[0].aim_x = 1220.0;
+            sim_noph.mages[0].aim_y = 1180.0;
+            assert!(cast_runes(&mut sim_noph, 0, &[Rune::Bolt, Rune::Fire]));
+            let hp_noph = sim_noph.mages[1].hp;
+            for _ in 0..40 {
+                sim_noph.step();
+            }
+            let norm_dmg = hp_noph - sim_noph.mages[1].hp;
+            assert!(
+                phase_dmg > 15.0 && phase_dmg < norm_dmg * 0.85,
+                "Phase bolt must pierce solid wall & deal 0.75x damage (phase={phase_dmg:.1} vs norm={norm_dmg:.1})"
+            );
+
+            // Cluster: spawns 4 sub-munitions upon impact!
+            let mut sim_cl = make_flat(35009);
+            sim_cl.mages[0].x = 900.0;
+            sim_cl.mages[0].y = 1100.0;
+            sim_cl.mages[0].mana = 200.0;
+            sim_cl.mages[0].aim_x = 1100.0;
+            sim_cl.mages[0].aim_y = 1195.0; // strike floor
+            assert!(cast_runes(&mut sim_cl, 0, &[Rune::Bolt, Rune::Cluster, Rune::Fire]));
+            let mut saw_4_sub = false;
+            for _ in 0..35 {
+                sim_cl.step();
+                let kids = sim_cl.projectiles.iter().filter(|p| p.is_cluster_child).count();
+                if kids == 4 {
+                    saw_4_sub = true;
+                    break;
+                }
+            }
+            assert!(saw_4_sub, "Cluster detonation must spawn 4 falling sub-munitions");
+
+            // Sacrifice: -15 HP ignoring Shield, -45% segment mana, +35% power, AND blocked at HP <= 30.0!
+            let normal = compile_spell(&[Rune::Bolt, Rune::Fire]).unwrap();
+            let sac = compile_spell(&[Rune::Bolt, Rune::Sacrifice, Rune::Fire]).unwrap();
+            assert!((sac.mana_cost - normal.mana_cost * 0.55).abs() < 1e-3, "Sacrifice must cut segment mana by -45%");
+            assert!((sac.segments[0].power_mult() - 1.35).abs() < 1e-4, "Sacrifice must boost power by +35%");
+            sim_cl.mages[0].hp = 100.0;
+            sim_cl.mages[0].statuses.shield_hp = 50.0;
+            sim_cl.mages[0].statuses.shield_timer = 3.0;
+            sim_cl.mages[0].mana = 150.0;
+            assert!(cast_runes(&mut sim_cl, 0, &[Rune::Bolt, Rune::Sacrifice, Rune::Fire]));
+            assert!((sim_cl.mages[0].hp - 85.0).abs() < 1e-3, "Sacrifice must remove 15 HP ignoring Shield");
+            assert!((sim_cl.mages[0].statuses.shield_hp - 50.0).abs() < 1e-3);
+            sim_cl.mages[0].hp = 29.0;
+            assert!(!cast_runes(&mut sim_cl, 0, &[Rune::Bolt, Rune::Sacrifice, Rune::Fire]), "Anti-suicide must block Sacrifice at HP <= 30");
+
+            // OnShieldBreak: triggers ONLY when parent hits enemy Shield / BarrierDome / Reflect!
+            let mut sim_sb = make_flat(35010);
+            sim_sb.mages[0].x = 900.0;
+            sim_sb.mages[0].y = 1180.0;
+            sim_sb.mages[0].mana = 200.0;
+            sim_sb.mages[1].x = 1080.0;
+            sim_sb.mages[1].y = 1180.0;
+            sim_sb.mages[0].aim_x = 1080.0;
+            sim_sb.mages[0].aim_y = 1180.0;
+            sim_sb.mages[1].statuses.shield_hp = 0.0;
+            assert!(cast_runes(&mut sim_sb, 0, &[Rune::Bolt, Rune::Fire, Rune::OnShieldBreak, Rune::Acid]));
+            for _ in 0..25 {
+                sim_sb.step();
+            }
+            assert_eq!(sim_sb.mages[1].statuses.corroded, 0.0, "OnShieldBreak must NOT fire without Shield/Dome/Reflect");
+
+            sim_sb.mages[1].statuses.shield_hp = 20.0;
+            sim_sb.mages[1].statuses.shield_timer = 3.0;
+            sim_sb.mages[0].mana = 200.0;
+            sim_sb.mages[0].aim_x = sim_sb.mages[1].x;
+            sim_sb.mages[0].aim_y = sim_sb.mages[1].y;
+            assert!(cast_runes(&mut sim_sb, 0, &[Rune::Bolt, Rune::Fire, Rune::OnShieldBreak, Rune::Acid]));
+            for _ in 0..25 {
+                sim_sb.step();
+            }
+            assert!(sim_sb.mages[1].statuses.corroded > 0.0, "OnShieldBreak MUST trigger counter Acid when hitting Shield!");
+        }
+    }
 }

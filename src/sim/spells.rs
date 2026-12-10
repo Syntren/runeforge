@@ -1101,7 +1101,7 @@ x: ox + dx * 32.0,
                     life,
                     max_life: life,
                     tick_timer: 0.05,
-                    segment: seg,
+                    segment: seg.clone(),
                     tail_segments: tail,
                     color: z_color,
                     cast_seq: self.active_cast_seq,
@@ -1115,6 +1115,30 @@ x: ox + dx * 32.0,
                         m.statuses.shield_cd = m.statuses.shield_cd.max(5.2);
                     }
                     self.push_popup(zx, zy - 44.0, "BARRIER DOME!", [0.42, 0.90, 1.0], 1.12);
+                } else {
+                    // Instant activation for Zone -> Stasis / Zone -> Levitator (no waiting for 0.05s first tick or duplicate spawns!)
+                    if seg.effects.contains(&Rune::Stasis) {
+                        let s_life = 3.0 * seg.duration_mult();
+                        self.stasis_fields.push(StasisField {
+                            owner,
+                            x: zx,
+                            y: zy,
+                            radius: 120.0 * seg.aoe_mult(),
+                            life: s_life,
+                            max_life: s_life,
+                        });
+                    }
+                    if seg.effects.contains(&Rune::Levitator) {
+                        let l_life = 2.6 * seg.duration_mult();
+                        self.levitators.push(LevitatorZone {
+                            owner,
+                            x: zx,
+                            y: zy,
+                            radius: 170.0 * seg.aoe_mult(),
+                            life: l_life,
+                            max_life: l_life,
+                        });
+                    }
                 }
             }
             _ => {}
@@ -2710,15 +2734,17 @@ x,
                     self.push_popup(x, y - 34.0, "DISPEL!", [0.98, 0.92, 0.55], 1.12);
                 }
                 Rune::Stasis => {
-                    let life = 3.0 * dur;
-                    self.stasis_fields.push(StasisField {
-                        owner,
-                        x: x.clamp(40.0, WORLD_W - 40.0),
-                        y: y.clamp(40.0, WORLD_H - 40.0),
-                        radius: 120.0 * seg.aoe_mult(),
-                        life,
-                        max_life: life,
-                    });
+                    if allow_leyline_spawn && seg.delivery != Some(Rune::Zone) {
+                        let life = 3.0 * dur;
+                        self.stasis_fields.push(StasisField {
+                            owner,
+                            x: x.clamp(40.0, WORLD_W - 40.0),
+                            y: y.clamp(40.0, WORLD_H - 40.0),
+                            radius: 120.0 * seg.aoe_mult(),
+                            life,
+                            max_life: life,
+                        });
+                    }
                     if let Some(m) = self.mages.get_mut(owner) {
                         m.statuses.stasis_cd = m.statuses.stasis_cd.max(6.0);
                     }
@@ -2805,26 +2831,28 @@ x,
                     }
                 }
                 Rune::Levitator => {
-                    let (cx, cy) = self
-                        .mages
-                        .get(owner)
-                        .map(|m| {
-                            if seg.delivery == Some(Rune::SelfCast) && !seg.warp_origin {
-                                (m.aim_x, m.aim_y)
-                            } else {
-                                (x, y)
-                            }
-                        })
-                        .unwrap_or((x, y));
-                    let life = 2.6 * dur;
-                    self.levitators.push(LevitatorZone {
-                        owner,
-                        x: cx.clamp(40.0, WORLD_W - 40.0),
-                        y: cy.clamp(40.0, WORLD_H - 40.0),
-                        radius: 170.0 * seg.aoe_mult(),
-                        life,
-                        max_life: life,
-                    });
+                    if allow_leyline_spawn && seg.delivery != Some(Rune::Zone) {
+                        let (cx, cy) = self
+                            .mages
+                            .get(owner)
+                            .map(|m| {
+                                if seg.delivery == Some(Rune::SelfCast) && !seg.warp_origin {
+                                    (m.aim_x, m.aim_y)
+                                } else {
+                                    (x, y)
+                                }
+                            })
+                            .unwrap_or((x, y));
+                        let life = 2.6 * dur;
+                        self.levitators.push(LevitatorZone {
+                            owner,
+                            x: cx.clamp(40.0, WORLD_W - 40.0),
+                            y: cy.clamp(40.0, WORLD_H - 40.0),
+                            radius: 170.0 * seg.aoe_mult(),
+                            life,
+                            max_life: life,
+                        });
+                    }
                     if let Some(m) = self.mages.get_mut(owner) {
                         m.statuses.levitator_cd = m.statuses.levitator_cd.max(3.5);
                     }
@@ -3303,8 +3331,8 @@ x,
                         }
                         let dir_x = rdx / rdist;
                         let dir_y = rdy / rdist;
-                        // Smooth symmetric curved arc: perpendicular sweep decays to 0 as rdist -> 0
-                        let curve = (rdist / 260.0).clamp(0.0, 0.55);
+                        // Smooth symmetric curved arc: gentle upward lift on return that settles back to caster
+                        let curve = (rdist / 420.0).clamp(0.0, 0.20);
                         let arc_sign = if cx <= p.target_x { 1.0 } else { -1.0 };
                         let vx_dir = dir_x - dir_y * curve * arc_sign;
                         let vy_dir = dir_y + dir_x * curve * arc_sign;
@@ -3427,11 +3455,11 @@ x,
                 if !p.segment.phase && !meteor_sky_pass && self.terrain.is_solid_world(nx, ny) {
                     if p.kind == ProjectileKind::Tether {
                         let has_warp = p.segment.warp_origin || p.segment.effects.contains(&Rune::Warp);
-                        let hit_p = self.projectiles.swap_remove(pi);
+                        self.projectiles.swap_remove(pi);
                         if has_warp {
-                            self.attach_tether(&hit_p, None, None, Some((nx, ny)));
+                            self.attach_tether(&p, None, None, Some((nx, ny)));
                         }
-                        impacts.push((hit_p, None, false, false));
+                        impacts.push((p, None, false, false));
                         continue;
                     } else if p.kind == ProjectileKind::RuneTrap && !p.armed {
                         p.vx = 0.0;
@@ -3465,8 +3493,8 @@ x,
                         }
                         p.vy = p.vy.clamp(-480.0, 480.0);
                     } else {
-                        let hit_p = self.projectiles.swap_remove(pi);
-                        impacts.push((hit_p, None, false, false));
+                        self.projectiles.swap_remove(pi);
+                        impacts.push((p, None, false, false));
                         continue;
                     }
                 } else {
@@ -3497,9 +3525,9 @@ x,
                     }
                 }
                 if let Some(bi) = attached_bi {
-                    let hit_p = self.projectiles.swap_remove(pi);
-                    self.attach_tether(&hit_p, None, Some(bi), None);
-                    impacts.push((hit_p, None, false, false));
+                    self.projectiles.swap_remove(pi);
+                    self.attach_tether(&p, None, Some(bi), None);
+                    impacts.push((p, None, false, false));
                     continue;
                 }
             }
@@ -3542,8 +3570,8 @@ x,
                         life: 0.22,
                     });
                 }
-                let hit_p = self.projectiles.swap_remove(pi);
-                impacts.push((hit_p, None, false, true));
+                self.projectiles.swap_remove(pi);
+                impacts.push((p, None, false, true));
                 continue;
             }
 
@@ -3565,8 +3593,8 @@ x,
                     }
                 }
                 if let Some(tid) = prox_hit {
-                    let hit_p = self.projectiles.swap_remove(pi);
-                    impacts.push((hit_p, Some(tid), false, false));
+                    self.projectiles.swap_remove(pi);
+                    impacts.push((p, Some(tid), false, false));
                     continue;
                 }
             }
@@ -3588,8 +3616,8 @@ x,
                 if let Some(di) = decoy_hit {
                     self.shatter_decoy(di);
                     if p.kind != ProjectileKind::Boomerang && p.pierce_left == 0 {
-                        let hit_p = self.projectiles.swap_remove(pi);
-                        impacts.push((hit_p, None, false, false));
+                        self.projectiles.swap_remove(pi);
+                        impacts.push((p, None, false, false));
                         continue;
                     }
                 }
@@ -3673,9 +3701,9 @@ x,
 
             if let Some(tid) = hit_mage {
                 if p.kind == ProjectileKind::Tether {
-                    let hit_p = self.projectiles.swap_remove(pi);
-                    self.attach_tether(&hit_p, Some(tid), None, None);
-                    impacts.push((hit_p, Some(tid), false, false));
+                    self.projectiles.swap_remove(pi);
+                    self.attach_tether(&p, Some(tid), None, None);
+                    impacts.push((p, Some(tid), false, false));
                     continue;
                 }
                 if p.kind == ProjectileKind::Boomerang {
@@ -3697,8 +3725,8 @@ x,
                             Some(Rune::Delay | Rune::OnExpire | Rune::Pulse)
                         )
                     {
-                        let hit_p = self.projectiles.swap_remove(pi);
-                        impacts.push((hit_p, Some(tid), false, false));
+                        self.projectiles.swap_remove(pi);
+                        impacts.push((p, Some(tid), false, false));
                         continue;
                     } else {
                         // Stick projectile onto mage for 0.55s walking bomb before detonate!
@@ -3715,8 +3743,8 @@ x,
                     impacts.push((p, Some(tid), false, false));
                     pi += 1;
                 } else {
-                    let hit_p = self.projectiles.swap_remove(pi);
-                    impacts.push((hit_p, Some(tid), false, false));
+                    self.projectiles.swap_remove(pi);
+                    impacts.push((p, Some(tid), false, false));
                 }
                 continue;
             }

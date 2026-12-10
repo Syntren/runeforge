@@ -156,7 +156,7 @@ impl Default for UiState {
                 FighterController::NeuralNet(3),
             ],
             save_model_name: String::new(),
-            save_model_desc: "Live 69-rune mage".to_string(),
+            save_model_desc: "Live 84-rune mage".to_string(),
             save_agent_idx: 0,
             manual_load_path: String::new(),
             reset_optimizer_on_load: false,
@@ -860,7 +860,7 @@ fn draw_arena_overlay(
         egui::TopBottomPanel::bottom("live_weave_bar").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.strong(
-                    egui::RichText::new("Live 69-Rune Weaving (LMB=CAST · RMB/R=CLEAR)")
+                    egui::RichText::new("Live 84-Rune Weaving (LMB=CAST · RMB/R=CLEAR)")
                         .color(egui::Color32::from_rgb(255, 200, 110)),
                 );
                 if ui.small_button("CAST (LMB)").clicked() {
@@ -2029,7 +2029,7 @@ fn rune_cat_badge(cat: RuneCategory) -> (&'static str, egui::Color32) {
 fn draw_grimoire_tab(ctx: &egui::Context, league: &LeagueManager, ui_state: &mut UiState) {
     egui::CentralPanel::default().show(ctx, |ui| {
         ui.horizontal_wrapped(|ui| {
-            ui.heading("Grimoire — 69-Rune Encyclopedia & Hall of Deadly Combos");
+            ui.heading("Grimoire — 84-Rune Encyclopedia & Hall of Deadly Combos");
             ui.separator();
             ui.label("Search:");
             ui.add(
@@ -2043,7 +2043,7 @@ fn draw_grimoire_tab(ctx: &egui::Context, league: &LeagueManager, ui_state: &mut
         });
 
         ui.horizontal_wrapped(|ui| {
-            if ui.selectable_label(ui_state.grimoire_cat_filter.is_none(), "All (69)").clicked() {
+            if ui.selectable_label(ui_state.grimoire_cat_filter.is_none(), "All (84)").clicked() {
                 ui_state.grimoire_cat_filter = None;
             }
             for (cat, label) in [

@@ -634,12 +634,106 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let sh1 = sd_seg(p, vec2<f32>(-0.36, 0.42), vec2<f32>(-0.10, 0.06));
             let sh2 = sd_seg(p, vec2<f32>(0.36, 0.42), vec2<f32>(0.10, 0.06));
             gd = min(ham, min(sh1, sh2));
-        } else {
-            // Multiply (gid == 38u): mitosis twin overlapping circles + center bar
+        } else if (gid == 38u) {
+            // Multiply: mitosis twin overlapping circles + center bar
             let m1 = abs(length(p - vec2<f32>(-0.24, 0.0)) - 0.34);
             let m2 = abs(length(p - vec2<f32>(0.24, 0.0)) - 0.34);
             let plus = min(sd_seg(p, vec2<f32>(-0.16, 0.0), vec2<f32>(0.16, 0.0)), sd_seg(p, vec2<f32>(0.0, -0.16), vec2<f32>(0.0, 0.16)));
             gd = min(min(m1, m2), plus);
+        } else if (gid == 39u) {
+            // Obelisk: tall tapered monolith spire + glowing floating diamond apex
+            let s1 = sd_seg(p, vec2<f32>(-0.26, 0.56), vec2<f32>(-0.14, -0.26));
+            let s2 = sd_seg(p, vec2<f32>(0.26, 0.56), vec2<f32>(0.14, -0.26));
+            let tip = min(sd_seg(p, vec2<f32>(-0.14, -0.26), vec2<f32>(0.0, -0.58)), sd_seg(p, vec2<f32>(0.14, -0.26), vec2<f32>(0.0, -0.58)));
+            let base = sd_seg(p, vec2<f32>(-0.34, 0.56), vec2<f32>(0.34, 0.56));
+            gd = min(min(s1, s2), min(tip, base));
+        } else if (gid == 40u) {
+            // AstralEcho: twin offset spectral crescents
+            let c1 = abs(length(p - vec2<f32>(-0.18, 0.0)) - 0.42);
+            let c2 = abs(length(p - vec2<f32>(0.22, 0.0)) - 0.34);
+            let link = sd_seg(p, vec2<f32>(-0.18, 0.0), vec2<f32>(0.22, 0.0));
+            gd = min(min(c1, c2), link);
+        } else if (gid == 41u) {
+            // BlackHole: dark singularity core + tilted accretion ellipse
+            let core = abs(length(p) - 0.24);
+            let ring_e = abs(length(vec2<f32>(p.x * 0.72, p.y * 1.95)) - 0.44);
+            gd = min(core, ring_e);
+        } else if (gid == 42u) {
+            // Maelstrom: stacked tornado funnel spirals
+            let t1 = sd_seg(p, vec2<f32>(-0.50, -0.44), vec2<f32>(0.50, -0.44));
+            let t2 = sd_seg(p, vec2<f32>(-0.36, -0.14), vec2<f32>(0.36, -0.14));
+            let t3 = sd_seg(p, vec2<f32>(-0.22, 0.16), vec2<f32>(0.22, 0.16));
+            let t4 = sd_seg(p, vec2<f32>(-0.08, 0.48), vec2<f32>(0.12, 0.48));
+            gd = min(min(t1, t2), min(t3, t4));
+        } else if (gid == 43u) {
+            // WorldSlash: razor diagonal dimensional cleave + twin rift sparks
+            let cut = sd_seg(p, vec2<f32>(-0.58, 0.52), vec2<f32>(0.58, -0.52));
+            let sp1 = sd_seg(p, vec2<f32>(-0.26, -0.26), vec2<f32>(0.02, -0.02));
+            let sp2 = sd_seg(p, vec2<f32>(0.26, 0.26), vec2<f32>(0.02, 0.02));
+            gd = min(cut, min(sp1, sp2));
+        } else if (gid == 44u) {
+            // Portal: twin linked oval gates + bridge arrow
+            let p1 = abs(length(vec2<f32>((p.x + 0.34) * 1.6, p.y)) - 0.44);
+            let p2 = abs(length(vec2<f32>((p.x - 0.34) * 1.6, p.y)) - 0.44);
+            let br = sd_seg(p, vec2<f32>(-0.16, 0.0), vec2<f32>(0.16, 0.0));
+            gd = min(min(p1, p2), br);
+        } else if (gid == 45u) {
+            // Rewind: counter-clockwise temporal loop + back-arrow
+            let arc = abs(length(p) - 0.46);
+            let arr1 = sd_seg(p, vec2<f32>(-0.46, -0.06), vec2<f32>(-0.26, -0.30));
+            let arr2 = sd_seg(p, vec2<f32>(-0.46, -0.06), vec2<f32>(-0.22, 0.16));
+            gd = min(arc, min(arr1, arr2));
+        } else if (gid == 46u) {
+            // Mimic: mirrored twin masks / reflection axis
+            let axis = sd_seg(p, vec2<f32>(0.0, -0.54), vec2<f32>(0.0, 0.54));
+            let m1 = abs(length(p - vec2<f32>(-0.30, 0.0)) - 0.24);
+            let m2 = abs(length(p - vec2<f32>(0.30, 0.0)) - 0.24);
+            gd = min(axis, min(m1, m2));
+        } else if (gid == 47u) {
+            // SpiritWalk: ethereal hooded silhouette + phase bars
+            let head = abs(length(p - vec2<f32>(0.0, -0.26)) - 0.22);
+            let cloak1 = sd_seg(p, vec2<f32>(-0.36, 0.52), vec2<f32>(-0.18, -0.08));
+            let cloak2 = sd_seg(p, vec2<f32>(0.36, 0.52), vec2<f32>(0.18, -0.08));
+            gd = min(head, min(cloak1, cloak2));
+        } else if (gid == 48u) {
+            // Domain: grand outer circle + inscribed 6-point star hex
+            let outer = abs(length(p) - 0.56);
+            let h1 = sd_seg(p, vec2<f32>(0.0, -0.52), vec2<f32>(0.45, 0.28));
+            let h2 = sd_seg(p, vec2<f32>(0.45, 0.28), vec2<f32>(-0.45, 0.28));
+            let h3 = sd_seg(p, vec2<f32>(-0.45, 0.28), vec2<f32>(0.0, -0.52));
+            gd = min(min(outer, h1), min(h2, h3));
+        } else if (gid == 49u) {
+            // Devour: open arcane vortex jaws converging inward
+            let j1 = sd_seg(p, vec2<f32>(0.50, -0.44), vec2<f32>(-0.42, 0.0));
+            let j2 = sd_seg(p, vec2<f32>(0.50, 0.44), vec2<f32>(-0.42, 0.0));
+            let orb = abs(length(p - vec2<f32>(0.22, 0.0)) - 0.16);
+            gd = min(min(j1, j2), orb);
+        } else if (gid == 50u) {
+            // ChronoHaste: double speed chevrons + hourglass bar
+            let c1 = min(sd_seg(p, vec2<f32>(-0.42, -0.36), vec2<f32>(-0.04, 0.0)), sd_seg(p, vec2<f32>(-0.04, 0.0), vec2<f32>(-0.42, 0.36)));
+            let c2 = min(sd_seg(p, vec2<f32>(0.06, -0.36), vec2<f32>(0.44, 0.0)), sd_seg(p, vec2<f32>(0.44, 0.0), vec2<f32>(0.06, 0.36)));
+            gd = min(c1, c2);
+        } else if (gid == 51u) {
+            // Golem: broad stone shoulders + hexagonal chest core
+            let top = sd_seg(p, vec2<f32>(-0.46, -0.34), vec2<f32>(0.46, -0.34));
+            let lft = sd_seg(p, vec2<f32>(-0.46, -0.34), vec2<f32>(-0.28, 0.48));
+            let rgt = sd_seg(p, vec2<f32>(0.46, -0.34), vec2<f32>(0.28, 0.48));
+            let core = abs(length(p - vec2<f32>(0.0, 0.02)) - 0.18);
+            gd = min(min(top, core), min(lft, rgt));
+        } else if (gid == 52u) {
+            // Architect: masonry bridge beam + structural pillars
+            let beam = sd_seg(p, vec2<f32>(-0.54, -0.22), vec2<f32>(0.54, -0.22));
+            let p1 = sd_seg(p, vec2<f32>(-0.34, -0.22), vec2<f32>(-0.34, 0.48));
+            let p2 = sd_seg(p, vec2<f32>(0.34, -0.22), vec2<f32>(0.34, 0.48));
+            gd = min(beam, min(p1, p2));
+        } else {
+            // Solidify (gid == 53u): crystalline cube with inner facet
+            let b1 = sd_seg(p, vec2<f32>(-0.40, -0.40), vec2<f32>(0.40, -0.40));
+            let b2 = sd_seg(p, vec2<f32>(0.40, -0.40), vec2<f32>(0.40, 0.40));
+            let b3 = sd_seg(p, vec2<f32>(0.40, 0.40), vec2<f32>(-0.40, 0.40));
+            let b4 = sd_seg(p, vec2<f32>(-0.40, 0.40), vec2<f32>(-0.40, -0.40));
+            let diag = sd_seg(p, vec2<f32>(-0.40, -0.40), vec2<f32>(0.40, 0.40));
+            gd = min(min(min(b1, b2), min(b3, b4)), diag);
         }
 
         let glyph = smoothstep(0.115, 0.025, gd);
@@ -796,6 +890,71 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let a = clamp(ring + star, 0.0, 1.0) * in.color_a.a;
         if (a < 0.04) { discard; }
         return vec4<f32>(mix(in.color_a.rgb, in.color_b.rgb, ring) * 1.85, a);
+    }
+
+    if (sub == 14u) {
+        // Portal Twin Ring: swirling cyan/violet dimensional vortex gate
+        if (r > 1.0) { discard; }
+        let outer = smoothstep(0.10, 0.0, abs(r - 0.86));
+        let swirl = smoothstep(0.35, 0.98, sin(ang * 5.0 - cam.time * 8.0 + r * 6.0)) * smoothstep(0.88, 0.22, r);
+        let core = smoothstep(0.42, 0.0, r) * 0.55;
+        let a = clamp(outer * 0.95 + swirl * 0.65 + core, 0.0, 1.0) * in.color_a.a;
+        if (a < 0.04) { discard; }
+        let col = mix(in.color_a.rgb, in.color_b.rgb, clamp(outer + swirl * 0.4, 0.0, 1.0));
+        return vec4<f32>(col * 1.9, a);
+    }
+
+    if (sub == 15u) {
+        // BlackHole Accretion Disk & Singularity Event Horizon
+        if (r > 1.0) { discard; }
+        let horizon = smoothstep(0.36, 0.24, r);
+        let lens = smoothstep(0.08, 0.0, abs(r - 0.40));
+        let disk = smoothstep(0.18, 0.0, abs(r - 0.68)) * (0.65 + 0.35 * sin(ang * 6.0 - cam.time * 10.0));
+        let a = clamp(horizon * 0.96 + lens * 0.95 + disk * 0.85, 0.0, 1.0) * in.color_a.a;
+        let col = mix(mix(in.color_a.rgb * 2.1, in.color_b.rgb * 2.4, lens), vec3<f32>(0.02, 0.0, 0.05), horizon);
+        return vec4<f32>(col, a);
+    }
+
+    if (sub == 16u) {
+        // Maelstrom Swirling Funnel Vortex
+        let taper = mix(0.28, 0.95, clamp(0.5 - in.uv.y * 0.5, 0.0, 1.0));
+        let dx = abs(in.uv.x) / taper;
+        if (dx > 1.0) { discard; }
+        let band = smoothstep(0.30, 0.95, sin((in.uv.y * 12.0 - cam.time * 11.0) + in.uv.x * 5.0));
+        let edge = smoothstep(1.0, 0.45, dx);
+        let a = clamp((0.28 + band * 0.62) * edge, 0.0, 1.0) * in.color_a.a;
+        if (a < 0.04) { discard; }
+        return vec4<f32>(mix(in.color_a.rgb, in.color_b.rgb, band) * 1.7, a);
+    }
+
+    if (sub == 17u) {
+        // Domain Grand Arena Aura (340px physics-altering circle)
+        if (r > 1.0) { discard; }
+        let rim = smoothstep(0.035, 0.0, abs(r - 0.96));
+        let runes = smoothstep(0.025, 0.0, abs(r - 0.89)) * step(0.1, sin(ang * 24.0 + cam.time * 1.8));
+        let fill = smoothstep(1.0, 0.3, r) * 0.075;
+        let a = clamp(rim * 0.88 + runes * 0.65 + fill, 0.0, 1.0) * in.color_a.a;
+        return vec4<f32>(mix(in.color_a.rgb, in.color_b.rgb, rim) * 1.55, a);
+    }
+
+    if (sub == 18u) {
+        // Devour Arcane Suction Cone
+        if (r > 1.0) { discard; }
+        let cone = step(-0.25, in.uv.x) * smoothstep(0.95, 0.4, abs(atan2(in.uv.y, max(in.uv.x, 0.001))));
+        let wave = smoothstep(0.35, 0.98, sin(r * 16.0 + cam.time * 14.0));
+        let a = cone * (0.28 + wave * 0.62) * smoothstep(1.0, 0.15, r) * in.color_a.a;
+        if (a < 0.04) { discard; }
+        return vec4<f32>(mix(in.color_a.rgb, in.color_b.rgb, wave) * 1.85, a);
+    }
+
+    if (sub == 19u) {
+        // Golem Faceted Silhouette with glowing eye-core
+        let d = max(abs(in.uv.x) * 1.05, abs(in.uv.y) * 0.95) + abs(in.uv.x * in.uv.y) * 0.35;
+        if (d > 1.0) { discard; }
+        let rim = smoothstep(0.76, 1.0, d);
+        let core = smoothstep(0.26, 0.06, length(in.uv - vec2<f32>(0.0, -0.18)));
+        let col = mix(in.color_a.rgb * (0.75 + rim * 0.45), in.color_b.rgb * 2.2, core);
+        return vec4<f32>(col, in.color_a.a);
     }
 
     // sub == 8: Informative Runic 2D Cursor Reticle

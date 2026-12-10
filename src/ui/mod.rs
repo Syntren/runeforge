@@ -304,7 +304,7 @@ pub fn draw_ui(
     egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
         // ROW 1: Navigation tabs + always-visible Save/Load buttons + Active Trainer Badge
         ui.horizontal_wrapped(|ui| {
-            ui.strong(egui::RichText::new("RuneForge v3.4.0").color(egui::Color32::from_rgb(235, 224, 255)));
+            ui.strong(egui::RichText::new("RuneForge v3.4.1").color(egui::Color32::from_rgb(235, 224, 255)));
             ui.separator();
 
             for (tab, label) in [
@@ -855,8 +855,10 @@ fn draw_arena_overlay(
     }
 
     egui::SidePanel::right("live_grimoires")
-        .default_width(315.0)
+        .exact_width(310.0)
+        .resizable(false)
         .show(ctx, |ui| {
+            ui.set_max_width(ui.available_width());
             if show_live_bar {
                 ui.small("P1: A/D Move · W/Space Jump · Mouse Aim · LMB Cast · RMB/R Clear");
                 ui.separator();
@@ -875,6 +877,7 @@ fn draw_arena_overlay(
                 .id_salt("mages_scroll")
                 .max_height(mages_max_h)
                 .show(ui, |ui| {
+                    ui.set_max_width(ui.available_width());
                     for m in &sim.mages {
                         let col = egui::Color32::from_rgb(
                             (m.color[0] * 255.0) as u8,
@@ -997,7 +1000,19 @@ fn draw_arena_overlay(
                                 } else {
                                     egui::Color32::from_rgb(120, 126, 145)
                                 };
-                                ui.small(egui::RichText::new(format!("{} {}", if ci == 0 { "›" } else { "·" }, spell)).color(c));
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(format!(
+                                            "{} {}",
+                                            if ci == 0 { "›" } else { "·" },
+                                            spell
+                                        ))
+                                        .small()
+                                        .color(c),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(spell);
                             }
                         });
                     }
@@ -1015,20 +1030,30 @@ fn draw_arena_overlay(
                                 .color(egui::Color32::GRAY),
                         );
                     }
+                    ui.set_max_width(ui.available_width());
                     for ev in sim.combat_log.iter().rev().take(40) {
                         let c = egui::Color32::from_rgb(
                             (ev.color[0] * 255.0) as u8,
                             (ev.color[1] * 255.0) as u8,
                             (ev.color[2] * 255.0) as u8,
                         );
-                        ui.small(egui::RichText::new(format!("[{:.1}s] {}", ev.time, ev.text)).color(c));
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(format!("[{:.1}s] {}", ev.time, ev.text))
+                                    .small()
+                                    .color(c),
+                            )
+                            .wrap(),
+                        );
                     }
                 });
 
             ui.separator();
             ui.strong("Arena Minimap (Click to Pan)");
+            let map_w = ui.available_width().clamp(200.0, 300.0);
+            let map_h = map_w * 0.5;
             let (rect, resp) =
-                ui.allocate_exact_size(egui::vec2(290.0, 145.0), egui::Sense::click_and_drag());
+                ui.allocate_exact_size(egui::vec2(map_w, map_h), egui::Sense::click_and_drag());
             if resp.clicked() || resp.dragged() {
                 if let Some(pos) = resp.interact_pointer_pos() {
                     let wx = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0) * WORLD_W;

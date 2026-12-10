@@ -70,6 +70,9 @@ pub struct SpellZone {
     pub color: [f32; 3],
     pub cast_seq: u32,
     pub is_leyline: bool,
+    pub is_barrier: bool,
+    pub barrier_hp: f32,
+    pub barrier_max_hp: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -254,7 +257,7 @@ impl SimState {
             }
             if has_shield {
                 gcd = gcd.max(2.0);
-                m.statuses.shield_cd = 5.5;
+                m.statuses.shield_cd = 5.2;
             }
             if compiled.runes.contains(&Rune::Cleanse) {
                 m.statuses.cleanse_cd = 4.5;
@@ -734,8 +737,11 @@ x: ox + dx * 32.0,
             }
             Rune::Zone => {
                 let is_leyline = seg.effects.contains(&Rune::ManaFont);
+                let is_barrier = seg.effects.contains(&Rune::Shield);
                 let life = if is_leyline {
                     (5.5 * (1.0 + 0.30 * seg.duration_count as f32)).min(10.0)
+                } else if is_barrier {
+                    3.8 * seg.duration_mult().min(1.35)
                 } else {
                     3.5 * seg.duration_mult()
                 };
@@ -744,15 +750,24 @@ x: ox + dx * 32.0,
                 } else {
                     72.0 * seg.aoe_mult()
                 };
-                let z_color = if is_leyline {
+                let barrier_hp = if is_barrier {
+                    110.0 * seg.power_mult()
+                } else {
+                    0.0
+                };
+                let z_color = if is_barrier {
+                    [0.35, 0.88, 1.0]
+                } else if is_leyline {
                     [0.45, 0.92, 1.0]
                 } else {
                     color
                 };
+                let zx = tx.clamp(40.0, WORLD_W - 40.0);
+                let zy = ty.clamp(40.0, WORLD_H - 40.0);
                 self.zones.push(SpellZone {
                     owner,
-                    x: tx.clamp(40.0, WORLD_W - 40.0),
-                    y: ty.clamp(40.0, WORLD_H - 40.0),
+                    x: zx,
+                    y: zy,
                     radius,
                     life,
                     max_life: life,
@@ -762,7 +777,16 @@ x: ox + dx * 32.0,
                     color: z_color,
                     cast_seq: self.active_cast_seq,
                     is_leyline,
+                    is_barrier,
+                    barrier_hp,
+                    barrier_max_hp: barrier_hp,
                 });
+                if is_barrier {
+                    if let Some(m) = self.mages.get_mut(owner) {
+                        m.statuses.shield_cd = m.statuses.shield_cd.max(5.2);
+                    }
+                    self.push_popup(zx, zy - 44.0, "BARRIER DOME!", [0.42, 0.90, 1.0], 1.12);
+                }
             }
             _ => {}
         }
@@ -788,6 +812,8 @@ x: ox + dx * 32.0,
         let mut ey = oy + dy * max_len;
         let mut hit_mage: Option<usize> = None;
         let mut reflected_by: Option<usize> = None;
+        let mut hit_barrier_idx: Option<usize> = None;
+        let has_barriers = self.zones.iter().any(|z| z.is_barrier && z.barrier_hp > 0.0 && z.owner != owner);
 
         let steps = (max_len / step_sz) as usize;
         for s in 3..steps {
@@ -802,6 +828,24 @@ x: ox + dx * 32.0,
                 ex = px;
                 ey = py;
                 break;
+            }
+            if has_barriers {
+                for (zi, z) in self.zones.iter().enumerate() {
+                    if !z.is_barrier || z.barrier_hp <= 0.0 || z.owner == owner {
+                        continue;
+                    }
+                    let bdx = px - z.x;
+                    let bdy = py - z.y;
+                    if bdx * bdx + bdy * bdy <= z.radius * z.radius {
+                        ex = px;
+                        ey = py;
+                        hit_barrier_idx = Some(zi);
+                        break;
+                    }
+                }
+                if hit_barrier_idx.is_some() {
+                    break;
+                }
             }
             for m in &self.mages {
                 if !m.alive || m.id == owner {
@@ -947,8 +991,26 @@ x: ox + dx * 32.0,
             self.projectiles.swap_remove(pi);
         }
 
+        if let Some(zi) = hit_barrier_idx {
+            if let Some(z) = self.zones.get_mut(zi) {
+                let b_dmg = (26.0 * my_power * 0.85).clamp(14.0, 65.0);
+                z.barrier_hp = (z.barrier_hp - b_dmg).max(0.0);
+            }
+            if self.record_visual_events {
+                self.clash_flashes.push(ClashFlash {
+                    x: ex,
+                    y: ey,
+                    radius: 30.0,
+                    color: [0.42, 0.90, 1.0],
+                    life: 0.22,
+                });
+            }
+            return;
+        }
+
         if !clashed {
-            self.apply_segment_effects(owner, seg, ex, ey, dx, dy, hit_mage, power_bonus);
+            // Instant hitscan Beam gets 0.85x base damage multiplier so projectiles/manipulators stay competitive.
+            self.apply_segment_effects(owner, seg, ex, ey, dx, dy, hit_mage, power_bonus * 0.85);
             self.dispatch_tail_triggers(owner, tail, ex, ey, dx, dy, false, power_bonus);
         }
     }
@@ -1084,6 +1146,7 @@ x: ox + dx * 32.0,
         allow_leyline_spawn: bool,
     ) {
         let pwr = seg.power_mult() * power_bonus;
+        let dmg_pwr = pwr * seg.segment_damage_mult();
         let rad = 56.0 * seg.aoe_mult() * if seg.heavy_arc { 1.30 } else { 1.0 };
         let dur = seg.duration_mult();
         let is_blue = seg.is_blue_fire();
@@ -1117,11 +1180,11 @@ x: ox + dx * 32.0,
                             owner as i8,
                         );
                     }
-                    let dmg = (if is_blue { 40.0 } else { 26.0 }) * pwr;
+                    let dmg = (if is_blue { 40.0 } else { 26.0 }) * dmg_pwr;
                     for tid in self.targets_in_radius(x, y, rad, owner, direct_target) {
                         total_elem_dmg += self.apply_damage(tid, Some(owner), dmg);
                         if let Some(m) = self.mages.get_mut(tid) {
-                            if m.statuses.cleanse_immunity <= 0.0 {
+                            if m.statuses.cleanse_immunity <= 0.0 && m.statuses.shield_hp <= 0.0 {
                                 m.statuses.burning = m.statuses.burning.max(3.5 * dur);
                                 m.statuses.wet = 0.0;
                             }
@@ -1143,13 +1206,13 @@ x: ox + dx * 32.0,
                         );
                     }
                     for tid in self.targets_in_radius(x, y, rad, owner, direct_target) {
-                        total_elem_dmg += self.apply_damage(tid, Some(owner), 16.0 * pwr);
+                        total_elem_dmg += self.apply_damage(tid, Some(owner), 16.0 * dmg_pwr);
                         if let Some(m) = self.mages.get_mut(tid) {
                             let kb = if m.statuses.shield_hp > 0.0 { 0.35 } else { 1.0 };
                             m.vx += dx * 220.0 * pwr * kb;
                             m.vy += dy * 140.0 * pwr * kb - 60.0 * kb;
                             m.last_knockback_time = self.time;
-                            if m.statuses.cleanse_immunity <= 0.0 {
+                            if m.statuses.cleanse_immunity <= 0.0 && m.statuses.shield_hp <= 0.0 {
                                 m.statuses.wet = m.statuses.wet.max(5.0 * dur);
                                 m.statuses.burning = 0.0;
                             }
@@ -1174,10 +1237,10 @@ x: ox + dx * 32.0,
                     for tid in self.targets_in_radius(x, y, rad, owner, direct_target) {
                         let is_frozen = self.mages.get(tid).map(|m| m.statuses.frozen > 0.0).unwrap_or(false);
                         // Brittle Shatter: 1.5x damage against already Frozen target!
-                        let ice_dmg = (if is_frozen { 36.0 } else { 24.0 }) * pwr;
+                        let ice_dmg = (if is_frozen { 36.0 } else { 24.0 }) * dmg_pwr;
                         total_elem_dmg += self.apply_damage(tid, Some(owner), ice_dmg);
                         if let Some(m) = self.mages.get_mut(tid) {
-                            if m.statuses.cleanse_immunity <= 0.0 {
+                            if m.statuses.cleanse_immunity <= 0.0 && m.statuses.shield_hp <= 0.0 {
                                 if m.statuses.wet > 0.0 {
                                     m.statuses.frozen = m.statuses.frozen.max(1.8 * dur);
                                     m.statuses.wet = 0.0;
@@ -1198,9 +1261,9 @@ x: ox + dx * 32.0,
                     for (mx, my, tid) in metal_arcs {
                         let (tx, ty) = (self.mages[tid].x, self.mages[tid].y);
                         self.fields.lightning_arcs.push(crate::sim::LightningArc { x0: mx, y0: my, x1: tx, y1: ty, life: 0.22, intensity: 1.0 });
-                        self.apply_damage(tid, Some(owner), 16.0 * pwr);
+                        self.apply_damage(tid, Some(owner), 16.0 * dmg_pwr);
                     }
-                    self.trigger_lightning_strike(x, y, 30.0 * pwr, Some(owner));
+                    self.trigger_lightning_strike(x, y, 30.0 * dmg_pwr, Some(owner));
                 }
                 Rune::Earth => {
                     if seg.delivery == Some(Rune::SelfCast) {
@@ -1259,7 +1322,7 @@ x,
                         }
                     }
                     for tid in self.targets_in_radius(x, y, rad * 1.75, owner, direct_target) {
-                        total_elem_dmg += self.apply_damage(tid, Some(owner), 8.0 * pwr);
+                        total_elem_dmg += self.apply_damage(tid, Some(owner), 8.0 * dmg_pwr);
                         if let Some(m) = self.mages.get_mut(tid) {
                             // Shield only dampens knockback to 0.35x instead of zeroing it!
                             let kb = if m.statuses.shield_hp > 0.0 { 0.35 } else { 1.0 };
@@ -1297,10 +1360,10 @@ x,
                         );
                     }
                     for tid in self.targets_in_radius(x, y, rad, owner, direct_target) {
-                        total_elem_dmg += self.apply_damage(tid, Some(owner), 22.0 * pwr);
+                        total_elem_dmg += self.apply_damage(tid, Some(owner), 22.0 * dmg_pwr);
                         if let Some(m) = self.mages.get_mut(tid) {
                             m.statuses.shield_hp = (m.statuses.shield_hp - 50.0 * pwr).max(0.0);
-                            if m.statuses.cleanse_immunity <= 0.0 {
+                            if m.statuses.cleanse_immunity <= 0.0 && m.statuses.shield_hp <= 0.0 {
                                 m.statuses.corroded = m.statuses.corroded.max(5.0 * dur);
                             }
                         }
@@ -1327,7 +1390,7 @@ x,
                     }
                     for tid in self.targets_in_radius(x, y, rad, owner, direct_target) {
                         let shrapnel_bonus = if destroyed > 0 { 8.0 } else { 0.0 };
-                        total_elem_dmg += self.apply_damage(tid, Some(owner), 28.0 * pwr + shrapnel_bonus);
+                        total_elem_dmg += self.apply_damage(tid, Some(owner), (28.0 + shrapnel_bonus) * dmg_pwr);
                     }
                 }
                 Rune::ForcePush => {
@@ -1338,7 +1401,7 @@ x,
                         }
                     } else {
                         for tid in self.targets_in_radius(x, y, rad * 1.55, owner, direct_target) {
-                            total_elem_dmg += self.apply_damage(tid, Some(owner), 18.0 * pwr);
+                            total_elem_dmg += self.apply_damage(tid, Some(owner), 18.0 * dmg_pwr);
                             if let Some(m) = self.mages.get_mut(tid) {
                                 // Shield dampens knockback to 0.35x instead of blocking it!
                                 let kb = if m.statuses.shield_hp > 0.0 { 0.35 } else { 1.0 };
@@ -1381,18 +1444,48 @@ x,
                 }
                 Rune::Siphon => {
                     for tid in self.targets_in_radius(x, y, rad, owner, direct_target) {
-                        let dealt = self.apply_damage(tid, Some(owner), 18.0 * pwr);
+                        let dealt = self.apply_damage(tid, Some(owner), 18.0 * dmg_pwr);
                         if dealt > 0.0 {
                             self.apply_heal(owner, dealt * 0.45);
                         }
                     }
                 }
                 Rune::Shield => {
-                    if let Some(m) = self.mages.get_mut(owner) {
-                        let dur_cap = dur.min(1.35);
-                        m.statuses.shield_hp = (45.0 * pwr).min(85.0);
-                        m.statuses.shield_timer = (2.5 * dur_cap).min(3.4);
-                        m.statuses.shield_cd = m.statuses.shield_cd.max(5.5);
+                    if direct_target == Some(owner) || seg.delivery == Some(Rune::SelfCast) {
+                        if let Some(m) = self.mages.get_mut(owner) {
+                            let cap = if seg.amplify_count > 0 { 130.0 } else { 105.0 };
+                            let gain = 55.0 * pwr;
+                            let dur_sec = if seg.duration_count > 0 { 4.4 } else { 3.4 };
+                            m.statuses.shield_hp = (m.statuses.shield_hp + gain).min(cap);
+                            m.statuses.shield_timer = m.statuses.shield_timer.max(dur_sec);
+                            m.statuses.shield_cd = m.statuses.shield_cd.max(5.2);
+                        }
+                    } else if allow_leyline_spawn && seg.delivery != Some(Rune::Zone) {
+                        let life = 3.8 * dur.min(1.35);
+                        let barrier_hp = 110.0 * pwr;
+                        let bx = x.clamp(40.0, WORLD_W - 40.0);
+                        let by = y.clamp(40.0, WORLD_H - 40.0);
+                        self.zones.push(SpellZone {
+                            owner,
+                            x: bx,
+                            y: by,
+                            radius: 72.0 * seg.aoe_mult(),
+                            life,
+                            max_life: life,
+                            tick_timer: 0.45,
+                            segment: seg.clone(),
+                            tail_segments: Vec::new(),
+                            color: [0.35, 0.88, 1.0],
+                            cast_seq: self.active_cast_seq,
+                            is_leyline: false,
+                            is_barrier: true,
+                            barrier_hp,
+                            barrier_max_hp: barrier_hp,
+                        });
+                        if let Some(m) = self.mages.get_mut(owner) {
+                            m.statuses.shield_cd = m.statuses.shield_cd.max(5.2);
+                        }
+                        self.push_popup(bx, by - 44.0, "BARRIER DOME!", [0.42, 0.90, 1.0], 1.12);
                     }
                 }
                 Rune::Reflect => {
@@ -1549,6 +1642,9 @@ x,
                             color: [0.45, 0.92, 1.0],
                             cast_seq: self.active_cast_seq,
                             is_leyline: true,
+                            is_barrier: false,
+                            barrier_hp: 0.0,
+                            barrier_max_hp: 0.0,
                         });
                         if let Some(m) = self.mages.get_mut(owner) {
                             m.statuses.mana_font_cd = m.statuses.mana_font_cd.max(8.5);
@@ -2000,10 +2096,24 @@ x,
                 self.zones[zi].tick_timer -= FIXED_DT;
                 if self.zones[zi].tick_timer <= 0.0 {
                     self.zones[zi].tick_timer = 0.45;
-                    zone_ticks.push(self.zones[zi].clone());
+                    if !self.zones[zi].is_barrier
+                        || self.zones[zi].segment.effects.iter().any(|&e| e != Rune::Shield)
+                    {
+                        zone_ticks.push(self.zones[zi].clone());
+                    }
                 }
-                if self.zones[zi].life <= 0.0 {
+                let barrier_broken = self.zones[zi].is_barrier && self.zones[zi].barrier_hp <= 0.0;
+                if self.zones[zi].life <= 0.0 || barrier_broken {
                     let z = self.zones.swap_remove(zi);
+                    if barrier_broken && self.record_visual_events {
+                        self.clash_flashes.push(ClashFlash {
+                            x: z.x,
+                            y: z.y,
+                            radius: z.radius * 0.85,
+                            color: [0.42, 0.90, 1.0],
+                            life: 0.28,
+                        });
+                    }
                     zone_expires.push(z);
                 } else {
                     zi += 1;
@@ -2170,6 +2280,48 @@ x,
                     self.apply_segment_effects_inner(p.owner, &p.segment, p.x, p.y, 0.0, 0.0, None, p.power_bonus * 0.4, false);
                     self.active_cast_seq = 0;
                 }
+            }
+
+            // Enemy BarrierDome interception (physically stops enemy projectiles & absorbs damage!)
+            let mut blocked_by_barrier = false;
+            for z in &mut self.zones {
+                if !z.is_barrier || z.barrier_hp <= 0.0 || z.owner == p.owner {
+                    continue;
+                }
+                let bdx = p.x - z.x;
+                let bdy = p.y - z.y;
+                let br = z.radius + p.radius;
+                if bdx * bdx + bdy * bdy <= br * br {
+                    let est_dmg = (24.0 * p.segment.power_mult() * p.power_bonus).clamp(12.0, 65.0);
+                    z.barrier_hp = (z.barrier_hp - est_dmg).max(0.0);
+                    blocked_by_barrier = true;
+                    break;
+                }
+            }
+            if blocked_by_barrier {
+                for k in 0..6 {
+                    let a = (k as f32) * std::f32::consts::TAU / 6.0;
+                    self.fields.spawn_particle(
+                        p.x,
+                        p.y,
+                        a.cos() * 160.0 - p.vx * 0.2,
+                        a.sin() * 160.0 - p.vy * 0.2,
+                        0.38,
+                        ParticleKind::Spark,
+                        -1,
+                    );
+                }
+                if self.record_visual_events {
+                    self.clash_flashes.push(ClashFlash {
+                        x: p.x,
+                        y: p.y,
+                        radius: 26.0,
+                        color: [0.42, 0.90, 1.0],
+                        life: 0.22,
+                    });
+                }
+                self.projectiles.swap_remove(pi);
+                continue;
             }
 
             // Mage hit / Reflect check

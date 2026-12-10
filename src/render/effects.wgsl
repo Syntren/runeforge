@@ -579,6 +579,20 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(col * 1.25, (0.34 + edge * 0.52 + glint * 0.35) * in.color_a.a);
     }
 
+    if (sub == 9u) {
+        // BarrierDome: translucent hexagonal energy dome that dims as barrier_hp drops
+        if (r > 1.0) { discard; }
+        let rim = smoothstep(0.08, 0.0, abs(r - 0.94));
+        let inner_ring = smoothstep(0.05, 0.0, abs(r - 0.84)) * 0.45;
+        let gp = in.uv * 6.4;
+        let hex_line = smoothstep(0.39, 0.48, hex_dist(fract(gp) - vec2<f32>(0.5, 0.5)));
+        let pulse = 0.88 + 0.12 * sin(cam.time * 4.5 + r * 6.0);
+        let fill = (0.10 + hex_line * 0.34) * smoothstep(1.0, 0.45, r) * pulse;
+        let a = clamp(rim * 0.95 + inner_ring + fill, 0.0, 1.0) * in.color_a.a;
+        let col = mix(in.color_a.rgb, in.color_b.rgb, clamp(rim * 0.65 + hex_line * 0.25, 0.0, 1.0));
+        return vec4<f32>(col * (1.15 + rim * 1.15), a);
+    }
+
     // sub == 8: Informative Runic 2D Cursor Reticle
     if (r > 1.0) { discard; }
     let ring = smoothstep(0.11, 0.0, abs(r - 0.74));

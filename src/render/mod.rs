@@ -929,6 +929,22 @@ impl GpuState {
         };
 
         for z in &sim.zones {
+            if z.is_barrier {
+                let hp_frac = (z.barrier_hp / z.barrier_max_hp.max(1.0)).clamp(0.0, 1.0);
+                let alpha = 0.18 + 0.72 * hp_frac;
+                self.instances.push(InstanceGpu {
+                    pos: [z.x, z.y],
+                    size: [z.radius * 2.0, z.radius * 2.0],
+                    color_a: [z.color[0], z.color[1], z.color[2], alpha],
+                    color_b: [0.85, 0.97, 1.0, 1.0],
+                    rot: 0.0,
+                    kind: 14,
+                    aux: 9.0,
+                    _pad: 0.0,
+                });
+                push_light(z.x, z.y, z.radius * 1.85, 0.35 + 0.65 * hp_frac, z.color);
+                continue;
+            }
             self.instances.push(InstanceGpu {
                 pos: [z.x, z.y],
                 size: [z.radius * 2.0, z.radius * 2.0],
@@ -1511,7 +1527,7 @@ impl GpuState {
                 });
             }
             if m.statuses.shield_hp > 0.0 {
-                let sh_alpha = 0.30 + (m.statuses.shield_hp / 85.0).clamp(0.0, 1.0) * 0.55;
+                let sh_alpha = 0.28 + (m.statuses.shield_hp / 130.0).clamp(0.0, 1.0) * 0.58;
                 self.instances.push(InstanceGpu {
                     pos: [m.x, m.y - 2.0],
                     size: [78.0, 78.0],
@@ -2626,7 +2642,7 @@ impl ApplicationHandler for RuneForgeApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gpu.is_none() {
             let attrs = Window::default_attributes()
-                .with_title("RuneForge v3.4.0 — Ornate Staff & Rune Glyphs, 16-Rune Cap, ManaFont & SIMD Opt")
+                .with_title("RuneForge v3.4.1 — Fixed Sidebar, Anti-Oneshot Balance & Physical Shield")
                 .with_inner_size(LogicalSize::new(1440.0, 860.0));
             let window = Arc::new(
                 event_loop

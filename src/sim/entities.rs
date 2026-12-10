@@ -25,6 +25,8 @@ pub struct StatusEffects {
     pub shield_timer: f32,
     #[serde(default)]
     pub shield_cd: f32,
+    #[serde(default)]
+    pub shield_break_iframe: f32,
     pub reflect_timer: f32,
     #[serde(default)]
     pub reflect_cd: f32,
@@ -58,6 +60,7 @@ impl StatusEffects {
             self.shield_hp = 0.0;
         }
         self.shield_cd = (self.shield_cd - dt).max(0.0);
+        self.shield_break_iframe = (self.shield_break_iframe - dt).max(0.0);
         self.reflect_timer = (self.reflect_timer - dt).max(0.0);
         self.reflect_cd = (self.reflect_cd - dt).max(0.0);
         self.dodge_timer = (self.dodge_timer - dt).max(0.0);
@@ -212,6 +215,11 @@ pub struct MageState {
     pub counted_hit_seq: u32,
     pub last_hit_by: Option<usize>,
     pub last_knockback_time: f32,
+    // Anti-oneshot per-cast / short-window burst compression (v3.4.1)
+    pub burst_cast_seq: u32,
+    pub burst_attacker: Option<usize>,
+    pub burst_window_dmg: f32,
+    pub burst_window_timer: f32,
     pub stuck_timer: f32,
     pub last_x: f32,
     pub unstuck_dir: i8,
@@ -267,6 +275,10 @@ impl MageState {
             counted_hit_seq: 0,
             last_hit_by: None,
             last_knockback_time: -10.0,
+            burst_cast_seq: 0,
+            burst_attacker: None,
+            burst_window_dmg: 0.0,
+            burst_window_timer: 0.0,
             stuck_timer: 0.0,
             last_x: x,
             unstuck_dir: 0,

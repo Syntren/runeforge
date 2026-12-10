@@ -9,8 +9,9 @@ pub use entities::{
     MAGE_MAX_MANA, MAGE_RADIUS, MANA_REGEN_AIR, MANA_REGEN_GROUND,
 };
 pub use fields::{
-    ElementalFields, LightningArc, Particle, ParticleKind, TimeOfDay, Weather, FIELD_CELL, FIELD_H,
-    FIELD_W, MAX_PARTICLES,
+    ElementalFields, LightningArc, Particle, ParticleKind, ShieldDome, TimeOfDay, Weather,
+    DOME_HIT_ACID, DOME_HIT_BFIRE, DOME_HIT_FIRE, DOME_HIT_LAVA, FIELD_CELL, FIELD_H, FIELD_W,
+    MAX_PARTICLES,
 };
 pub use spells::{
     BeamEvent, ClashFlash, CombatEvent, DelayedSegment, MandalaEvent, Projectile, ProjectileKind,
@@ -331,24 +332,69 @@ impl SimState {
         raw_damage: f32,
     ) -> f32 {
         let mult = self.damage_multiplier();
+        let active_seq = self.active_cast_seq;
         let Some(target) = self.mages.get_mut(target_id) else {
             return 0.0;
         };
-        if !target.alive || target.statuses.dodge_timer > 0.0 {
+        if !target.alive
+            || target.statuses.dodge_timer > 0.0
+            || target.statuses.shield_break_iframe > 0.0
+        {
             return 0.0;
         }
         let mut dmg = raw_damage * mult;
         if target.statuses.corroded > 0.0 {
             dmg *= 1.35;
         }
+
+        // Per-Cast / Short-Window Burst Compression (v3.4.1):
+        // 0..90 HP passes 1:1; >90 HP compressed at 0.35x with hard 150 HP cap per cast/0.35s window.
+        if let Some(att) = attacker_id {
+            if att != target_id && dmg > 0.0 {
+                let same_burst = (active_seq != 0
+                    && target.burst_cast_seq == active_seq
+                    && target.burst_attacker == Some(att))
+                    || (target.burst_window_timer > 0.0 && target.burst_attacker == Some(att));
+                if !same_burst {
+                    target.burst_window_dmg = 0.0;
+                    target.burst_cast_seq = active_seq;
+                    target.burst_attacker = Some(att);
+                } else if active_seq != 0 {
+                    target.burst_cast_seq = active_seq;
+                }
+                target.burst_window_timer = 0.35;
+
+                let prev = target.burst_window_dmg;
+                let linear_rem = (90.0 - prev).max(0.0);
+                let linear_part = dmg.min(linear_rem);
+                let excess = (dmg - linear_part).max(0.0);
+                let compressed = linear_part + excess * 0.35;
+                let cap_rem = (150.0 - prev).max(0.0);
+                dmg = compressed.min(cap_rem);
+                target.burst_window_dmg = prev + dmg;
+            }
+        }
+
+        // Physical Shield absorption + Shield-Gating (prevents oneshots when shield_hp >= 15 before hit)
+        let mut shield_broken = false;
         if target.statuses.shield_hp > 0.0 {
-            let absorbed = target.statuses.shield_hp.min(dmg);
+            let prev_shield = target.statuses.shield_hp;
+            let absorbed = prev_shield.min(dmg);
             target.statuses.shield_hp -= absorbed;
             dmg -= absorbed;
+            if target.statuses.shield_hp <= 0.0 && prev_shield >= 15.0 {
+                target.statuses.shield_hp = 0.0;
+                target.statuses.shield_timer = 0.0;
+                dmg *= 0.15;
+                target.statuses.shield_break_iframe = 0.20;
+                shield_broken = true;
+            }
         }
+
         target.hp = (target.hp - dmg).max(0.0);
         target.damage_taken += dmg;
-        let (tx, ty) = (target.x, target.y - 34.0);
+        let (mx, my) = (target.x, target.y);
+        let (tx, ty) = (mx, my - 34.0);
         if let Some(att) = attacker_id {
             if att != target_id {
                 target.last_hit_by = Some(att);
@@ -372,6 +418,23 @@ impl SimState {
                     }
                 }
             }
+        }
+        if shield_broken && self.record_visual_events {
+            self.clash_flashes.push(ClashFlash {
+                x: mx,
+                y: my,
+                radius: 48.0,
+                color: [1.0, 0.90, 0.45],
+                life: 0.30,
+            });
+            self.push_popup(mx, my - 46.0, "SHIELD BREAK!", [1.0, 0.92, 0.42], 1.28);
+            let tname = self
+                .mages
+                .get(target_id)
+                .map(|m| m.name.clone())
+                .unwrap_or_else(|| format!("M{}", target_id + 1));
+            self.push_event(format!("{tname} SHIELD BREAK!"), [1.0, 0.88, 0.40]);
+            self.add_shake(7.0);
         }
         if self.record_visual_events && dmg >= 2.0 {
             if dmg >= 45.0 {
@@ -579,10 +642,50 @@ impl SimState {
         }
 
         self.fields.step_fields(FIXED_DT, self.weather, self.time);
-        self.fields.step_particles(FIXED_DT, &mut self.terrain);
+
+        // Zero-alloc stack array of active personal Shield domes + BarrierDome zones (early-outs when empty!)
+        let mut domes = [ShieldDome { x: 0.0, y: 0.0, radius: 0.0 }; 12];
+        let mut dome_mage_map = [usize::MAX; 12];
+        let mut dome_count = 0usize;
+        for m in &self.mages {
+            if m.alive && m.statuses.shield_hp > 0.0 && dome_count < domes.len() {
+                domes[dome_count] = ShieldDome {
+                    x: m.x,
+                    y: m.y,
+                    radius: MAGE_RADIUS + 14.0,
+                };
+                dome_mage_map[dome_count] = m.id;
+                dome_count += 1;
+            }
+        }
+        for z in &self.zones {
+            if z.is_barrier && z.barrier_hp > 0.0 && dome_count < domes.len() {
+                domes[dome_count] = ShieldDome {
+                    x: z.x,
+                    y: z.y,
+                    radius: z.radius,
+                };
+                dome_count += 1;
+            }
+        }
+        let mut dome_hits = [0u8; 12];
+        self.fields.step_particles_with_domes(
+            FIXED_DT,
+            &mut self.terrain,
+            &domes[..dome_count],
+            &mut dome_hits[..dome_count],
+        );
+        let mut mage_dome_hits = [0u8; 4];
+        for di in 0..dome_count {
+            let mid = dome_mage_map[di];
+            if mid < 4 {
+                mage_dome_hits[mid] |= dome_hits[di];
+            }
+        }
+
         self.step_gravity_wells();
         self.step_boulders();
-        self.step_mages(inputs);
+        self.step_mages(inputs, &mage_dome_hits);
 
         // Execute v3.0 single-hand 44-rune live weaving actions
         let max_len = self.max_live_buffer_len;
@@ -841,9 +944,71 @@ impl SimState {
                 b.on_ground_time = 0.0;
             }
 
-            let mut hit_mage = None;
+            // BarrierDome physical deflection for TerrainChunk
             let spd2 = b.vx * b.vx + b.vy * b.vy;
-            if spd2 > 11025.0 {
+            let mut bounced_by_barrier = false;
+            if spd2 > 2500.0 {
+                for z in &mut self.zones {
+                    if !z.is_barrier || z.barrier_hp <= 0.0 || z.owner == b.owner {
+                        continue;
+                    }
+                    let dx = b.x - z.x;
+                    let dy = b.y - z.y;
+                    let rad = z.radius + b.radius;
+                    let d2 = dx * dx + dy * dy;
+                    if d2 < rad * rad {
+                        let speed = spd2.sqrt();
+                        let (nx_b, ny_b) = if d2 > 1e-4 {
+                            let d = d2.sqrt();
+                            (dx / d, dy / d)
+                        } else {
+                            (-b.vx.signum(), -0.5)
+                        };
+                        b.x = (z.x + nx_b * (rad + 2.0)).clamp(b.radius, WORLD_W - b.radius);
+                        b.y = (z.y + ny_b * (rad + 2.0)).clamp(b.radius, WORLD_H - b.radius);
+                        let vn = b.vx * nx_b + b.vy * ny_b;
+                        if vn < 0.0 {
+                            b.vx = (b.vx - 1.85 * vn * nx_b) * 0.58;
+                            b.vy = (b.vy - 1.85 * vn * ny_b) * 0.58;
+                        } else {
+                            b.vx = nx_b * 160.0;
+                            b.vy = ny_b * 160.0 - 50.0;
+                        }
+                        let k_dmg = (speed * 0.09 * b.mass).clamp(12.0, 58.0);
+                        z.barrier_hp = (z.barrier_hp - k_dmg).max(0.0);
+                        b.hp -= 35.0;
+                        b.is_hurled = false;
+                        bounced_by_barrier = true;
+                        break;
+                    }
+                }
+            }
+            if bounced_by_barrier {
+                for k in 0..6 {
+                    let a = (k as f32) * std::f32::consts::TAU / 6.0;
+                    self.fields.spawn_particle(
+                        b.x,
+                        b.y,
+                        a.cos() * 190.0,
+                        a.sin() * 190.0 - 40.0,
+                        0.40,
+                        ParticleKind::Spark,
+                        -1,
+                    );
+                }
+                if self.record_visual_events {
+                    self.clash_flashes.push(ClashFlash {
+                        x: b.x,
+                        y: b.y,
+                        radius: 28.0,
+                        color: [0.42, 0.90, 1.0],
+                        life: 0.22,
+                    });
+                }
+            }
+
+            let mut hit_mage = None;
+            if !bounced_by_barrier && spd2 > 11025.0 {
                 let speed = spd2.sqrt();
                 for m in &self.mages {
                     if !m.alive || m.id == b.owner {
@@ -851,14 +1016,15 @@ impl SimState {
                     }
                     let dx = m.x - b.x;
                     let dy = m.y - b.y;
-                    let rad = MAGE_RADIUS + b.radius;
+                    let shield_extra = if m.statuses.shield_hp > 0.0 { 14.0 } else { 0.0 };
+                    let rad = MAGE_RADIUS + shield_extra + b.radius;
                     if dx * dx + dy * dy < rad * rad {
-                        hit_mage = Some((m.id, speed));
+                        hit_mage = Some((m.id, speed, m.statuses.shield_hp > 0.0));
                         break;
                     }
                 }
             }
-            if let Some((tid, speed)) = hit_mage {
+            if let Some((tid, speed, was_shielded)) = hit_mage {
                 let mult = if b.is_hurled { 1.25 } else { 1.0 };
                 let dmg = (speed * 0.09 * b.mass * mult).clamp(12.0, 62.0);
                 let att = (b.owner < self.mages.len()).then_some(b.owner);
@@ -868,14 +1034,55 @@ impl SimState {
                         self.mages[a_id].manip_hits += 1;
                     }
                 }
-                if let Some(m) = self.mages.get_mut(tid) {
+                if was_shielded {
+                    // Physical Shield dome bounces the TerrainChunk elastically back with sparks!
+                    if let Some(m) = self.mages.get_mut(tid) {
+                        let dx = b.x - m.x;
+                        let dy = b.y - m.y;
+                        let d2 = dx * dx + dy * dy;
+                        let (nx_b, ny_b) = if d2 > 1e-4 {
+                            let d = d2.sqrt();
+                            (dx / d, dy / d)
+                        } else {
+                            (-b.vx.signum(), -0.5)
+                        };
+                        let push_r = MAGE_RADIUS + 14.0 + b.radius + 2.0;
+                        b.x = (m.x + nx_b * push_r).clamp(b.radius, WORLD_W - b.radius);
+                        b.y = (m.y + ny_b * push_r).clamp(b.radius, WORLD_H - b.radius);
+                        let vn = b.vx * nx_b + b.vy * ny_b;
+                        if vn < 0.0 {
+                            b.vx = (b.vx - 1.85 * vn * nx_b) * 0.60;
+                            b.vy = (b.vy - 1.85 * vn * ny_b) * 0.60;
+                        } else {
+                            b.vx = nx_b * 180.0;
+                            b.vy = ny_b * 180.0 - 60.0;
+                        }
+                        m.vx += -nx_b * 65.0;
+                        m.vy += -ny_b * 40.0 - 35.0;
+                        m.last_knockback_time = self.time;
+                    }
+                    for k in 0..7 {
+                        let a = (k as f32) * std::f32::consts::TAU / 7.0;
+                        self.fields.spawn_particle(
+                            b.x,
+                            b.y,
+                            a.cos() * 210.0,
+                            a.sin() * 210.0 - 45.0,
+                            0.42,
+                            ParticleKind::Spark,
+                            -1,
+                        );
+                    }
+                } else if let Some(m) = self.mages.get_mut(tid) {
                     m.vx += b.vx * 0.65;
                     m.vy += b.vy * 0.42 - 125.0;
                     m.last_knockback_time = self.time;
-                    if b.material == Material::Ice || b.is_ice {
-                        m.statuses.frozen = m.statuses.frozen.max(0.8);
-                    } else if b.is_magma {
-                        m.statuses.burning = m.statuses.burning.max(3.5);
+                    if m.statuses.shield_hp <= 0.0 {
+                        if b.material == Material::Ice || b.is_ice {
+                            m.statuses.frozen = m.statuses.frozen.max(0.8);
+                        } else if b.is_magma {
+                            m.statuses.burning = m.statuses.burning.max(3.5);
+                        }
                     }
                 }
                 b.hp -= 35.0;
@@ -892,7 +1099,7 @@ impl SimState {
         }
     }
 
-    fn step_mages(&mut self, inputs: &[MageInput]) {
+    fn step_mages(&mut self, inputs: &[MageInput], mage_dome_hits: &[u8; 4]) {
         let mut dot_damage: Vec<(usize, Option<usize>, f32)> = Vec::new();
         let mut wall_slams: Vec<(usize, Option<usize>, f32, f32, f32)> = Vec::new();
         let now = self.time;
@@ -913,8 +1120,17 @@ impl SimState {
             let bfire_d = self.fields.blue_fire_density[fidx];
             let wet_here = water_d > 0;
 
+            let dome_hit = if idx < 4 { mage_dome_hits[idx] } else { 0 };
             let m = &mut self.mages[idx];
             m.statuses.tick(FIXED_DT);
+            if m.burst_window_timer > 0.0 {
+                m.burst_window_timer = (m.burst_window_timer - FIXED_DT).max(0.0);
+                if m.burst_window_timer <= 0.0 {
+                    m.burst_window_dmg = 0.0;
+                    m.burst_cast_seq = 0;
+                    m.burst_attacker = None;
+                }
+            }
             for cd in &mut m.cooldowns {
                 *cd = (*cd - FIXED_DT).max(0.0);
             }
@@ -927,37 +1143,52 @@ impl SimState {
 
             m.steer_cursor_toward_clamped(inp.aim_target_x, inp.aim_target_y, FIXED_DT, max_cursor_y);
 
-            if wet_here && m.statuses.cleanse_immunity <= 0.0 {
-                m.statuses.wet = m.statuses.wet.max(3.5);
-                m.statuses.burning = 0.0;
-            }
-            if acid_d > 0 {
-                dot_damage.push((idx, m.last_hit_by, 18.0 * FIXED_DT));
-                m.statuses.shield_hp = (m.statuses.shield_hp - 35.0 * FIXED_DT).max(0.0);
-                if m.statuses.cleanse_immunity <= 0.0 {
-                    m.statuses.corroded = m.statuses.corroded.max(3.5);
+            if m.statuses.shield_hp > 0.0 {
+                // Physical Shield blocks Wet/Burning/Frozen/Corroded and absorbs environmental hazards first:
+                // 0.0x for Water, 0.6x for Fire/BlueFire/Lava, 1.4x for Acid (shield counter).
+                if acid_d > 0 || (dome_hit & DOME_HIT_ACID) != 0 {
+                    m.statuses.shield_hp = (m.statuses.shield_hp - (18.0 * 1.4) * FIXED_DT).max(0.0);
                 }
-            }
-            if lava_d > 0 {
-                dot_damage.push((idx, m.last_hit_by, 32.0 * FIXED_DT));
-                m.vy -= 140.0 * FIXED_DT;
-                if m.statuses.cleanse_immunity <= 0.0 {
-                    m.statuses.burning = m.statuses.burning.max(3.5);
+                if lava_d > 0 || (dome_hit & DOME_HIT_LAVA) != 0 {
+                    m.statuses.shield_hp = (m.statuses.shield_hp - (32.0 * 0.6) * FIXED_DT).max(0.0);
                 }
-            }
-            if bfire_d > 0 {
-                dot_damage.push((idx, m.last_hit_by, 34.0 * FIXED_DT));
-                m.vy -= 180.0 * FIXED_DT;
-                if m.statuses.cleanse_immunity <= 0.0 {
-                    m.statuses.burning = m.statuses.burning.max(3.5);
+                if bfire_d > 0 || (dome_hit & DOME_HIT_BFIRE) != 0 {
+                    m.statuses.shield_hp = (m.statuses.shield_hp - (34.0 * 0.6) * FIXED_DT).max(0.0);
+                } else if fire_d > 0 || (dome_hit & DOME_HIT_FIRE) != 0 {
+                    m.statuses.shield_hp = (m.statuses.shield_hp - (16.0 * 0.6) * FIXED_DT).max(0.0);
                 }
-            } else if fire_d > 0 {
-                dot_damage.push((idx, m.last_hit_by, 16.0 * FIXED_DT));
-                if m.statuses.cleanse_immunity <= 0.0 {
-                    m.statuses.burning = m.statuses.burning.max(3.0);
+            } else {
+                if wet_here && m.statuses.cleanse_immunity <= 0.0 {
+                    m.statuses.wet = m.statuses.wet.max(3.5);
+                    m.statuses.burning = 0.0;
                 }
-            } else if local_temp > 260.0 && m.statuses.cleanse_immunity <= 0.0 {
-                m.statuses.burning = m.statuses.burning.max(2.0);
+                if acid_d > 0 {
+                    dot_damage.push((idx, m.last_hit_by, 18.0 * FIXED_DT));
+                    if m.statuses.cleanse_immunity <= 0.0 {
+                        m.statuses.corroded = m.statuses.corroded.max(3.5);
+                    }
+                }
+                if lava_d > 0 {
+                    dot_damage.push((idx, m.last_hit_by, 32.0 * FIXED_DT));
+                    m.vy -= 140.0 * FIXED_DT;
+                    if m.statuses.cleanse_immunity <= 0.0 {
+                        m.statuses.burning = m.statuses.burning.max(3.5);
+                    }
+                }
+                if bfire_d > 0 {
+                    dot_damage.push((idx, m.last_hit_by, 34.0 * FIXED_DT));
+                    m.vy -= 180.0 * FIXED_DT;
+                    if m.statuses.cleanse_immunity <= 0.0 {
+                        m.statuses.burning = m.statuses.burning.max(3.5);
+                    }
+                } else if fire_d > 0 {
+                    dot_damage.push((idx, m.last_hit_by, 16.0 * FIXED_DT));
+                    if m.statuses.cleanse_immunity <= 0.0 {
+                        m.statuses.burning = m.statuses.burning.max(3.0);
+                    }
+                } else if local_temp > 260.0 && m.statuses.cleanse_immunity <= 0.0 {
+                    m.statuses.burning = m.statuses.burning.max(2.0);
+                }
             }
             if m.statuses.burning > 0.0 {
                 dot_damage.push((idx, m.last_hit_by, 14.0 * FIXED_DT));
@@ -1221,17 +1452,19 @@ impl SimState {
                 m.vx += vx * push;
                 m.vy += vy * (push * 0.7) - 35.0;
                 m.last_knockback_time = self.time;
-                match kind {
-                    ParticleKind::Water => m.statuses.wet = m.statuses.wet.max(4.0),
-                    ParticleKind::IceShard => {
-                        m.statuses.chilled = m.statuses.chilled.max(3.0);
-                        m.statuses.frozen = m.statuses.frozen.max(0.45);
+                if m.statuses.shield_hp <= 0.0 && m.statuses.cleanse_immunity <= 0.0 {
+                    match kind {
+                        ParticleKind::Water => m.statuses.wet = m.statuses.wet.max(4.0),
+                        ParticleKind::IceShard => {
+                            m.statuses.chilled = m.statuses.chilled.max(3.0);
+                            m.statuses.frozen = m.statuses.frozen.max(0.45);
+                        }
+                        ParticleKind::Fire | ParticleKind::BlueFire | ParticleKind::Lava => {
+                            m.statuses.burning = m.statuses.burning.max(3.2)
+                        }
+                        ParticleKind::Acid => m.statuses.corroded = m.statuses.corroded.max(4.0),
+                        _ => {}
                     }
-                    ParticleKind::Fire | ParticleKind::BlueFire | ParticleKind::Lava => {
-                        m.statuses.burning = m.statuses.burning.max(3.2)
-                    }
-                    ParticleKind::Acid => m.statuses.corroded = m.statuses.corroded.max(4.0),
-                    _ => {}
                 }
             }
         }
@@ -1646,8 +1879,11 @@ mod tests {
             sim.step();
         }
         assert!(sim.mages[0].hp < hp0_before - 5.0, "Standing in Lava must deal direct HP damage");
-        assert!(sim.mages[1].statuses.shield_hp < 40.0, "Standing in Acid must corrode Shield HP");
-        assert!(sim.mages[1].statuses.corroded > 0.0, "Standing in Acid must apply Corroded");
+        assert!(sim.mages[1].statuses.shield_hp < 50.0, "Acid contact must corrode Shield HP");
+        assert!(
+            sim.mages[1].statuses.corroded == 0.0,
+            "Intact physical Shield must block Corroded status"
+        );
 
         // Verify water spread horizontally beyond single cell
         let mut min_wx = f32::MAX;
@@ -1936,5 +2172,243 @@ x: 1000.0, y: 700.0, vx: 200.0, vy: 0.0, radius: 18.0, mass: 2.0,
                 sim.mages[0].aim_y
             );
         }
+    }
+
+    #[test]
+    fn test_anti_oneshot_segment_diminishing_and_burst_cap() {
+        let mut sim = SimState::new(3411, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+        sim.max_live_buffer_len = crate::runes::MAX_SPELL_RUNES;
+        sim.mages[0].x = 1200.0;
+        sim.mages[0].y = 900.0;
+        sim.mages[1].x = 1360.0;
+        sim.mages[1].y = 900.0;
+        sim.mages[0].aim_x = sim.mages[1].x;
+        sim.mages[0].aim_y = sim.mages[1].y;
+        sim.mages[0].aim_angle = 0.0;
+        sim.mages[0].statuses.overcharge_timer = 8.0;
+        sim.mages[0].statuses.overcharge_max_bonus = 90.0;
+        sim.mages[0].mana = 240.0;
+
+        let nuke = [
+            Rune::Beam,
+            Rune::Amplify,
+            Rune::Fire,
+            Rune::Earth,
+            Rune::Chain,
+            Rune::Amplify,
+            Rune::Lightning,
+            Rune::OnHit,
+            Rune::Amplify,
+            Rune::Shatter,
+            Rune::OnHit,
+            Rune::Amplify,
+            Rune::Acid,
+        ];
+        let comp = crate::runes::compile_spell(&nuke).expect("4-segment nuke must compile");
+        assert_eq!(comp.segments.len(), 4);
+        assert!((comp.segments[0].segment_damage_mult() - 1.00).abs() < 1e-4);
+        assert!((comp.segments[1].segment_damage_mult() - 0.75).abs() < 1e-4);
+        assert!((comp.segments[2].segment_damage_mult() - 0.55).abs() < 1e-4);
+        assert!((comp.segments[3].segment_damage_mult() - 0.40).abs() < 1e-4);
+
+        let hp_before = sim.mages[1].hp;
+        for &r in &nuke {
+            sim.mages[0].rune_buf.channel_cd = 0;
+            assert!(sim.apply_live_rune_action(0, (r as u8) + 3, crate::runes::MAX_SPELL_RUNES));
+        }
+        assert!(sim.apply_live_rune_action(0, 1, crate::runes::MAX_SPELL_RUNES));
+        for _ in 0..8 {
+            sim.step();
+        }
+        let lost = hp_before - sim.mages[1].hp;
+        assert!(
+            sim.mages[1].alive && lost <= 155.0,
+            "Anti-oneshot burst compression must cap single 4-segment nuke well below 250 HP (lost={lost:.1}, hp={:.1})",
+            sim.mages[1].hp
+        );
+        assert!(
+            lost >= 55.0,
+            "4-segment nuke must still deal meaningful combo damage (lost={lost:.1})"
+        );
+    }
+
+    #[test]
+    fn test_physical_shield_blocks_chunks_fluids_statuses_and_gates_oneshot() {
+        let mut sim = SimState::new(3412, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+        sim.record_visual_events = true;
+        sim.mages[0].x = 1100.0;
+        sim.mages[0].y = 900.0;
+        sim.mages[1].x = 1320.0;
+        sim.mages[1].y = 900.0;
+
+        // 1. Cast Self -> Shield and verify v3.4.1 parameters (+55 HP, 3.4s, 5.2s cd)
+        for &r in &[Rune::SelfCast, Rune::Shield] {
+            sim.mages[1].rune_buf.channel_cd = 0;
+            assert!(sim.apply_live_rune_action(1, (r as u8) + 3, crate::runes::MAX_SPELL_RUNES));
+        }
+        assert!(sim.apply_live_rune_action(1, 1, crate::runes::MAX_SPELL_RUNES));
+        assert!(sim.mages[1].statuses.shield_hp >= 54.5);
+        assert!(sim.mages[1].statuses.shield_timer >= 3.35);
+        assert!(sim.mages[1].statuses.shield_cd >= 5.15);
+
+        // 2. Spawn Water, Lava, and Fire flying into shielded mage -> must be repelled outside r=32 px & block Wet/Burning!
+        let (mx, my) = (sim.mages[1].x, sim.mages[1].y);
+        for k in 0..9 {
+            let kind = match k % 3 {
+                0 => ParticleKind::Water,
+                1 => ParticleKind::Lava,
+                _ => ParticleKind::Fire,
+            };
+            sim.fields.spawn_particle(mx - 14.0, my - 4.0 + (k as f32), 260.0, 0.0, 5.0, kind, 0);
+        }
+        for _ in 0..4 {
+            sim.step();
+        }
+        let (mx_now, my_now) = (sim.mages[1].x, sim.mages[1].y);
+        for i in 0..sim.fields.particle_count() {
+            if matches!(
+                sim.fields.pkind[i],
+                ParticleKind::Water | ParticleKind::Lava | ParticleKind::Fire
+            ) {
+                let d = ((sim.fields.px[i] - mx_now).powi(2) + (sim.fields.py[i] - my_now).powi(2)).sqrt();
+                assert!(
+                    d >= 30.0,
+                    "Shield dome must physically repel fluid/fire particles outside r=32px, got dist={d:.1}"
+                );
+            }
+        }
+        assert_eq!(sim.mages[1].statuses.wet, 0.0, "Shield must block Wet status");
+        assert_eq!(sim.mages[1].statuses.burning, 0.0, "Shield must block Burning status");
+        assert_eq!(sim.mages[1].hp, MAGE_MAX_HP, "Shield must absorb environmental hazards without HP loss");
+
+        // 3. Throw a fast TerrainChunk at shielded mage -> must physically bounce back!
+        sim.mages[1].statuses.shield_hp = 80.0;
+        sim.mages[1].statuses.shield_timer = 3.4;
+        sim.boulders.push(TerrainChunk {
+            x: sim.mages[1].x - 36.0,
+            y: sim.mages[1].y,
+            vx: 480.0,
+            vy: 0.0,
+            half_w: 16.0,
+            half_h: 14.0,
+            radius: 16.0,
+            mass: 2.0,
+            material: Material::Stone,
+            angle: 0.0,
+            ang_vel: 2.0,
+            hp: 90.0,
+            max_hp: 90.0,
+            life: 4.0,
+            on_ground_time: 0.0,
+            owner: 0,
+            is_magma: false,
+            is_ice: false,
+            is_hurled: true,
+        });
+        sim.step();
+        assert!(!sim.boulders.is_empty());
+        assert!(
+            sim.boulders[0].vx < 0.0,
+            "Physical Shield must bounce TerrainChunk back, got vx={:.1}",
+            sim.boulders[0].vx
+        );
+        assert!(sim.mages[1].statuses.shield_hp < 80.0, "Shield must absorb boulder kinetic damage");
+
+        // 4. Shield-Gating: shield_hp >= 15 absorbs overflow of a massive 300 dmg hit + grants 0.20s i-frames!
+        sim.mages[1].statuses.shield_hp = 20.0;
+        sim.mages[1].statuses.shield_timer = 3.0;
+        sim.mages[1].hp = MAGE_MAX_HP;
+        sim.visual_events.clear();
+        let dealt = sim.apply_damage(1, None, 300.0);
+        assert_eq!(sim.mages[1].statuses.shield_hp, 0.0);
+        assert!(
+            sim.mages[1].statuses.shield_break_iframe >= 0.19,
+            "Shield break must grant 0.20s i-frames"
+        );
+        assert!(
+            dealt <= 45.0 && sim.mages[1].hp >= 205.0,
+            "Shield-Gating must cap 300 dmg overflow to <=15% (dealt={dealt:.1}, hp={:.1})",
+            sim.mages[1].hp
+        );
+        assert!(
+            sim.visual_events.iter().any(|e| matches!(e, VisualEvent::Popup { text, .. } if text == "SHIELD BREAK!")),
+            "Shield break must emit SHIELD BREAK! popup when record_visual_events is true"
+        );
+        assert_eq!(sim.apply_damage(1, Some(0), 100.0), 0.0);
+    }
+
+    #[test]
+    fn test_deployable_barrier_dome_blocks_projectiles_and_chunks() {
+        let mut sim = SimState::new(3413, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+        sim.mages[0].x = 1000.0;
+        sim.mages[0].y = 900.0;
+        sim.mages[1].x = 1360.0;
+        sim.mages[1].y = 900.0;
+        // Mage 1 deploys Zone -> Shield BarrierDome at (1200, 900) between them
+        sim.mages[1].aim_x = 1200.0;
+        sim.mages[1].aim_y = 900.0;
+        for &r in &[Rune::Zone, Rune::Shield] {
+            sim.mages[1].rune_buf.channel_cd = 0;
+            assert!(sim.apply_live_rune_action(1, (r as u8) + 3, crate::runes::MAX_SPELL_RUNES));
+        }
+        assert!(sim.apply_live_rune_action(1, 1, crate::runes::MAX_SPELL_RUNES));
+        assert_eq!(sim.zones.len(), 1);
+        assert!(sim.zones[0].is_barrier, "Zone -> Shield must create a BarrierDome");
+        let hp_dome_init = sim.zones[0].barrier_hp;
+        assert!((hp_dome_init - 110.0).abs() < 1.0);
+
+        // Mage 0 fires Bolt -> Fire straight at Mage 1 through the BarrierDome
+        sim.mages[0].aim_x = 1360.0;
+        sim.mages[0].aim_y = 900.0;
+        sim.mages[0].aim_angle = 0.0;
+        for &r in &[Rune::Bolt, Rune::Fire] {
+            sim.mages[0].rune_buf.channel_cd = 0;
+            assert!(sim.apply_live_rune_action(0, (r as u8) + 3, crate::runes::MAX_SPELL_RUNES));
+        }
+        assert!(sim.apply_live_rune_action(0, 1, crate::runes::MAX_SPELL_RUNES));
+        for _ in 0..25 {
+            sim.step();
+        }
+        assert_eq!(sim.mages[1].hp, MAGE_MAX_HP, "BarrierDome must block enemy Bolt projectile");
+        assert!(
+            sim.zones[0].barrier_hp < hp_dome_init,
+            "BarrierDome must absorb projectile damage into its barrier_hp"
+        );
+
+        // Mage 0 throws a TerrainChunk at the BarrierDome -> must bounce back!
+        let dome_hp_before_rock = sim.zones[0].barrier_hp;
+        sim.boulders.push(TerrainChunk {
+            x: 1120.0,
+            y: 900.0,
+            vx: 500.0,
+            vy: 0.0,
+            half_w: 16.0,
+            half_h: 14.0,
+            radius: 16.0,
+            mass: 2.0,
+            material: Material::Stone,
+            angle: 0.0,
+            ang_vel: 2.0,
+            hp: 90.0,
+            max_hp: 90.0,
+            life: 4.0,
+            on_ground_time: 0.0,
+            owner: 0,
+            is_magma: false,
+            is_ice: false,
+            is_hurled: true,
+        });
+        for _ in 0..4 {
+            sim.step();
+        }
+        assert!(
+            sim.boulders[0].vx < 0.0,
+            "BarrierDome must physically deflect TerrainChunk, got vx={:.1}",
+            sim.boulders[0].vx
+        );
+        assert!(
+            sim.zones[0].barrier_hp < dome_hp_before_rock,
+            "BarrierDome must lose HP when deflecting TerrainChunk"
+        );
     }
 }

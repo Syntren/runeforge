@@ -444,6 +444,8 @@ pub struct SpellSegment {
     pub duration_count: u8,
     #[serde(default)]
     pub warp_origin: bool,
+    #[serde(default)]
+    pub seg_idx: u8,
     pub effects: Vec<Rune>,
 }
 
@@ -467,6 +469,18 @@ impl SpellSegment {
     pub fn is_blue_fire(&self) -> bool {
         self.effects.contains(&Rune::Fire)
             && (self.amplify_count > 0 || self.effects.contains(&Rune::Wind))
+    }
+
+    /// Anti-oneshot diminishing damage multiplier for chained multi-segment spells (v3.4.1).
+    /// Statuses, AOE, knockback, and terrain destruction retain full strength.
+    #[inline]
+    pub fn segment_damage_mult(&self) -> f32 {
+        match self.seg_idx {
+            0 => 1.00,
+            1 => 0.75,
+            2 => 0.55,
+            _ => 0.40,
+        }
     }
 }
 
@@ -599,6 +613,7 @@ pub fn compile_spell(runes: &[Rune]) -> Result<CompiledSpell, GrammarError> {
         heavy_arc: false,
         duration_count: 0,
         warp_origin: false,
+        seg_idx: 0,
         effects: Vec::new(),
     };
     let mut has_warp_mod = false;
@@ -659,6 +674,7 @@ pub fn compile_spell(runes: &[Rune]) -> Result<CompiledSpell, GrammarError> {
                     heavy_arc: false,
                     duration_count: 0,
                     warp_origin: false,
+                    seg_idx: segments.len() as u8,
                     effects: Vec::new(),
                 };
             }

@@ -50,6 +50,18 @@ pub struct Particle {
     pub owner: i8, // -1 = environment
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct ShieldDome {
+    pub x: f32,
+    pub y: f32,
+    pub radius: f32,
+}
+
+pub const DOME_HIT_ACID: u8 = 1;
+pub const DOME_HIT_LAVA: u8 = 2;
+pub const DOME_HIT_FIRE: u8 = 4;
+pub const DOME_HIT_BFIRE: u8 = 8;
+
 #[derive(Debug, Clone)]
 pub struct LightningArc {
     pub x0: f32,
@@ -357,6 +369,18 @@ impl ElementalFields {
 
     /// Steps all elemental particles, liquid flow, and phase transitions (Fire+Water->Steam, Water+Ice->Ice, Lava+Water->Stone+Steam, Acid->Corrode).
     pub fn step_particles(&mut self, dt: f32, terrain: &mut TerrainGrid) {
+        self.step_particles_with_domes(dt, terrain, &[], &mut []);
+    }
+
+    /// Zero-alloc particle step with optional physical ShieldDome / BarrierDome deflection (early-outs when `domes` is empty).
+    pub fn step_particles_with_domes(
+        &mut self,
+        dt: f32,
+        terrain: &mut TerrainGrid,
+        domes: &[ShieldDome],
+        dome_hits: &mut [u8],
+    ) {
+        let has_domes = !domes.is_empty();
         const F_FIRE: u8 = 1;
         const F_BLUE: u8 = 2;
         const F_WATER: u8 = 4;
@@ -646,6 +670,52 @@ impl ElementalFields {
             } else {
                 x = nx;
                 y = ny;
+            }
+
+            if has_domes
+                && matches!(
+                    kind,
+                    ParticleKind::Water
+                        | ParticleKind::Acid
+                        | ParticleKind::Lava
+                        | ParticleKind::Fire
+                        | ParticleKind::BlueFire
+                        | ParticleKind::IceShard
+                        | ParticleKind::Debris
+                )
+            {
+                for (di, dome) in domes.iter().enumerate() {
+                    let dx = x - dome.x;
+                    let dy = y - dome.y;
+                    let d2 = dx * dx + dy * dy;
+                    let r2 = dome.radius * dome.radius;
+                    if d2 < r2 {
+                        if di < dome_hits.len() {
+                            match kind {
+                                ParticleKind::Acid => dome_hits[di] |= DOME_HIT_ACID,
+                                ParticleKind::Lava => dome_hits[di] |= DOME_HIT_LAVA,
+                                ParticleKind::Fire => dome_hits[di] |= DOME_HIT_FIRE,
+                                ParticleKind::BlueFire => dome_hits[di] |= DOME_HIT_BFIRE,
+                                _ => {}
+                            }
+                        }
+                        let (nx_d, ny_d) = if d2 > 1e-4 {
+                            let d = d2.sqrt();
+                            (dx / d, dy / d)
+                        } else {
+                            (0.0, -1.0)
+                        };
+                        x = (dome.x + nx_d * (dome.radius + 1.5)).clamp(1.0, WORLD_W - 2.0);
+                        y = (dome.y + ny_d * (dome.radius + 1.5)).clamp(1.0, WORLD_H - 2.0);
+                        let vn = vx * nx_d + vy * ny_d;
+                        if vn < 0.0 {
+                            vx -= 1.65 * vn * nx_d;
+                            vy -= 1.65 * vn * ny_d;
+                        }
+                        vx += nx_d * 65.0;
+                        vy += ny_d * 65.0;
+                    }
+                }
             }
 
             self.px[i] = x;

@@ -365,3 +365,31 @@ Measured on the target workstation (`RUSTFLAGS="-C target-cpu=native" cargo buil
 - **Per-phase profile (`400` ticks, `4` mages)**: `gru_and_heads_fwd` `0.0879 ms` (`31.7%`), `particles_physics` `0.0823 ms` (`29.8%`), `spatial_grid_build` `0.0680 ms` (`24.6%`), `terrain_grid` `0.0166 ms` (`6.0%`), `spatial_encoder_fwd` `0.0114 ms` (`4.1%`), `fluid_wind_fields` `0.0103 ms` (`3.7%`), `grammar_masking` `0.0002 ms` (`0.1%`).
 - **`v45` Checkpoint Compatibility (`--eval models/autosave_latest.rfv2`, `0.20 s`)**: Loaded `Gen 96348` (`552,384,556` steps, `Sim 106d 13h`) cleanly — `SenseiWR_40 = 85.0%` (`Left 90.0% | Right 80.0%`, `T1 80% / T2 80% / T3 90% / T4 90%`, `Elo 1572.1`, `Mean Dmg Dealt/Tk 215.5 / 16.8`).
 - **Verification**: `80/80` unit & GPU/Golden-Trace tests passed (`1.04s`), `0` compiler warnings, `0` `unsafe` blocks in `src/`, GUI smoke test (`timeout 4 ./target/release/runeforge`, exit code `124`).
+
+---
+
+## 17. v3.7.0 Release Benchmarks (`84` Runes, `v46` Upgraded Vision, `83/83` Tests, `0` Warnings, `0` `unsafe`)
+
+Measured on the target workstation (`RUSTFLAGS="-C target-cpu=native" cargo build --release`, `./target/release/runeforge --bench --runs 5`, fixed `seed = 42`, `CHECKPOINT_VERSION_V2 = 46`, `RUNE_COUNT = 84`, `RUNE_ACTION_COUNT = 87`, `FIELD_ENT = 10×10`, `CORE_SCALAR_DIM = 72`, `SCALAR_OBS_DIM = 356`, `FUSED_IN_DIM = 400`, `CRITIC_FUSED_IN_DIM = 418`):
+
+### 17.1 Hardware & Kernel Microbenchmarks (`--bench --runs 5`, v3.7.0 vs v3.6.0)
+
+| Benchmark | v3.6.0 Median | v3.7.0 Median | v3.7.0 p95 | v3.7.0 Throughput | Delta vs v3.6.0 |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`Arena_Chaos_4M`** (`4000 ticks`) | `116.20 ms` | **`119.02 ms`** | `119.97 ms` | `33,609 steps/s` | `+2.4%` (`+15` Mythic runes) |
+| **`Elemental_Stress`** (`3000 ticks`) | `186.02 ms` | **`154.78 ms`** | `158.30 ms` | **`19,382 steps/s`** | **`-16.8%` faster** |
+| **`Parallel_Rollout_Bo3`** (`2000 steps`) | `107.08 ms` | **`77.34 ms`** | `184.22 ms` | **`25,860 steps/s`** | **`-27.8%` faster** |
+| **`PPO_Update_v2`** (`8192 trans`) | `299.86 ms` | **`289.56 ms`** | `299.81 ms` | `289.56 ms/update` | **`-3.4%` faster** |
+
+- **Per-phase profile (`400` ticks, `4` mages)**: `gru_and_heads_fwd` `0.0801 ms` (`33.4%`), `particles_physics` `0.0706 ms` (`29.4%`), `spatial_grid_build` `0.0571 ms` (`23.8%`), `terrain_grid` `0.0145 ms` (`6.1%`), `spatial_encoder_fwd` `0.0097 ms` (`4.0%`), `fluid_wind_fields` `0.0076 ms` (`3.2%`), `grammar_masking` `0.0003 ms` (`0.1%`).
+
+### 17.2 Real `v45 -> v46` Checkpoint Migration & Double Verification
+
+- **Migration (`--migrate-v45 models/autosave_latest.rfv2 models/legend_v370_migrated.rfv2`, `0.41 s`)**: Migrated `4` agents + `24` HoF policies (`313,405 -> 320,164` params/agent, `8,775,340` v45 params preserved bit-exact; `FieldEnc 7->10` & `fc_fused +12` zero-initialized; `Gen 96348`, `SimTime 106d 13h`, `TopElo 1572.1`, `Tier T4`, `MaxRunes 16`).
+- **Pre-Train `--eval models/legend_v370_migrated.rfv2` (`0.20 s`)**: `SenseiWR_40 = 82.5%` (`Left 85.0% | Right 80.0%`, `T1 80% / T2 80% / T3 90% / T4 80%`, `Elo 1572.1`, `Mean Dmg Dealt/Tk 215.3 / 24.9`, `aim_err = 0.0°`).
+- **2-Min Post-Migration `--train --resume models/legend_v370_migrated.rfv2 --bc-steps 0 --minutes 2 --profile-train --save /tmp/v370_migrated_2m.rfv2`**:
+  - `278` PPO updates in `120.13 s` (`Gen 96348 -> 96626`, `553,981,700` steps, `Sim 106d 20h 46m`), **`43,042 agent_steps/s`** active (`14,352 arena_steps/s`) / `39,872 agent_steps/s` e2e, `0` NaN.
+  - Balanced multi-map/multi-mode rotation (`2,624` rounds): Modes `1v1 31% | 2v2 41% | FFA 28%`, Biomes `Spire 21% | Magma 19% | Temple 20% | Sky 20% | Vault 20%`.
+  - Timing breakdown (`111,282.4 ms` active): `sim_step 36.9%`, `ppo_backward_and_optim 35.2%`, `policy_forward_rollout 18.9%`, `obs_and_spatial_grid 7.9%`, `sensei_eval_overhead 0.6%`, `checkpoint_compress_io 0.4%`.
+- **Post-2m `--eval /tmp/v370_migrated_2m.rfv2` (`0.24 s`)**: **`SenseiWR_40 = 85.0%`** (`Left 90.0% | Right 80.0%`, `T1 80% / T2 90% / T3 80% / T4 90%`, `Elo 1522.6`, `Mean Dmg Dealt/Tk 238.6 / 26.0`, `aim_err = 0.0°`).
+- **Verification**: `83/83` unit, Golden-Trace & GPU WGSL validation tests passed (`1.73 s`), `0` compiler warnings, `0` `unsafe` blocks in `src/`, GUI smoke test (`timeout 4 ./target/release/runeforge`, `GUI_EXIT = 124`).

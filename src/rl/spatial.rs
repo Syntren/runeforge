@@ -21,20 +21,23 @@ pub const GLOBAL_FLAT: usize = GLOBAL_CH * GLOBAL_H * GLOBAL_W; // 768
 pub const SPATIAL_POOL_DIM: usize = 624;
 
 pub const RUNE_BUF_SLOTS: usize = 16;
-pub const RUNE_VOCAB_SIZE: usize = 70; // 0 = Empty, 1..69 = Rune as u8 + 1
+pub const RUNE_VOCAB_SIZE: usize = 85; // 0 = Empty, 1..84 = Rune as u8 + 1
 
 pub const MAX_OBS_PROJ: usize = 8;
 pub const PROJ_STRIDE: usize = 8;
-pub const MAX_OBS_FIELD_ENT: usize = 4;
-pub const FIELD_ENT_STRIDE: usize = 7;
+pub const MAX_OBS_FIELD_ENT: usize = 10;
+pub const FIELD_ENT_STRIDE: usize = 10;
 
-pub const SCALAR_OBS_DIM: usize = 272;
+pub const SCALAR_OBS_DIM: usize = 356;
 pub const CURSOR_BASE: usize = 42;
 pub const MATTER_BASE: usize = 54;
-pub const PROJ_BASE: usize = 60;
-pub const FIELD_ENT_BASE: usize = 124;
-pub const OPP_BASE: usize = 152;
+pub const SELF_MYTHIC_BASE: usize = 60;
+pub const PROJ_BASE: usize = 72;
+pub const FIELD_ENT_BASE: usize = 136;
+pub const OPP_BASE: usize = 236;
 pub const OPP_STRIDE: usize = 40;
+
+pub const FIELD_KIND_PORTAL: f32 = 0.92;
 
 #[derive(Debug, Clone)]
 pub struct SpatialObservation {
@@ -138,6 +141,51 @@ pub fn compute_live_action_mask(sim: &SimState, mage_id: usize) -> LiveActionMas
     }
     if m.statuses.multiply_cd > 0.0 {
         block_rune(Rune::Multiply);
+    }
+    if m.statuses.obelisk_cd > 0.0 || sim.obelisks.iter().any(|o| o.owner == mage_id) {
+        block_rune(Rune::Obelisk);
+    }
+    if m.statuses.astral_echo_cd > 0.0 || sim.astral_echoes.iter().any(|e| e.owner == mage_id) {
+        block_rune(Rune::AstralEcho);
+    }
+    if m.statuses.black_hole_cd > 0.0 || sim.black_holes.iter().any(|b| b.owner == mage_id) {
+        block_rune(Rune::BlackHole);
+    }
+    if m.statuses.maelstrom_cd > 0.0 || sim.maelstroms.iter().any(|ms| ms.owner == mage_id) {
+        block_rune(Rune::Maelstrom);
+    }
+    if m.statuses.world_slash_cd > 0.0 {
+        block_rune(Rune::WorldSlash);
+    }
+    if m.statuses.portal_cd > 0.0 || sim.portals.iter().any(|p| p.owner == mage_id) {
+        block_rune(Rune::Portal);
+    }
+    if m.statuses.rewind_cd > 0.0 {
+        block_rune(Rune::Rewind);
+    }
+    if m.statuses.mimic_cd > 0.0 || !sim.has_enemy_mimic_spell(mage_id) {
+        block_rune(Rune::Mimic);
+    }
+    if m.statuses.spirit_walk_cd > 0.0 || m.statuses.spirit_walk_timer > 0.0 {
+        block_rune(Rune::SpiritWalk);
+    }
+    if m.statuses.domain_cd > 0.0 || sim.domains.iter().any(|d| d.owner == mage_id) {
+        block_rune(Rune::Domain);
+    }
+    if m.statuses.devour_cd > 0.0 || m.statuses.devour_timer > 0.0 {
+        block_rune(Rune::Devour);
+    }
+    if m.statuses.chrono_haste_cd > 0.0 || m.statuses.chrono_haste_timer > 0.0 {
+        block_rune(Rune::ChronoHaste);
+    }
+    if m.statuses.golem_cd > 0.0 || sim.golems.iter().any(|g| g.owner == mage_id) {
+        block_rune(Rune::Golem);
+    }
+    if m.statuses.architect_cd > 0.0 {
+        block_rune(Rune::Architect);
+    }
+    if m.statuses.solidify_cd > 0.0 {
+        block_rune(Rune::Solidify);
     }
     if m.statuses.clear_cd > 0.0 || m.statuses.jinx_timer > 0.0 {
         rune[2] = false;
@@ -512,6 +560,58 @@ fn build_spatial_observation_inner(
             out.local_grid[local_idx(5, ly, lx)] = 0.75;
         }
     }
+    for bh in &sim.black_holes {
+        if let Some((lx, ly)) = local_cell_xy(bh.x, bh.y, origin_x, origin_y, inv_local) {
+            out.local_grid[local_idx(5, ly, lx)] = 1.0;
+        }
+    }
+    for ms in &sim.maelstroms {
+        if let Some((lx, ly)) = local_cell_xy(ms.x, ms.y, origin_x, origin_y, inv_local) {
+            out.local_grid[local_idx(5, ly, lx)] = 0.95;
+        }
+    }
+    for pp in &sim.portals {
+        if let Some((lx, ly)) = local_cell_xy(pp.ax, pp.ay, origin_x, origin_y, inv_local) {
+            out.local_grid[local_idx(5, ly, lx)] = 0.90;
+        }
+        if let Some((lx, ly)) = local_cell_xy(pp.bx, pp.by, origin_x, origin_y, inv_local) {
+            out.local_grid[local_idx(5, ly, lx)] = 0.90;
+        }
+    }
+    for g in &sim.golems {
+        if g.hp > 0.0 {
+            if let Some((lx, ly)) = local_cell_xy(g.x, g.y, origin_x, origin_y, inv_local) {
+                out.local_grid[local_idx(5, ly, lx)] = 0.90;
+            }
+        }
+    }
+    for ob in &sim.obelisks {
+        if ob.hp > 0.0 {
+            if let Some((lx, ly)) = local_cell_xy(ob.x, ob.y, origin_x, origin_y, inv_local) {
+                out.local_grid[local_idx(5, ly, lx)] = 0.85;
+            }
+        }
+    }
+    for dm in &sim.domains {
+        if let Some((lx, ly)) = local_cell_xy(dm.x, dm.y, origin_x, origin_y, inv_local) {
+            out.local_grid[local_idx(5, ly, lx)] = 0.80;
+        }
+    }
+    for ws in &sim.world_slashes {
+        for step in 0..=4 {
+            let t = step as f32 * 0.25;
+            let wx = ws.x0 + (ws.x1 - ws.x0) * t;
+            let wy = ws.y0 + (ws.y1 - ws.y0) * t;
+            if let Some((lx, ly)) = local_cell_xy(wx, wy, origin_x, origin_y, inv_local) {
+                out.local_grid[local_idx(5, ly, lx)] = 1.0;
+            }
+        }
+    }
+    for ae in &sim.astral_echoes {
+        if let Some((lx, ly)) = local_cell_xy(ae.x, ae.y, origin_x, origin_y, inv_local) {
+            out.local_grid[local_idx(5, ly, lx)] = 0.70;
+        }
+    }
 
     // Ch7: Living mages & active Decoys (masked for enemies behind dense Smoke!) + GlobalGrid Ch3
     for m in &sim.mages {
@@ -520,7 +620,7 @@ fn build_spatial_observation_inner(
         }
         let is_ally = m.id == mage_id || (sim.mode == ArenaMode::Team2v2 && m.team == me.team);
         let sign = if is_ally { 1.0 } else { -1.0 };
-        let occluded = !is_ally && is_smoke_occluded(&sim.fields, me.x, me.y, m.x, m.y);
+        let occluded = !is_ally && !sim.has_arcane_domain_reveal(me.team, m.x, m.y) && is_smoke_occluded(&sim.fields, me.x, me.y, m.x, m.y);
         if occluded {
             continue;
         }
@@ -661,6 +761,33 @@ fn build_spatial_observation_inner(
     s[MATTER_BASE + 4] = (near_ice_deb as f32 / 16.0).min(1.0);
     s[MATTER_BASE + 5] = (near_boulders as f32 / 4.0).min(1.0);
 
+    // 7b. Mythic Self-Awareness Scalars [60..72] (v3.7.0 / v46)
+    let rs = me.rewind_sample_ago(149);
+    let rw_dx = ((rs.x - me.x) / 800.0).clamp(-2.0, 2.0);
+    let rw_dy = ((rs.y - me.y) / 800.0).clamp(-2.0, 2.0);
+    let rw_hp_gain = ((rs.hp - me.hp).max(0.0) * 0.65 / MAGE_MAX_HP).clamp(0.0, 1.0);
+    let in_domain_code = if let Some((dom_owner, _dom_team, dom_elem)) = sim.domain_at(me.x, me.y) {
+        let dom_ally = dom_owner == mage_id
+            || (sim.mode == ArenaMode::Team2v2
+                && sim.mages.get(dom_owner).map(|o| o.team == me.team).unwrap_or(false));
+        let sign = if dom_ally { 1.0 } else { -1.0 };
+        sign * ((dom_elem as f32) + 1.0) * 0.2
+    } else {
+        0.0
+    };
+    s[SELF_MYTHIC_BASE + 0] = (me.statuses.spirit_walk_timer / 1.8).clamp(0.0, 1.0);
+    s[SELF_MYTHIC_BASE + 1] = (me.statuses.chrono_haste_timer / 3.5).clamp(0.0, 1.0);
+    s[SELF_MYTHIC_BASE + 2] = (me.statuses.devour_timer / 1.1).clamp(0.0, 1.0);
+    s[SELF_MYTHIC_BASE + 3] = (me.statuses.devour_stored_dmg / 50.0).clamp(0.0, 1.0);
+    s[SELF_MYTHIC_BASE + 4] = rw_dx;
+    s[SELF_MYTHIC_BASE + 5] = rw_dy;
+    s[SELF_MYTHIC_BASE + 6] = rw_hp_gain;
+    s[SELF_MYTHIC_BASE + 7] = if sim.has_enemy_mimic_spell(mage_id) && me.statuses.mimic_cd <= 0.0 { 1.0 } else { 0.0 };
+    s[SELF_MYTHIC_BASE + 8] = if sim.portals.iter().any(|p| p.owner == mage_id) { 1.0 } else { 0.0 };
+    s[SELF_MYTHIC_BASE + 9] = if sim.golems.iter().any(|g| g.owner == mage_id && g.hp > 0.0) { 1.0 } else { 0.0 };
+    s[SELF_MYTHIC_BASE + 10] = if sim.obelisks.iter().any(|o| o.owner == mage_id && o.hp > 0.0) { 1.0 } else { 0.0 };
+    s[SELF_MYTHIC_BASE + 11] = in_domain_code;
+
     // 8. Explicit 8 Nearest Projectiles / Traps / Orbs [60..124]
     let mut proj_list: [(f32, usize); 32] = [(f32::MAX, 0); 32];
     let mut pc = 0usize;
@@ -697,62 +824,260 @@ fn build_spatial_observation_inner(
         };
     }
 
-    // 9. Explicit 4 Nearest Zones / Beams / Boulders / GravityWells / Stasis / Prism / Levitator / Tether / Anchor / Magnet [124..152]
-    // [rel_x/800, rel_y/800, dir_or_vx, dir_or_vy, radius/200, kind_code, is_enemy]
-    let mut ents: [(f32, [f32; FIELD_ENT_STRIDE]); 40] = [(f32::MAX, [0.0; FIELD_ENT_STRIDE]); 40];
+    // 9. Explicit 10 Priority-Filled Field Entities [136..236] (v3.7.0 / v46: 10 slots x 10 floats)
+    // Layout: [rel_x/800, rel_y/800, dir_or_vx, dir_or_vy, radius_or_len, kind_code, team_sign (-1=own/ally, +1=enemy, 0=neutral), aux_a, aux_b, life_frac]
+    let team_sign_of = |owner: usize| -> f32 {
+        if owner == mage_id
+            || (sim.mode == ArenaMode::Team2v2
+                && sim.mages.get(owner).map(|o| o.team == me.team).unwrap_or(false))
+        {
+            -1.0
+        } else {
+            1.0
+        }
+    };
+    let mut ents: [(u8, f32, [f32; FIELD_ENT_STRIDE]); 80] = [(255, f32::MAX, [0.0; FIELD_ENT_STRIDE]); 80];
     let mut ec = 0usize;
-    let mut push_ent = |d2: f32, feat: [f32; FIELD_ENT_STRIDE]| {
-        if ec < 40 {
-            ents[ec] = (d2, feat);
+    let mut push_ent = |prio: u8, d2: f32, feat: [f32; FIELD_ENT_STRIDE]| {
+        if ec < 80 {
+            ents[ec] = (prio, d2, feat);
             ec += 1;
         }
     };
+
+    // Priority 0: High-threat & Mythic entities (never evicted by TerrainChunks!)
+    for bh in &sim.black_holes {
+        let d2 = (bh.x - me.x).powi(2) + (bh.y - me.y).powi(2);
+        push_ent(0, d2, [
+            ((bh.x - me.x) / 800.0).clamp(-2.0, 2.0),
+            ((bh.y - me.y) / 800.0).clamp(-2.0, 2.0),
+            (bh.vx / 400.0).clamp(-2.0, 2.0),
+            (bh.vy / 400.0).clamp(-2.0, 2.0),
+            (bh.radius / 200.0).clamp(0.0, 2.0),
+            0.96, // BlackHole
+            team_sign_of(bh.owner),
+            (bh.absorbed_mass / 100.0).clamp(0.0, 1.0),
+            (bh.life / bh.max_life.max(0.1)).clamp(0.0, 1.0),
+            (bh.life / 2.5).clamp(0.0, 1.0),
+        ]);
+    }
+    for ws in &sim.world_slashes {
+        let mx = (ws.x0 + ws.x1) * 0.5;
+        let my = (ws.y0 + ws.y1) * 0.5;
+        let d2 = (mx - me.x).powi(2) + (my - me.y).powi(2);
+        let dx = ws.x1 - ws.x0;
+        let dy = ws.y1 - ws.y0;
+        let len = (dx * dx + dy * dy).sqrt().max(1.0);
+        push_ent(0, d2, [
+            ((mx - me.x) / 800.0).clamp(-2.0, 2.0),
+            ((my - me.y) / 800.0).clamp(-2.0, 2.0),
+            dx / len,
+            dy / len,
+            (len / 420.0).clamp(0.0, 2.0),
+            -0.92, // WorldSlash telegraph / rift
+            team_sign_of(ws.owner),
+            (ws.telegraph / 0.35).clamp(0.0, 1.0),
+            if ws.triggered { 1.0 } else { 0.0 },
+            ((ws.telegraph + ws.fade) / 0.55).clamp(0.0, 1.0),
+        ]);
+    }
+    for g in &sim.golems {
+        if g.hp <= 0.0 { continue; }
+        let d2 = (g.x - me.x).powi(2) + (g.y - me.y).powi(2);
+        let mat_code = match g.material {
+            Material::Ice => 0.5,
+            Material::Metal => 0.75,
+            _ => 0.25,
+        };
+        push_ent(0, d2, [
+            ((g.x - me.x) / 800.0).clamp(-2.0, 2.0),
+            ((g.y - me.y) / 800.0).clamp(-2.0, 2.0),
+            (g.vx / 500.0).clamp(-2.0, 2.0),
+            (g.vy / 600.0).clamp(-2.0, 2.0),
+            (g.radius / 200.0).clamp(0.0, 2.0),
+            0.88, // Golem
+            team_sign_of(g.owner),
+            (g.hp / g.max_hp.max(1.0)).clamp(0.0, 1.0),
+            mat_code,
+            (g.life / 10.0).clamp(0.0, 1.0),
+        ]);
+    }
+    for ob in &sim.obelisks {
+        if ob.hp <= 0.0 { continue; }
+        let d2 = (ob.x - me.x).powi(2) + (ob.y - me.y).powi(2);
+        push_ent(0, d2, [
+            ((ob.x - me.x) / 800.0).clamp(-2.0, 2.0),
+            ((ob.y - me.y) / 800.0).clamp(-2.0, 2.0),
+            0.0,
+            0.0,
+            (ob.radius / 200.0).clamp(0.0, 2.0),
+            -0.84, // Obelisk
+            team_sign_of(ob.owner),
+            (ob.hp / ob.max_hp.max(1.0)).clamp(0.0, 1.0),
+            (ob.shots_left as f32 / 5.0).clamp(0.0, 1.0),
+            (ob.life / 6.0).clamp(0.0, 1.0),
+        ]);
+    }
+    for ms in &sim.maelstroms {
+        let d2 = (ms.x - me.x).powi(2) + (ms.y - me.y).powi(2);
+        push_ent(0, d2, [
+            ((ms.x - me.x) / 800.0).clamp(-2.0, 2.0),
+            ((ms.y - me.y) / 800.0).clamp(-2.0, 2.0),
+            (ms.dir * 0.35).clamp(-2.0, 2.0),
+            0.0,
+            (ms.radius / 200.0).clamp(0.0, 2.0),
+            0.80, // Maelstrom
+            team_sign_of(ms.owner),
+            (ms.element as f32) * 0.33,
+            (ms.life / 4.2).clamp(0.0, 1.0),
+            (ms.life / 4.2).clamp(0.0, 1.0),
+        ]);
+    }
+    for pp in &sim.portals {
+        let ts = team_sign_of(pp.owner);
+        let lf = (pp.life / pp.max_life.max(0.1)).clamp(0.0, 1.0);
+        // Push Portal A (with exit B coords in aux_a, aux_b) and Portal B (with exit A coords)
+        let d2a = (pp.ax - me.x).powi(2) + (pp.ay - me.y).powi(2);
+        push_ent(0, d2a, [
+            ((pp.ax - me.x) / 800.0).clamp(-2.0, 2.0),
+            ((pp.ay - me.y) / 800.0).clamp(-2.0, 2.0),
+            0.0,
+            0.0,
+            (pp.radius / 200.0).clamp(0.0, 2.0),
+            FIELD_KIND_PORTAL,
+            ts,
+            ((pp.bx - me.x) / 800.0).clamp(-2.0, 2.0),
+            ((pp.by - me.y) / 800.0).clamp(-2.0, 2.0),
+            lf,
+        ]);
+        let d2b = (pp.bx - me.x).powi(2) + (pp.by - me.y).powi(2);
+        push_ent(0, d2b, [
+            ((pp.bx - me.x) / 800.0).clamp(-2.0, 2.0),
+            ((pp.by - me.y) / 800.0).clamp(-2.0, 2.0),
+            0.0,
+            0.0,
+            (pp.radius / 200.0).clamp(0.0, 2.0),
+            FIELD_KIND_PORTAL,
+            ts,
+            ((pp.ax - me.x) / 800.0).clamp(-2.0, 2.0),
+            ((pp.ay - me.y) / 800.0).clamp(-2.0, 2.0),
+            lf,
+        ]);
+    }
+    for dm in &sim.domains {
+        let d2 = (dm.x - me.x).powi(2) + (dm.y - me.y).powi(2);
+        push_ent(0, d2, [
+            ((dm.x - me.x) / 800.0).clamp(-2.0, 2.0),
+            ((dm.y - me.y) / 800.0).clamp(-2.0, 2.0),
+            0.0,
+            0.0,
+            (dm.radius / 200.0).clamp(0.0, 2.0),
+            -0.76, // Domain
+            team_sign_of(dm.owner),
+            (dm.elem as f32) * 0.25,
+            (dm.life / dm.max_life.max(0.1)).clamp(0.0, 1.0),
+            (dm.life / 5.0).clamp(0.0, 1.0),
+        ]);
+    }
+    for ae in &sim.astral_echoes {
+        let d2 = (ae.x - me.x).powi(2) + (ae.y - me.y).powi(2);
+        push_ent(0, d2, [
+            ((ae.x - me.x) / 800.0).clamp(-2.0, 2.0),
+            ((ae.y - me.y) / 800.0).clamp(-2.0, 2.0),
+            0.0,
+            0.0,
+            0.20,
+            -0.70, // AstralEcho
+            team_sign_of(ae.owner),
+            (ae.delay / 1.1).clamp(0.0, 1.0),
+            0.0,
+            (ae.delay / 1.1).clamp(0.0, 1.0),
+        ]);
+    }
+
+    // Priority 1: Tactical & Objective entities
+    if let Some(ref cr) = sim.arcane_crystal {
+        if cr.active {
+            let d2 = (cr.x - me.x).powi(2) + (cr.y - me.y).powi(2);
+            push_ent(1, d2, [
+                ((cr.x - me.x) / 800.0).clamp(-2.0, 2.0),
+                ((cr.y - me.y) / 800.0).clamp(-2.0, 2.0),
+                0.0,
+                0.0,
+                (cr.hp / cr.max_hp).clamp(0.0, 1.0),
+                0.25, // ArcaneCrystal
+                0.0,  // Neutral objective
+                (cr.hp / cr.max_hp).clamp(0.0, 1.0),
+                0.0,
+                1.0,
+            ]);
+        }
+    }
     for z in &sim.zones {
         let d2 = (z.x - me.x).powi(2) + (z.y - me.y).powi(2);
-        push_ent(d2, [
+        let kind = if z.is_barrier {
+            0.42
+        } else if z.is_leyline {
+            0.15
+        } else {
+            0.25
+        };
+        push_ent(1, d2, [
             ((z.x - me.x) / 800.0).clamp(-2.0, 2.0),
             ((z.y - me.y) / 800.0).clamp(-2.0, 2.0),
             0.0,
             0.0,
             (z.radius / 200.0).clamp(0.0, 2.0),
-            if z.is_leyline { 0.15 } else { 0.25 }, // Zone (0.15 = Ley-Line, 0.25 = Standard)
-            if z.owner == mage_id { -1.0 } else { 1.0 },
+            kind,
+            team_sign_of(z.owner),
+            if z.is_barrier { (z.barrier_hp / 160.0).clamp(0.0, 1.0) } else { 0.0 },
+            0.0,
+            (z.life / 6.0).clamp(0.0, 1.0),
         ]);
     }
     for sf in &sim.stasis_fields {
         let d2 = (sf.x - me.x).powi(2) + (sf.y - me.y).powi(2);
-        push_ent(d2, [
+        push_ent(1, d2, [
             ((sf.x - me.x) / 800.0).clamp(-2.0, 2.0),
             ((sf.y - me.y) / 800.0).clamp(-2.0, 2.0),
             0.0,
             0.0,
             (sf.radius / 200.0).clamp(0.0, 2.0),
             0.35, // StasisField
-            if sf.owner == mage_id { -1.0 } else { 1.0 },
+            team_sign_of(sf.owner),
+            0.0,
+            0.0,
+            (sf.life / 4.0).clamp(0.0, 1.0),
         ]);
     }
     for pr in &sim.prisms {
         let d2 = (pr.x - me.x).powi(2) + (pr.y - me.y).powi(2);
-        push_ent(d2, [
+        push_ent(1, d2, [
             ((pr.x - me.x) / 800.0).clamp(-2.0, 2.0),
             ((pr.y - me.y) / 800.0).clamp(-2.0, 2.0),
             0.0,
             0.0,
-            (22.0 / 200.0),
+            22.0 / 200.0,
             0.60, // PrismNode
-            if pr.owner == mage_id { -1.0 } else { 1.0 },
+            team_sign_of(pr.owner),
+            0.0,
+            0.0,
+            (pr.life / 8.0).clamp(0.0, 1.0),
         ]);
     }
     for lv in &sim.levitators {
         let d2 = (lv.x - me.x).powi(2) + (lv.y - me.y).powi(2);
-        push_ent(d2, [
+        push_ent(1, d2, [
             ((lv.x - me.x) / 800.0).clamp(-2.0, 2.0),
             ((lv.y - me.y) / 800.0).clamp(-2.0, 2.0),
             0.0,
             0.0,
             (lv.radius / 200.0).clamp(0.0, 2.0),
             0.85, // LevitatorZone
-            if lv.owner == mage_id { -1.0 } else { 1.0 },
+            team_sign_of(lv.owner),
+            0.0,
+            0.0,
+            (lv.life / 4.0).clamp(0.0, 1.0),
         ]);
     }
     for tl in &sim.tethers {
@@ -764,26 +1089,32 @@ fn build_spatial_observation_inner(
         let dx = bx - ax;
         let dy = by - ay;
         let len = (dx * dx + dy * dy).sqrt().max(1.0);
-        push_ent(d2, [
+        push_ent(1, d2, [
             ((mx - me.x) / 800.0).clamp(-2.0, 2.0),
             ((my - me.y) / 800.0).clamp(-2.0, 2.0),
             dx / len,
             dy / len,
             (len / 400.0).clamp(0.0, 2.5),
             -0.35, // TetherLink
-            if tl.owner == mage_id { -1.0 } else { 1.0 },
+            team_sign_of(tl.owner),
+            0.0,
+            0.0,
+            (tl.life / 5.0).clamp(0.0, 1.0),
         ]);
     }
     for an in &sim.anchors {
         let d2 = (an.x - me.x).powi(2) + (an.y - me.y).powi(2);
-        push_ent(d2, [
+        push_ent(1, d2, [
             ((an.x - me.x) / 800.0).clamp(-2.0, 2.0),
             ((an.y - me.y) / 800.0).clamp(-2.0, 2.0),
             0.0,
             0.0,
             0.25,
             -0.60, // AnchorMark
-            if an.owner == mage_id { -1.0 } else { 1.0 },
+            team_sign_of(an.owner),
+            0.0,
+            0.0,
+            (an.life / 8.0).clamp(0.0, 1.0),
         ]);
     }
     for bm in &sim.beams {
@@ -793,19 +1124,39 @@ fn build_spatial_observation_inner(
         let dx = bm.x1 - bm.x0;
         let dy = bm.y1 - bm.y0;
         let len = (dx * dx + dy * dy).sqrt().max(1.0);
-        push_ent(d2, [
+        push_ent(1, d2, [
             ((mx - me.x) / 800.0).clamp(-2.0, 2.0),
             ((my - me.y) / 800.0).clamp(-2.0, 2.0),
             dx / len,
             dy / len,
             (len / 400.0).clamp(0.0, 2.5),
             0.50, // Beam
-            if bm.owner == mage_id { -1.0 } else { 1.0 },
+            team_sign_of(bm.owner),
+            0.0,
+            0.0,
+            (bm.life / 0.35).clamp(0.0, 1.0),
         ]);
     }
+    for gw in &sim.gravity_wells {
+        let d2 = (gw.x - me.x).powi(2) + (gw.y - me.y).powi(2);
+        push_ent(1, d2, [
+            ((gw.x - me.x) / 800.0).clamp(-2.0, 2.0),
+            ((gw.y - me.y) / 800.0).clamp(-2.0, 2.0),
+            0.0,
+            0.0,
+            (gw.radius / 200.0).clamp(0.0, 2.0),
+            1.0, // GravityWell
+            team_sign_of(gw.owner),
+            0.0,
+            0.0,
+            (gw.life / 4.0).clamp(0.0, 1.0),
+        ]);
+    }
+
+    // Priority 2: TerrainChunks / Boulders (fill remaining slots after critical entities)
     for bl in &sim.boulders {
         let d2 = (bl.x - me.x).powi(2) + (bl.y - me.y).powi(2);
-        push_ent(d2, [
+        push_ent(2, d2, [
             ((bl.x - me.x) / 800.0).clamp(-2.0, 2.0),
             ((bl.y - me.y) / 800.0).clamp(-2.0, 2.0),
             (bl.vx / 700.0).clamp(-2.0, 2.0),
@@ -813,38 +1164,16 @@ fn build_spatial_observation_inner(
             (bl.radius / 200.0).clamp(0.0, 2.0),
             0.75, // Boulder
             if bl.owner != mage_id || bl.vy > 80.0 { 1.0 } else { -1.0 },
-        ]);
-    }
-    for gw in &sim.gravity_wells {
-        let d2 = (gw.x - me.x).powi(2) + (gw.y - me.y).powi(2);
-        push_ent(d2, [
-            ((gw.x - me.x) / 800.0).clamp(-2.0, 2.0),
-            ((gw.y - me.y) / 800.0).clamp(-2.0, 2.0),
             0.0,
             0.0,
-            (gw.radius / 200.0).clamp(0.0, 2.0),
-            1.0, // GravityWell
-            if gw.owner == mage_id { -1.0 } else { 1.0 },
+            (bl.life / 10.0).clamp(0.0, 1.0),
         ]);
     }
-    if let Some(ref cr) = sim.arcane_crystal {
-        if cr.active {
-            let d2 = (cr.x - me.x).powi(2) + (cr.y - me.y).powi(2);
-            push_ent(d2, [
-                ((cr.x - me.x) / 800.0).clamp(-2.0, 2.0),
-                ((cr.y - me.y) / 800.0).clamp(-2.0, 2.0),
-                0.0,
-                0.0,
-                (cr.hp / cr.max_hp).clamp(0.0, 1.0),
-                0.25, // ArcaneCrystal
-                0.0,  // Neutral objective
-            ]);
-        }
-    }
+
     if ec > 1 {
-        ents[..ec].sort_by(|a, b| a.0.total_cmp(&b.0));
+        ents[..ec].sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
     }
-    for (slot, &(_, feat)) in ents[..ec.min(MAX_OBS_FIELD_ENT)].iter().enumerate() {
+    for (slot, &(_, _, feat)) in ents[..ec.min(MAX_OBS_FIELD_ENT)].iter().enumerate() {
         let b = FIELD_ENT_BASE + slot * FIELD_ENT_STRIDE;
         s[b..b + FIELD_ENT_STRIDE].copy_from_slice(&feat);
     }
@@ -893,7 +1222,7 @@ fn build_spatial_observation_inner(
             OppRef::Mage(oid) => {
                 let o = &sim.mages[oid];
                 let is_ally = sim.mode == ArenaMode::Team2v2 && o.team == me.team;
-                let occluded = !is_ally && is_smoke_occluded(&sim.fields, me.x, me.y, o.x, o.y);
+                let occluded = !is_ally && !sim.has_arcane_domain_reveal(me.team, o.x, o.y) && is_smoke_occluded(&sim.fields, me.x, me.y, o.x, o.y);
                 let has_los = !occluded && sim.terrain.has_line_of_sight(me.x, me.y, o.x, o.y);
 
                 s[base + 6] = o.hp / MAGE_MAX_HP;
@@ -1081,11 +1410,17 @@ pub fn mirror_spatial_obs(obs: &SpatialObservation) -> SpatialObservation {
         s[b + 2] = -s[b + 2];
     }
 
-    // 4 Field entities rel_x, dir_or_vx
+    // Mythic self-awareness rewind_dx
+    s[SELF_MYTHIC_BASE + 4] = -s[SELF_MYTHIC_BASE + 4];
+
+    // 10 Field entities rel_x, dir_or_vx (+ exit_rel_x in aux_a for Portal)
     for slot in 0..MAX_OBS_FIELD_ENT {
         let b = FIELD_ENT_BASE + slot * FIELD_ENT_STRIDE;
         s[b + 0] = -s[b + 0];
         s[b + 2] = -s[b + 2];
+        if (s[b + 5] - FIELD_KIND_PORTAL).abs() < 1e-4 {
+            s[b + 7] = -s[b + 7];
+        }
     }
 
     // 3 Opponents rel_x, opp_vx, cos(aim), unit_dx, enemy_cursor_rel_x

@@ -1,4 +1,4 @@
-use crate::rl::checkpoint::{format_sim_time, format_sim_time_long, migrate_checkpoint_v44_to_v45};
+use crate::rl::checkpoint::{format_sim_time, format_sim_time_long, migrate_checkpoint_v44_to_v45, migrate_checkpoint_v45_to_v46};
 use crate::rl::{LeagueManager, SenseiSetting, TrainMode, TrainStepProfile, LEAGUE_SIZE};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -53,6 +53,37 @@ pub fn run_cli_migrate_v44(src_path: &Path, dst_path: &Path) -> Result<(), Strin
     Ok(())
 }
 
+
+pub fn run_cli_migrate_v45(src_path: &Path, dst_path: &Path) -> Result<(), String> {
+    let t0 = Instant::now();
+    let rep = migrate_checkpoint_v45_to_v46(src_path, dst_path)?;
+    println!(
+        "[MIGRATE] v45 -> v46 ({:?}) saved to {} in {:.2}s",
+        rep.kind,
+        dst_path.display(),
+        t0.elapsed().as_secs_f64()
+    );
+    println!(
+        "  Agents: {} | HoF: {} ({} policies migrated) | Gen {} | SimTime {} ({} ticks) | TopElo {:.1} | Tier T{} | MaxRunes {}",
+        rep.agent_count,
+        rep.hof_total,
+        rep.hof_migrated,
+        rep.generation,
+        format_sim_time(rep.total_sim_ticks),
+        rep.total_sim_ticks,
+        rep.top_elo,
+        rep.sensei_tier,
+        rep.curriculum_max_runes
+    );
+    println!(
+        "  Params transferred: {} -> {} per agent ({} total v45 params preserved bit-exact, FieldEnc 7->10 & fc_fused +12 zero-init, AdamW reset, kl_anchor=None)",
+        rep.old_params_per_agent,
+        rep.new_params_per_agent,
+        rep.total_params_transferred
+    );
+    Ok(())
+}
+
 pub fn run_cli_eval(path: &Path) -> Result<(), String> {
     let mut league = LeagueManager::new(LEAGUE_SIZE, 42);
     let meta = league.load_and_resume_from_path(path, false)?;
@@ -92,7 +123,7 @@ pub fn run_cli_training(cfg: CliTrainConfig) -> Result<(), String> {
             league.sensei_tier = t as u8;
         }
         println!(
-            "[CLI] Resumed RuneForge v3.6.0 '{}' ({:?}) | Gen {} | {} steps | {} updates | Elo {:.0} | Mode: {} | Biomes: All 5 | reset_opt={}",
+            "[CLI] Resumed RuneForge v3.7.0 '{}' ({:?}) | Gen {} | {} steps | {} updates | Elo {:.0} | Mode: {} | Biomes: All 5 | reset_opt={}",
             meta.name,
             meta.kind,
             league.generation,
@@ -111,7 +142,7 @@ pub fn run_cli_training(cfg: CliTrainConfig) -> Result<(), String> {
             format!("{} updates", cfg.updates.unwrap_or(0))
         };
         println!(
-            "[CLI] Starting fresh RuneForge v3.6.0 training | pop={} | Mode: {} | Biomes: All 5 | envs={} | {} | bc_steps={} | save={}",
+            "[CLI] Starting fresh RuneForge v3.7.0 training | pop={} | Mode: {} | Biomes: All 5 | envs={} | {} | bc_steps={} | save={}",
             LEAGUE_SIZE,
             mode_banner,
             cfg.envs,
@@ -262,7 +293,7 @@ pub fn run_cli_training(cfg: CliTrainConfig) -> Result<(), String> {
     };
     let heal_casts = league.rune_usage_totals[crate::runes::Rune::Heal as usize];
 
-    println!("\n=== RuneForge v3.6.0 CLI Training Summary ===");
+    println!("\n=== RuneForge v3.7.0 CLI Training Summary ===");
     println!("  Saved checkpoint : {}", cfg.save_path.display());
     println!("  Train Elapsed    : {:.2} s ({} updates)", train_elapsed, done_updates);
     println!(

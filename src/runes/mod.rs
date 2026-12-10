@@ -114,12 +114,34 @@ pub enum Rune {
     Levitator = 66,
     Pulverize = 67,
     Multiply = 68,
+
+    // 8. v3.7.0 Mythic Expansion (15 new physical runes: 69..=83)
+    // Delivery (+1 -> 14)
+    Obelisk = 69,
+    // Modifier (+1 -> 15)
+    AstralEcho = 70,
+    // Elemental & Force (+3 -> 18)
+    BlackHole = 71,
+    Maelstrom = 72,
+    WorldSlash = 73,
+    // Arcane & Sustain (+7 -> 21)
+    Portal = 74,
+    Rewind = 75,
+    Mimic = 76,
+    SpiritWalk = 77,
+    Domain = 78,
+    Devour = 79,
+    ChronoHaste = 80,
+    // Physical Manipulation (+3 -> 10)
+    Golem = 81,
+    Architect = 82,
+    Solidify = 83,
 }
 
 impl Rune {
-    pub const COUNT: usize = 69;
+    pub const COUNT: usize = 84;
 
-    pub const ALL: [Rune; 69] = [
+    pub const ALL: [Rune; 84] = [
         Rune::SelfCast,
         Rune::Touch,
         Rune::Bolt,
@@ -189,9 +211,24 @@ impl Rune {
         Rune::Levitator,
         Rune::Pulverize,
         Rune::Multiply,
+        Rune::Obelisk,
+        Rune::AstralEcho,
+        Rune::BlackHole,
+        Rune::Maelstrom,
+        Rune::WorldSlash,
+        Rune::Portal,
+        Rune::Rewind,
+        Rune::Mimic,
+        Rune::SpiritWalk,
+        Rune::Domain,
+        Rune::Devour,
+        Rune::ChronoHaste,
+        Rune::Golem,
+        Rune::Architect,
+        Rune::Solidify,
     ];
 
-    pub const DELIVERIES: [Rune; 13] = [
+    pub const DELIVERIES: [Rune; 14] = [
         Rune::SelfCast,
         Rune::Touch,
         Rune::Bolt,
@@ -205,6 +242,7 @@ impl Rune {
         Rune::Nova,
         Rune::Boomerang,
         Rune::Prism,
+        Rune::Obelisk,
     ];
 
     pub const TRIGGERS: [Rune; 6] = [
@@ -216,7 +254,7 @@ impl Rune {
         Rune::OnShieldBreak,
     ];
 
-    pub const MODIFIERS: [Rune; 14] = [
+    pub const MODIFIERS: [Rune; 15] = [
         Rune::Amplify,
         Rune::Aoe,
         Rune::Split,
@@ -231,9 +269,10 @@ impl Rune {
         Rune::Phase,
         Rune::Cluster,
         Rune::Sacrifice,
+        Rune::AstralEcho,
     ];
 
-    pub const EFFECTS: [Rune; 29] = [
+    pub const EFFECTS: [Rune; 39] = [
         Rune::Fire,
         Rune::Water,
         Rune::Ice,
@@ -263,9 +302,19 @@ impl Rune {
         Rune::Jinx,
         Rune::Decoy,
         Rune::Anchor,
+        Rune::BlackHole,
+        Rune::Maelstrom,
+        Rune::WorldSlash,
+        Rune::Portal,
+        Rune::Rewind,
+        Rune::Mimic,
+        Rune::SpiritWalk,
+        Rune::Domain,
+        Rune::Devour,
+        Rune::ChronoHaste,
     ];
 
-    pub const MANIPULATORS: [Rune; 7] = [
+    pub const MANIPULATORS: [Rune; 10] = [
         Rune::Gather,
         Rune::Hurl,
         Rune::Transmute,
@@ -273,16 +322,19 @@ impl Rune {
         Rune::Levitator,
         Rune::Pulverize,
         Rune::Multiply,
+        Rune::Golem,
+        Rune::Architect,
+        Rune::Solidify,
     ];
 
     #[inline]
     pub const fn category(self) -> RuneCategory {
         match self as u8 {
-            0..=7 | 45..=49 => RuneCategory::Delivery,
+            0..=7 | 45..=49 | 69 => RuneCategory::Delivery,
             8..=12 | 55 => RuneCategory::Trigger,
-            13..=21 | 50..=54 => RuneCategory::Modifier,
-            22..=31 | 56..=60 => RuneCategory::Elemental,
-            32..=39 | 44 | 61..=65 => RuneCategory::Arcane,
+            13..=21 | 50..=54 | 70 => RuneCategory::Modifier,
+            22..=31 | 56..=60 | 71..=73 => RuneCategory::Elemental,
+            32..=39 | 44 | 61..=65 | 74..=80 => RuneCategory::Arcane,
             _ => RuneCategory::Manipulation,
         }
     }
@@ -366,6 +418,21 @@ impl Rune {
             Rune::Levitator => "Levitator",
             Rune::Pulverize => "Pulverize",
             Rune::Multiply => "Multiply",
+            Rune::Obelisk => "Obelisk",
+            Rune::AstralEcho => "AstralEcho",
+            Rune::BlackHole => "BlackHole",
+            Rune::Maelstrom => "Maelstrom",
+            Rune::WorldSlash => "WorldSlash",
+            Rune::Portal => "Portal",
+            Rune::Rewind => "Rewind",
+            Rune::Mimic => "Mimic",
+            Rune::SpiritWalk => "SpiritWalk",
+            Rune::Domain => "Domain",
+            Rune::Devour => "Devour",
+            Rune::ChronoHaste => "ChronoHaste",
+            Rune::Golem => "Golem",
+            Rune::Architect => "Architect",
+            Rune::Solidify => "Solidify",
         }
     }
 
@@ -440,6 +507,21 @@ impl Rune {
             Rune::Levitator => 12.0,
             Rune::Pulverize => 10.0,
             Rune::Multiply => 13.0,
+            Rune::Obelisk => 16.0,
+            Rune::AstralEcho => 11.0,
+            Rune::BlackHole => 24.0,
+            Rune::Maelstrom => 18.0,
+            Rune::WorldSlash => 18.0,
+            Rune::Portal => 15.0,
+            Rune::Rewind => 18.0,
+            Rune::Mimic => 14.0,
+            Rune::SpiritWalk => 15.0,
+            Rune::Domain => 22.0,
+            Rune::Devour => 14.0,
+            Rune::ChronoHaste => 17.0,
+            Rune::Golem => 18.0,
+            Rune::Architect => 10.0,
+            Rune::Solidify => 11.0,
         }
     }
 
@@ -477,6 +559,21 @@ impl Rune {
             Rune::Levitator => 0.50,
             Rune::Pulverize => 0.35,
             Rune::Multiply => 0.60,
+            Rune::Obelisk => 0.90,
+            Rune::AstralEcho => 0.55,
+            Rune::BlackHole => 1.20,
+            Rune::Maelstrom => 0.95,
+            Rune::WorldSlash => 0.85,
+            Rune::Portal => 0.75,
+            Rune::Rewind => 0.90,
+            Rune::Mimic => 0.75,
+            Rune::SpiritWalk => 0.80,
+            Rune::Domain => 1.30,
+            Rune::Devour => 0.70,
+            Rune::ChronoHaste => 0.85,
+            Rune::Golem => 1.00,
+            Rune::Architect => 0.40,
+            Rune::Solidify => 0.45,
             Rune::Gather | Rune::Hurl | Rune::Transmute | Rune::Redirect => 0.18,
             _ => 0.12,
         }
@@ -531,6 +628,21 @@ impl Rune {
             Rune::Phase => [0.68, 0.58, 1.0],
             Rune::Cluster => [1.0, 0.52, 0.32],
             Rune::OnShieldBreak => [0.45, 0.92, 1.0],
+            Rune::Obelisk => [0.48, 0.86, 1.0],
+            Rune::AstralEcho => [0.96, 0.82, 0.36],
+            Rune::BlackHole => [0.42, 0.12, 0.88],
+            Rune::Maelstrom => [0.36, 0.92, 0.82],
+            Rune::WorldSlash => [0.92, 0.68, 1.0],
+            Rune::Portal => [0.24, 0.88, 1.0],
+            Rune::Rewind => [1.0, 0.84, 0.28],
+            Rune::Mimic => [0.88, 0.42, 0.96],
+            Rune::SpiritWalk => [0.68, 0.94, 1.0],
+            Rune::Domain => [0.62, 0.44, 1.0],
+            Rune::Devour => [0.78, 0.22, 0.68],
+            Rune::ChronoHaste => [1.0, 0.88, 0.34],
+            Rune::Golem => [0.76, 0.60, 0.40],
+            Rune::Architect => [0.74, 0.78, 0.86],
+            Rune::Solidify => [0.64, 0.84, 0.94],
             _ => [0.75, 0.75, 0.85],
         }
     }
@@ -627,6 +739,8 @@ pub struct SpellSegment {
     pub cluster: bool,
     #[serde(default)]
     pub sacrifice: bool,
+    #[serde(default)]
+    pub astral_echo: bool,
     #[serde(default)]
     pub seg_idx: u8,
     pub effects: Vec<Rune>,
@@ -827,6 +941,7 @@ pub fn compile_spell(runes: &[Rune]) -> Result<CompiledSpell, GrammarError> {
         phase: false,
         cluster: false,
         sacrifice: false,
+        astral_echo: false,
         seg_idx: 0,
         effects: Vec::new(),
     };
@@ -855,6 +970,7 @@ pub fn compile_spell(runes: &[Rune]) -> Result<CompiledSpell, GrammarError> {
                 Rune::Phase => cur.phase = true,
                 Rune::Cluster => cur.cluster = true,
                 Rune::Sacrifice => cur.sacrifice = true,
+                Rune::AstralEcho => cur.astral_echo = true,
                 _ => {}
             },
             RuneCategory::Elemental | RuneCategory::Arcane | RuneCategory::Manipulation => {
@@ -898,6 +1014,7 @@ pub fn compile_spell(runes: &[Rune]) -> Result<CompiledSpell, GrammarError> {
                     phase: false,
                     cluster: false,
                     sacrifice: false,
+                    astral_echo: false,
                     seg_idx: segments.len() as u8,
                     effects: Vec::new(),
                 };
@@ -971,7 +1088,7 @@ fn compute_embedding(
         Rune::SelfCast => e[0] = 1.0,
         Rune::Bolt | Rune::Orb | Rune::Touch | Rune::Boomerang | Rune::Tether => e[1] = 1.0,
         Rune::Beam | Rune::Prism => e[2] = 1.0,
-        Rune::Zone | Rune::Orbit | Rune::RuneTrap | Rune::Meteor | Rune::Nova => e[3] = 1.0,
+        Rune::Zone | Rune::Orbit | Rune::RuneTrap | Rune::Meteor | Rune::Nova | Rune::Obelisk => e[3] = 1.0,
         _ => {}
     }
     // [4..10] Elemental signatures
@@ -981,13 +1098,13 @@ fn compute_embedding(
                 Rune::Fire | Rune::Oil => e[4] += 1.0,
                 Rune::Water | Rune::Ice | Rune::FrostSpike => e[5] += 1.0,
                 Rune::Lightning | Rune::Magnet => e[6] += 1.0,
-                Rune::Earth | Rune::Shatter | Rune::Quake => e[7] += 1.0,
-                Rune::Wind | Rune::ForcePush | Rune::GravityWell | Rune::Levitator => e[8] += 1.0,
-                Rune::Acid | Rune::ManaDrain | Rune::Jinx | Rune::Dispel => e[9] += 1.0,
-                Rune::Heal | Rune::Siphon | Rune::Cleanse | Rune::ManaFont | Rune::Smoke => e[10] += 1.0,
-                Rune::Shield | Rune::Reflect | Rune::Stasis | Rune::Decoy => e[11] += 1.0,
-                Rune::Warp | Rune::Swap | Rune::Anchor => e[12] += 1.0,
-                Rune::Gather | Rune::Hurl | Rune::Transmute | Rune::Redirect | Rune::Pulverize | Rune::Multiply => e[11] += 0.5,
+                Rune::Earth | Rune::Shatter | Rune::Quake | Rune::WorldSlash => e[7] += 1.0,
+                Rune::Wind | Rune::ForcePush | Rune::GravityWell | Rune::Levitator | Rune::BlackHole | Rune::Maelstrom => e[8] += 1.0,
+                Rune::Acid | Rune::ManaDrain | Rune::Jinx | Rune::Dispel | Rune::Mimic | Rune::Domain => e[9] += 1.0,
+                Rune::Heal | Rune::Siphon | Rune::Cleanse | Rune::ManaFont | Rune::Smoke | Rune::Rewind | Rune::Devour => e[10] += 1.0,
+                Rune::Shield | Rune::Reflect | Rune::Stasis | Rune::Decoy | Rune::SpiritWalk | Rune::ChronoHaste => e[11] += 1.0,
+                Rune::Warp | Rune::Swap | Rune::Anchor | Rune::Portal => e[12] += 1.0,
+                Rune::Gather | Rune::Hurl | Rune::Transmute | Rune::Redirect | Rune::Pulverize | Rune::Multiply | Rune::Golem | Rune::Architect | Rune::Solidify => e[11] += 0.5,
                 _ => {}
             }
         }
@@ -1388,7 +1505,7 @@ pub fn unique_mage_color(index: usize) -> [f32; 3] {
 }
 
 
-pub const RUNE_ACTION_COUNT: usize = 72; // 0=Idle, 1=CAST, 2=CLEAR, 3..72 = 69 Runes
+pub const RUNE_ACTION_COUNT: usize = 87; // 0=Idle, 1=CAST, 2=CLEAR, 3..87 = 84 Runes
 pub const RUNE_CHANNEL_TICKS: u8 = 4;    // ~0.067s per rune at 60 Hz
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1471,11 +1588,11 @@ impl LiveRuneBuffer {
         for &r in &self.runes {
             match r {
                 Rune::Beam | Rune::Prism => t[2] = 1.0,
-                Rune::Bolt | Rune::Orb | Rune::Zone | Rune::RuneTrap | Rune::Meteor | Rune::Boomerang | Rune::Nova | Rune::Tether => t[3] = 1.0,
-                Rune::Fire | Rune::Lightning | Rune::Acid | Rune::ManaDrain | Rune::Oil | Rune::Jinx | Rune::Dispel => t[4] = 1.0,
+                Rune::Bolt | Rune::Orb | Rune::Zone | Rune::RuneTrap | Rune::Meteor | Rune::Boomerang | Rune::Nova | Rune::Tether | Rune::Obelisk => t[3] = 1.0,
+                Rune::Fire | Rune::Lightning | Rune::Acid | Rune::ManaDrain | Rune::Oil | Rune::Jinx | Rune::Dispel | Rune::WorldSlash | Rune::Mimic | Rune::Domain => t[4] = 1.0,
                 Rune::Water | Rune::Ice | Rune::FrostSpike | Rune::Stasis => t[5] = 1.0,
-                Rune::Earth | Rune::Shatter | Rune::GravityWell | Rune::Wind | Rune::ForcePush | Rune::Gather | Rune::Hurl | Rune::Transmute | Rune::Redirect | Rune::Magnet | Rune::Quake | Rune::Levitator | Rune::Pulverize | Rune::Multiply => t[6] = 1.0,
-                Rune::Shield | Rune::Reflect | Rune::Heal | Rune::Siphon | Rune::Cleanse | Rune::Warp | Rune::Swap | Rune::ManaFont | Rune::Smoke | Rune::Decoy | Rune::Anchor => t[7] = 1.0,
+                Rune::Earth | Rune::Shatter | Rune::GravityWell | Rune::Wind | Rune::ForcePush | Rune::Gather | Rune::Hurl | Rune::Transmute | Rune::Redirect | Rune::Magnet | Rune::Quake | Rune::Levitator | Rune::Pulverize | Rune::Multiply | Rune::BlackHole | Rune::Maelstrom | Rune::Golem | Rune::Architect | Rune::Solidify => t[6] = 1.0,
+                Rune::Shield | Rune::Reflect | Rune::Heal | Rune::Siphon | Rune::Cleanse | Rune::Warp | Rune::Swap | Rune::ManaFont | Rune::Smoke | Rune::Decoy | Rune::Anchor | Rune::Portal | Rune::Rewind | Rune::SpiritWalk | Rune::Devour | Rune::ChronoHaste => t[7] = 1.0,
                 _ => {}
             }
         }
@@ -1995,6 +2112,82 @@ impl Rune {
                 description: "Doubles nearby elemental particles (up to +80 cap) for overwhelming floods.",
                 synergy: "Floods arenas with Oil, Acid, Water, or Lava.",
             },
+            // 7. v3.7.0 Mythic Runes (15)
+            Rune::Obelisk => RuneMeta {
+                cooldown: "8.0s",
+                description: "Summons a floating destructible Obelisk (65 HP, 6.0s, max 1) that auto-fires stored effects every 1.0s (up to 5 shots) at the nearest visible foe.",
+                synergy: "Turret pressure with Ice, Lightning, or Acid; countered by Smoke stealth or Dispel.",
+            },
+            Rune::AstralEcho => RuneMeta {
+                cooldown: "5.5s",
+                description: "Leaves a spectral echo at cast point that replays this spell segment 1.1s later toward your live cursor (non-recursive, max 1).",
+                synergy: "Creates crossfire pincers with Bolt, WorldSlash, or Meteor.",
+            },
+            Rune::BlackHole => RuneMeta {
+                cooldown: "9.0s",
+                description: "Drifts toward cursor (2.5s), pulling mages while devouring solid terrain, chunks, fluids, and enemy projectiles into absorbed_mass (cap 100) before a Supernova blast.",
+                synergy: "Combos with GravityWell, Shatter, or TerrainChunk storms for massive Supernova blasts.",
+            },
+            Rune::Maelstrom => RuneMeta {
+                cooldown: "8.0s",
+                description: "Launches a roaming tornado (4.2s) lifting mages, chunks, and fluids while mutating from absorbed Fire/Oil, Water/Lightning, or Acid.",
+                synergy: "Feed with Fire/Oil for a Flame Cyclone, Water/Lightning for Storm Arcs, or Acid.",
+            },
+            Rune::WorldSlash => RuneMeta {
+                cooldown: "6.5s",
+                description: "Telegraphs a 420 px dimensional rift (0.35s) then snaps shut, slicing a 10 px cut through solid terrain (triggering collapses), BarrierDomes, and projectiles.",
+                synergy: "Cuts supports to trigger STRUCTURE COLLAPSED!; counterable via Warp, SpiritWalk, or Rewind.",
+            },
+            Rune::Portal => RuneMeta {
+                cooldown: "7.0s",
+                description: "Opens linked entry/exit portals (6.5s, 0.25s entity CD) that teleport projectiles, Beams, chunks, fluids, and mages while preserving momentum.",
+                synergy: "Flanks cover with Beam/Bolt or redirects enemy artillery and lava floods.",
+            },
+            Rune::Rewind => RuneMeta {
+                cooldown: "8.5s",
+                description: "Self rewinds caster 2.5s back restoring 65% of lost HP (+knockback pulse); Bolt/Zone/Touch rewinds enemy 2.0s back without healing.",
+                synergy: "Clutch sustain escape or yanking fleeing foes back into hazards.",
+            },
+            Rune::Mimic => RuneMeta {
+                cooldown: "6.5s",
+                description: "Replays the last enemy-cast spell (2-16 runes, -35% mana) toward your cursor; masked until an enemy casts a valid spell.",
+                synergy: "Turns enemy high-cost 10-16 rune Mythic combos right back at them.",
+            },
+            Rune::SpiritWalk => RuneMeta {
+                cooldown: "7.5s",
+                description: "Phases caster into astral form (1.8s): fly through solid terrain (except Bedrock) ignoring projectiles/Beams/fluids, then burst out with a shockwave.",
+                synergy: "Hard counter to WorldSlash, BlackHole, and trapped corners.",
+            },
+            Rune::Domain => RuneMeta {
+                cooldown: "14.0s",
+                description: "Expands a 340 px physics Domain (5.0s): Wind=0.35x grav/1.65x proj, Ice=0.08x friction/1.6x Wall Slam, Fire=Steam/BlueFire, Lightning=sky bolts, Base=+18% mana & anti-Smoke.",
+                synergy: "Combine with Wind, Ice, Fire, or Lightning in the same cast to rewrite arena physics.",
+            },
+            Rune::Devour => RuneMeta {
+                cooldown: "7.0s",
+                description: "Opens a 110-deg arcane funnel (1.1s) consuming enemy projectiles, Beams, chunks, and fluids for up to +50 MP, +35 HP, and a charged counter-blast.",
+                synergy: "Punishes Beam/Split/Cluster spam while refilling mana and HP.",
+            },
+            Rune::ChronoHaste => RuneMeta {
+                cooldown: "9.0s",
+                description: "Accelerates movement (1.55x), all cooldown recovery (2.0x), and halves rune weaving delay (2x) for 3.5s.",
+                synergy: "Enables lightning-fast 12-16 rune chains and rapid defensive resets.",
+            },
+            Rune::Golem => RuneMeta {
+                cooldown: "9.0s",
+                description: "Assembles an autonomous Stone/Ice/Metal Golem (95 HP, 10s, max 1) from nearby terrain that blocks enemy shots and rams foes (22 dmg).",
+                synergy: "Living mobile shield and vanguard; shatters into elemental debris on death.",
+            },
+            Rune::Architect => RuneMeta {
+                cooldown: "4.0s",
+                description: "Constructs a solid 140x14 px beam/bridge/wall in TerrainGrid (Ice with Ice, Metal with Magnet/Lightning, else Stone).",
+                synergy: "Creates instant cover, bridges over Sky Islands void, or Wall Slam backboards.",
+            },
+            Rune::Solidify => RuneMeta {
+                cooldown: "5.5s",
+                description: "Hardens up to 24 fluid particles and enemy projectiles within 160 px into real falling Ice/Magma/Stone TerrainChunks.",
+                synergy: "Neutralizes incoming volleys and floods while feeding Hurl and Golem.",
+            },
         }
     }
 }
@@ -2149,13 +2342,13 @@ mod tests {
 
     #[test]
     fn all_40_runes_have_valid_categories() {
-        assert_eq!(Rune::ALL.len(), 69);
-        assert_eq!(Rune::COUNT, 69);
-        assert_eq!(Rune::DELIVERIES.len(), 13);
+        assert_eq!(Rune::ALL.len(), 84);
+        assert_eq!(Rune::COUNT, 84);
+        assert_eq!(Rune::DELIVERIES.len(), 14);
         assert_eq!(Rune::TRIGGERS.len(), 6);
-        assert_eq!(Rune::MODIFIERS.len(), 14);
-        assert_eq!(Rune::EFFECTS.len(), 29);
-        assert_eq!(Rune::MANIPULATORS.len(), 7);
+        assert_eq!(Rune::MODIFIERS.len(), 15);
+        assert_eq!(Rune::EFFECTS.len(), 39);
+        assert_eq!(Rune::MANIPULATORS.len(), 10);
         let delivery = Rune::ALL
             .iter()
             .filter(|r| r.category() == RuneCategory::Delivery)
@@ -2180,7 +2373,7 @@ mod tests {
             .iter()
             .filter(|r| r.category() == RuneCategory::Manipulation)
             .count();
-        assert_eq!((delivery, triggers, modifiers, elemental, arcane, manip), (13, 6, 14, 15, 14, 7));
+        assert_eq!((delivery, triggers, modifiers, elemental, arcane, manip), (14, 6, 15, 18, 21, 10));
     }
 
     #[test]
@@ -2233,8 +2426,8 @@ mod tests {
     }
 
     #[test]
-    fn test_grimoire_metadata_covers_all_69_runes() {
-        assert_eq!(Rune::ALL.len(), 69);
+    fn test_grimoire_metadata_covers_all_84_runes() {
+        assert_eq!(Rune::ALL.len(), 84);
         for &r in &Rune::ALL {
             let m = r.meta();
             assert!(!m.description.trim().is_empty(), "Empty description for {:?}", r);

@@ -11,6 +11,15 @@ pub const CURSOR_MAX_ANGULAR_SPEED: f32 = 7.5;
 pub const CURSOR_MAX_RADIUS: f32 = 620.0;
 pub const CURSOR_MAX_STEP_PER_TICK: f32 = 260.0;
 pub const MAX_CHUNKS: usize = 48; // rad/s physical cursor inertia
+pub const REWIND_HIST_LEN: usize = 150; // 2.5s @ 60 Hz zero-alloc ring buffer
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RewindSample {
+    pub x: f32,
+    pub y: f32,
+    pub hp: f32,
+    pub mana: f32,
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StatusEffects {
@@ -64,10 +73,56 @@ pub struct StatusEffects {
     pub levitator_cd: f32,
     #[serde(default)]
     pub multiply_cd: f32,
+    // v3.7.0 Mythic Rune timers & cooldowns
+    #[serde(default)]
+    pub obelisk_cd: f32,
+    #[serde(default)]
+    pub astral_echo_cd: f32,
+    #[serde(default)]
+    pub black_hole_cd: f32,
+    #[serde(default)]
+    pub maelstrom_cd: f32,
+    #[serde(default)]
+    pub world_slash_cd: f32,
+    #[serde(default)]
+    pub portal_cd: f32,
+    #[serde(default)]
+    pub rewind_cd: f32,
+    #[serde(default)]
+    pub mimic_cd: f32,
+    #[serde(default)]
+    pub spirit_walk_cd: f32,
+    #[serde(default)]
+    pub spirit_walk_timer: f32,
+    #[serde(default)]
+    pub domain_cd: f32,
+    #[serde(default)]
+    pub devour_cd: f32,
+    #[serde(default)]
+    pub devour_timer: f32,
+    #[serde(default)]
+    pub devour_stored_dmg: f32,
+    #[serde(default)]
+    pub devour_mana_gained: f32,
+    #[serde(default)]
+    pub devour_hp_gained: f32,
+    #[serde(default)]
+    pub chrono_haste_cd: f32,
+    #[serde(default)]
+    pub chrono_haste_timer: f32,
+    #[serde(default)]
+    pub golem_cd: f32,
+    #[serde(default)]
+    pub architect_cd: f32,
+    #[serde(default)]
+    pub solidify_cd: f32,
+    #[serde(default)]
+    pub portal_tp_cd: f32,
 }
 
 impl StatusEffects {
     pub fn tick(&mut self, dt: f32) {
+        let cd_dt = if self.chrono_haste_timer > 0.0 { dt * 2.0 } else { dt };
         self.burning = (self.burning - dt).max(0.0);
         self.wet = (self.wet - dt).max(0.0);
         self.chilled = (self.chilled - dt).max(0.0);
@@ -82,21 +137,38 @@ impl StatusEffects {
         if self.shield_timer <= 0.0 {
             self.shield_hp = 0.0;
         }
-        self.shield_cd = (self.shield_cd - dt).max(0.0);
+        self.shield_cd = (self.shield_cd - cd_dt).max(0.0);
         self.shield_break_iframe = (self.shield_break_iframe - dt).max(0.0);
         self.reflect_timer = (self.reflect_timer - dt).max(0.0);
-        self.reflect_cd = (self.reflect_cd - dt).max(0.0);
+        self.reflect_cd = (self.reflect_cd - cd_dt).max(0.0);
         self.dodge_timer = (self.dodge_timer - dt).max(0.0);
-        self.cleanse_cd = (self.cleanse_cd - dt).max(0.0);
-        self.clear_cd = (self.clear_cd - dt).max(0.0);
-        self.mana_font_cd = (self.mana_font_cd - dt).max(0.0);
-        self.dispel_cd = (self.dispel_cd - dt).max(0.0);
-        self.stasis_cd = (self.stasis_cd - dt).max(0.0);
-        self.jinx_cd = (self.jinx_cd - dt).max(0.0);
-        self.decoy_cd = (self.decoy_cd - dt).max(0.0);
-        self.anchor_cd = (self.anchor_cd - dt).max(0.0);
-        self.levitator_cd = (self.levitator_cd - dt).max(0.0);
-        self.multiply_cd = (self.multiply_cd - dt).max(0.0);
+        self.cleanse_cd = (self.cleanse_cd - cd_dt).max(0.0);
+        self.clear_cd = (self.clear_cd - cd_dt).max(0.0);
+        self.mana_font_cd = (self.mana_font_cd - cd_dt).max(0.0);
+        self.dispel_cd = (self.dispel_cd - cd_dt).max(0.0);
+        self.stasis_cd = (self.stasis_cd - cd_dt).max(0.0);
+        self.jinx_cd = (self.jinx_cd - cd_dt).max(0.0);
+        self.decoy_cd = (self.decoy_cd - cd_dt).max(0.0);
+        self.anchor_cd = (self.anchor_cd - cd_dt).max(0.0);
+        self.levitator_cd = (self.levitator_cd - cd_dt).max(0.0);
+        self.multiply_cd = (self.multiply_cd - cd_dt).max(0.0);
+        self.obelisk_cd = (self.obelisk_cd - cd_dt).max(0.0);
+        self.astral_echo_cd = (self.astral_echo_cd - cd_dt).max(0.0);
+        self.black_hole_cd = (self.black_hole_cd - cd_dt).max(0.0);
+        self.maelstrom_cd = (self.maelstrom_cd - cd_dt).max(0.0);
+        self.world_slash_cd = (self.world_slash_cd - cd_dt).max(0.0);
+        self.portal_cd = (self.portal_cd - cd_dt).max(0.0);
+        self.rewind_cd = (self.rewind_cd - cd_dt).max(0.0);
+        self.mimic_cd = (self.mimic_cd - cd_dt).max(0.0);
+        self.spirit_walk_cd = (self.spirit_walk_cd - cd_dt).max(0.0);
+        self.domain_cd = (self.domain_cd - cd_dt).max(0.0);
+        self.devour_cd = (self.devour_cd - cd_dt).max(0.0);
+        self.chrono_haste_cd = (self.chrono_haste_cd - cd_dt).max(0.0);
+        self.chrono_haste_timer = (self.chrono_haste_timer - dt).max(0.0);
+        self.golem_cd = (self.golem_cd - cd_dt).max(0.0);
+        self.architect_cd = (self.architect_cd - cd_dt).max(0.0);
+        self.solidify_cd = (self.solidify_cd - cd_dt).max(0.0);
+        self.portal_tp_cd = (self.portal_tp_cd - dt).max(0.0);
         self.overcharge_timer = (self.overcharge_timer - dt).max(0.0);
         if self.overcharge_timer <= 0.0 {
             self.overcharge_max_bonus = 0.0;
@@ -179,8 +251,20 @@ impl OpponentStyleCounters {
                         self.defensive_casts += 1;
                         self.reflect_shield_casts += 1;
                     }
-                    Rune::Warp | Rune::Swap | Rune::Anchor => {
+                    Rune::Warp | Rune::Swap | Rune::Anchor | Rune::Portal | Rune::SpiritWalk | Rune::ChronoHaste => {
                         self.mobility_casts += 1;
+                    }
+                    Rune::BlackHole | Rune::Maelstrom | Rune::WorldSlash | Rune::Mimic | Rune::Domain | Rune::Golem => {
+                        self.offensive_casts += 1;
+                        self.elem_counts[4] += 1;
+                    }
+                    Rune::Rewind | Rune::Devour => {
+                        self.heal_casts += 1;
+                        self.defensive_casts += 1;
+                    }
+                    Rune::Architect | Rune::Solidify => {
+                        self.defensive_casts += 1;
+                        self.elem_counts[2] += 1;
                     }
                     _ => {}
                 }
@@ -263,6 +347,9 @@ pub struct MageState {
     pub stuck_timer: f32,
     pub last_x: f32,
     pub unstuck_dir: i8,
+    pub rewind_hist: [RewindSample; REWIND_HIST_LEN],
+    pub rewind_head: u16,
+    pub rewind_len: u16,
 }
 
 impl MageState {
@@ -326,6 +413,9 @@ impl MageState {
             stuck_timer: 0.0,
             last_x: x,
             unstuck_dir: 0,
+            rewind_hist: [RewindSample { x, y, hp: MAGE_MAX_HP, mana: MAGE_MAX_MANA }; REWIND_HIST_LEN],
+            rewind_head: 0,
+            rewind_len: 0,
         };
         m.refresh_grimoire_cache();
         m
@@ -339,6 +429,31 @@ impl MageState {
     #[inline]
     pub fn max_mana(&self) -> f32 {
         MAGE_MAX_MANA + self.statuses.overcharge_max_bonus + self.statuses.leyline_max_bonus
+    }
+
+    #[inline]
+    pub fn record_rewind_sample(&mut self) {
+        let idx = (self.rewind_head as usize) % REWIND_HIST_LEN;
+        self.rewind_hist[idx] = RewindSample {
+            x: self.x,
+            y: self.y,
+            hp: self.hp,
+            mana: self.mana,
+        };
+        self.rewind_head = ((idx + 1) % REWIND_HIST_LEN) as u16;
+        if (self.rewind_len as usize) < REWIND_HIST_LEN {
+            self.rewind_len += 1;
+        }
+    }
+
+    #[inline]
+    pub fn rewind_sample_ago(&self, ticks_ago: usize) -> RewindSample {
+        if self.rewind_len == 0 {
+            return RewindSample { x: self.x, y: self.y, hp: self.hp, mana: self.mana };
+        }
+        let steps = ticks_ago.min((self.rewind_len as usize).saturating_sub(1));
+        let idx = (self.rewind_head as usize + REWIND_HIST_LEN - 1 - steps) % REWIND_HIST_LEN;
+        self.rewind_hist[idx]
     }
 
     pub fn set_grimoire(&mut self, grimoire: Grimoire) {
@@ -457,6 +572,7 @@ pub struct TerrainChunk {
     pub is_magma: bool,
     pub is_ice: bool,
     pub is_hurled: bool,
+    pub portal_tp_cd: f32,
 }
 
 pub type Boulder = TerrainChunk;

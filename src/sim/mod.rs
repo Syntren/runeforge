@@ -4,7 +4,7 @@ pub mod spells;
 pub mod terrain;
 
 pub use entities::{
-    ArcaneCrystal, TerrainChunk, CURSOR_MAX_RADIUS, MAX_CHUNKS,
+    ArcaneCrystal, TerrainChunk, CURSOR_MAX_RADIUS, MAX_CHUNKS, RewindSample, REWIND_HIST_LEN,
     Boulder, GravityWell, MageState, OpponentStyleCounters, StatusEffects, CURSOR_MAX_ANGULAR_SPEED, MAGE_MAX_HP,
     MAGE_MAX_MANA, MAGE_RADIUS, MANA_REGEN_AIR, MANA_REGEN_GROUND,
 };
@@ -14,9 +14,10 @@ pub use fields::{
     FIELD_W, MAX_PARTICLES,
 };
 pub use spells::{
-    AnchorMark, BeamEvent, ClashFlash, CombatEvent, DecoyIllusion, DelayedSegment, LevitatorZone,
-    MagnetPoint, MandalaEvent, NovaWave, PrismNode, Projectile, ProjectileKind, QuakeWave,
-    SpellZone, StasisField, TetherLink,
+    AnchorMark, AstralEchoEntity, BeamEvent, BlackHoleEntity, ClashFlash, CombatEvent,
+    DecoyIllusion, DelayedSegment, DomainField, GolemEntity, LevitatorZone, MaelstromEntity,
+    MagnetPoint, MandalaEvent, NovaWave, ObeliskEntity, PortalPair, PrismNode, Projectile,
+    ProjectileKind, QuakeWave, SpellZone, StasisField, TetherLink, WorldSlashEntity,
 };
 pub use terrain::{
     Biome, DebrisSpawn, Material, TerrainGrid, CELL_SIZE, CHUNKS_X, CHUNKS_Y, CHUNK_SIZE, GRID_H,
@@ -159,6 +160,15 @@ pub struct SimState {
     pub anchors: Vec<AnchorMark>,
     pub decoys: Vec<DecoyIllusion>,
     pub magnets: Vec<MagnetPoint>,
+    pub obelisks: Vec<ObeliskEntity>,
+    pub astral_echoes: Vec<AstralEchoEntity>,
+    pub black_holes: Vec<BlackHoleEntity>,
+    pub maelstroms: Vec<MaelstromEntity>,
+    pub world_slashes: Vec<WorldSlashEntity>,
+    pub portals: Vec<PortalPair>,
+    pub domains: Vec<DomainField>,
+    pub golems: Vec<GolemEntity>,
+    pub last_cast_by_mage: [(u64, Vec<crate::runes::Rune>, f32); 4],
     pub arcane_crystal: Option<ArcaneCrystal>,
     pub crystal_spawned: bool,
     pub weave_counts: [u32; 6],
@@ -210,6 +220,20 @@ impl SimState {
             anchors: Vec::with_capacity(8),
             decoys: Vec::with_capacity(8),
             magnets: Vec::with_capacity(8),
+            obelisks: Vec::with_capacity(4),
+            astral_echoes: Vec::with_capacity(4),
+            black_holes: Vec::with_capacity(4),
+            maelstroms: Vec::with_capacity(4),
+            world_slashes: Vec::with_capacity(4),
+            portals: Vec::with_capacity(4),
+            domains: Vec::with_capacity(4),
+            golems: Vec::with_capacity(4),
+            last_cast_by_mage: [
+                (0, Vec::new(), 0.0),
+                (0, Vec::new(), 0.0),
+                (0, Vec::new(), 0.0),
+                (0, Vec::new(), 0.0),
+            ],
             arcane_crystal: None,
             crystal_spawned: false,
             weave_counts: [0; 6],
@@ -688,6 +712,59 @@ impl SimState {
     }
 
     #[inline]
+    pub fn domain_at(&self, x: f32, y: f32) -> Option<(usize, u8, u8)> {
+        for d in &self.domains {
+            let dx = x - d.x;
+            let dy = y - d.y;
+            if dx * dx + dy * dy <= d.radius * d.radius {
+                return Some((d.owner, d.team, d.elem));
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub fn has_arcane_domain_reveal(&self, observer_team: u8, x: f32, y: f32) -> bool {
+        for d in &self.domains {
+            if d.elem == 0 && d.team == observer_team {
+                let dx = x - d.x;
+                let dy = y - d.y;
+                if dx * dx + dy * dy <= d.radius * d.radius {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    #[inline]
+    pub fn latest_enemy_mimic_spell(&self, mage_id: usize) -> Option<(&[crate::runes::Rune], f32)> {
+        let my_team = self.mages.get(mage_id).map(|m| m.team).unwrap_or(0);
+        let mut best_tick = 0u64;
+        let mut best_idx = None;
+        for (i, (tick, runes, _)) in self.last_cast_by_mage.iter().enumerate() {
+            if i == mage_id || *tick == 0 || runes.len() < 2 {
+                continue;
+            }
+            if let Some(om) = self.mages.get(i) {
+                if self.mode == ArenaMode::Team2v2 && om.team == my_team {
+                    continue;
+                }
+            }
+            if *tick > best_tick {
+                best_tick = *tick;
+                best_idx = Some(i);
+            }
+        }
+        best_idx.map(|i| (self.last_cast_by_mage[i].1.as_slice(), self.last_cast_by_mage[i].2))
+    }
+
+    #[inline]
+    pub fn has_enemy_mimic_spell(&self, mage_id: usize) -> bool {
+        self.latest_enemy_mimic_spell(mage_id).is_some()
+    }
+
+    #[inline]
     pub fn collect_magnet_points(&self, out: &mut [(f32, f32); 12]) -> usize {
         let mut n = 0usize;
         for mp in &self.magnets {
@@ -903,6 +980,7 @@ impl SimState {
                         is_magma: false,
                         is_ice: ch.is_ice,
                         is_hurled: false,
+                        portal_tp_cd: 0.0,
                     });
                     for k in 0..10 {
                         let ang = (k as f32) * std::f32::consts::TAU / 10.0;
@@ -1022,6 +1100,7 @@ impl SimState {
 
         self.step_hurled_particles();
         self.step_v35_entities();
+        self.step_v37_entities();
         self.step_spells();
         self.check_round_end();
     }
@@ -1164,6 +1243,8 @@ impl SimState {
                 continue;
             }
 
+            b.portal_tp_cd = (b.portal_tp_cd - FIXED_DT).max(0.0);
+            let b_grav = if self.domain_at(b.x, b.y).map(|d| d.2) == Some(1) { 760.0 * 0.35 } else { 760.0 };
             let (wx, wy) = self.fields.sample_wind(b.x, b.y);
             b.vx += (wx * 0.12 / b.mass.max(0.5)) * b_dt;
             if has_lev {
@@ -1173,10 +1254,10 @@ impl SimState {
                     b.owner = lev_owner;
                     b.is_hurled = true;
                 } else {
-                    b.vy += (760.0 + wy * 0.12 / b.mass.max(0.5)) * b_dt;
+                    b.vy += (b_grav + wy * 0.12 / b.mass.max(0.5)) * b_dt;
                 }
             } else {
-                b.vy += (760.0 + wy * 0.12 / b.mass.max(0.5)) * b_dt;
+                b.vy += (b_grav + wy * 0.12 / b.mass.max(0.5)) * b_dt;
             }
             if mag_n > 0 && b.material == Material::Metal {
                 for &(mx, my) in &mag_pts[..mag_n] {
@@ -1282,6 +1363,7 @@ impl SimState {
                                     is_magma: b.is_magma,
                                     is_ice: b.is_ice,
                                     is_hurled: false,
+                                    portal_tp_cd: 0.0,
                                 });
                             }
                             b.hp = 0.0;
@@ -1383,7 +1465,7 @@ impl SimState {
             if !bounced_by_barrier && spd2 > 11025.0 {
                 let speed = spd2.sqrt();
                 for m in &self.mages {
-                    if !m.alive || m.id == b.owner {
+                    if !m.alive || m.id == b.owner || m.statuses.spirit_walk_timer > 0.0 {
                         continue;
                     }
                     let dx = m.x - b.x;
@@ -1496,10 +1578,14 @@ impl SimState {
             let dome_hit = if idx < 4 { mage_dome_hits[idx] } else { 0 };
             let m_stasis = self.stasis_scale(self.mages[idx].x, self.mages[idx].y);
             let lev_att = self.levitator_owner(self.mages[idx].x, self.mages[idx].y);
+            let dom_info = self.domain_at(self.mages[idx].x, self.mages[idx].y);
             let m_dt = FIXED_DT * m_stasis;
             let m = &mut self.mages[idx];
+            m.record_rewind_sample();
+            let hasted = m.statuses.chrono_haste_timer > 0.0;
+            let cd_dt = if hasted { FIXED_DT * 2.0 } else { FIXED_DT };
             m.statuses.tick(FIXED_DT);
-            m.heal_cd = (m.heal_cd - FIXED_DT).max(0.0);
+            m.heal_cd = (m.heal_cd - cd_dt).max(0.0);
             if m.burst_window_timer > 0.0 {
                 m.burst_window_timer = (m.burst_window_timer - FIXED_DT).max(0.0);
                 if m.burst_window_timer <= 0.0 {
@@ -1509,9 +1595,12 @@ impl SimState {
                 }
             }
             for cd in &mut m.cooldowns {
-                *cd = (*cd - FIXED_DT).max(0.0);
+                *cd = (*cd - cd_dt).max(0.0);
             }
-            m.rune_buf.tick(FIXED_DT);
+            m.rune_buf.tick(cd_dt);
+            if hasted && m.rune_buf.channel_cd > 0 {
+                m.rune_buf.channel_cd = m.rune_buf.channel_cd.saturating_sub(1);
+            }
             m.style_counters.total_ticks += 1;
             if !m.grounded {
                 m.style_counters.airborne_ticks += 1;
@@ -1520,7 +1609,10 @@ impl SimState {
 
             m.steer_cursor_toward_clamped(inp.aim_target_x, inp.aim_target_y, FIXED_DT, max_cursor_y);
 
-            if m.statuses.shield_hp > 0.0 {
+            let is_spirit = m.statuses.spirit_walk_timer > 0.0;
+            if is_spirit {
+                // Astral body ignores fluids, fire, acid, and lava
+            } else if m.statuses.shield_hp > 0.0 {
                 // Physical Shield blocks Wet/Burning/Frozen/Corroded/Oiled and absorbs environmental hazards first:
                 // 0.0x for Water/Oil, 0.6x for Fire/BlueFire/Lava, 1.4x for Acid (shield counter).
                 if acid_d > 0 || (dome_hit & DOME_HIT_ACID) != 0 {
@@ -1594,9 +1686,14 @@ impl SimState {
             if in_oil {
                 speed_mult *= 0.48;
             }
+            if hasted {
+                speed_mult *= 1.55;
+            }
             speed_mult *= m_stasis;
+            let in_ice_dom = dom_info.map(|d| d.2 == 2).unwrap_or(false);
+            let in_wind_dom = dom_info.map(|d| d.2 == 1).unwrap_or(false);
             let accel = if m.grounded {
-                if m.on_ice { 700.0 } else { 2200.0 }
+                if m.on_ice || in_ice_dom { 700.0 } else { 2200.0 }
             } else {
                 1150.0
             };
@@ -1606,7 +1703,13 @@ impl SimState {
                 let dv = (target_vx - m.vx).clamp(-accel * m_dt, accel * m_dt);
                 m.vx += dv;
             } else if m.grounded {
-                let fric = if m.on_ice { 0.985 } else { 0.80 };
+                let fric = if in_ice_dom {
+                    0.988
+                } else if m.on_ice {
+                    0.985
+                } else {
+                    0.80
+                };
                 m.vx *= fric;
             } else {
                 m.vx *= 0.992;
@@ -1631,7 +1734,8 @@ impl SimState {
                     m.vy += (880.0 + wy * wind_k) * m_dt;
                 }
             } else {
-                m.vy += (880.0 + wy * wind_k) * m_dt;
+                let g_base = if in_wind_dom { 880.0 * 0.35 } else { 880.0 };
+                m.vy += (g_base + wy * wind_k) * m_dt;
             }
 
             if inp.move_dir != 0 && (m.x - m.last_x).abs() < 0.8 {
@@ -1641,13 +1745,19 @@ impl SimState {
             }
             m.last_x = m.x;
             let knocked_recently = (now - m.last_knockback_time) <= 2.2;
+            let slam_mult = if in_ice_dom { 1.6 } else { 1.0 };
             let nx = (m.x + m.vx * m_dt).clamp(MAGE_RADIUS, WORLD_W - MAGE_RADIUS);
-            if !self.terrain.is_solid_world(nx + m.vx.signum() * MAGE_RADIUS, m.y) {
+            let blocked_x = if is_spirit {
+                self.terrain.material_at_world(nx + m.vx.signum() * MAGE_RADIUS, m.y) == Material::Bedrock
+            } else {
+                self.terrain.is_solid_world(nx + m.vx.signum() * MAGE_RADIUS, m.y)
+            };
+            if !blocked_x {
                 m.x = nx;
             } else {
                 let impact = m.vx.abs();
-                if impact > 460.0 && (knocked_recently || impact > 560.0) {
-                    let slam_dmg = ((impact - 460.0) * 0.065).clamp(8.0, 38.0);
+                if !is_spirit && impact > 460.0 && (knocked_recently || impact > 560.0) {
+                    let slam_dmg = ((impact - 460.0) * 0.065 * slam_mult).clamp(8.0, 56.0);
                     wall_slams.push((idx, m.last_hit_by, slam_dmg, m.x + m.vx.signum() * MAGE_RADIUS, m.y));
                     m.last_knockback_time = -10.0;
                 }
@@ -1655,10 +1765,20 @@ impl SimState {
             }
 
             let ny = m.y + m.vy * m_dt;
-            if m.vy >= 0.0 && self.terrain.is_solid_world(m.x, ny + MAGE_RADIUS) {
+            let blocked_down = if is_spirit {
+                self.terrain.material_at_world(m.x, ny + MAGE_RADIUS) == Material::Bedrock
+            } else {
+                self.terrain.is_solid_world(m.x, ny + MAGE_RADIUS)
+            };
+            let blocked_up = if is_spirit {
+                self.terrain.material_at_world(m.x, ny - MAGE_RADIUS) == Material::Bedrock
+            } else {
+                self.terrain.is_solid_world(m.x, ny - MAGE_RADIUS)
+            };
+            if m.vy >= 0.0 && blocked_down {
                 let impact = m.vy.abs();
-                if impact > 460.0 && knocked_recently {
-                    let slam_dmg = ((impact - 460.0) * 0.065).clamp(8.0, 38.0);
+                if !is_spirit && impact > 460.0 && knocked_recently {
+                    let slam_dmg = ((impact - 460.0) * 0.065 * slam_mult).clamp(8.0, 56.0);
                     wall_slams.push((idx, m.last_hit_by, slam_dmg, m.x, ny + MAGE_RADIUS));
                     m.last_knockback_time = -10.0;
                 }
@@ -1669,17 +1789,17 @@ impl SimState {
                 m.grounded = true;
                 m.on_ice = mat == Material::Ice;
                 m.jumps_left = 2;
-            } else if m.vy < 0.0 && self.terrain.is_solid_world(m.x, ny - MAGE_RADIUS) {
+            } else if m.vy < 0.0 && blocked_up {
                 let impact = m.vy.abs();
-                if impact > 460.0 && knocked_recently {
-                    let slam_dmg = ((impact - 460.0) * 0.065).clamp(8.0, 38.0);
+                if !is_spirit && impact > 460.0 && knocked_recently {
+                    let slam_dmg = ((impact - 460.0) * 0.065 * slam_mult).clamp(8.0, 56.0);
                     wall_slams.push((idx, m.last_hit_by, slam_dmg, m.x, ny - MAGE_RADIUS));
                     m.last_knockback_time = -10.0;
                 }
                 m.vy = 0.0;
                 m.grounded = false;
             } else {
-                m.y = ny;
+                m.y = ny.clamp(MAGE_RADIUS, WORLD_H + 80.0);
                 m.grounded = false;
                 m.on_ice = false;
             }
@@ -1710,6 +1830,11 @@ impl SimState {
             }
             if in_leyline {
                 regen += 26.0;
+            }
+            if let Some((_, d_team, 0)) = dom_info {
+                if d_team == m.team {
+                    regen *= 1.18;
+                }
             }
             m.mana = (m.mana + regen * FIXED_DT).min(m.max_mana());
             m.step_cape(wx, wy, FIXED_DT);
@@ -2422,6 +2547,7 @@ mod tests {
 x: 1000.0, y: 700.0, vx: 200.0, vy: 0.0, radius: 18.0, mass: 2.0,
             angle: 0.0, ang_vel: 1.0, hp: 75.0, life: 4.0, owner: 0, is_magma: false, is_ice: false,
             half_w: 20.0, half_h: 16.0, material: Material::Stone, max_hp: 100.0, on_ground_time: 0.0, is_hurled: false,
+            portal_tp_cd: 0.0,
         });
         sim.mages[1].x = 1020.0;
         sim.mages[1].y = 700.0;
@@ -2705,6 +2831,7 @@ x: 1000.0, y: 700.0, vx: 200.0, vy: 0.0, radius: 18.0, mass: 2.0,
             is_magma: false,
             is_ice: false,
             is_hurled: true,
+            portal_tp_cd: 0.0,
         });
         sim.step();
         assert!(!sim.boulders.is_empty());
@@ -2798,6 +2925,7 @@ x: 1000.0, y: 700.0, vx: 200.0, vy: 0.0, radius: 18.0, mass: 2.0,
             is_magma: false,
             is_ice: false,
             is_hurled: true,
+            portal_tp_cd: 0.0,
         });
         for _ in 0..4 {
             sim.step();
@@ -3304,4 +3432,219 @@ x: 1000.0, y: 700.0, vx: 200.0, vy: 0.0, radius: 18.0, mass: 2.0,
         assert!(sim.mages[0].statuses.overcharge_max_bonus >= 10.0, "Overcharge max mana must reach 160");
         assert!(sim.mages[0].mana >= 100.0, "Killer must receive +45 MP burst");
     }
+    #[test]
+    fn test_15_mythic_runes_physics_and_antispam() {
+        use crate::rl::compute_live_action_mask;
+        use crate::runes::Rune;
+
+        // 1. Mimic blocked in mask before any enemy casts; unlocked after enemy casts!
+        let mut sim = SimState::new(42, ArenaMode::Duel1v1, Biome::ALL[0]);
+        sim.mages[0].x = 400.0;
+        sim.mages[0].y = 500.0;
+        sim.mages[0].mana = 200.0;
+        sim.mages[0].rune_buf.global_cd = 0.0;
+        sim.mages[1].x = 760.0;
+        sim.mages[1].y = 500.0;
+        sim.mages[1].mana = 200.0;
+        sim.mages[0].rune_buf.runes.push(Rune::SelfCast);
+        let mask_pre = compute_live_action_mask(&sim, 0);
+        assert!(!mask_pre.rune[3 + Rune::Mimic as usize], "Mimic must be masked before enemy casts");
+
+        // Enemy casts Bolt + Fire
+        sim.mages[1].rune_buf.runes.push(Rune::Bolt);
+        sim.mages[1].rune_buf.runes.push(Rune::Fire);
+        sim.apply_live_rune_action(1, 1, 16);
+        let mask_post = compute_live_action_mask(&sim, 0);
+        assert!(mask_post.rune[3 + Rune::Mimic as usize], "Mimic must unlock after enemy casts");
+        // Mage 0 casts Self -> Mimic (replays enemy spell at -35% mana, no recursion)
+        sim.mages[0].rune_buf.runes.push(Rune::Mimic);
+        let projs_before = sim.projectiles.len();
+        sim.apply_live_rune_action(0, 1, 16);
+        assert!(sim.projectiles.len() > projs_before, "Mimic should replay enemy Bolt+Fire");
+        assert!(sim.mages[0].statuses.mimic_cd > 0.0);
+
+        // 2. Obelisk: spawns turret (hp=65, max 1) and auto-fires at enemy
+        sim.mages[0].mana = 200.0;
+        sim.mages[0].rune_buf.global_cd = 0.0;
+        sim.mages[0].aim_x = 520.0;
+        sim.mages[0].aim_y = 460.0;
+        sim.mages[0].rune_buf.runes.push(Rune::Obelisk);
+        sim.mages[0].rune_buf.runes.push(Rune::Lightning);
+        sim.apply_live_rune_action(0, 1, 16);
+        assert_eq!(sim.obelisks.len(), 1);
+        assert!(!compute_live_action_mask(&sim, 0).rune[3 + Rune::Obelisk as usize], "Obelisk max 1 masked");
+        for _ in 0..70 {
+            sim.step_with_inputs(&[MageInput::default(); 4]);
+        }
+        assert!(sim.obelisks[0].shots_left < 5 || sim.projectiles.len() > 0, "Obelisk should auto-fire");
+
+        // 3. AstralEcho: spawns echo and replays after 1.1s without spawning a second echo
+        sim.mages[0].mana = 200.0;
+        sim.mages[0].rune_buf.global_cd = 0.0;
+        sim.mages[0].rune_buf.runes.push(Rune::Bolt);
+        sim.mages[0].rune_buf.runes.push(Rune::AstralEcho);
+        sim.mages[0].rune_buf.runes.push(Rune::Ice);
+        sim.apply_live_rune_action(0, 1, 16);
+        assert_eq!(sim.astral_echoes.len(), 1);
+        for _ in 0..75 {
+            sim.step_with_inputs(&[MageInput::default(); 4]);
+        }
+        assert_eq!(sim.astral_echoes.len(), 0, "AstralEcho must fire and NOT recurse");
+
+        // 4. BlackHole: eats solid terrain/chunks & builds absorbed_mass, then explodes Supernova
+        sim.mages[0].mana = 200.0;
+        sim.mages[0].rune_buf.global_cd = 0.0;
+        sim.mages[0].aim_x = 600.0;
+        sim.mages[0].aim_y = 580.0;
+        sim.mages[0].rune_buf.runes.push(Rune::SelfCast);
+        sim.mages[0].rune_buf.runes.push(Rune::BlackHole);
+        sim.apply_live_rune_action(0, 1, 16);
+        assert_eq!(sim.black_holes.len(), 1);
+        for _ in 0..170 {
+            sim.step_with_inputs(&[MageInput::default(); 4]);
+        }
+        assert!(sim.black_holes.is_empty(), "BlackHole should complete and detonate Supernova");
+
+        // 5. Maelstrom: spawns tornado and mutates when exposed to Fire
+        sim.mages[0].mana = 200.0;
+        sim.mages[0].rune_buf.global_cd = 0.0;
+        sim.mages[0].rune_buf.runes.push(Rune::SelfCast);
+        sim.mages[0].rune_buf.runes.push(Rune::Fire);
+        sim.mages[0].rune_buf.runes.push(Rune::Maelstrom);
+        sim.apply_live_rune_action(0, 1, 16);
+        assert_eq!(sim.maelstroms.len(), 1);
+        for _ in 0..15 {
+            sim.step_with_inputs(&[MageInput::default(); 4]);
+        }
+        assert_eq!(sim.maelstroms[0].element, 1, "Maelstrom + Fire should mutate into Fire Tornado");
+
+        // 6. WorldSlash: 0.35s telegraph then slices solid terrain
+        sim.mages[0].mana = 200.0;
+        sim.mages[0].rune_buf.global_cd = 0.0;
+        sim.mages[0].aim_angle = 0.0;
+        sim.mages[0].aim_x = sim.mages[0].x + 300.0;
+        sim.mages[0].aim_y = sim.mages[0].y;
+        sim.mages[0].rune_buf.runes.push(Rune::SelfCast);
+        sim.mages[0].rune_buf.runes.push(Rune::WorldSlash);
+        sim.apply_live_rune_action(0, 1, 16);
+        assert_eq!(sim.world_slashes.len(), 1);
+        assert!(!sim.world_slashes[0].triggered);
+        for _ in 0..25 {
+            sim.step_with_inputs(&[MageInput::default(); 4]);
+        }
+        assert!(sim.world_slashes.is_empty() || sim.world_slashes[0].triggered);
+
+        // 7. Portal: opens linked pair & teleports mage with 0.25s anti-pingpong CD
+        sim.mages[0].mana = 200.0;
+        sim.mages[0].rune_buf.global_cd = 0.0;
+        sim.mages[0].aim_x = 900.0;
+        sim.mages[0].aim_y = 480.0;
+        sim.mages[0].rune_buf.runes.push(Rune::SelfCast);
+        sim.mages[0].rune_buf.runes.push(Rune::Portal);
+        sim.apply_live_rune_action(0, 1, 16);
+        assert_eq!(sim.portals.len(), 1);
+        let pax = sim.portals[0].ax;
+        let pay = sim.portals[0].ay;
+        let pbx = sim.portals[0].bx;
+        sim.mages[1].x = pax;
+        sim.mages[1].y = pay;
+        sim.mages[1].statuses.portal_tp_cd = 0.0;
+        sim.step_with_inputs(&[MageInput::default(); 4]);
+        assert!((sim.mages[1].x - pbx).abs() < 60.0, "Portal should teleport mage to exit B");
+        assert!(sim.mages[1].statuses.portal_tp_cd > 0.15, "Portal anti-pingpong CD must trigger");
+
+        // 8. Rewind: self-cast restores 65% of lost HP & moves back
+        let mut sim2 = SimState::new(7, ArenaMode::Duel1v1, Biome::ALL[0]);
+        sim2.mages[0].x = 420.0;
+        sim2.mages[0].y = 500.0;
+        sim2.mages[0].hp = MAGE_MAX_HP;
+        sim2.mages[0].mana = 200.0;
+        sim2.mages[0].rune_buf.global_cd = 0.0;
+        for _ in 0..160 {
+            sim2.step_with_inputs(&[MageInput::default(); 4]);
+        }
+        sim2.mages[0].hp = 100.0;
+        sim2.mages[0].x = 700.0;
+        sim2.mages[0].mana = 200.0;
+        sim2.mages[0].rune_buf.global_cd = 0.0;
+        sim2.mages[0].rune_buf.runes.push(Rune::SelfCast);
+        sim2.mages[0].rune_buf.runes.push(Rune::Rewind);
+        sim2.apply_live_rune_action(0, 1, 16);
+        assert!(sim2.mages[0].hp > 140.0, "Self->Rewind should restore 65% of lost HP");
+        assert!(sim2.mages[0].healed_hp_total > 40.0, "Rewind heal must count in healed_hp_total");
+
+        // 9. SpiritWalk, Domain, Devour, ChronoHaste, Golem, Architect, Solidify
+        sim2.mages[0].mana = 200.0;
+        sim2.mages[0].rune_buf.global_cd = 0.0;
+        sim2.mages[0].rune_buf.runes.push(Rune::SelfCast);
+        sim2.mages[0].rune_buf.runes.push(Rune::SpiritWalk);
+        sim2.apply_live_rune_action(0, 1, 16);
+        assert!(sim2.mages[0].statuses.spirit_walk_timer > 1.0);
+        assert!(!compute_live_action_mask(&sim2, 0).rune[3 + Rune::SpiritWalk as usize]);
+
+        sim2.mages[0].mana = 200.0;
+        sim2.mages[0].rune_buf.global_cd = 0.0;
+        sim2.mages[0].rune_buf.runes.push(Rune::SelfCast);
+        sim2.mages[0].rune_buf.runes.push(Rune::ChronoHaste);
+        sim2.apply_live_rune_action(0, 1, 16);
+        assert!(sim2.mages[0].statuses.chrono_haste_timer > 2.5);
+        assert!(!compute_live_action_mask(&sim2, 0).rune[3 + Rune::ChronoHaste as usize]);
+
+        sim2.mages[0].mana = 200.0;
+        sim2.mages[0].rune_buf.global_cd = 0.0;
+        sim2.mages[0].rune_buf.runes.push(Rune::SelfCast);
+        sim2.mages[0].rune_buf.runes.push(Rune::Devour);
+        sim2.apply_live_rune_action(0, 1, 16);
+        assert!(sim2.mages[0].statuses.devour_timer > 0.5);
+        assert!(!compute_live_action_mask(&sim2, 0).rune[3 + Rune::Devour as usize]);
+
+        sim2.mages[0].mana = 200.0;
+        sim2.mages[0].rune_buf.global_cd = 0.0;
+        sim2.mages[0].rune_buf.runes.push(Rune::SelfCast);
+        sim2.mages[0].rune_buf.runes.push(Rune::Wind);
+        sim2.mages[0].rune_buf.runes.push(Rune::Domain);
+        sim2.apply_live_rune_action(0, 1, 16);
+        assert_eq!(sim2.domains.len(), 1);
+        assert_eq!(sim2.domains[0].elem, 1);
+
+        sim2.mages[0].mana = 200.0;
+        sim2.mages[0].rune_buf.global_cd = 0.0;
+        sim2.mages[0].rune_buf.runes.push(Rune::SelfCast);
+        sim2.mages[0].rune_buf.runes.push(Rune::Golem);
+        sim2.apply_live_rune_action(0, 1, 16);
+        assert_eq!(sim2.golems.len(), 1);
+        assert!(!compute_live_action_mask(&sim2, 0).rune[3 + Rune::Golem as usize]);
+
+        sim2.mages[0].mana = 200.0;
+        sim2.mages[0].rune_buf.global_cd = 0.0;
+        sim2.mages[0].aim_x = 640.0;
+        sim2.mages[0].aim_y = 420.0;
+        sim2.mages[0].rune_buf.runes.push(Rune::SelfCast);
+        sim2.mages[0].rune_buf.runes.push(Rune::Architect);
+        sim2.apply_live_rune_action(0, 1, 16);
+        assert!(sim2.terrain.is_solid_world(640.0, 420.0), "Architect must build solid terrain");
+
+        // Solidify converts water particles into TerrainChunks
+        for k in 0..18 {
+            sim2.fields.spawn_particle(
+                520.0 + (k as f32) * 3.0,
+                420.0,
+                0.0,
+                0.0,
+                5.0,
+                ParticleKind::Water,
+                0,
+            );
+        }
+        let b_before = sim2.boulders.len();
+        sim2.mages[0].mana = 200.0;
+        sim2.mages[0].rune_buf.global_cd = 0.0;
+        sim2.mages[0].aim_x = 540.0;
+        sim2.mages[0].aim_y = 420.0;
+        sim2.mages[0].rune_buf.runes.push(Rune::SelfCast);
+        sim2.mages[0].rune_buf.runes.push(Rune::Solidify);
+        sim2.apply_live_rune_action(0, 1, 16);
+        assert!(sim2.boulders.len() > b_before, "Solidify must convert fluid particles into TerrainChunks");
+    }
+
 }

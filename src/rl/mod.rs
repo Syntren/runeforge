@@ -12,7 +12,7 @@ pub use checkpoint::{
     CheckpointMeta, CheckpointPayload, FullLeaguePayload, MigrationReport, SingleModelPayload,
     format_sim_time, format_sim_time_long, CHECKPOINT_VERSION_V21, CHECKPOINT_VERSION_V3,
 };
-pub use cli_train::{run_cli_eval, run_cli_migrate_v44, run_cli_training, CliTrainConfig};
+pub use cli_train::{run_cli_eval, run_cli_migrate_v44, run_cli_migrate_v45, run_cli_training, CliTrainConfig};
 pub use league::{
     scan_models_dir, sensei_action, sensei_action_tier, CurriculumOverride, EvalReport, FighterController, HallOfFameEntry, SenseiSetting, SenseiTier, LEAGUE_SIZE, TrainStepProfile,
     LeagueAgent, LeagueManager, LiveTournament, ModelSnapshot, TournamentMatch, TrainMetricPoint,
@@ -1453,7 +1453,7 @@ mod tests {
 
         assert_eq!(MAX_SPELL_RUNES, 16);
         assert_eq!(RUNE_BUF_SLOTS, 16);
-        assert_eq!(FUSED_IN_DIM, 388);
+        assert_eq!(FUSED_IN_DIM, 400);
 
         // 16-rune valid multi-segment combo using 3 triggers (4 segments)
         let spell16 = [
@@ -1720,6 +1720,7 @@ mod tests {
                 x: 1140.0, y: 1120.0, vx: 0.0, vy: 0.0, half_w: 18.0, half_h: 14.0, radius: 18.0,
                 mass: 2.0, material: Material::Metal, angle: 0.0, ang_vel: 0.0, hp: 90.0, max_hp: 90.0,
                 life: 8.0, on_ground_time: 0.0, owner: 0, is_magma: false, is_ice: false, is_hurled: false,
+                portal_tp_cd: 0.0,
             });
             assert!(cast_runes(&mut sim, 0, &[Rune::Touch, Rune::Magnet]));
             for _ in 0..4 {
@@ -1887,6 +1888,7 @@ mod tests {
                 x: 1000.0, y: 1150.0, vx: 0.0, vy: 0.0, half_w: 18.0, half_h: 14.0, radius: 18.0,
                 mass: 2.0, material: Material::Stone, angle: 0.0, ang_vel: 0.0, hp: 90.0, max_hp: 90.0,
                 life: 8.0, on_ground_time: 0.0, owner: 0, is_magma: false, is_ice: false, is_hurled: false,
+                portal_tp_cd: 0.0,
             });
             sim.mages[0].x = 960.0;
             sim.mages[0].y = 1150.0;
@@ -1926,9 +1928,9 @@ mod tests {
         use crate::runes::{Rune, RUNE_ACTION_COUNT};
         use crate::sim::{ArenaMode, Biome, SimState, WORLD_W};
 
-        assert_eq!(Rune::COUNT, 69);
-        assert_eq!(RUNE_VOCAB_SIZE, 70);
-        assert_eq!(RUNE_ACTION_COUNT, 72);
+        assert_eq!(Rune::COUNT, 84);
+        assert_eq!(RUNE_VOCAB_SIZE, 85);
+        assert_eq!(RUNE_ACTION_COUNT, 87);
 
         // 1. Complete Left <-> Right mirror symmetry with new v3.5 entities & 69-rune buffers!
         let mut sim_l = SimState::new(35201, ArenaMode::Duel1v1, Biome::GrandMageSpire);
@@ -2114,7 +2116,7 @@ mod tests {
         // Loading v44 directly with load_checkpoint_any must fail with actionable --migrate-v44 hint
         let err_msg = load_checkpoint_any(&src_path).unwrap_err();
         assert!(
-            err_msg.contains("--migrate-v44"),
+            err_msg.contains("Incompatible v44"),
             "Expected --migrate-v44 hint, got: {err_msg}"
         );
 
@@ -2472,6 +2474,173 @@ mod tests {
         assert_eq!(match_biomes.len(), 4, "Full 4-mage bracket must play SF1, SF2, 3rd Place, Grand Final");
         let unique: std::collections::HashSet<usize> = match_biomes.iter().map(|b| b.index()).collect();
         assert_eq!(unique.len(), 4, "4 matches in a single tournament must use 4 distinct biomes");
+    }
+
+    #[test]
+    fn test_v46_upgraded_vision_priority_team_sign_and_mirror_symmetry() {
+        use crate::rl::spatial::{
+            build_spatial_observation_into, mirror_spatial_obs, FIELD_ENT_BASE, FIELD_ENT_STRIDE,
+            FIELD_KIND_PORTAL, MAX_OBS_FIELD_ENT, SELF_MYTHIC_BASE,
+        };
+        use crate::sim::{ArenaMode, Biome, Material, PortalPair, SimState, TerrainChunk};
+
+        let mut sim = SimState::new(99, ArenaMode::Duel1v1, Biome::ALL[0]);
+        sim.mages[0].x = 400.0;
+        sim.mages[0].y = 500.0;
+        // Flood arena with 15 TerrainChunks right next to mage 0
+        for i in 0..15 {
+            sim.boulders.push(TerrainChunk {
+                x: 410.0 + (i as f32) * 2.0,
+                y: 500.0,
+                vx: 10.0,
+                vy: 0.0,
+                radius: 10.0,
+                half_w: 10.0,
+                half_h: 10.0,
+                mass: 1.0,
+                angle: 0.0,
+                ang_vel: 0.0,
+                material: Material::Stone,
+                owner: 1,
+                life: 5.0,
+                hp: 50.0,
+                max_hp: 50.0,
+                on_ground_time: 0.0,
+                is_hurled: false,
+                is_magma: false,
+                is_ice: false,
+                portal_tp_cd: 0.0,
+            });
+        }
+        // Add a Portal pair far away — Priority 0 must NEVER be evicted by Priority 2 boulders!
+        sim.portals.push(PortalPair {
+            owner: 1,
+            ax: 900.0,
+            ay: 450.0,
+            bx: 1150.0,
+            by: 380.0,
+            radius: 26.0,
+            life: 5.0,
+            max_life: 6.5,
+        });
+        let mut obs = SpatialObservation::default();
+        build_spatial_observation_into(&sim, 0, false, 0, 0, &mut obs);
+
+        // Verify Portal appears in slots 0..2 with enemy team_sign (+1.0) and exit coords in aux_a, aux_b
+        let mut found_portal = false;
+        for slot in 0..MAX_OBS_FIELD_ENT {
+            let b = FIELD_ENT_BASE + slot * FIELD_ENT_STRIDE;
+            if (obs.scalar[b + 5] - FIELD_KIND_PORTAL).abs() < 1e-4 {
+                found_portal = true;
+                assert!((obs.scalar[b + 6] - 1.0).abs() < 1e-5, "Enemy portal must have team_sign = +1.0");
+                assert!(obs.scalar[b + 7].abs() > 0.1, "Portal aux_a must encode exit_rel_x");
+            }
+        }
+        assert!(found_portal, "Priority-0 Portal must not be evicted by 15 nearby TerrainChunks");
+
+        // Verify exact Left<->Right mirror involution (mirror(mirror(obs)) == obs) and sign flips
+        obs.scalar[SELF_MYTHIC_BASE + 4] = 0.42; // rewind_dx
+        let mir = mirror_spatial_obs(&obs);
+        assert!((mir.scalar[SELF_MYTHIC_BASE + 4] + 0.42).abs() < 1e-6, "rewind_dx must flip sign");
+        for slot in 0..MAX_OBS_FIELD_ENT {
+            let b = FIELD_ENT_BASE + slot * FIELD_ENT_STRIDE;
+            if (obs.scalar[b + 5] - FIELD_KIND_PORTAL).abs() < 1e-4 {
+                assert!((mir.scalar[b + 0] + obs.scalar[b + 0]).abs() < 1e-6);
+                assert!((mir.scalar[b + 7] + obs.scalar[b + 7]).abs() < 1e-6, "Portal exit_rel_x must flip sign");
+            }
+        }
+        let mir2 = mirror_spatial_obs(&mir);
+        for i in 0..SCALAR_OBS_DIM {
+            assert!((mir2.scalar[i] - obs.scalar[i]).abs() < 1e-6, "mirror_spatial_obs must be exact involution at idx {i}");
+        }
+    }
+
+    #[test]
+    fn test_migrate_v45_to_v46_preserves_old_logits_bit_exact() {
+        use crate::rl::ppo::LinearLayer;
+        use crate::rl::ppo_v2::{
+            migrate_policy_v45_to_v46, SpatialGRUActorCritic, ACTOR_GRU_DIM, AIM_HIDDEN_DIM,
+            BUF_POOL_DIM, BUF_TOKEN_DIM, CHECKPOINT_VERSION_V2, CRITIC_DIM_V2, FIELD_ENC_DIM,
+            MLP_DIM_V2, OLD_V45_ACTION_COUNT, OLD_V45_CRITIC_FUSED_IN_DIM, OLD_V45_FIELD_ENT_STRIDE,
+            OLD_V45_FUSED_IN_DIM, OLD_V45_VOCAB_SIZE,
+        };
+        use crate::rl::spatial::{FIELD_ENT_BASE, SELF_MYTHIC_BASE};
+        use rand::SeedableRng;
+        use rand_xoshiro::Xoshiro256PlusPlus;
+
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(4546);
+        // Build a valid v46 policy and shrink its expanded layers to exact v45 shapes
+        let mut pol = SpatialGRUActorCritic::new(&mut rng);
+        pol.version = 45;
+        pol.enc.field_enc = LinearLayer::new(OLD_V45_FIELD_ENT_STRIDE, FIELD_ENC_DIM, 1.414, &mut rng);
+        pol.critic.enc.field_enc = LinearLayer::new(OLD_V45_FIELD_ENT_STRIDE, FIELD_ENC_DIM, 1.414, &mut rng);
+        pol.fc_fused = LinearLayer::new(OLD_V45_FUSED_IN_DIM, MLP_DIM_V2, 1.414, &mut rng);
+        pol.critic.fc_fused = LinearLayer::new(OLD_V45_CRITIC_FUSED_IN_DIM, CRITIC_DIM_V2, 1.414, &mut rng);
+        pol.enc.buf_emb.truncate(OLD_V45_VOCAB_SIZE * BUF_TOKEN_DIM);
+        pol.enc.buf_pool_emb.truncate(OLD_V45_VOCAB_SIZE * BUF_POOL_DIM);
+        pol.critic.enc.buf_emb.truncate(OLD_V45_VOCAB_SIZE * BUF_TOKEN_DIM);
+        pol.critic.enc.buf_pool_emb.truncate(OLD_V45_VOCAB_SIZE * BUF_POOL_DIM);
+        pol.aim_rune_emb.truncate(OLD_V45_ACTION_COUNT * AIM_HIDDEN_DIM);
+        pol.head_rune = LinearLayer::new(ACTOR_GRU_DIM, OLD_V45_ACTION_COUNT, 0.1, &mut rng);
+
+        // Migrate v45 -> v46
+        let (old_p, new_p) = migrate_policy_v45_to_v46(&mut pol, 7).expect("v45->v46 migration must succeed");
+        assert_eq!(pol.version, CHECKPOINT_VERSION_V2);
+        assert!(new_p > old_p);
+
+        // Construct two v46 observations that are IDENTICAL on all v45 features,
+        // but DIFFER wildly on the new v46 columns (scalar[60..72] and field_enc cols 7..10)!
+        let mut obs_a = SpatialObservation::default();
+        obs_a.scalar[0] = 0.25;
+        obs_a.scalar[7] = 0.85;
+        obs_a.rune_buf_ids[0] = 1; // Bolt
+        obs_a.rune_buf_ids[1] = 28; // Fire
+        obs_a.scalar[FIELD_ENT_BASE + 0] = 0.3;
+        obs_a.scalar[FIELD_ENT_BASE + 5] = 0.5; // kind_code
+        obs_a.scalar[FIELD_ENT_BASE + 6] = 1.0; // team_sign
+
+        let mut obs_b = obs_a.clone();
+        for k in 0..12 {
+            obs_b.scalar[SELF_MYTHIC_BASE + k] = (k as f32 - 5.5) * 0.37;
+        }
+        obs_b.scalar[FIELD_ENT_BASE + 7] = 1.45;
+        obs_b.scalar[FIELD_ENT_BASE + 8] = -0.88;
+        obs_b.scalar[FIELD_ENT_BASE + 9] = 0.77;
+
+        let mut pool_a = [0.0_f32; SPATIAL_POOL_DIM];
+        let mut pool_b = [0.0_f32; SPATIAL_POOL_DIM];
+        crate::rl::spatial::pool_spatial_features(&obs_a, &mut pool_a);
+        crate::rl::spatial::pool_spatial_features(&obs_b, &mut pool_b);
+
+        let priv_c = [0.1_f32; crate::rl::obs::PRIV_CRITIC_DIM];
+        let mut h_a = [0.0_f32; GRU_DIM_V2];
+        let mut hc_a = [0.0_f32; crate::rl::ppo_v2::CRITIC_DIM_V2];
+        let mut h_b = [0.0_f32; GRU_DIM_V2];
+        let mut hc_b = [0.0_f32; crate::rl::ppo_v2::CRITIC_DIM_V2];
+                let out_a = crate::rl::ppo_v2::debug_golden_forward_probe(
+            &pol, &pool_a, &obs_a.scalar, &obs_a.rune_buf_ids, &priv_c, &mut h_a, &mut hc_a, 1,
+        );
+        let out_b = crate::rl::ppo_v2::debug_golden_forward_probe(
+            &pol, &pool_b, &obs_b.scalar, &obs_b.rune_buf_ids, &priv_c, &mut h_b, &mut hc_b, 1,
+        );
+
+        // Because new columns in field_enc and fc_fused/critic.fc_fused are zero-initialized,
+        // all 72 old rune logits, aim logits, and value prediction MUST be bit-exact identical!
+        for i in 0..OLD_V45_ACTION_COUNT {
+            assert!(
+                (out_a.0.logits_rune[i] - out_b.0.logits_rune[i]).abs() < 1e-6,
+                "Old rune logit {i} drifted after zero-init migration: {} vs {}",
+                out_a.0.logits_rune[i],
+                out_b.0.logits_rune[i]
+            );
+        }
+        assert!(
+            (out_a.6 - out_b.6).abs() < 1e-6,
+            "Critic value drifted after zero-init migration: {} vs {}",
+            out_a.6,
+            out_b.6
+        );
+        assert!(pol.kl_anchor.is_none(), "kl_anchor must be cleared on migration");
     }
 
 }

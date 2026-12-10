@@ -46,6 +46,21 @@ fn rune_glyph_id(r: Rune) -> u32 {
         Rune::Levitator => 36,
         Rune::Pulverize => 37,
         Rune::Multiply => 38,
+        Rune::Obelisk => 39,
+        Rune::AstralEcho => 40,
+        Rune::BlackHole => 41,
+        Rune::Maelstrom => 42,
+        Rune::WorldSlash => 43,
+        Rune::Portal => 44,
+        Rune::Rewind => 45,
+        Rune::Mimic => 46,
+        Rune::SpiritWalk => 47,
+        Rune::Domain => 48,
+        Rune::Devour => 49,
+        Rune::ChronoHaste => 50,
+        Rune::Golem => 51,
+        Rune::Architect => 52,
+        Rune::Solidify => 53,
         _ => match r.category() {
             RuneCategory::Delivery => 12,
             RuneCategory::Trigger => 13,
@@ -1436,6 +1451,237 @@ impl GpuState {
                 _pad: 0.0,
             });
             push_light(lv.x, lv.y, lv.radius * 1.3, 0.65 * fade, [0.72, 0.52, 1.0]);
+        }
+
+        // v3.7.0 Mythic Entities (GUI-only, 0% headless overhead):
+        for dm in &sim.domains {
+            let fade = (dm.life / dm.max_life.max(0.01)).clamp(0.15, 1.0);
+            let (ca, cb) = match dm.elem {
+                1 => ([0.55, 0.96, 0.85, 0.65 * fade], [0.85, 1.0, 0.96, fade]),
+                2 => ([0.40, 0.84, 1.00, 0.65 * fade], [0.86, 0.97, 1.0, fade]),
+                3 => ([1.00, 0.42, 0.16, 0.68 * fade], [1.00, 0.84, 0.38, fade]),
+                4 => ([0.62, 0.72, 1.00, 0.68 * fade], [0.96, 0.98, 1.0, fade]),
+                _ => ([0.72, 0.42, 1.00, 0.65 * fade], [0.96, 0.86, 1.0, fade]),
+            };
+            self.instances.push(InstanceGpu {
+                pos: [dm.x, dm.y],
+                size: [dm.radius * 2.0, dm.radius * 2.0],
+                color_a: ca,
+                color_b: cb,
+                rot: sim.time * 0.25,
+                kind: 14,
+                aux: 17.0,
+                _pad: 0.0,
+            });
+            push_light(dm.x, dm.y, dm.radius * 1.2, 0.55 * fade, [ca[0], ca[1], ca[2]]);
+        }
+
+        for bh in &sim.black_holes {
+            let mass_scale = 1.0 + (bh.absorbed_mass / 100.0) * 0.65;
+            let sz = (bh.radius * 2.1 * mass_scale).max(52.0);
+            self.instances.push(InstanceGpu {
+                pos: [bh.x, bh.y],
+                size: [sz, sz],
+                color_a: [0.58, 0.16, 0.96, 0.96],
+                color_b: [1.00, 0.64, 0.22, 1.0],
+                rot: sim.time * 3.5,
+                kind: 14,
+                aux: 15.0,
+                _pad: 0.0,
+            });
+            push_light(bh.x, bh.y, sz * 1.4, 1.1, [0.68, 0.24, 1.0]);
+        }
+
+        for ms in &sim.maelstroms {
+            let fade = (ms.life / ms.max_life.max(0.01)).clamp(0.2, 1.0);
+            let (ca, cb) = match ms.element {
+                1 => ([1.00, 0.36, 0.10, 0.88 * fade], [1.00, 0.82, 0.28, fade]),
+                2 => ([0.34, 0.78, 1.00, 0.88 * fade], [0.92, 0.96, 1.00, fade]),
+                3 => ([0.42, 0.96, 0.24, 0.88 * fade], [0.80, 1.00, 0.45, fade]),
+                _ => ([0.68, 0.92, 0.98, 0.82 * fade], [0.94, 0.98, 1.00, fade]),
+            };
+            self.instances.push(InstanceGpu {
+                pos: [ms.x, ms.y - ms.height * 0.38],
+                size: [ms.radius * 1.7, ms.height],
+                color_a: ca,
+                color_b: cb,
+                rot: 0.0,
+                kind: 14,
+                aux: 16.0,
+                _pad: 0.0,
+            });
+            push_light(ms.x, ms.y - ms.height * 0.3, ms.radius * 1.6, 0.8 * fade, [ca[0], ca[1], ca[2]]);
+        }
+
+        for pp in &sim.portals {
+            let fade = (pp.life / pp.max_life.max(0.01)).clamp(0.2, 1.0);
+            self.instances.push(InstanceGpu {
+                pos: [pp.ax, pp.ay],
+                size: [pp.radius * 2.2, pp.radius * 2.6],
+                color_a: [0.18, 0.92, 1.00, 0.92 * fade],
+                color_b: [0.85, 0.98, 1.00, fade],
+                rot: sim.time * 2.8,
+                kind: 14,
+                aux: 14.0,
+                _pad: 0.0,
+            });
+            self.instances.push(InstanceGpu {
+                pos: [pp.bx, pp.by],
+                size: [pp.radius * 2.2, pp.radius * 2.6],
+                color_a: [0.82, 0.32, 1.00, 0.92 * fade],
+                color_b: [1.00, 0.86, 1.00, fade],
+                rot: -sim.time * 2.8,
+                kind: 14,
+                aux: 14.0,
+                _pad: 0.0,
+            });
+            push_light(pp.ax, pp.ay, 130.0, 0.75 * fade, [0.22, 0.90, 1.0]);
+            push_light(pp.bx, pp.by, 130.0, 0.75 * fade, [0.82, 0.32, 1.0]);
+        }
+
+        for ws in &sim.world_slashes {
+            let dx = ws.x1 - ws.x0;
+            let dy = ws.y1 - ws.y0;
+            let len = (dx * dx + dy * dy).sqrt().max(1.0);
+            let ang = dy.atan2(dx);
+            let (thick, ca, cb) = if ws.triggered {
+                let f = (ws.fade / 0.20).clamp(0.0, 1.0);
+                (18.0 * f + 4.0, [1.0, 0.96, 1.0, f], [0.76, 0.24, 1.0, f])
+            } else {
+                let p = 1.0 - (ws.telegraph / ws.max_telegraph.max(0.01)).clamp(0.0, 1.0);
+                (3.0 + p * 4.5, [1.0, 0.25, 0.45, 0.45 + p * 0.50], [1.0, 0.88, 0.95, 0.8])
+            };
+            self.instances.push(InstanceGpu {
+                pos: [(ws.x0 + ws.x1) * 0.5, (ws.y0 + ws.y1) * 0.5],
+                size: [len, thick],
+                color_a: ca,
+                color_b: cb,
+                rot: ang,
+                kind: 3,
+                aux: 1.0,
+                _pad: 0.0,
+            });
+        }
+
+        for ob in &sim.obelisks {
+            if ob.hp <= 0.0 { continue; }
+            let hp_frac = (ob.hp / ob.max_hp.max(1.0)).clamp(0.1, 1.0);
+            self.instances.push(InstanceGpu {
+                pos: [ob.x, ob.y],
+                size: [36.0, 52.0],
+                color_a: [0.32, 0.86, 1.00, 0.94],
+                color_b: [1.00, 0.94, 0.72, 1.0],
+                rot: (sim.time * 1.4).sin() * 0.08,
+                kind: 12,
+                aux: hp_frac,
+                _pad: 0.0,
+            });
+            self.instances.push(InstanceGpu {
+                pos: [ob.x, ob.y],
+                size: [22.0, 22.0],
+                color_a: [0.85, 0.98, 1.0, 0.92],
+                color_b: [1.0; 4],
+                rot: 0.0,
+                kind: 17,
+                aux: rune_glyph_id(Rune::Obelisk) as f32,
+                _pad: 0.0,
+            });
+            push_light(ob.x, ob.y, 150.0, 0.8, [0.35, 0.88, 1.0]);
+        }
+
+        for ae in &sim.astral_echoes {
+            let pulse = 0.55 + 0.45 * (sim.time * 12.0).sin();
+            self.instances.push(InstanceGpu {
+                pos: [ae.x, ae.y],
+                size: [46.0, 54.0],
+                color_a: [0.86, 0.72, 1.0, 0.62 * pulse],
+                color_b: [1.00, 0.90, 0.48, 0.85],
+                rot: 0.0,
+                kind: 14,
+                aux: 12.0,
+                _pad: 0.0,
+            });
+            self.instances.push(InstanceGpu {
+                pos: [ae.x, ae.y],
+                size: [22.0, 22.0],
+                color_a: [1.0, 0.92, 0.52, 0.9],
+                color_b: [1.0; 4],
+                rot: 0.0,
+                kind: 17,
+                aux: rune_glyph_id(Rune::AstralEcho) as f32,
+                _pad: 0.0,
+            });
+        }
+
+        for g in &sim.golems {
+            if g.hp <= 0.0 { continue; }
+            let hp_frac = (g.hp / g.max_hp.max(1.0)).clamp(0.0, 1.0);
+            let (ca, cb) = match g.material {
+                Material::Ice => ([0.45, 0.86, 1.00, 0.95], [0.92, 0.99, 1.0, 1.0]),
+                Material::Metal => ([0.62, 0.68, 0.78, 0.98], [1.00, 0.76, 0.28, 1.0]),
+                _ => ([0.56, 0.52, 0.48, 0.98], [1.00, 0.62, 0.20, 1.0]),
+            };
+            self.instances.push(InstanceGpu {
+                pos: [g.x, g.y],
+                size: [g.radius * 2.1, g.radius * 2.3],
+                color_a: ca,
+                color_b: cb,
+                rot: (g.vx * 0.0005).clamp(-0.2, 0.2),
+                kind: 14,
+                aux: 19.0,
+                _pad: 0.0,
+            });
+            self.instances.push(InstanceGpu {
+                pos: [g.x, g.y - g.radius - 10.0],
+                size: [36.0 * hp_frac, 4.0],
+                color_a: [0.35, 0.96, 0.55, 0.92],
+                color_b: [0.35, 0.96, 0.55, 0.92],
+                rot: 0.0,
+                kind: 0,
+                aux: 0.0,
+                _pad: 0.0,
+            });
+        }
+
+        for m in &sim.mages {
+            if !m.alive { continue; }
+            if m.statuses.devour_timer > 0.0 {
+                self.instances.push(InstanceGpu {
+                    pos: [m.x + m.aim_angle.cos() * 34.0, m.y + m.aim_angle.sin() * 34.0],
+                    size: [136.0, 136.0],
+                    color_a: [0.68, 0.24, 1.00, 0.78],
+                    color_b: [0.32, 0.96, 0.92, 0.95],
+                    rot: m.aim_angle,
+                    kind: 14,
+                    aux: 18.0,
+                    _pad: 0.0,
+                });
+            }
+            if m.statuses.spirit_walk_timer > 0.0 {
+                self.instances.push(InstanceGpu {
+                    pos: [m.x, m.y],
+                    size: [54.0, 62.0],
+                    color_a: [0.46, 0.96, 0.98, 0.52],
+                    color_b: [0.92, 0.98, 1.00, 0.85],
+                    rot: 0.0,
+                    kind: 14,
+                    aux: 11.0,
+                    _pad: 0.0,
+                });
+            }
+            if m.statuses.chrono_haste_timer > 0.0 {
+                let rs = m.rewind_sample_ago(12);
+                self.instances.push(InstanceGpu {
+                    pos: [rs.x, rs.y],
+                    size: [42.0, 48.0],
+                    color_a: [1.00, 0.84, 0.28, 0.42],
+                    color_b: [1.00, 0.96, 0.76, 0.65],
+                    rot: 0.0,
+                    kind: 14,
+                    aux: 12.0,
+                    _pad: 0.0,
+                });
+            }
         }
 
         // Refracting Crystal Prism Nodes (kind 12 crystal + glyph)
@@ -3247,7 +3493,21 @@ impl RuneForgeApp {
                         ));
                     }
                     if sfx_active {
-                        let sfx = if buf_runes.contains(&Rune::Heal) || buf_runes.contains(&Rune::ManaFont) {
+                        let sfx = if buf_runes.contains(&Rune::BlackHole) {
+                            Some(audio::SfxKind::BlackHole)
+                        } else if buf_runes.contains(&Rune::WorldSlash) {
+                            Some(audio::SfxKind::WorldSlash)
+                        } else if buf_runes.contains(&Rune::Portal) || buf_runes.contains(&Rune::Rewind) || buf_runes.contains(&Rune::AstralEcho) || buf_runes.contains(&Rune::ChronoHaste) {
+                            Some(audio::SfxKind::PortalRewind)
+                        } else if buf_runes.contains(&Rune::Golem) || buf_runes.contains(&Rune::Architect) || buf_runes.contains(&Rune::Solidify) || buf_runes.contains(&Rune::Obelisk) {
+                            Some(audio::SfxKind::GolemConstruct)
+                        } else if buf_runes.contains(&Rune::Devour) || buf_runes.contains(&Rune::Mimic) {
+                            Some(audio::SfxKind::Devour)
+                        } else if buf_runes.contains(&Rune::Domain) || buf_runes.contains(&Rune::Maelstrom) {
+                            Some(audio::SfxKind::Domain)
+                        } else if buf_runes.contains(&Rune::SpiritWalk) {
+                            Some(audio::SfxKind::Warp)
+                        } else if buf_runes.contains(&Rune::Heal) || buf_runes.contains(&Rune::ManaFont) {
                             Some(audio::SfxKind::Heal)
                         } else if buf_runes.contains(&Rune::Warp) || buf_runes.contains(&Rune::Anchor) || buf_runes.contains(&Rune::Swap) {
                             Some(audio::SfxKind::Warp)
@@ -3726,7 +3986,7 @@ impl ApplicationHandler for RuneForgeApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gpu.is_none() {
             let attrs = Window::default_attributes()
-                .with_title("RuneForge v3.6.0 — Smart Heal, Multi-Map RL & All-Biomes Tournament")
+                .with_title("RuneForge v3.7.0 — 84-Rune Mythic Expansion, Upgraded Vision & Multi-Map RL")
                 .with_inner_size(LogicalSize::new(1440.0, 860.0));
             let window = Arc::new(
                 event_loop

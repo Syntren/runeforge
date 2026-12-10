@@ -555,6 +555,22 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
     let can_decoy = me.statuses.decoy_cd <= 0.0 && !sim.decoys.iter().any(|d| d.owner == mage_id);
     let can_levitator = me.statuses.levitator_cd <= 0.0;
     let can_multiply = me.statuses.multiply_cd <= 0.0;
+    let can_obelisk = me.statuses.obelisk_cd <= 0.0 && !sim.obelisks.iter().any(|o| o.owner == mage_id && o.hp > 0.0);
+    let can_astral_echo = me.statuses.astral_echo_cd <= 0.0 && !sim.astral_echoes.iter().any(|a| a.owner == mage_id);
+    let can_black_hole = me.statuses.black_hole_cd <= 0.0 && !sim.black_holes.iter().any(|b| b.owner == mage_id);
+    let can_maelstrom = me.statuses.maelstrom_cd <= 0.0 && !sim.maelstroms.iter().any(|m| m.owner == mage_id);
+    let can_world_slash = me.statuses.world_slash_cd <= 0.0;
+    let can_portal = me.statuses.portal_cd <= 0.0 && !sim.portals.iter().any(|p| p.owner == mage_id);
+    let can_rewind = me.statuses.rewind_cd <= 0.0;
+    let can_mimic = me.statuses.mimic_cd <= 0.0 && sim.has_enemy_mimic_spell(mage_id);
+    let can_spirit_walk = me.statuses.spirit_walk_cd <= 0.0 && me.statuses.spirit_walk_timer <= 0.0;
+    let can_domain = me.statuses.domain_cd <= 0.0 && !sim.domains.iter().any(|d| d.owner == mage_id);
+    let can_devour = me.statuses.devour_cd <= 0.0 && me.statuses.devour_timer <= 0.0;
+    let can_chrono_haste = me.statuses.chrono_haste_cd <= 0.0 && me.statuses.chrono_haste_timer <= 0.0;
+    let can_golem = me.statuses.golem_cd <= 0.0 && !sim.golems.iter().any(|g| g.owner == mage_id && g.hp > 0.0);
+    let can_architect = me.statuses.architect_cd <= 0.0;
+    let can_solidify = me.statuses.solidify_cd <= 0.0;
+    let rewind_hp_gain = (me.rewind_sample_ago(149).hp - me.hp).max(0.0) * 0.65;
 
     let enemy_barrier_nearby = sim.zones.iter().any(|z| {
         z.owner != mage_id && (z.is_barrier || z.is_leyline) && (z.x - me.x).powi(2) + (z.y - me.y).powi(2) < 420.0 * 420.0
@@ -589,6 +605,32 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
         aim_dx = if me.x > WORLD_W * 0.5 { -0.45 } else { 0.45 };
         aim_dy = -0.38;
         Some(&[Rune::SelfCast, Rune::Warp])
+    } else if matches!(tier, SenseiTier::T3Master | SenseiTier::T4Grandmaster)
+        && can_devour
+        && (incoming_proj || incoming_chunk)
+        && me.mana > 24.0
+    {
+        Some(&[Rune::SelfCast, Rune::Devour])
+    } else if matches!(tier, SenseiTier::T3Master | SenseiTier::T4Grandmaster)
+        && can_rewind
+        && rewind_hp_gain >= 32.0
+        && me.hp < me.max_hp() * 0.58
+        && me.mana > 26.0
+    {
+        Some(&[Rune::SelfCast, Rune::Rewind])
+    } else if matches!(tier, SenseiTier::T3Master | SenseiTier::T4Grandmaster)
+        && can_spirit_walk
+        && (in_hazard || (threatened && me.hp < me.max_hp() * 0.50))
+        && me.mana > 24.0
+    {
+        Some(&[Rune::SelfCast, Rune::SpiritWalk])
+    } else if can_architect
+        && (incoming_proj || incoming_chunk)
+        && !in_hazard
+        && me.mana > 22.0
+        && phase % 4 == 1
+    {
+        Some(&[Rune::SelfCast, Rune::Architect])
     } else if can_heal && me.hp < me.max_hp() * 0.55 && !urgent_proj && !urgent_chunk && !in_hazard && me.mana > 20.0 {
         if max_len >= 3 && matches!(tier, SenseiTier::T3Master | SenseiTier::T4Grandmaster) && me.mana > 26.0 {
             Some(&[Rune::SelfCast, Rune::Heal, Rune::Duration])
@@ -720,6 +762,36 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
         } else {
             Some(&[Rune::Bolt, Rune::Siphon])
         }
+    } else if tier == SenseiTier::T4Grandmaster && can_chrono_haste && max_len >= 5 && me.mana > 55.0 && phase == 0 {
+        Some(&[Rune::SelfCast, Rune::ChronoHaste])
+    } else if matches!(tier, SenseiTier::T3Master | SenseiTier::T4Grandmaster) && can_domain && me.mana > 42.0 && dist < 380.0 && phase == 1 {
+        if max_len >= 3 {
+            Some(&[Rune::SelfCast, Rune::Lightning, Rune::Domain])
+        } else {
+            Some(&[Rune::SelfCast, Rune::Domain])
+        }
+    } else if matches!(tier, SenseiTier::T3Master | SenseiTier::T4Grandmaster) && can_world_slash && dist < 410.0 && me.mana > 32.0 && phase == 2 {
+        Some(&[Rune::SelfCast, Rune::WorldSlash])
+    } else if matches!(tier, SenseiTier::T3Master | SenseiTier::T4Grandmaster) && can_black_hole && dist < 480.0 && me.mana > 38.0 && phase == 3 {
+        Some(&[Rune::Zone, Rune::BlackHole])
+    } else if can_golem && me.mana > 34.0 && phase == 4 {
+        Some(&[Rune::SelfCast, Rune::Golem])
+    } else if can_obelisk && max_len >= 3 && me.mana > 36.0 && phase == 5 {
+        Some(&[Rune::Obelisk, Rune::Lightning, Rune::Ice])
+    } else if matches!(tier, SenseiTier::T3Master | SenseiTier::T4Grandmaster) && can_maelstrom && me.mana > 34.0 && phase == 6 {
+        if max_len >= 3 {
+            Some(&[Rune::Zone, Rune::Fire, Rune::Maelstrom])
+        } else {
+            Some(&[Rune::Zone, Rune::Maelstrom])
+        }
+    } else if can_portal && dist > 260.0 && me.mana > 30.0 && phase == 8 {
+        Some(&[Rune::SelfCast, Rune::Portal])
+    } else if can_mimic && me.mana > 26.0 && phase == 9 {
+        Some(&[Rune::SelfCast, Rune::Mimic])
+    } else if can_solidify && (near_matter >= 8 || incoming_proj) && me.mana > 24.0 && phase == 10 {
+        Some(&[Rune::SelfCast, Rune::Solidify])
+    } else if can_astral_echo && max_len >= 3 && me.mana > 34.0 && phase == 11 {
+        Some(&[Rune::Bolt, Rune::AstralEcho, Rune::Fire])
     } else if max_len >= 5 && phase == 7 && me.mana > 42.0 {
         // Sticky walking bomb!
         Some(&[Rune::Bolt, Rune::Sticky, Rune::Fire, Rune::Delay, Rune::Shatter])

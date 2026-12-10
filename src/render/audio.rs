@@ -24,10 +24,16 @@ pub enum SfxKind {
     Heal = 12,
     Ko = 13,
     CrystalShatter = 14,
+    BlackHole = 15,
+    WorldSlash = 16,
+    PortalRewind = 17,
+    GolemConstruct = 18,
+    Devour = 19,
+    Domain = 20,
 }
 
 impl SfxKind {
-    pub const COUNT: usize = 15;
+    pub const COUNT: usize = 21;
     pub const ALL: [SfxKind; Self::COUNT] = [
         SfxKind::Fire,
         SfxKind::Water,
@@ -44,6 +50,12 @@ impl SfxKind {
         SfxKind::Heal,
         SfxKind::Ko,
         SfxKind::CrystalShatter,
+        SfxKind::BlackHole,
+        SfxKind::WorldSlash,
+        SfxKind::PortalRewind,
+        SfxKind::GolemConstruct,
+        SfxKind::Devour,
+        SfxKind::Domain,
     ];
 }
 
@@ -79,6 +91,12 @@ pub fn synthesize_sfx(kind: SfxKind, pitch_scale: f32) -> Vec<f32> {
         SfxKind::Heal => 0.36,
         SfxKind::Ko => 0.62,
         SfxKind::CrystalShatter => 0.44,
+        SfxKind::BlackHole => 0.52,
+        SfxKind::WorldSlash => 0.34,
+        SfxKind::PortalRewind => 0.38,
+        SfxKind::GolemConstruct => 0.40,
+        SfxKind::Devour => 0.36,
+        SfxKind::Domain => 0.56,
     } / pitch.min(1.0).max(0.55);
 
     let n = ((dur_s * SAMPLE_RATE as f32) as usize).clamp(512, 44_100);
@@ -225,6 +243,58 @@ pub fn synthesize_sfx(kind: SfxKind, pitch_scale: f32) -> Vec<f32> {
                 let hp = noise - lp;
                 lp += (noise - lp) * 0.22;
                 (phase.sin() * 0.36 + phase2.sin() * 0.30 + sub * 0.45 + hp * 0.38) * env * 0.82
+            }
+            SfxKind::BlackHole => {
+                // Deep gravitational sub-bass hum + downward implosion sweep
+                let env = (u * 14.0).min(1.0) * (-u * 3.4).exp();
+                let freq = (74.0 - 38.0 * u) * pitch;
+                phase += TAU * freq * dt;
+                phase2 += TAU * (freq * 2.0) * dt;
+                let wobble = (t * TAU * 14.0).sin() * 0.35 + 0.65;
+                lp += (noise - lp) * 0.08;
+                (phase.sin() * 0.70 * wobble + phase2.sin() * 0.22 + lp * 0.20) * env * 0.90
+            }
+            SfxKind::WorldSlash => {
+                // Razor-sharp metallic dimensional cleave
+                let env = (u * 80.0).min(1.0) * (-u * 6.5).exp();
+                let sweep = (2300.0 - 1800.0 * u) * pitch;
+                phase += TAU * sweep * dt;
+                phase2 += TAU * (sweep * 1.498) * dt;
+                let hp = noise - lp;
+                lp += (noise - lp) * 0.35;
+                (phase.sin() * 0.44 + phase2.sin() * 0.24 + hp * 0.42) * env * 0.85
+            }
+            SfxKind::PortalRewind => {
+                // Harmonic temporal shimmer / phase-shifted arpeggio
+                let env = (u * 12.0).min(1.0) * (-u * 3.8).exp();
+                let f1 = (520.0 + 440.0 * (u * TAU).sin()) * pitch;
+                phase += TAU * f1 * dt;
+                phase2 += TAU * (f1 * 1.5) * dt;
+                (phase.sin() * 0.45 + phase2.sin() * 0.35) * env * 0.82
+            }
+            SfxKind::GolemConstruct => {
+                // Heavy resonant stone/crystal construction rumble
+                let env = (u * 35.0).min(1.0) * (-u * 4.5).exp();
+                phase += TAU * ((104.0 - 48.0 * u) * pitch) * dt;
+                lp += (noise - lp) * 0.14;
+                (phase.sin() * 0.65 + lp * 0.45) * env * 0.88
+            }
+            SfxKind::Devour => {
+                // Reverse-envelope vacuum suction whoosh
+                let env = (u * u) * (1.0 - (u - 0.85).max(0.0) * 6.0).max(0.0);
+                let sweep = (180.0 + 720.0 * u) * pitch;
+                phase += TAU * sweep * dt;
+                lp += (noise - lp) * 0.24;
+                (phase.sin() * 0.42 + lp * 0.45) * env * 0.85
+            }
+            SfxKind::Domain => {
+                // Grand resonant low-chord + crystalline overtone
+                let env = (u * 16.0).min(1.0) * (-u * 2.8).exp();
+                let root = 130.8 * pitch;
+                phase += TAU * root * dt;
+                phase2 += TAU * (root * 1.5) * dt;
+                let oct = (t * TAU * root * 2.0).sin() * 0.20 + (t * TAU * root * 3.0).sin() * 0.14;
+                (phase.sin() * 0.42 + phase2.sin() * 0.28 + oct) * env * 0.88
             }
         };
 

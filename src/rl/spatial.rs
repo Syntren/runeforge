@@ -21,7 +21,7 @@ pub const GLOBAL_FLAT: usize = GLOBAL_CH * GLOBAL_H * GLOBAL_W; // 768
 pub const SPATIAL_POOL_DIM: usize = 624;
 
 pub const RUNE_BUF_SLOTS: usize = 16;
-pub const RUNE_VOCAB_SIZE: usize = 70; // 0 = Empty, 1..69 = Rune as u8 + 1
+pub const RUNE_VOCAB_SIZE: usize = 85; // 0 = Empty, 1..84 = Rune as u8 + 1
 
 pub const MAX_OBS_PROJ: usize = 8;
 pub const PROJ_STRIDE: usize = 8;
@@ -138,6 +138,51 @@ pub fn compute_live_action_mask(sim: &SimState, mage_id: usize) -> LiveActionMas
     }
     if m.statuses.multiply_cd > 0.0 {
         block_rune(Rune::Multiply);
+    }
+    if m.statuses.obelisk_cd > 0.0 || sim.obelisks.iter().any(|o| o.owner == mage_id) {
+        block_rune(Rune::Obelisk);
+    }
+    if m.statuses.astral_echo_cd > 0.0 || sim.astral_echoes.iter().any(|e| e.owner == mage_id) {
+        block_rune(Rune::AstralEcho);
+    }
+    if m.statuses.black_hole_cd > 0.0 || sim.black_holes.iter().any(|b| b.owner == mage_id) {
+        block_rune(Rune::BlackHole);
+    }
+    if m.statuses.maelstrom_cd > 0.0 || sim.maelstroms.iter().any(|ms| ms.owner == mage_id) {
+        block_rune(Rune::Maelstrom);
+    }
+    if m.statuses.world_slash_cd > 0.0 {
+        block_rune(Rune::WorldSlash);
+    }
+    if m.statuses.portal_cd > 0.0 || sim.portals.iter().any(|p| p.owner == mage_id) {
+        block_rune(Rune::Portal);
+    }
+    if m.statuses.rewind_cd > 0.0 {
+        block_rune(Rune::Rewind);
+    }
+    if m.statuses.mimic_cd > 0.0 || !sim.has_enemy_mimic_spell(mage_id) {
+        block_rune(Rune::Mimic);
+    }
+    if m.statuses.spirit_walk_cd > 0.0 || m.statuses.spirit_walk_timer > 0.0 {
+        block_rune(Rune::SpiritWalk);
+    }
+    if m.statuses.domain_cd > 0.0 || sim.domains.iter().any(|d| d.owner == mage_id) {
+        block_rune(Rune::Domain);
+    }
+    if m.statuses.devour_cd > 0.0 || m.statuses.devour_timer > 0.0 {
+        block_rune(Rune::Devour);
+    }
+    if m.statuses.chrono_haste_cd > 0.0 || m.statuses.chrono_haste_timer > 0.0 {
+        block_rune(Rune::ChronoHaste);
+    }
+    if m.statuses.golem_cd > 0.0 || sim.golems.iter().any(|g| g.owner == mage_id) {
+        block_rune(Rune::Golem);
+    }
+    if m.statuses.architect_cd > 0.0 {
+        block_rune(Rune::Architect);
+    }
+    if m.statuses.solidify_cd > 0.0 {
+        block_rune(Rune::Solidify);
     }
     if m.statuses.clear_cd > 0.0 || m.statuses.jinx_timer > 0.0 {
         rune[2] = false;

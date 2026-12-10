@@ -1720,6 +1720,7 @@ mod tests {
                 x: 1140.0, y: 1120.0, vx: 0.0, vy: 0.0, half_w: 18.0, half_h: 14.0, radius: 18.0,
                 mass: 2.0, material: Material::Metal, angle: 0.0, ang_vel: 0.0, hp: 90.0, max_hp: 90.0,
                 life: 8.0, on_ground_time: 0.0, owner: 0, is_magma: false, is_ice: false, is_hurled: false,
+                portal_tp_cd: 0.0,
             });
             assert!(cast_runes(&mut sim, 0, &[Rune::Touch, Rune::Magnet]));
             for _ in 0..4 {
@@ -1887,6 +1888,7 @@ mod tests {
                 x: 1000.0, y: 1150.0, vx: 0.0, vy: 0.0, half_w: 18.0, half_h: 14.0, radius: 18.0,
                 mass: 2.0, material: Material::Stone, angle: 0.0, ang_vel: 0.0, hp: 90.0, max_hp: 90.0,
                 life: 8.0, on_ground_time: 0.0, owner: 0, is_magma: false, is_ice: false, is_hurled: false,
+                portal_tp_cd: 0.0,
             });
             sim.mages[0].x = 960.0;
             sim.mages[0].y = 1150.0;

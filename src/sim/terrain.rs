@@ -497,6 +497,118 @@ impl TerrainGrid {
         destroyed
     }
 
+    /// Slices a clean corridor of width `2 * half_width_world` along `(x0, y0) -> (x1, y1)`,
+    /// ignoring `Material::Bedrock` and marking `structure_dirty = true` to trigger Structural Collapse.
+    pub fn carve_line(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        half_width_world: f32,
+    ) -> usize {
+        let dx = x1 - x0;
+        let dy = y1 - y0;
+        let len = (dx * dx + dy * dy).sqrt().max(1.0);
+        let steps = (len / (CELL_SIZE * 0.75)).ceil() as usize;
+        let r_cells = (half_width_world / CELL_SIZE).ceil().max(1.0) as isize;
+        let r2 = (half_width_world / CELL_SIZE).max(0.75).powi(2);
+        let mut destroyed = 0usize;
+        for s in 0..=steps {
+            let t = s as f32 / (steps.max(1) as f32);
+            let wx = x0 + dx * t;
+            let wy = y0 + dy * t;
+            let gcx = (wx / CELL_SIZE) as isize;
+            let gcy = (wy / CELL_SIZE) as isize;
+            for oy in -r_cells..=r_cells {
+                for ox in -r_cells..=r_cells {
+                    if (ox * ox + oy * oy) as f32 > r2 {
+                        continue;
+                    }
+                    let gx = gcx + ox;
+                    let gy = gcy + oy;
+                    if !Self::in_bounds(gx, gy) {
+                        continue;
+                    }
+                    let idx = gy as usize * GRID_W + gx as usize;
+                    let mat = self.cells[idx];
+                    if mat != Material::Empty && mat != Material::Bedrock {
+                        self.cells[idx] = Material::Empty;
+                        self.hp[idx] = 0;
+                        self.mark_dirty(gx as usize, gy as usize);
+                        destroyed += 1;
+                    }
+                }
+            }
+        }
+        if destroyed > 0 {
+            self.structure_dirty = true;
+        }
+        destroyed
+    }
+
+    /// Builds a solid oriented beam/bridge/wall (`length x thickness`) centered at `(cx, cy)`
+    /// along `(dir_x, dir_y)`, skipping `Material::Bedrock` and any `(ax, ay, ar)` avoid circles.
+    pub fn build_oriented_rect(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        dir_x: f32,
+        dir_y: f32,
+        length: f32,
+        thickness: f32,
+        mat: Material,
+        avoid_points: &[(f32, f32, f32)],
+    ) -> usize {
+        let len_n = (dir_x * dir_x + dir_y * dir_y).sqrt().max(1e-4);
+        let ux = dir_x / len_n;
+        let uy = dir_y / len_n;
+        let px = -uy;
+        let py = ux;
+        let half_l = length * 0.5;
+        let half_t = thickness * 0.5;
+        let pad = half_l.max(half_t) + CELL_SIZE * 2.0;
+        let gx0 = (((cx - pad) / CELL_SIZE).floor() as isize).clamp(0, GRID_W as isize - 1);
+        let gx1 = (((cx + pad) / CELL_SIZE).ceil() as isize).clamp(0, GRID_W as isize - 1);
+        let gy0 = (((cy - pad) / CELL_SIZE).floor() as isize).clamp(0, GRID_H as isize - 1);
+        let gy1 = (((cy + pad) / CELL_SIZE).ceil() as isize).clamp(0, GRID_H as isize - 1);
+        let mut placed = 0usize;
+        for gy in gy0..=gy1 {
+            let wy = gy as f32 * CELL_SIZE + CELL_SIZE * 0.5;
+            for gx in gx0..=gx1 {
+                let wx = gx as f32 * CELL_SIZE + CELL_SIZE * 0.5;
+                let rx = wx - cx;
+                let ry = wy - cy;
+                let proj_l = rx * ux + ry * uy;
+                let proj_t = rx * px + ry * py;
+                if proj_l.abs() > half_l || proj_t.abs() > half_t {
+                    continue;
+                }
+                let mut blocked = false;
+                for &(ax, ay, ar) in avoid_points {
+                    let dx = wx - ax;
+                    let dy = wy - ay;
+                    if dx * dx + dy * dy <= ar * ar {
+                        blocked = true;
+                        break;
+                    }
+                }
+                if blocked {
+                    continue;
+                }
+                let idx = gy as usize * GRID_W + gx as usize;
+                if self.cells[idx] != Material::Bedrock {
+                    self.set(gx as usize, gy as usize, mat);
+                    placed += 1;
+                }
+            }
+        }
+        if placed > 0 {
+            self.structure_dirty = true;
+        }
+        placed
+    }
+
     /// Corrodes Stone/Ice into CorrodedStone and eats through already-corroded stone, soil, or wood.
     pub fn corrode_area(&mut self, cx: f32, cy: f32, radius_world: f32) -> usize {
         let gcx = (cx / CELL_SIZE) as isize;

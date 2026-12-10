@@ -231,6 +231,7 @@ pub struct RewardSnapshot {
     pub damage_taken: f32,
     pub healed_hp_total: f32,
     pub ally_healed_hp_total: f32,
+    pub crystals_shattered: u32,
     pub kills: u32,
     pub reflects: u32,
     pub weaves: u32,
@@ -274,6 +275,7 @@ impl RewardSnapshot {
             damage_taken: m.damage_taken,
             healed_hp_total: m.healed_hp_total,
             ally_healed_hp_total: m.ally_healed_hp_total,
+            crystals_shattered: m.crystals_shattered,
             kills: m.kills,
             reflects: m.reflects,
             weaves: m.weaves,
@@ -303,6 +305,7 @@ pub fn compute_step_reward(
     let d_healed = (curr.healed_hp_total - prev.healed_hp_total).max(0.0);
     let d_ally_healed = (curr.ally_healed_hp_total - prev.ally_healed_hp_total).max(0.0);
     let d_kills = curr.kills.saturating_sub(prev.kills);
+    let d_crystals = curr.crystals_shattered.saturating_sub(prev.crystals_shattered);
     let d_reflects = curr.reflects.saturating_sub(prev.reflects);
     let d_weaves = curr.weaves.saturating_sub(prev.weaves);
     let d_manip = curr.manip_hits.saturating_sub(prev.manip_hits);
@@ -314,6 +317,7 @@ pub fn compute_step_reward(
     r += (d_reflects as f32) * 0.35;
     r += (d_weaves as f32) * 0.025;
     r += (d_manip as f32) * 0.05;
+    r += (d_crystals as f32) * 0.60;
 
     // Non-exploitable reward for real HP restoration (0.025 < 0.042 damage penalty -> self-damage farming is net-negative)
     if prev.alive && curr.alive {

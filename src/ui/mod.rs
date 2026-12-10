@@ -40,8 +40,19 @@ impl SimSpeed {
 pub enum UiTab {
     Arena,
     LeagueTournament,
+    Grimoire,
     Models,
     Analytics,
+}
+
+#[derive(Debug, Clone)]
+pub struct ComboRecord {
+    pub author: String,
+    pub author_color: [f32; 3],
+    pub formula_key: String,
+    pub runes: Vec<Rune>,
+    pub max_damage: f32,
+    pub uses: u32,
 }
 
 pub struct UiState {
@@ -104,6 +115,13 @@ pub struct UiState {
     pub tourney_round: u8,
     pub show_ai_vision: bool,
     pub fx_shake_enabled: bool,
+    pub cinema_fx_enabled: bool,
+    pub sfx_muted: bool,
+    pub sfx_volume: f32,
+    pub grimoire_cat_filter: Option<RuneCategory>,
+    pub grimoire_search: String,
+    pub session_agent_rune_counts: [[u32; Rune::COUNT]; 4],
+    pub hall_of_combos: Vec<ComboRecord>,
     pub theme_applied: bool,
 }
 
@@ -172,6 +190,13 @@ impl Default for UiState {
             tourney_round: 1,
             show_ai_vision: false,
             fx_shake_enabled: true,
+            cinema_fx_enabled: true,
+            sfx_muted: false,
+            sfx_volume: 0.60,
+            grimoire_cat_filter: None,
+            grimoire_search: String::new(),
+            session_agent_rune_counts: [[0; Rune::COUNT]; 4],
+            hall_of_combos: Vec::new(),
             theme_applied: false,
         }
     }
@@ -314,6 +339,7 @@ pub fn draw_ui(
             for (tab, label) in [
                 (UiTab::Arena, "Arena"),
                 (UiTab::LeagueTournament, "Tournament"),
+                (UiTab::Grimoire, "Grimoire"),
                 (UiTab::Analytics, "Analytics"),
                 (UiTab::Models, "Models & Train"),
             ] {
@@ -496,6 +522,28 @@ pub fn draw_ui(
             }
             ui.checkbox(&mut ui_state.show_ai_vision, "Vision(V)");
             ui.checkbox(&mut ui_state.fx_shake_enabled, "FX Shake");
+            ui.checkbox(&mut ui_state.cinema_fx_enabled, "Cinema FX")
+                .on_hover_text("Micro slow-motion on KO, Wall Slam, Shield Break, Collapse & Crystal Shatter (1x/2x)");
+            let sfx_lbl = if ui_state.sfx_muted { "Mute" } else { "SFX" };
+            if ui.selectable_label(!ui_state.sfx_muted, sfx_lbl)
+                .on_hover_text("Toggle procedural combat sound effects")
+                .clicked()
+            {
+                ui_state.sfx_muted = !ui_state.sfx_muted;
+            }
+            let mut vol_pct = (ui_state.sfx_volume * 100.0).round();
+            if ui.add_sized(
+                [58.0, 18.0],
+                egui::Slider::new(&mut vol_pct, 0.0..=100.0).show_value(false).suffix("%"),
+            )
+            .on_hover_text(format!("SFX Volume: {:.0}%", vol_pct))
+            .changed()
+            {
+                ui_state.sfx_volume = (vol_pct / 100.0).clamp(0.0, 1.0);
+                if ui_state.sfx_volume > 0.01 {
+                    ui_state.sfx_muted = false;
+                }
+            }
             if ui.button("Reset").on_hover_text("Reset Match").clicked() {
                 ui_state.reset_requested = true;
             }
@@ -626,6 +674,7 @@ pub fn draw_ui(
     match ui_state.tab {
         UiTab::Arena => draw_arena_overlay(ctx, sim, league, ui_state, cam_rect_world),
         UiTab::LeagueTournament => draw_league_tab(ctx, league, ui_state),
+        UiTab::Grimoire => draw_grimoire_tab(ctx, league, ui_state),
         UiTab::Models => draw_models_tab(ctx, league, ui_state),
         UiTab::Analytics => draw_analytics_tab(ctx, league),
     }
@@ -1962,5 +2011,202 @@ fn draw_analytics_tab(ctx: &egui::Context, league: &LeagueManager) {
                 );
             });
         }
+    });
+}
+
+
+fn rune_cat_badge(cat: RuneCategory) -> (&'static str, egui::Color32) {
+    match cat {
+        RuneCategory::Delivery => ("Delivery", egui::Color32::from_rgb(90, 175, 255)),
+        RuneCategory::Trigger => ("Trigger", egui::Color32::from_rgb(240, 185, 70)),
+        RuneCategory::Modifier => ("Modifier", egui::Color32::from_rgb(185, 130, 255)),
+        RuneCategory::Elemental => ("Elemental", egui::Color32::from_rgb(255, 118, 78)),
+        RuneCategory::Arcane => ("Arcane", egui::Color32::from_rgb(80, 235, 175)),
+        RuneCategory::Manipulation => ("Manip", egui::Color32::from_rgb(235, 120, 200)),
+    }
+}
+
+fn draw_grimoire_tab(ctx: &egui::Context, league: &LeagueManager, ui_state: &mut UiState) {
+    egui::CentralPanel::default().show(ctx, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.heading("Grimoire — 69-Rune Encyclopedia & Hall of Deadly Combos");
+            ui.separator();
+            ui.label("Search:");
+            ui.add(
+                egui::TextEdit::singleline(&mut ui_state.grimoire_search)
+                    .desired_width(160.0)
+                    .hint_text("Fire, Heal, Prism..."),
+            );
+            if !ui_state.grimoire_search.is_empty() && ui.small_button("Clear").clicked() {
+                ui_state.grimoire_search.clear();
+            }
+        });
+
+        ui.horizontal_wrapped(|ui| {
+            if ui.selectable_label(ui_state.grimoire_cat_filter.is_none(), "All (69)").clicked() {
+                ui_state.grimoire_cat_filter = None;
+            }
+            for (cat, label) in [
+                (RuneCategory::Delivery, "Delivery (13)"),
+                (RuneCategory::Trigger, "Triggers (6)"),
+                (RuneCategory::Modifier, "Modifiers (14)"),
+                (RuneCategory::Elemental, "Elemental (15)"),
+                (RuneCategory::Arcane, "Arcane (14)"),
+                (RuneCategory::Manipulation, "Manipulation (7)"),
+            ] {
+                let sel = ui_state.grimoire_cat_filter == Some(cat);
+                if ui.selectable_label(sel, label).clicked() {
+                    ui_state.grimoire_cat_filter = Some(cat);
+                }
+            }
+        });
+        ui.separator();
+
+        let total_rune_uses: u64 = league.rune_usage_totals.iter().map(|&c| c as u64).sum();
+        let query = ui_state.grimoire_search.trim().to_lowercase();
+
+        let avail_w = ui.available_width();
+        let right_w = (avail_w * 0.34).clamp(280.0, 440.0);
+        let left_w = (avail_w - right_w - 16.0).max(340.0);
+
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(left_w);
+                egui::ScrollArea::vertical()
+                    .id_salt("grimoire_runes_scroll")
+                    .show(ui, |ui| {
+                        for &r in &Rune::ALL {
+                            if let Some(cf) = ui_state.grimoire_cat_filter {
+                                if r.category() != cf {
+                                    continue;
+                                }
+                            }
+                            let meta = r.meta();
+                            if !query.is_empty()
+                                && !r.name().to_lowercase().contains(&query)
+                                && !meta.description.to_lowercase().contains(&query)
+                                && !meta.synergy.to_lowercase().contains(&query)
+                            {
+                                continue;
+                            }
+                            let (cat_lbl, cat_col) = rune_cat_badge(r.category());
+                            let rcol = r.color();
+                            let rc32 = egui::Color32::from_rgb(
+                                (rcol[0] * 255.0) as u8,
+                                (rcol[1] * 255.0) as u8,
+                                (rcol[2] * 255.0) as u8,
+                            );
+                            let uses = league.rune_usage_totals[r as usize] as u64;
+                            let pct = if total_rune_uses > 0 {
+                                (uses as f64) * 100.0 / (total_rune_uses as f64)
+                            } else {
+                                0.0
+                            };
+
+                            let mut best_ag: Option<(usize, u32)> = None;
+                            for aid in 0..4.min(league.agents.len()) {
+                                let c = ui_state.session_agent_rune_counts[aid][r as usize];
+                                if c > 0 && best_ag.map(|(_, bc)| c > bc).unwrap_or(true) {
+                                    best_ag = Some((aid, c));
+                                }
+                            }
+
+                            ui.group(|ui| {
+                                ui.set_width(left_w - 18.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.colored_label(cat_col, format!("[{cat_lbl}]"));
+                                    ui.strong(egui::RichText::new(r.name()).color(rc32));
+                                    ui.small(format!("MP: {:.0}", r.base_mana()));
+                                    if meta.cooldown != "-" {
+                                        ui.colored_label(
+                                            egui::Color32::from_rgb(255, 205, 110),
+                                            format!("CD: {}", meta.cooldown),
+                                        );
+                                    }
+                                    ui.separator();
+                                    ui.small(format!("Ckpt: {} ({:.1}%)", uses, pct));
+                                    if let Some((aid, cnt)) = best_ag {
+                                        let ag = &league.agents[aid];
+                                        let acol = egui::Color32::from_rgb(
+                                            (ag.color[0] * 255.0) as u8,
+                                            (ag.color[1] * 255.0) as u8,
+                                            (ag.color[2] * 255.0) as u8,
+                                        );
+                                        ui.colored_label(acol, format!("Top: {} ({})", ag.name, cnt));
+                                    }
+                                });
+                                ui.label(meta.description);
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(165, 210, 235),
+                                    format!("Synergy: {}", meta.synergy),
+                                );
+                            });
+                        }
+                    });
+            });
+
+            ui.separator();
+
+            ui.vertical(|ui| {
+                ui.set_width(right_w);
+                ui.strong(
+                    egui::RichText::new("Hall of Deadly Combos (Top 10)")
+                        .color(egui::Color32::GOLD),
+                );
+                ui.small("Tracked live during Arena & Tournament battles (0% headless overhead).");
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("hall_of_combos_scroll")
+                    .show(ui, |ui| {
+                        if ui_state.hall_of_combos.is_empty() {
+                            ui.label("Watch live Arena or Tournament matches to populate your agents' deadliest cast combos!");
+                        } else {
+                            for (rank, rec) in ui_state.hall_of_combos.iter().take(10).enumerate() {
+                                let acol = egui::Color32::from_rgb(
+                                    (rec.author_color[0] * 255.0) as u8,
+                                    (rec.author_color[1] * 255.0) as u8,
+                                    (rec.author_color[2] * 255.0) as u8,
+                                );
+                                ui.group(|ui| {
+                                    ui.set_width(right_w - 18.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.strong(format!("#{}", rank + 1));
+                                        ui.colored_label(acol, &rec.author);
+                                        ui.separator();
+                                        ui.colored_label(
+                                            egui::Color32::from_rgb(255, 130, 110),
+                                            format!("Max Dmg: {:.0}", rec.max_damage),
+                                        );
+                                        ui.small(format!("· {}x", rec.uses));
+                                    });
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = egui::vec2(3.0, 3.0);
+                                        for &rn in &rec.runes {
+                                            let rc = rn.color();
+                                            let c32 = egui::Color32::from_rgb(
+                                                (rc[0] * 255.0) as u8,
+                                                (rc[1] * 255.0) as u8,
+                                                (rc[2] * 255.0) as u8,
+                                            );
+                                            egui::Frame::none()
+                                                .fill(egui::Color32::from_rgba_unmultiplied(
+                                                    c32.r() / 3,
+                                                    c32.g() / 3,
+                                                    c32.b() / 3,
+                                                    210,
+                                                ))
+                                                .rounding(4.0)
+                                                .inner_margin(egui::Margin::symmetric(5.0, 2.0))
+                                                .show(ui, |ui| {
+                                                    ui.small(egui::RichText::new(rn.name()).color(c32));
+                                                });
+                                        }
+                                    });
+                                });
+                            }
+                        }
+                    });
+            });
+        });
     });
 }

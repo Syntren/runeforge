@@ -1,0 +1,314 @@
+use rodio::{buffer::SamplesBuffer, OutputStream, OutputStreamHandle, Sink};
+use std::f32::consts::TAU;
+use std::time::{Duration, Instant};
+
+pub const SAMPLE_RATE: u32 = 44_100;
+const MAX_VOICES: usize = 14;
+const THROTTLE_MS: u64 = 45;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub enum SfxKind {
+    Fire = 0,
+    Water = 1,
+    Ice = 2,
+    Lightning = 3,
+    Acid = 4,
+    Earth = 5,
+    Wind = 6,
+    OilBlast = 7,
+    ChunkBreak = 8,
+    WallSlam = 9,
+    ShieldBreak = 10,
+    Warp = 11,
+    Heal = 12,
+    Ko = 13,
+    CrystalShatter = 14,
+}
+
+impl SfxKind {
+    pub const COUNT: usize = 15;
+    pub const ALL: [SfxKind; Self::COUNT] = [
+        SfxKind::Fire,
+        SfxKind::Water,
+        SfxKind::Ice,
+        SfxKind::Lightning,
+        SfxKind::Acid,
+        SfxKind::Earth,
+        SfxKind::Wind,
+        SfxKind::OilBlast,
+        SfxKind::ChunkBreak,
+        SfxKind::WallSlam,
+        SfxKind::ShieldBreak,
+        SfxKind::Warp,
+        SfxKind::Heal,
+        SfxKind::Ko,
+        SfxKind::CrystalShatter,
+    ];
+}
+
+#[inline]
+fn next_noise(state: &mut u64) -> f32 {
+    // Fast deterministic xorshift64* white noise in [-1, 1]
+    let mut x = *state;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    *state = x;
+    let v = x.wrapping_mul(0x2545_F491_4F6C_DD1D);
+    ((v >> 40) as f32 / ((1u32 << 24) as f32)) * 2.0 - 1.0
+}
+
+/// Pure procedural DSP synthesizer (zero external WAV assets, safe in headless tests).
+/// Returns mono f32 samples at 44.1 kHz, strictly finite and soft-clipped within [-1.0, 1.0].
+pub fn synthesize_sfx(kind: SfxKind, pitch_scale: f32) -> Vec<f32> {
+    let pitch = pitch_scale.clamp(0.42, 1.25);
+    let dur_s = match kind {
+        SfxKind::Fire => 0.24,
+        SfxKind::Water => 0.22,
+        SfxKind::Ice => 0.20,
+        SfxKind::Lightning => 0.19,
+        SfxKind::Acid => 0.26,
+        SfxKind::Earth => 0.28,
+        SfxKind::Wind => 0.30,
+        SfxKind::OilBlast => 0.48,
+        SfxKind::ChunkBreak => 0.32,
+        SfxKind::WallSlam => 0.28,
+        SfxKind::ShieldBreak => 0.34,
+        SfxKind::Warp => 0.26,
+        SfxKind::Heal => 0.36,
+        SfxKind::Ko => 0.62,
+        SfxKind::CrystalShatter => 0.44,
+    } / pitch.min(1.0).max(0.55);
+
+    let n = ((dur_s * SAMPLE_RATE as f32) as usize).clamp(512, 44_100);
+    let mut out = Vec::with_capacity(n);
+    let mut rng_state: u64 = 0x9E37_79B9_7F4A_7C15 ^ ((kind as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+    let mut lp = 0.0_f32;
+    let mut lp2 = 0.0_f32;
+    let mut phase = 0.0_f32;
+    let mut phase2 = 0.0_f32;
+    let dt = 1.0 / (SAMPLE_RATE as f32);
+
+    // Slowmo / Stasis dulls high frequencies automatically
+    let slowmo_alpha = if pitch < 0.96 { (0.14 + 0.45 * pitch).clamp(0.18, 0.95) } else { 0.95 };
+
+    for i in 0..n {
+        let t = i as f32 * dt;
+        let u = (i as f32) / (n as f32);
+        let noise = next_noise(&mut rng_state);
+
+        let raw = match kind {
+            SfxKind::Fire => {
+                // Crackling whoosh + warm low roar
+                let env = (u * 14.0).min(1.0) * (-u * 4.5).exp();
+                lp += (noise - lp) * (0.12 * pitch).clamp(0.03, 0.35);
+                let crackle = if noise.abs() > 0.88 { noise * 0.65 } else { 0.0 };
+                phase += TAU * (110.0 * pitch * (1.0 - 0.35 * u)) * dt;
+                (lp * 1.15 + crackle + phase.sin() * 0.22) * env * 0.72
+            }
+            SfxKind::Water => {
+                // Bubbly splash + sweeping bandpass noise
+                let env = (u * 18.0).min(1.0) * (-u * 5.2).exp();
+                let f_bub = (320.0 + 480.0 * (u * 9.0).sin().abs()) * pitch;
+                phase += TAU * f_bub * dt;
+                lp += (noise - lp) * (0.24 * pitch).clamp(0.05, 0.50);
+                (phase.sin() * 0.38 + (noise - lp) * 0.32 + lp * 0.30) * env * 0.62
+            }
+            SfxKind::Ice => {
+                // Crisp crystalline chime + frosty crack
+                let env = (u * 35.0).min(1.0) * (-u * 6.5).exp();
+                phase += TAU * (1480.0 * pitch) * dt;
+                phase2 += TAU * (2220.0 * pitch) * dt;
+                let hp = noise - lp;
+                lp += (noise - lp) * 0.35;
+                (phase.sin() * 0.42 + phase2.sin() * 0.32 + hp * 0.35) * env * 0.60
+            }
+            SfxKind::Lightning => {
+                // Sharp electric snap + sawtooth buzz
+                let env = (u * 50.0).min(1.0) * (-u * 7.8).exp();
+                let freq = (920.0 * (1.0 - 0.65 * u) + 120.0 * (u * 38.0).sin()) * pitch;
+                phase += TAU * freq * dt;
+                let saw = ((phase / TAU).fract() * 2.0 - 1.0) * 0.45;
+                let snap = if u < 0.08 { noise * 0.95 } else { noise * 0.38 };
+                (saw + snap) * env * 0.72
+            }
+            SfxKind::Acid => {
+                // Sizzling high-pass hiss + bubbling low tone
+                let env = (u * 16.0).min(1.0) * (-u * 4.2).exp();
+                lp += (noise - lp) * 0.20;
+                let hiss = noise - lp;
+                phase += TAU * ((240.0 + 90.0 * (u * 14.0).sin()) * pitch) * dt;
+                (hiss * 0.58 + phase.sin() * 0.22) * env * 0.58
+            }
+            SfxKind::Earth => {
+                // Heavy stone thud + sub rumble
+                let env = (u * 40.0).min(1.0) * (-u * 5.5).exp();
+                let f = (135.0 * (1.0 - 0.65 * u)).max(36.0) * pitch;
+                phase += TAU * f * dt;
+                lp += (noise - lp) * (0.08 * pitch).clamp(0.02, 0.22);
+                (phase.sin() * 0.72 + lp * 0.85) * env * 0.85
+            }
+            SfxKind::Wind => {
+                // Sweeping airy gust
+                let env = (u * 6.0).min(1.0) * (1.0 - u).powf(1.3);
+                let cut = (0.06 + 0.18 * (u * std::f32::consts::PI).sin()) * pitch;
+                lp += (noise - lp) * cut.clamp(0.02, 0.40);
+                lp2 += (lp - lp2) * (cut * 0.5).clamp(0.01, 0.25);
+                ((lp - lp2) * 1.9 + lp2 * 0.45) * env * 0.68
+            }
+            SfxKind::OilBlast => {
+                // Massive low-frequency detonation + roaring fire tail
+                let env = (u * 60.0).min(1.0) * (-u * 3.4).exp();
+                let sub_f = (95.0 * (-u * 3.0).exp() + 28.0) * pitch;
+                phase += TAU * sub_f * dt;
+                lp += (noise - lp) * (0.10 * pitch).clamp(0.02, 0.25);
+                let punch = if u < 0.06 { noise * 0.8 } else { 0.0 };
+                (phase.sin() * 0.85 + lp * 1.15 + punch) * env * 0.95
+            }
+            SfxKind::ChunkBreak => {
+                // Rocky fracture crunch + tumbling debris clicks
+                let env = (u * 45.0).min(1.0) * (-u * 5.2).exp();
+                lp += (noise - lp) * (0.14 * pitch).clamp(0.03, 0.30);
+                let pebbles = if (t * 48.0).sin() > 0.75 { noise * 0.55 } else { 0.0 };
+                phase += TAU * (160.0 * (1.0 - 0.5 * u) * pitch) * dt;
+                (phase.sin() * 0.45 + lp * 0.90 + pebbles) * env * 0.82
+            }
+            SfxKind::WallSlam => {
+                // Deep bass impact
+                let env = (u * 70.0).min(1.0) * (-u * 6.4).exp();
+                let f = (120.0 * (-u * 4.5).exp() + 34.0) * pitch;
+                phase += TAU * f * dt;
+                lp += (noise - lp) * 0.07;
+                (phase.sin() * 0.92 + lp * 0.70) * env * 0.92
+            }
+            SfxKind::ShieldBreak => {
+                // Crystalline glass-shield shatter arpeggio + sparkle
+                let env = (u * 55.0).min(1.0) * (-u * 4.8).exp();
+                phase += TAU * (1180.0 * pitch) * dt;
+                phase2 += TAU * (1770.0 * (1.0 - 0.22 * u) * pitch) * dt;
+                let hp = noise - lp;
+                lp += (noise - lp) * 0.28;
+                (phase.sin() * 0.38 + phase2.sin() * 0.34 + hp * 0.46) * env * 0.78
+            }
+            SfxKind::Warp => {
+                // Spatial upward-downward phase whoosh
+                let env = (u * 12.0).min(1.0) * (1.0 - u).powf(1.2);
+                let f = (220.0 + 760.0 * (u * std::f32::consts::PI).sin()) * pitch;
+                phase += TAU * f * dt;
+                phase2 += TAU * (f * 1.5) * dt;
+                (phase.sin() * 0.48 + phase2.sin() * 0.22 + noise * 0.12) * env * 0.62
+            }
+            SfxKind::Heal => {
+                // Harmonic warm bell chord (C5 -> E5 -> G5)
+                let env = (u * 20.0).min(1.0) * (-u * 4.2).exp();
+                phase += TAU * (523.25 * pitch) * dt;
+                phase2 += TAU * (659.25 * pitch) * dt;
+                let h3 = (t * TAU * 783.99 * pitch).sin();
+                (phase.sin() * 0.42 + phase2.sin() * 0.32 + h3 * 0.24) * env * 0.62
+            }
+            SfxKind::Ko => {
+                // Dramatic low arcane gong with shimmering overtones
+                let env = (u * 40.0).min(1.0) * (-u * 2.8).exp();
+                phase += TAU * (98.0 * pitch) * dt;
+                phase2 += TAU * (147.0 * pitch) * dt;
+                let h3 = (t * TAU * 294.0 * pitch).sin() * (-u * 5.0).exp();
+                let h4 = (t * TAU * 441.0 * pitch).sin() * (-u * 6.5).exp();
+                (phase.sin() * 0.62 + phase2.sin() * 0.36 + h3 * 0.25 + h4 * 0.16) * env * 0.90
+            }
+            SfxKind::CrystalShatter => {
+                // Resonant crystal chord explosion + sparkle
+                let env = (u * 60.0).min(1.0) * (-u * 3.8).exp();
+                phase += TAU * (880.0 * pitch) * dt;
+                phase2 += TAU * (1318.5 * pitch) * dt;
+                let sub = (t * TAU * 165.0 * pitch).sin() * (-u * 5.0).exp();
+                let hp = noise - lp;
+                lp += (noise - lp) * 0.22;
+                (phase.sin() * 0.36 + phase2.sin() * 0.30 + sub * 0.45 + hp * 0.38) * env * 0.82
+            }
+        };
+
+        // Slowmo lowpass softening + tanh soft clipping for distortion-free polyphony
+        lp2 += (raw - lp2) * slowmo_alpha;
+        let sample = if pitch < 0.96 { lp2 } else { raw };
+        let clipped = (sample * 1.1).tanh().clamp(-1.0, 1.0);
+        out.push(if clipped.is_finite() { clipped } else { 0.0 });
+    }
+    out
+}
+
+pub struct AudioEngine {
+    _stream: Option<OutputStream>,
+    handle: Option<OutputStreamHandle>,
+    sinks: Vec<Sink>,
+    last_played: [Instant; SfxKind::COUNT],
+    pub muted: bool,
+    pub volume: f32,
+}
+
+impl AudioEngine {
+    /// Initializes GUI audio safely. Never panics if no audio device is present.
+    pub fn try_new() -> Self {
+        let (stream, handle) = match OutputStream::try_default() {
+            Ok((s, h)) => (Some(s), Some(h)),
+            Err(_) => (None, None),
+        };
+        let past = Instant::now() - Duration::from_secs(10);
+        Self {
+            _stream: stream,
+            handle,
+            sinks: Vec::with_capacity(MAX_VOICES),
+            last_played: [past; SfxKind::COUNT],
+            muted: false,
+            volume: 0.60,
+        }
+    }
+
+    pub fn play(&mut self, kind: SfxKind, slowmo_scale: f32) {
+        if self.muted || self.volume <= 0.001 {
+            return;
+        }
+        let Some(ref handle) = self.handle else {
+            return;
+        };
+        let now = Instant::now();
+        let idx = kind as usize;
+        if now.duration_since(self.last_played[idx]) < Duration::from_millis(THROTTLE_MS) {
+            return;
+        }
+        self.sinks.retain(|s| !s.empty());
+        if self.sinks.len() >= MAX_VOICES {
+            return;
+        }
+        if let Ok(sink) = Sink::try_new(handle) {
+            let samples = synthesize_sfx(kind, slowmo_scale);
+            sink.set_volume(self.volume.clamp(0.0, 1.0));
+            sink.append(SamplesBuffer::new(1, SAMPLE_RATE, samples));
+            self.sinks.push(sink);
+            self.last_played[idx] = now;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_procedural_audio_synth_buffers_finite_and_headless_safe() {
+        for &kind in &SfxKind::ALL {
+            for &pitch in &[0.55_f32, 1.0_f32] {
+                let buf = synthesize_sfx(kind, pitch);
+                assert!(!buf.is_empty(), "Empty DSP buffer for {:?}", kind);
+                for &s in &buf {
+                    assert!(s.is_finite(), "Non-finite sample in {:?}", kind);
+                    assert!(s >= -1.0 && s <= 1.0, "Sample out of [-1, 1] in {:?}: {}", kind, s);
+                }
+            }
+        }
+        // Safe headless initialization (never panics even if no audio device exists)
+        let mut engine = AudioEngine::try_new();
+        engine.muted = true;
+        engine.play(SfxKind::Ko, 1.0);
+    }
+}

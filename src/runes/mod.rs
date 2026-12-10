@@ -1627,6 +1627,378 @@ pub fn valid_rune_mask(
     mask
 }
 
+
+/// Static encyclopedia metadata for the GUI Grimoire tab (0% headless overhead).
+#[derive(Debug, Clone, Copy)]
+pub struct RuneMeta {
+    pub cooldown: &'static str,
+    pub description: &'static str,
+    pub synergy: &'static str,
+}
+
+impl Rune {
+    pub const fn meta(self) -> RuneMeta {
+        match self {
+            // 1. Delivery (13)
+            Rune::SelfCast => RuneMeta {
+                cooldown: "-",
+                description: "Targets the caster directly for instant self-buffs, sustain, or point-blank manipulations.",
+                synergy: "Core opener for Shield, Heal, Reflect, Cleanse, ManaFont, Warp & Gather.",
+            },
+            Rune::Touch => RuneMeta {
+                cooldown: "-",
+                description: "Short-range melee strike (84 px) with 1.45x power bonus and high impact force.",
+                synergy: "Pairs with Siphon, ForcePush, Shatter, or Stasis in close quarters.",
+            },
+            Rune::Bolt => RuneMeta {
+                cooldown: "-",
+                description: "Fast directional projectile (720 px/s) carrying attached elemental and arcane effects.",
+                synergy: "Universal delivery; combines cleanly with Homing, Pierce, Split, or Sticky.",
+            },
+            Rune::Beam => RuneMeta {
+                cooldown: "-",
+                description: "Instant hitscan energy ray; can clash mid-air against enemy Beams or refract off Prisms.",
+                synergy: "Devastating with Lightning vs Wet targets or bounced through Prism.",
+            },
+            Rune::Orb => RuneMeta {
+                cooldown: "-",
+                description: "Slow heavy sphere (280 px/s, large radius) ideal for area control and multi-hit trails.",
+                synergy: "Strong with Pulse, GravityWell, Acid, or Oil to carpet platforms.",
+            },
+            Rune::Zone => RuneMeta {
+                cooldown: "-",
+                description: "Persistent ground/air field at cursor that pulses effects repeatedly over time.",
+                synergy: "Deploys ManaFont Ley-Lines, Heal fields in 2v2, or Acid/Fire traps.",
+            },
+            Rune::Orbit => RuneMeta {
+                cooldown: "-",
+                description: "Spawns rotating arcane satellites around the caster that strike nearby foes.",
+                synergy: "Defensive screen with Ice, Lightning, or Shield-breaking payloads.",
+            },
+            Rune::RuneTrap => RuneMeta {
+                cooldown: "-",
+                description: "Arms an anchored mine that detonates when an enemy enters its trigger radius.",
+                synergy: "Deadly with Proximity, Shatter, Oil + Fire, or Quake.",
+            },
+            Rune::Meteor => RuneMeta {
+                cooldown: "-",
+                description: "Calls a heavy falling sky projectile over walls directly onto the cursor.",
+                synergy: "Bypasses cover; synergizes with Aoe, Cluster, Fire, or Earth.",
+            },
+            Rune::Tether => RuneMeta {
+                cooldown: "-",
+                description: "Fires an elastic harpoon linking caster/target that conducts Fire and Lightning.",
+                synergy: "Locks mobile foes and amplifies Lightning/Fire conduction damage.",
+            },
+            Rune::Nova => RuneMeta {
+                cooldown: "-",
+                description: "360-degree expanding shockwave pushing particles, chunks, and nearby mages.",
+                synergy: "Instant peel with ForcePush, FrostSpike, or 2v2 AoE Heal.",
+            },
+            Rune::Boomerang => RuneMeta {
+                cooldown: "-",
+                description: "Curved returning projectile that hovers at apex and can Gather matter on return.",
+                synergy: "Hits around corners; great with Ice, Pierce, or Gather.",
+            },
+            Rune::Prism => RuneMeta {
+                cooldown: "-",
+                description: "Places a crystal node (up to 2) that splits incoming Beams into 3 refracted rays.",
+                synergy: "Enables around-cover Beam + Lightning ricochet geometry.",
+            },
+
+            // 2. Triggers (6)
+            Rune::OnHit => RuneMeta {
+                cooldown: "-",
+                description: "Chains a follow-up spell segment immediately when the parent delivery hits.",
+                synergy: "Classic combo builder: Bolt -> Water -> OnHit -> Lightning.",
+            },
+            Rune::OnExpire => RuneMeta {
+                cooldown: "-",
+                description: "Triggers a follow-up segment when a projectile, zone, or orb expires.",
+                synergy: "Turns missed shots or expiring Zones into secondary AoE bursts.",
+            },
+            Rune::Delay => RuneMeta {
+                cooldown: "-",
+                description: "Holds the next spell segment for a timed detonation fuse.",
+                synergy: "Pairs with Sticky + Fire/Shatter for delayed walking bombs.",
+            },
+            Rune::Pulse => RuneMeta {
+                cooldown: "-",
+                description: "Emits periodic sub-casts along a projectile's flight path or zone lifetime.",
+                synergy: "Creates trailing walls of Fire, Oil, Smoke, or Ice.",
+            },
+            Rune::Chain => RuneMeta {
+                cooldown: "-",
+                description: "Arcs the next segment from the struck target to another nearby enemy.",
+                synergy: "High value in 2v2 and 4-Mage FFA with Lightning or Acid.",
+            },
+            Rune::OnShieldBreak => RuneMeta {
+                cooldown: "-",
+                description: "Fires a bonus punishing segment when breaking an enemy Shield, Barrier, or Reflect.",
+                synergy: "Hard counter to defensive turtling; pair with Dispel or Acid.",
+            },
+
+            // 3. Modifiers (14)
+            Rune::Amplify => RuneMeta {
+                cooldown: "-",
+                description: "Boosts segment power, damage, and healing/shield cap at higher mana cost.",
+                synergy: "Raises Self Shield cap to 130 HP and empowers ManaFont Overcharge.",
+            },
+            Rune::Aoe => RuneMeta {
+                cooldown: "-",
+                description: "Expands blast radius and crater carving size of the attached segment.",
+                synergy: "Core for Meteor, Shatter, Quake, and multi-target Dispel.",
+            },
+            Rune::Split => RuneMeta {
+                cooldown: "-",
+                description: "Splits a delivery into a 3-way fan spread for wider coverage.",
+                synergy: "Dominates close-to-mid range with Bolt, Beam, or Homing.",
+            },
+            Rune::Accelerate => RuneMeta {
+                cooldown: "-",
+                description: "Greatly increases projectile speed for harder-to-dodge snipes.",
+                synergy: "Ideal for Bolt + Lightning, Jinx interrupts, and long-range pokes.",
+            },
+            Rune::Homing => RuneMeta {
+                cooldown: "-",
+                description: "Curves projectiles mid-flight toward the nearest enemy mage.",
+                synergy: "Reliable pressure with Bolt + Siphon, Fire, or Acid.",
+            },
+            Rune::Bounce => RuneMeta {
+                cooldown: "-",
+                description: "Ricochets projectiles off solid terrain instead of detonating on first wall.",
+                synergy: "Reaches enemies behind Spire columns and Vault ceilings.",
+            },
+            Rune::Pierce => RuneMeta {
+                cooldown: "-",
+                description: "Allows projectiles to pass through targets and hit multiple mages in line.",
+                synergy: "Shines in 2v2/FFA corridors and against Decoy illusions.",
+            },
+            Rune::HeavyArc => RuneMeta {
+                cooldown: "-",
+                description: "Adds strong gravity arc and extra impact weight to lob over obstacles.",
+                synergy: "Pairs with Earth, Lava/Oil payloads, and Cluster.",
+            },
+            Rune::Duration => RuneMeta {
+                cooldown: "-",
+                description: "Extends lifetime of Zones, Shields (up to 4.4s), and persistent fields.",
+                synergy: "Amplifies Self -> Shield, Self -> Heal, and Zone -> ManaFont.",
+            },
+            Rune::Sticky => RuneMeta {
+                cooldown: "-",
+                description: "Adheres the projectile to an enemy mage or TerrainChunk before detonation.",
+                synergy: "Signature combo: Bolt -> Sticky -> Fire -> Delay -> Shatter.",
+            },
+            Rune::Proximity => RuneMeta {
+                cooldown: "-",
+                description: "Detonates projectiles automatically when passing within 55 px of a foe.",
+                synergy: "Turns near-misses into guaranteed AoE hits.",
+            },
+            Rune::Phase => RuneMeta {
+                cooldown: "-",
+                description: "Phases Bolts/Beams straight through solid walls at 0.75x damage.",
+                synergy: "Punishes mages hiding behind thick stone cover.",
+            },
+            Rune::Cluster => RuneMeta {
+                cooldown: "-",
+                description: "Splits on impact into 4 falling sub-munitions carpeting the area.",
+                synergy: "Massive terrain destruction with Fire, Acid, or Earth.",
+            },
+            Rune::Sacrifice => RuneMeta {
+                cooldown: "-",
+                description: "Pays 15 HP (ignores Shield, blocked at HP <= 30) for -45% mana cost & +35% power.",
+                synergy: "High-risk burst enabler; counters mana starvation in long duels.",
+            },
+
+            // 4. Elemental & Force (15)
+            Rune::Fire => RuneMeta {
+                cooldown: "-",
+                description: "Deals burn damage, raises local temperature, ignites Wood and Oil puddles.",
+                synergy: "Fire + Wind weaves BlueFire; Fire + Oil triggers chain OIL BLAST!",
+            },
+            Rune::Water => RuneMeta {
+                cooldown: "-",
+                description: "Pours continuous fluid applying Wet, extinguishing Fire, and cooling Lava into Stone.",
+                synergy: "Wet targets take critical Lightning damage; Water + Ice freezes terrain.",
+            },
+            Rune::Ice => RuneMeta {
+                cooldown: "-",
+                description: "Chills and freezes Wet foes, builds slippery Ice platforms, spawns IceShards.",
+                synergy: "Combos with Water for hard Freeze and Transmute -> Hurl IceShards.",
+            },
+            Rune::Lightning => RuneMeta {
+                cooldown: "-",
+                description: "High-speed electric burst conducting through Metal, Water, and Tether links.",
+                synergy: "Crits Wet targets; conducts through Metal chunks and Magnet fields.",
+            },
+            Rune::Earth => RuneMeta {
+                cooldown: "-",
+                description: "Spawns physical Stone/Magma TerrainChunks and solidifies terrain walls.",
+                synergy: "Earth + Fire forms Magma boulders; fuels Gather/Hurl/Pulverize.",
+            },
+            Rune::Wind => RuneMeta {
+                cooldown: "-",
+                description: "Injects directional wind currents pushing particles, smoke, and airborne mages.",
+                synergy: "Wind + Fire weaves BlueFire; deflects slow Orbs and clouds.",
+            },
+            Rune::GravityWell => RuneMeta {
+                cooldown: "-",
+                description: "Pulls mages, projectiles, fluids, and chunks into a crushing vortex.",
+                synergy: "Sets up guaranteed Meteor, Quake, or Lava/Acid puddle traps.",
+            },
+            Rune::Acid => RuneMeta {
+                cooldown: "-",
+                description: "Corrodes Stone/Metal terrain, applies Corroded DoT, deals 1.4x damage to Shields.",
+                synergy: "Primary anti-Shield and terrain-melting counter.",
+            },
+            Rune::Shatter => RuneMeta {
+                cooldown: "-",
+                description: "Violently carves craters and fractures terrain into falling TerrainChunks.",
+                synergy: "Triggers STRUCTURE COLLAPSED! and drops foes into lava/void.",
+            },
+            Rune::ForcePush => RuneMeta {
+                cooldown: "-",
+                description: "Delivers violent knockback to mages and deflects enemy projectiles.",
+                synergy: "Slams foes into walls (WALL SLAM!) or off Shattered Sky Islands.",
+            },
+            Rune::Oil => RuneMeta {
+                cooldown: "-",
+                description: "Pours heavy viscous oil slowing movement 0.48x & jumps 0.60x.",
+                synergy: "Ignites from Fire, Lightning, or Sparks into massive OIL BLAST!",
+            },
+            Rune::Smoke => RuneMeta {
+                cooldown: "-",
+                description: "Releases buoyant stealth smoke occluding enemy LOS and LocalGrid Ch7.",
+                synergy: "Breaks enemy lock-on and covers Heal, Warp, or ManaFont casts.",
+            },
+            Rune::Magnet => RuneMeta {
+                cooldown: "-",
+                description: "Creates an electromagnetic pull attracting Metal chunks and Lightning arcs.",
+                synergy: "Redirects Metal debris and amplifies Lightning strikes.",
+            },
+            Rune::Quake => RuneMeta {
+                cooldown: "-",
+                description: "Sends a ground-hugging seismic shockwave (up to 340 px) launching grounded foes.",
+                synergy: "Dominates flat arenas and shatters lower supports.",
+            },
+            Rune::FrostSpike => RuneMeta {
+                cooldown: "-",
+                description: "Erupts destructible jagged Ice/Stone spikes upward from terrain.",
+                synergy: "Blocks incoming Bolts while piercing and chilling enemies.",
+            },
+
+            // 5. Arcane, Sustain & Utility (14)
+            Rune::Heal => RuneMeta {
+                cooldown: "4.5s",
+                description: "Restores real HP (34 Self / 28 AoE); masked when HP >= Max-8 or on cooldown.",
+                synergy: "In 2v2 Team, Zone/Bolt/Nova -> Heal restores wounded allies (+0.030 reward).",
+            },
+            Rune::Siphon => RuneMeta {
+                cooldown: "-",
+                description: "Drains enemy HP and converts 45% of dealt segment damage into self-healing.",
+                synergy: "Offensive sustain; pairs with Bolt -> Homing or Touch.",
+            },
+            Rune::Shield => RuneMeta {
+                cooldown: "5.2s",
+                description: "Self grants 55 HP physical barrier (blocks debuffs/oneshots); Zone/Bolt deploys Barrier Dome.",
+                synergy: "Countered by Acid (1.4x), Dispel, and OnShieldBreak.",
+            },
+            Rune::Reflect => RuneMeta {
+                cooldown: "2.5s",
+                description: "Temporarily mirrors incoming enemy projectiles and Beams straight back at the caster.",
+                synergy: "Punishes predictable Bolt/Beam spam; pair with SelfCast.",
+            },
+            Rune::Cleanse => RuneMeta {
+                cooldown: "4.5s",
+                description: "Purges Burning, Wet, Frozen, Corroded, Silenced, Oiled, Jinx + 1.5s immunity.",
+                synergy: "Masked without active debuffs to prevent wasted casts.",
+            },
+            Rune::Warp => RuneMeta {
+                cooldown: "-",
+                description: "Self teleports safely toward cursor; Bolt/Zone warps spell origin directly to cursor.",
+                synergy: "Escapes hazards/lava or drops spells behind enemy cover.",
+            },
+            Rune::Swap => RuneMeta {
+                cooldown: "-",
+                description: "Instantly exchanges arena positions with the struck enemy mage.",
+                synergy: "Drops foes straight into Lava, Acid, or over the Sky Islands void.",
+            },
+            Rune::ManaDrain => RuneMeta {
+                cooldown: "-",
+                description: "Siphons mana from the enemy mage and transfers it to the caster.",
+                synergy: "Starves high-cost 10-16 rune combo weavers.",
+            },
+            Rune::ManaFont => RuneMeta {
+                cooldown: "8.5s",
+                description: "Self triggers Overcharge (+Max MP & +22 MP/s); Zone deploys a contested Ley-Line.",
+                synergy: "Enables massive 10-16 rune combos; vulnerable to Dispel.",
+            },
+            Rune::Dispel => RuneMeta {
+                cooldown: "4.5s",
+                description: "Strips enemy Shield, BarrierDome, ManaFont, Overcharge, Stasis, Prism, and Decoy.",
+                synergy: "Hard counter to defensive setups and Ley-Line camping.",
+            },
+            Rune::Stasis => RuneMeta {
+                cooldown: "6.0s",
+                description: "Deploys a chrono dome slowing projectiles, physics, and mages inside by 4x.",
+                synergy: "Freezes incoming lethal bursts and traps enemies in place.",
+            },
+            Rune::Jinx => RuneMeta {
+                cooldown: "4.0s",
+                description: "Forces an enemy CLEAR and locks their rune weaving for 0.70s.",
+                synergy: "Interrupts deep 6-16 rune enemy spell charges.",
+            },
+            Rune::Decoy => RuneMeta {
+                cooldown: "6.5s",
+                description: "Spawns an arcane illusion mimicking the caster in enemy vision until struck.",
+                synergy: "Baits enemy Beams, Homing Bolts, and high-cost bursts.",
+            },
+            Rune::Anchor => RuneMeta {
+                cooldown: "6.0s",
+                description: "Drops a spatial recall mark; recasting recalls caster with 0.15s i-frames.",
+                synergy: "Enables aggressive dives with guaranteed safe extraction.",
+            },
+
+            // 6. Physical Elemental Manipulators (7)
+            Rune::Gather => RuneMeta {
+                cooldown: "-",
+                description: "Pulls nearby fluid particles and TerrainChunks into an orbiting payload.",
+                synergy: "Core opener for Gather -> Transmute -> Hurl combos.",
+            },
+            Rune::Hurl => RuneMeta {
+                cooldown: "-",
+                description: "Launches gathered chunks/particles (or rips a fresh chunk) at high velocity.",
+                synergy: "Low-mana (~20 MP) heavy physical finisher when low on mana.",
+            },
+            Rune::Transmute => RuneMeta {
+                cooldown: "-",
+                description: "Converts nearby matter (Water -> IceShards, Stone -> Magma, Oil -> Fire).",
+                synergy: "Grandmaster combo: Water -> Gather -> Transmute -> Hurl.",
+            },
+            Rune::Redirect => RuneMeta {
+                cooldown: "-",
+                description: "Bends trajectories of incoming projectiles and flying chunks toward cursor.",
+                synergy: "Turns enemy artillery back against them without Shield CD.",
+            },
+            Rune::Levitator => RuneMeta {
+                cooldown: "3.5s",
+                description: "Creates an anti-gravity field lifting mages, chunks, and fluids skyward.",
+                synergy: "Sets up airborne wall slams and disrupts grounded Quakes.",
+            },
+            Rune::Pulverize => RuneMeta {
+                cooldown: "-",
+                description: "Shatters TerrainChunks into 18 Debris shards or compresses >=15 particles into a chunk.",
+                synergy: "Feeds Hurl when no solid chunks are nearby.",
+            },
+            Rune::Multiply => RuneMeta {
+                cooldown: "4.5s",
+                description: "Doubles nearby elemental particles (up to +80 cap) for overwhelming floods.",
+                synergy: "Floods arenas with Oil, Acid, Water, or Lava.",
+            },
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1857,6 +2229,18 @@ mod tests {
             for s in &g.slots {
                 assert!(s.compile().is_ok(), "Mutated spell invalid: {:?}", s.runes);
             }
+        }
+    }
+
+    #[test]
+    fn test_grimoire_metadata_covers_all_69_runes() {
+        assert_eq!(Rune::ALL.len(), 69);
+        for &r in &Rune::ALL {
+            let m = r.meta();
+            assert!(!m.description.trim().is_empty(), "Empty description for {:?}", r);
+            assert!(!m.synergy.trim().is_empty(), "Empty synergy for {:?}", r);
+            assert!(!m.cooldown.trim().is_empty(), "Empty cooldown for {:?}", r);
+            assert!(r.base_mana() >= 0.0 && r.base_mana().is_finite());
         }
     }
 }

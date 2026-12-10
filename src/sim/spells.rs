@@ -1195,6 +1195,7 @@ x: ox + dx * 32.0,
         let mut hit_barrier_idx: Option<usize> = None;
         let mut hit_prism_idx: Option<usize> = None;
         let mut hit_decoy_idx: Option<usize> = None;
+        let mut hit_crystal = false;
         let has_barriers = self.zones.iter().any(|z| z.is_barrier && z.barrier_hp > 0.0 && z.owner != owner);
         let has_prisms = !self.prisms.is_empty();
         let has_decoys = !self.decoys.is_empty();
@@ -1284,11 +1285,26 @@ x: ox + dx * 32.0,
                     break;
                 }
             }
+            if let Some(ref cr) = self.arcane_crystal {
+                if cr.active {
+                    let cdx = cr.x - px;
+                    let cdy = cr.y - py;
+                    if cdx * cdx + cdy * cdy <= (cr.radius + 10.0).powi(2) {
+                        ex = px;
+                        ey = py;
+                        hit_crystal = true;
+                        break;
+                    }
+                }
+            }
             if hit_mage.is_some() || reflected_by.is_some() {
                 break;
             }
         }
 
+        if hit_crystal {
+            self.damage_arcane_crystal(Some(owner), 24.0 * seg.power_mult() * power_bonus);
+        }
         // Check Mid-Air Beam Clash against any active enemy beam!
         let my_power = seg.power_mult() * power_bonus;
         let mut clashed = false;
@@ -3081,6 +3097,26 @@ x,
             }
         }
 
+        // AoE / direct explosions also damage the central ArcaneCrystal
+        if let Some(ref cr) = self.arcane_crystal {
+            if cr.active {
+                let cdx = cr.x - x;
+                let cdy = cr.y - y;
+                let reach = rad + cr.radius;
+                if cdx * cdx + cdy * cdy <= reach * reach {
+                    let has_dmg_eff = seg.effects.iter().any(|r| {
+                        matches!(
+                            r,
+                            Rune::Fire | Rune::Lightning | Rune::Ice | Rune::Earth | Rune::Acid
+                                | Rune::Shatter | Rune::Quake | Rune::FrostSpike | Rune::Siphon | Rune::ForcePush
+                        )
+                    });
+                    if has_dmg_eff {
+                        self.damage_arcane_crystal(Some(owner), 18.0 * dmg_pwr);
+                    }
+                }
+            }
+        }
         // Siphon also converts 45% of accompanying elemental damage in the same segment!
         if has_siphon && total_elem_dmg > 0.0 {
             self.apply_heal(owner, total_elem_dmg * 0.45);
@@ -3663,6 +3699,18 @@ x,
             }
 
             // Mage hit / Reflect check
+            if let Some(ref cr) = self.arcane_crystal {
+                if cr.active {
+                    let cdx = p.x - cr.x;
+                    let cdy = p.y - cr.y;
+                    let crr = cr.radius + p.radius + 4.0;
+                    if cdx * cdx + cdy * cdy <= crr * crr {
+                        let dmg = 20.0 * p.segment.power_mult() * p.power_bonus;
+                        self.damage_arcane_crystal(Some(p.owner), dmg);
+                        continue;
+                    }
+                }
+            }
             let mut hit_mage = None;
             let mut reflected_by = None;
             let trigger_rad = if p.kind == ProjectileKind::RuneTrap {

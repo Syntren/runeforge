@@ -348,3 +348,20 @@ Measured on `research/v3.5-fluids-69runes` with `RUSTFLAGS="-C target-cpu=native
 - **Score**: `SenseiWR_40 = 37.5%` (`Left 40.0% | Right 35.0%`), Tiers `T1 50.0% | T2 20.0% | T3 40.0% | T4 40.0%`, `Elo = 1041.9`, `Mean Dmg Dealt/Tk = 55.3 / 111.9`.
 - **Arsenal Usage (`69` Runes)**: `AvgSpellLen = 3.71`, **`AgentActiveRunes (>1%) = 27 / 69`** (`SimTotal 26 / 69`), with new v3.5.0 rune **`Sacrifice`** already entering Top-10 (`Self 11.4%, Wind 11.3%, Redirect 7.8%, Bolt 6.1%, Hurl 4.6%, Fire 4.4%, Zone 2.8%, HeavyArc 2.7%, Lightning 2.2%, Sacrifice 2.1%`).
 - **GUI Smoke Test (`timeout 4 ./target/release/runeforge`)**: Clean Vulkan/Wayland initialization, `fluid_resolve.wgsl` + all `effects.wgsl` shaders validated (`EXIT_CODE = 124`, zero `wgpu` validation errors).
+
+---
+
+## 16. v3.6.0 Release Benchmarks (`100% v45` Compatible, `80/80` Tests, `0` Warnings, `0` `unsafe`)
+
+Measured on the target workstation (`RUSTFLAGS="-C target-cpu=native" cargo build --release`, `./target/release/runeforge --bench --runs 5`, fixed `seed = 42`):
+
+| Benchmark | Median Time | p95 Time | Throughput | Latency / Step |
+| :--- | :---: | :---: | :---: | :---: |
+| **`Arena_Chaos_4M`** (`4000 ticks`) | **`116.20 ms`** | `117.73 ms` | **`34,425 steps/s`** | `0.0290 ms/step` |
+| **`Elemental_Stress`** (`3000 ticks`) | `186.02 ms` | `186.70 ms` | `16,127 steps/s` | `0.0620 ms/step` |
+| **`Parallel_Rollout_Bo3`** (`2000 steps`) | `107.08 ms` | `121.12 ms` | `18,678 steps/s` | `0.0535 ms/step` |
+| **`PPO_Update_v2`** (`8192 trans`) | **`299.86 ms`** | `314.54 ms` | — | `299.86 ms/update` |
+
+- **Per-phase profile (`400` ticks, `4` mages)**: `gru_and_heads_fwd` `0.0879 ms` (`31.7%`), `particles_physics` `0.0823 ms` (`29.8%`), `spatial_grid_build` `0.0680 ms` (`24.6%`), `terrain_grid` `0.0166 ms` (`6.0%`), `spatial_encoder_fwd` `0.0114 ms` (`4.1%`), `fluid_wind_fields` `0.0103 ms` (`3.7%`), `grammar_masking` `0.0002 ms` (`0.1%`).
+- **`v45` Checkpoint Compatibility (`--eval models/autosave_latest.rfv2`, `0.20 s`)**: Loaded `Gen 96348` (`552,384,556` steps, `Sim 106d 13h`) cleanly — `SenseiWR_40 = 85.0%` (`Left 90.0% | Right 80.0%`, `T1 80% / T2 80% / T3 90% / T4 90%`, `Elo 1572.1`, `Mean Dmg Dealt/Tk 215.5 / 16.8`).
+- **Verification**: `80/80` unit & GPU/Golden-Trace tests passed (`1.04s`), `0` compiler warnings, `0` `unsafe` blocks in `src/`, GUI smoke test (`timeout 4 ./target/release/runeforge`, exit code `124`).

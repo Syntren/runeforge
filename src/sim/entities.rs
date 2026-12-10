@@ -245,6 +245,7 @@ pub struct MageState {
     pub heal_cd: f32,
     pub healed_hp_total: f32,
     pub ally_healed_hp_total: f32,
+    pub crystals_shattered: u32,
     pub kills: u32,
     pub reflects: u32,
     pub weaves: u32,
@@ -308,6 +309,7 @@ impl MageState {
             heal_cd: 0.0,
             healed_hp_total: 0.0,
             ally_healed_hp_total: 0.0,
+            crystals_shattered: 0,
             kills: 0,
             reflects: 0,
             weaves: 0,
@@ -468,4 +470,16 @@ pub struct GravityWell {
     pub life: f32,
     pub max_life: f32,
     pub owner: usize,
+}
+
+/// Destructible central Mana Crystal objective spawning once per match (v3.6.0).
+#[derive(Debug, Clone)]
+pub struct ArcaneCrystal {
+    pub x: f32,
+    pub y: f32,
+    pub radius: f32,
+    pub hp: f32,
+    pub max_hp: f32,
+    pub active: bool,
+    pub pulse_phase: f32,
 }

@@ -73,7 +73,7 @@ RUSTFLAGS="-C target-cpu=native" cargo build --release
 
 ## 4. RL & Performance Pitfalls Learned (Avoid Repeating)
 
-- **Global vs Conditional Entropy**: Raising global `entropy_coef` (`0.006 → 0.015`) destabilizes aiming/movement and causes lazy `Self+Redirect` turtling (`42.5% WR`). Isolate diversity pressure strictly inside conditional masked rune slots `[3..72)` via `add_conditional_entropy_grad`, and clamp PBT `entropy_coef` to `[0.004, 0.012]`.
+- **Global vs Conditional Entropy**: Raising global `entropy_coef` (`0.006 → 0.015`) destabilizes aiming/movement and causes lazy `Self+Redirect` turtling (`42.5% WR`). Isolate diversity pressure strictly inside conditional masked rune slots `[3..87)` via `add_conditional_entropy_grad`, and clamp PBT `entropy_coef` to `[0.004, 0.012]`.
 - **Negative Per-Rune Penalties Penalize Multi-Rune Spells**: Subtracting reward per repeated rune harms 3–5 rune combos `N×` more than 2-rune spam (`Self+Redirect`). Use small once-per-round novelty (`+0.17` on first use) + mild `d_weaves` (`0.025`) instead.
 - **Unrestricted `d_weaves` Bloats Spell Length**: High `d_weaves` (`>= 0.05`) + `novelty > 0.25` after deeper rune caps unlock pushes `AvgSpellLen` into junk weaves, starving `CAST_Off` and hurting DPS. Keep `0.85×` mana discount strictly from the 3rd+ trigger segment and anti-spam inside each segment.
 - **`CLEAR` Drift Post-KL Anchor**: After `kl_anchor` drops at step `360`, random rollout mistakes can make `CLEAR (2)` look falsely attractive if only `-0.35` is charged. Keep `round_clear_counts` progressive penalty (`-0.35` extra on `3rd+` clear in a round) and low `T_clear` at eval.

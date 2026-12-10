@@ -242,6 +242,10 @@ pub struct MageState {
     // Combat telemetry for honest PPO reward & analytics
     pub damage_dealt: f32,
     pub damage_taken: f32,
+    pub heal_cd: f32,
+    pub healed_hp_total: f32,
+    pub ally_healed_hp_total: f32,
+    pub crystals_shattered: u32,
     pub kills: u32,
     pub reflects: u32,
     pub weaves: u32,
@@ -302,6 +306,10 @@ impl MageState {
             cape_prev: cape,
             damage_dealt: 0.0,
             damage_taken: 0.0,
+            heal_cd: 0.0,
+            healed_hp_total: 0.0,
+            ally_healed_hp_total: 0.0,
+            crystals_shattered: 0,
             kills: 0,
             reflects: 0,
             weaves: 0,
@@ -321,6 +329,11 @@ impl MageState {
         };
         m.refresh_grimoire_cache();
         m
+    }
+
+    #[inline]
+    pub fn max_hp(&self) -> f32 {
+        MAGE_MAX_HP
     }
 
     #[inline]
@@ -457,4 +470,16 @@ pub struct GravityWell {
     pub life: f32,
     pub max_life: f32,
     pub owner: usize,
+}
+
+/// Destructible central Mana Crystal objective spawning once per match (v3.6.0).
+#[derive(Debug, Clone)]
+pub struct ArcaneCrystal {
+    pub x: f32,
+    pub y: f32,
+    pub radius: f32,
+    pub hp: f32,
+    pub max_hp: f32,
+    pub active: bool,
+    pub pulse_phase: f32,
 }

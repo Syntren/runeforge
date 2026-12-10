@@ -2270,4 +2270,208 @@ mod tests {
         let _ = std::fs::remove_file(&dst_path);
     }
 
+    #[test]
+    fn test_heal_masked_at_full_hp_cooldown_and_rewards_real_healing() {
+        use crate::runes::Rune;
+        use crate::sim::MAGE_MAX_HP;
+
+        let mut sim = SimState::new(77, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+        let heal_idx = 3 + Rune::Heal as usize;
+
+        // 1. At full HP (and hp >= max_hp - 8.0), Rune::Heal and CAST with Heal in buffer must be masked
+        sim.mages[0].hp = MAGE_MAX_HP;
+        sim.mages[0].mana = 120.0;
+        sim.mages[0].rune_buf.runes = vec![Rune::SelfCast];
+        let mask_full = compute_live_action_mask(&sim, 0);
+        assert!(!mask_full.rune[heal_idx], "Heal must be masked at full HP");
+
+        sim.mages[0].hp = MAGE_MAX_HP - 7.5;
+        sim.mages[0].rune_buf.runes = vec![Rune::SelfCast, Rune::Heal];
+        let mask_near_full = compute_live_action_mask(&sim, 0);
+        assert!(!mask_near_full.rune[heal_idx], "Heal must be masked at hp >= max_hp - 8.0");
+        assert!(!mask_near_full.rune[1], "CAST must be masked when Heal is in buffer at near-full HP");
+
+        // 2. When wounded (hp < max_hp - 8.0) and heal_cd == 0, Heal is unmasked and casts cleanly
+        sim.mages[0].hp = 140.0;
+        sim.mages[0].heal_cd = 0.0;
+        sim.mages[0].rune_buf.runes = vec![Rune::SelfCast];
+        let mask_wounded = compute_live_action_mask(&sim, 0);
+        assert!(mask_wounded.rune[heal_idx], "Heal must be allowed when wounded and off cooldown");
+
+        let snap_before = RewardSnapshot::from_sim(&sim, 0);
+        assert!(sim.apply_live_rune_action(0, heal_idx as u8, 16));
+        assert!(sim.apply_live_rune_action(0, 1, 16), "Self -> Heal cast should succeed when wounded");
+        assert!(sim.mages[0].hp > 140.0, "Self -> Heal must restore HP");
+        assert!(sim.mages[0].healed_hp_total > 0.0, "healed_hp_total must track real HP gained");
+        assert!(sim.mages[0].heal_cd >= 4.4, "Casting Heal must trigger 4.5s heal_cd");
+
+        // 3. While heal_cd > 0, Heal and CAST with Heal in buffer must be masked even at low HP
+        sim.mages[0].hp = 120.0;
+        sim.mages[0].rune_buf.runes = vec![Rune::SelfCast, Rune::Heal];
+        let mask_cd = compute_live_action_mask(&sim, 0);
+        assert!(!mask_cd.rune[heal_idx], "Heal must be masked while heal_cd > 0");
+        assert!(!mask_cd.rune[1], "CAST must be masked when Heal is in buffer during heal_cd");
+
+        // 4. Non-exploitable reward check: +d_healed * 0.025 < d_taken * 0.042
+        let snap_after = RewardSnapshot::from_sim(&sim, 0);
+        let d_healed = snap_after.healed_hp_total - snap_before.healed_hp_total;
+        assert!(d_healed > 20.0, "Expected real healing > 20 HP, got {d_healed}");
+        let r_heal = compute_step_reward(&snap_before, &snap_after, false, false, false);
+        assert!(r_heal > 0.0, "Real healing on wounded mage must yield positive reward, got {r_heal}");
+
+        // Equal damage taken + equal healing must be strictly net negative (anti-self-damage exploit)
+        let mut s0 = RewardSnapshot::default();
+        s0.alive = true;
+        s0.hp = 180.0;
+        let mut s1 = s0;
+        s1.damage_taken = 40.0;
+        s1.healed_hp_total = 40.0;
+        let r_exploit = compute_step_reward(&s0, &s1, false, false, false);
+        assert!(
+            r_exploit < 0.0,
+            "Self-damage + heal exploit must be strictly negative (0.025 < 0.042), got {r_exploit}"
+        );
+
+        // 5. 2v2 Team ally healing bonus (+d_ally_healed * 0.030)
+        let mut sim2 = SimState::new(88, ArenaMode::Team2v2, Biome::GrandMageSpire);
+        let team0 = sim2.mages[0].team;
+        let ally_id = sim2
+            .mages
+            .iter()
+            .find(|m| m.id != 0 && m.team == team0)
+            .expect("2v2 must have an ally on team 0")
+            .id;
+        let (ax, ay) = (sim2.mages[0].x + 40.0, sim2.mages[0].y);
+        sim2.mages[ally_id].x = ax;
+        sim2.mages[ally_id].y = ay;
+        sim2.mages[ally_id].hp = 120.0;
+        sim2.mages[0].hp = MAGE_MAX_HP;
+        sim2.mages[0].mana = 120.0;
+        sim2.mages[0].aim_x = ax;
+        sim2.mages[0].aim_y = ay;
+
+        let snap2_before = RewardSnapshot::from_sim(&sim2, 0);
+        let nova_idx = 3 + Rune::Nova as usize;
+        assert!(sim2.apply_live_rune_action(0, nova_idx as u8, 16));
+        sim2.mages[0].rune_buf.channel_cd = 0;
+        assert!(sim2.apply_live_rune_action(0, heal_idx as u8, 16));
+        sim2.mages[0].rune_buf.channel_cd = 0;
+        assert!(sim2.apply_live_rune_action(0, 1, 16), "Nova -> Heal should cast to heal wounded ally in 2v2");
+        for _ in 0..10 {
+            sim2.step();
+        }
+        assert!(sim2.mages[ally_id].hp > 120.0, "Ally HP must increase from Nova -> Heal");
+        assert!(
+            sim2.mages[0].ally_healed_hp_total > 0.0,
+            "Caster must record ally_healed_hp_total in 2v2"
+        );
+        let snap2_after = RewardSnapshot::from_sim(&sim2, 0);
+        let r_ally = compute_step_reward(&snap2_before, &snap2_after, false, false, false);
+        assert!(
+            r_ally > 0.0,
+            "Healing wounded ally in 2v2 must reward caster (+d_ally_healed * 0.030), got {r_ally}"
+        );
+    }
+
+    #[test]
+    fn test_training_rotates_all_5_biomes_and_all_3_modes() {
+        let mut league = LeagueManager::new(LEAGUE_SIZE, 360);
+        league.train_mode = TrainMode::All;
+
+        // First training round initializes 16 persistent arenas across all 5 biomes & all 3 modes
+        league.run_parallel_training_round(16, 120);
+        assert_eq!(league.persistent_envs.len(), 16);
+
+        let mut init_biomes = [0usize; 5];
+        let mut init_modes = [0usize; 3];
+        for env in &league.persistent_envs {
+            init_biomes[env.sim.biome.index()] += 1;
+            match env.mode {
+                ArenaMode::Duel1v1 => init_modes[0] += 1,
+                ArenaMode::Team2v2 => init_modes[1] += 1,
+                ArenaMode::Ffa4 => init_modes[2] += 1,
+                _ => {}
+            }
+        }
+        assert!(init_biomes.iter().all(|&c| c >= 3), "All 5 biomes must be evenly distributed at init: {:?}", init_biomes);
+        assert_eq!(init_modes, [8, 4, 4], "16 arenas must split 50% 1v1 / 25% 2v2 / 25% FFA4");
+
+        // Force round_over on every persistent arena and verify biome strictly switches + counters increment
+        let prev_biomes: Vec<Biome> = league.persistent_envs.iter().map(|e| e.sim.biome).collect();
+        for env in &mut league.persistent_envs {
+            env.sim.round_over = true;
+            env.sim.winner_team = Some(0);
+        }
+        league.run_parallel_training_round(16, 120);
+
+        for (idx, env) in league.persistent_envs.iter().enumerate() {
+            assert_ne!(
+                env.sim.biome, prev_biomes[idx],
+                "Arena {idx} must switch away from {:?} on round_over",
+                prev_biomes[idx]
+            );
+        }
+        assert!(
+            league.rounds_played_by_mode.iter().all(|&c| c > 0),
+            "All 3 modes must record completed rounds: {:?}",
+            league.rounds_played_by_mode
+        );
+        assert!(
+            league.rounds_played_by_biome.iter().all(|&c| c > 0),
+            "All 5 biomes must record completed rounds: {:?}",
+            league.rounds_played_by_biome
+        );
+    }
+
+    #[test]
+    fn test_tournament_rotates_all_5_biomes_without_consecutive_repeats() {
+        let league = LeagueManager::new(LEAGUE_SIZE, 361);
+        let mut tourney = LiveTournament::start_from_league_with_maps(
+            &league,
+            true,
+            Biome::GrandMageSpire,
+            12345,
+        );
+        assert!(tourney.rotate_all_biomes);
+
+        // Collect biomes across 15 sequential draws (simulating full Bo3 tournament + multiple bags)
+        let mut seen = [0usize; 5];
+        let mut seq = Vec::new();
+        seq.push(tourney.matches[0].biome);
+        seq.push(tourney.matches[1].biome);
+        for _ in 0..13 {
+            seq.push(tourney.draw_next_biome());
+        }
+        for (i, &b) in seq.iter().enumerate() {
+            seen[b.index()] += 1;
+            if i > 0 {
+                assert_ne!(
+                    seq[i], seq[i - 1],
+                    "Tournament must never repeat the same biome consecutively at step {i}: {:?}",
+                    seq
+                );
+            }
+        }
+        assert!(
+            seen.iter().all(|&c| c >= 2),
+            "All 5 biomes must be played evenly across tournament rounds: {:?}",
+            seen
+        );
+
+        // Verify full 4-match bracket progression (SF1 -> SF2 -> 3rd Place -> Grand Final)
+        let mut t2 = LiveTournament::start_from_league(&league);
+        let mut match_biomes = Vec::new();
+        while t2.active {
+            let cur_b = t2.matches[t2.current_match].biome;
+            match_biomes.push(cur_b);
+            t2.record_match_result(true, 100.0, 50.0, 2, 1);
+            if t2.active {
+                t2.advance_to_next_match();
+            }
+        }
+        assert_eq!(match_biomes.len(), 4, "Full 4-mage bracket must play SF1, SF2, 3rd Place, Grand Final");
+        let unique: std::collections::HashSet<usize> = match_biomes.iter().map(|b| b.index()).collect();
+        assert_eq!(unique.len(), 4, "4 matches in a single tournament must use 4 distinct biomes");
+    }
+
 }

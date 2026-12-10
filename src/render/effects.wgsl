@@ -653,6 +653,30 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(out_col, out_a);
     }
 
+    // kind 18: Rotating Faceted Arcane Crystal with HDR Glow (v3.6.0)
+    if (in.kind == 18u) {
+        if (r > 1.0) { discard; }
+        let ca = cos(cam.time * 1.15);
+        let sa = sin(cam.time * 1.15);
+        let p = vec2<f32>(in.uv.x * ca - in.uv.y * sa, in.uv.x * sa + in.uv.y * ca);
+        let d_oct = max(abs(p.x) * 1.18 + abs(p.y) * 0.72, abs(p.y) * 0.92);
+        let pulse = 0.85 + 0.15 * sin(cam.time * 5.2);
+        let outer_halo = pow(max(0.0, 1.0 - r), 2.1) * (0.68 * pulse);
+        if (d_oct > 0.78) {
+            if (outer_halo < 0.03) { discard; }
+            let halo_col = mix(in.color_a.rgb, in.color_b.rgb, 0.35 + 0.35 * sin(ang * 4.0 + cam.time * 2.5));
+            return vec4<f32>(halo_col * (1.7 + in.aux * 0.6), outer_halo * in.color_a.a);
+        }
+        let facet1 = select(0.74, 1.28, p.x * 0.8 + p.y * 0.45 > 0.0);
+        let facet2 = select(0.84, 1.18, p.x * p.y > 0.0);
+        let ridge = smoothstep(0.075, 0.01, abs(p.x * 0.85 - p.y * 0.25)) * 0.55
+                  + smoothstep(0.075, 0.01, abs(p.x * 0.40 + p.y * 0.60)) * 0.35;
+        let core = smoothstep(0.45, 0.0, d_oct);
+        let rim = smoothstep(0.62, 0.78, d_oct) * 0.75;
+        let col = mix(in.color_a.rgb * facet1 * facet2, in.color_b.rgb, clamp(core * 0.65 + ridge + rim, 0.0, 1.0));
+        return vec4<f32>(col * (1.55 + in.aux * 0.95), clamp(0.95 + outer_halo, 0.0, 1.0) * in.color_a.a);
+    }
+
     // kind 14: Multi-VFX (Manipulators, HexShield, ReflectArc, RuneTrap, FrozenCrystal, RunicCursor)
     let sub = u32(round(in.aux));
     if (sub == 0u) {

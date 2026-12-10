@@ -1,9 +1,9 @@
 [package]
 name = "runeforge"
-version = "3.4.1"
+version = "3.6.0"
 edition = "2021"
 authors = ["Syntren"]
-description = "High-performance 2D Deep RL mage combat arena with single-hand 44-rune physical spellcrafting, all-seeing AI vision, and 3-layer elemental physics in pure Rust."
+description = "High-performance 2D Deep RL mage combat arena with single-hand 69-rune physical spellcrafting, continuous fluids, all-seeing AI vision, and 3-layer elemental physics in pure Rust."
 license = "MIT"
 readme = "README.md"
 
@@ -29,6 +29,7 @@ clap = { version = "4.5", features = ["derive"] }
 wide = "0.7"
 mimalloc = { version = "0.1", default-features = false }
 rfd = "0.15"
+rodio = { version = "0.19", default-features = false }
 
 [profile.release]
 opt-level = 3

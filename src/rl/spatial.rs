@@ -109,6 +109,9 @@ pub fn compute_live_action_mask(sim: &SimState, mage_id: usize) -> LiveActionMas
     if m.statuses.shield_cd > 0.0 || m.statuses.shield_hp > 10.0 {
         block_rune(Rune::Shield);
     }
+    if m.heal_cd > 0.0 || m.hp >= m.max_hp() - 8.0 {
+        block_rune(Rune::Heal);
+    }
     if m.statuses.cleanse_cd > 0.0 || !m.statuses.has_any_debuff() {
         block_rune(Rune::Cleanse);
     }
@@ -823,6 +826,20 @@ fn build_spatial_observation_inner(
             1.0, // GravityWell
             if gw.owner == mage_id { -1.0 } else { 1.0 },
         ]);
+    }
+    if let Some(ref cr) = sim.arcane_crystal {
+        if cr.active {
+            let d2 = (cr.x - me.x).powi(2) + (cr.y - me.y).powi(2);
+            push_ent(d2, [
+                ((cr.x - me.x) / 800.0).clamp(-2.0, 2.0),
+                ((cr.y - me.y) / 800.0).clamp(-2.0, 2.0),
+                0.0,
+                0.0,
+                (cr.hp / cr.max_hp).clamp(0.0, 1.0),
+                0.25, // ArcaneCrystal
+                0.0,  // Neutral objective
+            ]);
+        }
     }
     if ec > 1 {
         ents[..ec].sort_by(|a, b| a.0.total_cmp(&b.0));

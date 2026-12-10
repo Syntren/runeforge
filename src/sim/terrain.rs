@@ -86,6 +86,17 @@ impl Biome {
             Biome::AlchemicalVault => "Alchemical Vault",
         }
     }
+
+    #[inline]
+    pub const fn index(self) -> usize {
+        match self {
+            Biome::GrandMageSpire => 0,
+            Biome::ObsidianMagmaRift => 1,
+            Biome::SunkenFloodedTemple => 2,
+            Biome::ShatteredSkyIslands => 3,
+            Biome::AlchemicalVault => 4,
+        }
+    }
 }
 
 pub const MACRO_W: usize = GRID_W / 4; // 200

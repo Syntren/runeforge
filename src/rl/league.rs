@@ -17,7 +17,7 @@ use crate::rl::spatial::{
     fill_arena_global_grid, LiveActionMask, SpatialObservation, GLOBAL_FLAT,
 };
 use crate::runes::{unique_mage_color, Grimoire, Rune, UniqueNameGen};
-use crate::sim::{ArenaMode, Biome, MageInput, SimState, MAGE_MAX_HP, WORLD_W};
+use crate::sim::{ArenaMode, Biome, MageInput, SimState, TimeOfDay, Weather, MAGE_MAX_HP, WORLD_W};
 use rand::{Rng, SeedableRng};
 use rand_xoshiro::Xoshiro256PlusPlus;
 use rayon::prelude::*;
@@ -545,6 +545,7 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
     }
 
     let can_shield = me.statuses.shield_hp <= 10.0 && me.statuses.shield_cd <= 0.0;
+    let can_heal = me.heal_cd <= 0.0 && me.hp < me.max_hp() - 8.0;
     let can_reflect = me.statuses.reflect_timer <= 0.05 && me.statuses.reflect_cd <= 0.0;
     let can_cleanse = me.statuses.cleanse_cd <= 0.0 && me.statuses.has_any_debuff();
     let can_mana_font = me.statuses.mana_font_cd <= 0.0 && me.statuses.overcharge_timer <= 0.0;
@@ -588,8 +589,12 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
         aim_dx = if me.x > WORLD_W * 0.5 { -0.45 } else { 0.45 };
         aim_dy = -0.38;
         Some(&[Rune::SelfCast, Rune::Warp])
-    } else if me.hp < MAGE_MAX_HP * 0.45 && !has_los {
-        Some(&[Rune::SelfCast, Rune::Heal])
+    } else if can_heal && me.hp < me.max_hp() * 0.55 && !urgent_proj && !urgent_chunk && !in_hazard && me.mana > 20.0 {
+        if max_len >= 3 && matches!(tier, SenseiTier::T3Master | SenseiTier::T4Grandmaster) && me.mana > 26.0 {
+            Some(&[Rune::SelfCast, Rune::Heal, Rune::Duration])
+        } else {
+            Some(&[Rune::SelfCast, Rune::Heal])
+        }
     } else if can_decoy && threatened && me.hp < MAGE_MAX_HP * 0.65 && me.mana > 20.0 {
         Some(&[Rune::SelfCast, Rune::Decoy])
     } else if me.hp < MAGE_MAX_HP * 0.60 && !threatened && phase == 11 && me.mana > 16.0 {
@@ -857,6 +862,7 @@ pub struct TournamentMatch {
     pub round_name: String,
     pub a_id: usize,
     pub b_id: usize,
+    pub biome: Biome,
     pub winner_id: Option<usize>,
     pub loser_id: Option<usize>,
     pub damage_a: f32,
@@ -874,49 +880,113 @@ pub struct LiveTournament {
     pub champion_id: Option<usize>,
     pub runner_up_id: Option<usize>,
     pub third_place_id: Option<usize>,
+    pub rotate_all_biomes: bool,
+    pub locked_biome: Biome,
+    pub biome_queue: Vec<Biome>,
+    pub last_biome: Option<Biome>,
+    pub biome_rng_seed: u64,
 }
 
 impl LiveTournament {
     pub fn start_from_league(league: &LeagueManager) -> Self {
+        Self::start_from_league_with_maps(
+            league,
+            true,
+            Biome::GrandMageSpire,
+            (league.generation as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ league.total_sim_ticks ^ 0x5A17_93F1,
+        )
+    }
+
+    pub fn start_from_league_with_maps(
+        league: &LeagueManager,
+        rotate_all_biomes: bool,
+        locked_biome: Biome,
+        seed: u64,
+    ) -> Self {
         let mut order: Vec<usize> = (0..league.agents.len()).collect();
         order.sort_by(|&a, &b| league.agents[b].elo.total_cmp(&league.agents[a].elo));
         while order.len() < 4 {
             order.push(order.len() % league.agents.len().max(1));
         }
-        // Default 4-Mage Bracket (Semifinals -> Grand Final) for LEAGUE_SIZE = 4!
-        let matches = vec![
-            TournamentMatch {
-                round_name: "Semifinal 1/2".into(),
-                a_id: order[0],
-                b_id: order[3],
-                winner_id: None,
-                loser_id: None,
-                damage_a: 0.0,
-                damage_b: 0.0,
-                weaves_a: 0,
-                weaves_b: 0,
-            },
-            TournamentMatch {
-                round_name: "Semifinal 2/2".into(),
-                a_id: order[1],
-                b_id: order[2],
-                winner_id: None,
-                loser_id: None,
-                damage_a: 0.0,
-                damage_b: 0.0,
-                weaves_a: 0,
-                weaves_b: 0,
-            },
-        ];
-        Self {
+        let mut t = Self {
             active: true,
-            matches,
+            matches: Vec::with_capacity(4),
             current_match: 0,
             pause_timer: 0.0,
             champion_id: None,
             runner_up_id: None,
             third_place_id: None,
+            rotate_all_biomes,
+            locked_biome,
+            biome_queue: Vec::with_capacity(Biome::ALL.len()),
+            last_biome: None,
+            biome_rng_seed: seed.wrapping_add(1),
+        };
+        let b0 = t.draw_next_biome();
+        let b1 = t.draw_next_biome();
+        // Default 4-Mage Bracket (Semifinals -> 3rd Place Match -> Grand Final) for LEAGUE_SIZE = 4!
+        t.matches.push(TournamentMatch {
+            round_name: "Semifinal 1/2".into(),
+            a_id: order[0],
+            b_id: order[3],
+            biome: b0,
+            winner_id: None,
+            loser_id: None,
+            damage_a: 0.0,
+            damage_b: 0.0,
+            weaves_a: 0,
+            weaves_b: 0,
+        });
+        t.matches.push(TournamentMatch {
+            round_name: "Semifinal 2/2".into(),
+            a_id: order[1],
+            b_id: order[2],
+            biome: b1,
+            winner_id: None,
+            loser_id: None,
+            damage_a: 0.0,
+            damage_b: 0.0,
+            weaves_a: 0,
+            weaves_b: 0,
+        });
+        t
+    }
+
+    /// Draws the next biome from a shuffled 5-biome bag without consecutive repeats (or returns `locked_biome`).
+    pub fn draw_next_biome(&mut self) -> Biome {
+        if !self.rotate_all_biomes {
+            self.last_biome = Some(self.locked_biome);
+            return self.locked_biome;
         }
+        if self.biome_queue.is_empty() {
+            let mut bag = Biome::ALL.to_vec();
+            let mut rng = Xoshiro256PlusPlus::seed_from_u64(self.biome_rng_seed);
+            self.biome_rng_seed = self.biome_rng_seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            for i in (1..bag.len()).rev() {
+                let j = rng.gen_range(0..=i);
+                bag.swap(i, j);
+            }
+            // Since we pop from the back, ensure bag.last() != self.last_biome so two consecutive rounds never repeat.
+            if let Some(prev) = self.last_biome {
+                if bag.last().copied() == Some(prev) && bag.len() >= 2 {
+                    let last = bag.len() - 1;
+                    bag.swap(0, last);
+                }
+            }
+            self.biome_queue = bag;
+        }
+        let next = self.biome_queue.pop().unwrap_or(Biome::GrandMageSpire);
+        self.last_biome = Some(next);
+        next
+    }
+
+    /// Advances to the next map for a new Bo3 round inside the current match.
+    pub fn next_round_biome(&mut self) -> Biome {
+        let b = self.draw_next_biome();
+        if let Some(m) = self.matches.get_mut(self.current_match) {
+            m.biome = b;
+        }
+        b
     }
 
     pub fn record_match_result(
@@ -944,12 +1014,17 @@ impl LiveTournament {
         m.weaves_b = weaves_b;
 
         if self.current_match == 1 && self.matches.len() == 2 {
-            let s0 = self.matches[0].winner_id.unwrap();
-            let s1 = self.matches[1].winner_id.unwrap();
+            let s0_win = self.matches[0].winner_id.unwrap();
+            let s1_win = self.matches[1].winner_id.unwrap();
+            let s0_lose = self.matches[0].loser_id.unwrap();
+            let s1_lose = self.matches[1].loser_id.unwrap();
+            let b_third = self.draw_next_biome();
+            let b_final = self.draw_next_biome();
             self.matches.push(TournamentMatch {
-                round_name: "GRAND FINAL".into(),
-                a_id: s0,
-                b_id: s1,
+                round_name: "3rd Place Match".into(),
+                a_id: s0_lose,
+                b_id: s1_lose,
+                biome: b_third,
                 winner_id: None,
                 loser_id: None,
                 damage_a: 0.0,
@@ -957,18 +1032,23 @@ impl LiveTournament {
                 weaves_a: 0,
                 weaves_b: 0,
             });
-        } else if self.current_match == 2 && self.matches.len() == 3 {
+            self.matches.push(TournamentMatch {
+                round_name: "GRAND FINAL".into(),
+                a_id: s0_win,
+                b_id: s1_win,
+                biome: b_final,
+                winner_id: None,
+                loser_id: None,
+                damage_a: 0.0,
+                damage_b: 0.0,
+                weaves_a: 0,
+                weaves_b: 0,
+            });
+        } else if self.current_match == 2 && self.matches.len() == 4 {
+            self.third_place_id = Some(win);
+        } else if self.current_match == 3 && self.matches.len() == 4 {
             self.champion_id = Some(win);
             self.runner_up_id = Some(lose);
-            let sf1_l = self.matches[0].loser_id;
-            let sf2_l = self.matches[1].loser_id;
-            self.third_place_id = if self.matches[0].damage_a.max(self.matches[0].damage_b)
-                >= self.matches[1].damage_a.max(self.matches[1].damage_b)
-            {
-                sf1_l
-            } else {
-                sf2_l
-            };
             self.active = false;
         }
         self.pause_timer = 2.5;
@@ -1099,6 +1179,8 @@ pub struct LeagueManager {
     pub elo_history: Vec<(u32, f32, f32)>,
     pub weave_totals: [u32; 6],
     pub rune_usage_totals: [u32; Rune::COUNT],
+    pub rounds_played_by_mode: [u64; 3],
+    pub rounds_played_by_biome: [u64; 5],
     pub total_live_spell_len: u64,
     pub total_live_casts: u64,
     pub bo3_r1_wins: u32,
@@ -1179,6 +1261,8 @@ impl LeagueManager {
             elo_history: vec![(0, 1000.0, 1000.0)],
             weave_totals: [0; 6],
             rune_usage_totals: [0; Rune::COUNT],
+            rounds_played_by_mode: [0; 3],
+            rounds_played_by_biome: [0; 5],
             total_live_spell_len: 0,
             total_live_casts: 0,
             bo3_r1_wins: 0,
@@ -2275,11 +2359,13 @@ impl LeagueManager {
         if self.persistent_envs.len() != num_arenas || self.persistent_train_mode != tmode {
             self.persistent_envs.clear();
             self.persistent_envs.reserve(num_arenas);
+            const ALL_TIMES: [TimeOfDay; 3] = [TimeOfDay::Day, TimeOfDay::Dusk, TimeOfDay::Night];
+            const ALL_WEATHERS: [Weather; 4] = [Weather::Clear, Weather::Rain, Weather::Windstorm, Weather::Ashfall];
             for a in 0..num_arenas {
                 let seed: u64 = self.rng.gen();
                 let mut local_rng = Xoshiro256PlusPlus::seed_from_u64(seed ^ 0x9E37_79B9);
                 let ids = Self::shuffle_fighter_ids(pop, &mut local_rng);
-                let biome = Biome::ALL[(a + self.generation as usize) % Biome::ALL.len()];
+                let biome = Biome::ALL[a % Biome::ALL.len()];
                 let (mode, opp) = Self::pick_opp_pool(
                     tmode,
                     a,
@@ -2290,6 +2376,8 @@ impl LeagueManager {
                     &mut local_rng,
                 );
                 let mut sim = SimState::new(seed, mode, biome);
+                sim.time_of_day = ALL_TIMES[a % ALL_TIMES.len()];
+                sim.weather = ALL_WEATHERS[(a / 2) % ALL_WEATHERS.len()];
                 sim.max_live_buffer_len = max_len;
                 if local_rng.gen_bool(0.5) {
                     Self::swap_spawn_sides(&mut sim);
@@ -2349,6 +2437,8 @@ impl LeagueManager {
             mage_weaves: [u32; 4],
             sensei_games: usize,
             sensei_wins: usize,
+            rounds_by_mode: [u64; 3],
+            rounds_by_biome: [u64; 5],
             env_steps: u64,
             agent_steps: u64,
             sim_ms: f64,
@@ -2382,6 +2472,8 @@ impl LeagueManager {
                 mage_weaves: [0; 4],
                 sensei_games: 0,
                 sensei_wins: 0,
+                rounds_by_mode: [0; 3],
+                rounds_by_biome: [0; 5],
                 env_steps: 0,
                 agent_steps: 0,
                 sim_ms: 0.0,
@@ -2403,6 +2495,8 @@ impl LeagueManager {
             mage_weaves: [u32; 4],
             sensei_games: usize,
             sensei_wins: usize,
+            rounds_by_mode: [u64; 3],
+            rounds_by_biome: [u64; 5],
             env_steps: u64,
             agent_steps: u64,
             sim_ms: f64,
@@ -2780,8 +2874,18 @@ impl LeagueManager {
                             }
                         }
 
+                        let mode_idx = match env.mode {
+                            ArenaMode::Duel1v1 => 0,
+                            ArenaMode::Team2v2 => 1,
+                            _ => 2,
+                        };
+                        st.rounds_by_mode[mode_idx] += 1;
+                        st.rounds_by_biome[env.sim.biome.index()] += 1;
+
                         let next_seed: u64 = env.rng.gen();
-                        let next_biome = Biome::ALL[env.rng.gen_range(0..Biome::ALL.len())];
+                        let cur_b = env.sim.biome.index();
+                        let next_b = (cur_b + 1 + env.rng.gen_range(0..(Biome::ALL.len() - 1))) % Biome::ALL.len();
+                        let next_biome = Biome::ALL[next_b];
                         let (next_mode, next_opp) = Self::pick_opp_pool(
                             tmode,
                             arena_idx,
@@ -2795,6 +2899,10 @@ impl LeagueManager {
                         env.opp = next_opp;
                         env.ids = Self::shuffle_fighter_ids(pop, &mut env.rng);
                         env.sim = SimState::new(next_seed, env.mode, next_biome);
+                        const ALL_TIMES: [TimeOfDay; 3] = [TimeOfDay::Day, TimeOfDay::Dusk, TimeOfDay::Night];
+                        const ALL_WEATHERS: [Weather; 4] = [Weather::Clear, Weather::Rain, Weather::Windstorm, Weather::Ashfall];
+                        env.sim.time_of_day = ALL_TIMES[env.rng.gen_range(0..ALL_TIMES.len())];
+                        env.sim.weather = ALL_WEATHERS[env.rng.gen_range(0..ALL_WEATHERS.len())];
                         env.sim.max_live_buffer_len = max_len;
                         if env.rng.gen_bool(0.5) {
                             Self::swap_spawn_sides(&mut env.sim);
@@ -2853,6 +2961,8 @@ impl LeagueManager {
                     mage_weaves: st.mage_weaves,
                     sensei_games: st.sensei_games,
                     sensei_wins: st.sensei_wins,
+                    rounds_by_mode: st.rounds_by_mode,
+                    rounds_by_biome: st.rounds_by_biome,
                     env_steps: st.env_steps,
                     agent_steps: st.agent_steps,
                     sim_ms: st.sim_ms,
@@ -2882,6 +2992,12 @@ impl LeagueManager {
             sum_fwd_ms += res.fwd_ms;
             sensei_games += res.sensei_games;
             sensei_wins += res.sensei_wins;
+            for k in 0..3 {
+                self.rounds_played_by_mode[k] += res.rounds_by_mode[k];
+            }
+            for k in 0..5 {
+                self.rounds_played_by_biome[k] += res.rounds_by_biome[k];
+            }
             for k in 0..6 {
                 self.weave_totals[k] += res.weave_counts[k];
             }

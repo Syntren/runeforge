@@ -1,3 +1,4 @@
+pub mod audio;
 use crate::rl::{
     build_spatial_observation_into, compute_live_action_mask, find_best_checkpoint_in_dir,
     load_playable_snapshot, resolve_model_path, scan_checkpoints_dir, sensei_action, sensei_action_tier,
@@ -56,7 +57,7 @@ use crate::sim::{
     ArenaMode, Biome, MageInput, Material, ParticleKind, ProjectileKind, SimState, TerrainGrid,
     TimeOfDay, VisualEvent, Weather, GRID_H, GRID_W, MAGE_MAX_HP, MAGE_MAX_MANA, WORLD_H, WORLD_W,
 };
-use crate::ui::{draw_ui, SimSpeed, UiState, UiTab};
+use crate::ui::{draw_ui, ComboRecord, SimSpeed, UiState, UiTab};
 use bytemuck::{Pod, Zeroable};
 use rand::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
@@ -143,6 +144,9 @@ pub struct Camera2D {
     pub x: f32,
     pub y: f32,
     pub zoom: f32,
+    pub vx: f32,
+    pub vy: f32,
+    pub vzoom: f32,
     pub dragging: bool,
     pub last_cursor: [f32; 2],
     pub shake: f32,
@@ -154,6 +158,9 @@ impl Default for Camera2D {
             x: WORLD_W * 0.5,
             y: WORLD_H * 0.5,
             zoom: 1.05,
+            vx: 0.0,
+            vy: 0.0,
+            vzoom: 0.0,
             dragging: false,
             last_cursor: [0.0, 0.0],
             shake: 0.0,
@@ -179,12 +186,23 @@ impl Camera2D {
         self.y = self.y.clamp(hh, (WORLD_H - hh).max(hh));
     }
 
-    pub fn update_auto(&mut self, sim: &SimState, aspect: f32, dt: f32) {
+    pub fn update_auto(
+        &mut self,
+        sim: &SimState,
+        aspect: f32,
+        dt: f32,
+        p1_mode: bool,
+        cursor_world: [f32; 2],
+    ) {
+        let dt_c = dt.clamp(0.001, 0.05);
         let mut min_x = WORLD_W;
         let mut max_x = 0.0_f32;
         let mut min_y = WORLD_H;
         let mut max_y = 0.0_f32;
-        let mut alive_count = 0;
+        let mut alive_count = 0usize;
+        let mut max_weave_len = 0usize;
+        let mut max_speed = 0.0_f32;
+        let mut alive_pos: Vec<[f32; 2]> = Vec::with_capacity(4);
         for m in &sim.mages {
             if m.alive {
                 min_x = min_x.min(m.x);
@@ -192,19 +210,85 @@ impl Camera2D {
                 min_y = min_y.min(m.y);
                 max_y = max_y.max(m.y);
                 alive_count += 1;
+                max_weave_len = max_weave_len.max(m.rune_buf.runes.len());
+                max_speed = max_speed.max((m.vx * m.vx + m.vy * m.vy).sqrt());
+                alive_pos.push([m.x, m.y]);
             }
         }
         if alive_count == 0 {
             return;
         }
-        let target_x = (min_x + max_x) * 0.5;
-        let target_y = (min_y + max_y) * 0.5;
-        let span = (max_x - min_x + 760.0).max((max_y - min_y + 460.0) * aspect);
-        let target_zoom = (WORLD_W / span).clamp(1.0, 2.2);
-        let alpha = (dt * 4.5).clamp(0.01, 1.0);
-        self.x += (target_x - self.x) * alpha;
-        self.y += (target_y - self.y) * alpha;
-        self.zoom += (target_zoom - self.zoom) * alpha;
+
+        let (mut target_x, mut target_y, mut target_zoom);
+        if p1_mode && sim.mages.first().map(|m| m.alive).unwrap_or(false) {
+            let p1 = &sim.mages[0];
+            // Softly frame between Player 1 and nearest enemy (with slight cursor lead)
+            let mut nearest = [cursor_world[0], cursor_world[1]];
+            let mut best_d2 = f32::MAX;
+            for m in sim.mages.iter().skip(1) {
+                if m.alive {
+                    let d2 = (m.x - p1.x).powi(2) + (m.y - p1.y).powi(2);
+                    if d2 < best_d2 {
+                        best_d2 = d2;
+                        nearest = [m.x, m.y];
+                    }
+                }
+            }
+            let lead_x = nearest[0] * 0.65 + cursor_world[0] * 0.35;
+            let lead_y = nearest[1] * 0.65 + cursor_world[1] * 0.35;
+            target_x = p1.x * 0.62 + lead_x * 0.38;
+            target_y = p1.y * 0.62 + lead_y * 0.38;
+            let span = ((p1.x - lead_x).abs() + 860.0).max(((p1.y - lead_y).abs() + 520.0) * aspect);
+            target_zoom = (WORLD_W / span).clamp(1.05, 1.95);
+        } else {
+            target_x = (min_x + max_x) * 0.5;
+            target_y = (min_y + max_y) * 0.5;
+            let span = (max_x - min_x + 760.0).max((max_y - min_y + 460.0) * aspect);
+            target_zoom = (WORLD_W / span).clamp(1.0, 2.25);
+
+            // Auto-Director close-duel zoom-in (< 380 px between 2 living mages)
+            if alive_count == 2 {
+                let d = ((alive_pos[0][0] - alive_pos[1][0]).powi(2)
+                    + (alive_pos[0][1] - alive_pos[1][1]).powi(2))
+                .sqrt();
+                if d < 380.0 {
+                    let close_t = (1.0 - d / 380.0).clamp(0.0, 1.0);
+                    target_zoom = (target_zoom + 0.28 * close_t).min(2.35);
+                }
+            }
+            // High-tier 10..16 rune weave drama zoom-in
+            if max_weave_len >= 10 {
+                target_zoom = (target_zoom + 0.16).min(2.35);
+            }
+            // Central Arcane Crystal pull & slight focus
+            if let Some(ref c) = sim.arcane_crystal {
+                if c.active {
+                    target_x = target_x * 0.82 + c.x * 0.18;
+                    target_y = target_y * 0.82 + c.y * 0.18;
+                    target_zoom = (target_zoom + 0.08).min(2.25);
+                }
+            }
+            // Smooth zoom-out during rapid leaps, knockbacks, or terrain collapses
+            if max_speed > 560.0 || !sim.boulders.is_empty() {
+                target_zoom = (target_zoom - 0.16).max(1.0);
+            }
+        }
+
+        // Critically-damped spring integration (smooth, zero jitter!)
+        let k_pos = 28.0_f32;
+        let c_pos = 10.6_f32;
+        let ax = (target_x - self.x) * k_pos - self.vx * c_pos;
+        let ay = (target_y - self.y) * k_pos - self.vy * c_pos;
+        self.vx += ax * dt_c;
+        self.vy += ay * dt_c;
+        self.x += self.vx * dt_c;
+        self.y += self.vy * dt_c;
+
+        let k_z = 22.0_f32;
+        let c_z = 9.4_f32;
+        let az = (target_zoom - self.zoom) * k_z - self.vzoom * c_z;
+        self.vzoom += az * dt_c;
+        self.zoom = (self.zoom + self.vzoom * dt_c).clamp(1.0, 2.45);
         self.clamp_to_world(aspect);
     }
 }
@@ -1901,6 +1985,52 @@ impl GpuState {
             }
         }
 
+        // Central Arcane Crystal (v3.6.0): rotating faceted crystal + HDR glow + thin HP bar
+        if let Some(ref c) = sim.arcane_crystal {
+            if c.active {
+                let hp_frac = (c.hp / c.max_hp.max(1.0)).clamp(0.0, 1.0);
+                let pulse = 0.85 + 0.15 * (sim.time * 4.5).sin();
+                // Rotating faceted crystal body (kind 18)
+                self.instances.push(InstanceGpu {
+                    pos: [c.x, c.y],
+                    size: [c.radius * 3.1, c.radius * 3.1],
+                    color_a: [0.34, 0.86, 1.0, 0.96],
+                    color_b: [0.92, 0.58, 1.0, 1.0],
+                    rot: 0.0,
+                    kind: 18,
+                    aux: 0.65 + 0.45 * pulse,
+                    _pad: 0.0,
+                });
+                push_light(c.x, c.y, 260.0, 1.45 * pulse, [0.38, 0.86, 1.0]);
+
+                // Thin HP bar above the crystal
+                let bar_w = 54.0_f32;
+                let bar_h = 5.5_f32;
+                let bar_y = c.y - c.radius - 14.0;
+                self.instances.push(InstanceGpu {
+                    pos: [c.x, bar_y],
+                    size: [bar_w + 2.0, bar_h + 2.0],
+                    color_a: [0.05, 0.07, 0.12, 0.85],
+                    color_b: [0.05, 0.07, 0.12, 0.85],
+                    rot: 0.0,
+                    kind: 5,
+                    aux: 0.0,
+                    _pad: 0.0,
+                });
+                let fill_w = (bar_w * hp_frac).max(1.0);
+                self.instances.push(InstanceGpu {
+                    pos: [c.x - (bar_w - fill_w) * 0.5, bar_y],
+                    size: [fill_w, bar_h],
+                    color_a: [0.38, 0.94, 1.0, 0.96],
+                    color_b: [0.85, 0.55, 1.0, 0.96],
+                    rot: 0.0,
+                    kind: 5,
+                    aux: 0.0,
+                    _pad: 0.0,
+                });
+            }
+        }
+
         // Detailed Animated Mages + Status Effects + Arcane Staff + Informative 2D Cursor
         for m in &sim.mages {
             if !m.alive {
@@ -2356,6 +2486,10 @@ struct RuneForgeApp {
     ui_state: UiState,
     input: InputState,
     gpu: Option<GpuState>,
+    audio: audio::AudioEngine,
+    cinema_slowmo_timer: f32,
+    cinema_slowmo_cd: f32,
+    last_cast_combo: [Option<(String, Vec<Rune>, f32, f32)>; 4],
     last_frame: Instant,
     fps_smooth: f32,
     accum: f32,
@@ -2417,6 +2551,10 @@ impl RuneForgeApp {
             ui_state,
             input: InputState::default(),
             gpu: None,
+            audio: audio::AudioEngine::try_new(),
+            cinema_slowmo_timer: 0.0,
+            cinema_slowmo_cd: 0.0,
+            last_cast_combo: [None, None, None, None],
             last_frame: Instant::now(),
             fps_smooth: 60.0,
             accum: 0.0,
@@ -2467,10 +2605,12 @@ impl RuneForgeApp {
         self.ui_state.selected_mode = ArenaMode::Tournament;
         self.ui_state.fighter_controllers[0] = FighterController::NeuralNet(tm.a_id);
         self.ui_state.fighter_controllers[1] = FighterController::NeuralNet(tm.b_id);
+        let match_biome = tm.biome;
+        self.ui_state.selected_biome = match_biome;
         self.ui_state.tourney_score_a = 0;
         self.ui_state.tourney_score_b = 0;
         self.ui_state.tourney_round = 1;
-        self.sim = SimState::new(self.seed, ArenaMode::Tournament, self.ui_state.selected_biome);
+        self.sim = SimState::new(self.seed, ArenaMode::Tournament, match_biome);
         self.sim.record_visual_events = true;
         self.sync_sim_fighters();
         self.ui_state.auto_camera = true;
@@ -2742,7 +2882,12 @@ impl RuneForgeApp {
         }
         if self.ui_state.start_live_tournament_req {
             self.ui_state.start_live_tournament_req = false;
-            self.ui_state.tournament = Some(LiveTournament::start_from_league(&self.league));
+            self.ui_state.tournament = Some(LiveTournament::start_from_league_with_maps(
+                &self.league,
+                self.ui_state.tournament_rotate_all_biomes,
+                self.ui_state.selected_biome,
+                self.seed,
+            ));
             self.ui_state.tab = UiTab::Arena;
             self.spawn_current_tournament_match();
         }
@@ -2751,8 +2896,9 @@ impl RuneForgeApp {
             if let Some(tourney) = self.ui_state.tournament.as_mut() {
                 if tourney.active {
                     let tm = tourney.matches[tourney.current_match].clone();
+                    self.ui_state.selected_biome = tm.biome;
                     let (a_won, da, db, wa, wb) =
-                        self.league.fast_sim_1v1(tm.a_id, tm.b_id, self.ui_state.selected_biome);
+                        self.league.fast_sim_1v1(tm.a_id, tm.b_id, tm.biome);
                     tourney.record_match_result(a_won, da, db, wa, wb);
                     if tourney.active && tourney.advance_to_next_match() {
                         self.spawn_current_tournament_match();
@@ -2765,8 +2911,9 @@ impl RuneForgeApp {
             if let Some(tourney) = self.ui_state.tournament.as_mut() {
                 while tourney.active {
                     let tm = tourney.matches[tourney.current_match].clone();
+                    self.ui_state.selected_biome = tm.biome;
                     let (a_won, da, db, wa, wb) =
-                        self.league.fast_sim_1v1(tm.a_id, tm.b_id, self.ui_state.selected_biome);
+                        self.league.fast_sim_1v1(tm.a_id, tm.b_id, tm.biome);
                     tourney.record_match_result(a_won, da, db, wa, wb);
                     if tourney.active {
                         tourney.advance_to_next_match();
@@ -2815,13 +2962,14 @@ impl RuneForgeApp {
                             self.sim.mages[1].weaves,
                         );
                     } else {
-                        // Next round of the SAME Bo3 series: preserve self.gru_h!
+                        // Next round of the SAME Bo3 series: rotate to next map & preserve self.gru_h!
                         self.ui_state.tourney_round += 1;
                         self.seed = self.seed.wrapping_add(1);
+                        let next_biome = tourney.next_round_biome();
+                        self.ui_state.selected_biome = next_biome;
                         let saved_h = self.gru_h;
-                        self.sim = SimState::new(self.seed, ArenaMode::Tournament, self.ui_state.selected_biome);
+                        self.sim = SimState::new(self.seed, ArenaMode::Tournament, next_biome);
                         self.sim.record_visual_events = true;
-        self.sim.record_visual_events = true;
                         self.sync_sim_fighters();
                         self.gru_h = saved_h;
                     }
@@ -2905,12 +3053,33 @@ impl RuneForgeApp {
             }
         }
 
+        // Sync GUI SFX controls
+        self.audio.muted = self.ui_state.sfx_muted;
+        self.audio.volume = self.ui_state.sfx_volume;
+
+        // Cinema FX micro-slowmo timers (active strictly at 1x / 2x, never in TurboTrain)
+        let cinema_eligible = self.ui_state.cinema_fx_enabled
+            && matches!(self.ui_state.speed, SimSpeed::Normal | SimSpeed::Double);
+        if !cinema_eligible {
+            self.cinema_slowmo_timer = 0.0;
+        } else {
+            self.cinema_slowmo_timer = (self.cinema_slowmo_timer - dt).max(0.0);
+            self.cinema_slowmo_cd = (self.cinema_slowmo_cd - dt).max(0.0);
+        }
+        let cinema_scale = if self.cinema_slowmo_timer > 0.0 {
+            // 0.25s total: 0.30x smoothly ramping back to 1.0x
+            let u = 1.0 - (self.cinema_slowmo_timer / 0.25).clamp(0.0, 1.0);
+            0.30 + 0.70 * u * u
+        } else {
+            1.0
+        };
+
         let speed_mul = match self.ui_state.speed {
             SimSpeed::Pause => 0.0,
             SimSpeed::Quarter => 0.25,
             SimSpeed::Half => 0.5,
-            SimSpeed::Normal => 1.0,
-            SimSpeed::Double => 2.0,
+            SimSpeed::Normal => 1.0 * cinema_scale,
+            SimSpeed::Double => 2.0 * cinema_scale,
             SimSpeed::FiveX => 5.0,
             SimSpeed::TurboTrain => 4.0,
         };
@@ -2929,6 +3098,17 @@ impl RuneForgeApp {
         let p1_world_x = self.cam.x + ((self.input.cursor_px[0] / win_w) - 0.5) * cam_sz_now[0];
         let p1_world_y = self.cam.y + ((self.input.cursor_px[1] / win_h) - 0.5) * cam_sz_now[1];
         let prev_clashes = self.sim.beam_clashes + self.sim.spell_clashes;
+        let mut audio_pitch = if cinema_scale < 0.98 {
+            0.55 + 0.45 * cinema_scale
+        } else if matches!(self.ui_state.speed, SimSpeed::Quarter | SimSpeed::Half) {
+            0.68
+        } else {
+            1.0
+        };
+        if !self.sim.stasis_fields.is_empty() {
+            audio_pitch = audio_pitch.min(0.72);
+        }
+        let sfx_active = !matches!(self.ui_state.speed, SimSpeed::TurboTrain | SimSpeed::FiveX);
 
         while self.accum >= crate::sim::FIXED_DT && steps < max_steps && !self.sim.round_over {
             let decide_ai = (self.sim.tick as usize) % crate::rl::league::ACTION_REPEAT == 0;
@@ -3010,7 +3190,175 @@ impl RuneForgeApp {
                 };
                 inputs.push(inp);
             }
+            let prev_ev_len = self.sim.visual_events.len();
+            let prev_boulders = self.sim.boulders.len();
+            let mut pre_snap: [(bool, f32, u32, f32, f32, Vec<Rune>); 4] = [
+                (false, 0.0, 0, 0.0, 0.0, Vec::new()),
+                (false, 0.0, 0, 0.0, 0.0, Vec::new()),
+                (false, 0.0, 0, 0.0, 0.0, Vec::new()),
+                (false, 0.0, 0, 0.0, 0.0, Vec::new()),
+            ];
+            for (mi, m) in self.sim.mages.iter().enumerate().take(4) {
+                pre_snap[mi] = (
+                    m.alive,
+                    m.hp,
+                    m.style_counters.total_casts,
+                    m.damage_dealt,
+                    m.healed_hp_total,
+                    m.rune_buf.runes.clone(),
+                );
+            }
+
             self.sim.step_with_inputs(&inputs);
+
+            // GUI-only live telemetry: Procedural SFX, Cinema FX triggers, Grimoire rune usage & Hall of Deadly Combos
+            let mut trigger_cinema = false;
+            let mut max_hp_drop = 0.0_f32;
+            for (mi, m) in self.sim.mages.iter().enumerate().take(4) {
+                let (was_alive, prev_hp, prev_casts, prev_dmg, prev_healed, ref buf_runes) = pre_snap[mi];
+                let hp_drop = (prev_hp - m.hp).max(0.0);
+                if hp_drop > max_hp_drop {
+                    max_hp_drop = hp_drop;
+                }
+                if was_alive && !m.alive {
+                    trigger_cinema = true;
+                    if sfx_active {
+                        self.audio.play(audio::SfxKind::Ko, audio_pitch);
+                    }
+                }
+                if sfx_active && m.healed_hp_total > prev_healed + 0.5 {
+                    self.audio.play(audio::SfxKind::Heal, audio_pitch);
+                }
+                // Detect new cast from pre-step rune buffer
+                if m.style_counters.total_casts > prev_casts && !buf_runes.is_empty() {
+                    if let FighterController::NeuralNet(aid) = self.ui_state.fighter_controllers[mi] {
+                        if aid < 4 {
+                            for &r in buf_runes {
+                                self.ui_state.session_agent_rune_counts[aid][r as usize] += 1;
+                            }
+                        }
+                    }
+                    if buf_runes.len() >= 2 {
+                        self.last_cast_combo[mi] = Some((
+                            m.name.clone(),
+                            buf_runes.clone(),
+                            self.sim.time,
+                            0.0,
+                        ));
+                    }
+                    if sfx_active {
+                        let sfx = if buf_runes.contains(&Rune::Heal) || buf_runes.contains(&Rune::ManaFont) {
+                            Some(audio::SfxKind::Heal)
+                        } else if buf_runes.contains(&Rune::Warp) || buf_runes.contains(&Rune::Anchor) || buf_runes.contains(&Rune::Swap) {
+                            Some(audio::SfxKind::Warp)
+                        } else if buf_runes.contains(&Rune::Lightning) {
+                            Some(audio::SfxKind::Lightning)
+                        } else if buf_runes.contains(&Rune::Ice) || buf_runes.contains(&Rune::FrostSpike) {
+                            Some(audio::SfxKind::Ice)
+                        } else if buf_runes.contains(&Rune::Fire) {
+                            Some(audio::SfxKind::Fire)
+                        } else if buf_runes.contains(&Rune::Acid) {
+                            Some(audio::SfxKind::Acid)
+                        } else if buf_runes.contains(&Rune::Water) {
+                            Some(audio::SfxKind::Water)
+                        } else if buf_runes.contains(&Rune::Earth) || buf_runes.contains(&Rune::Quake) {
+                            Some(audio::SfxKind::Earth)
+                        } else if buf_runes.contains(&Rune::Wind) || buf_runes.contains(&Rune::Nova) || buf_runes.contains(&Rune::ForcePush) {
+                            Some(audio::SfxKind::Wind)
+                        } else {
+                            None
+                        };
+                        if let Some(k) = sfx {
+                            self.audio.play(k, audio_pitch);
+                        }
+                    }
+                }
+                // Attribute damage dealt within 1.8s of a cast to Hall of Deadly Combos
+                let d_dmg = (m.damage_dealt - prev_dmg).max(0.0);
+                if d_dmg > 0.5 {
+                    if let Some((ref author, ref runes, cast_t, ref mut acc_dmg)) = self.last_cast_combo[mi] {
+                        if self.sim.time - cast_t <= 1.8 {
+                            *acc_dmg += d_dmg;
+                            if *acc_dmg >= 14.0 {
+                                let total = *acc_dmg;
+                                let author_s = author.clone();
+                                let runes_v = runes.clone();
+                                if let Some(existing) = self
+                                    .ui_state
+                                    .hall_of_combos
+                                    .iter_mut()
+                                    .find(|c| c.author == author_s && c.runes == runes_v)
+                                {
+                                    if total > existing.max_damage {
+                                        existing.max_damage = total;
+                                    }
+                                    existing.uses += 1;
+                                } else {
+                                    let fkey = runes_v
+                                        .iter()
+                                        .map(|r| r.name())
+                                        .collect::<Vec<_>>()
+                                        .join("->");
+                                    self.ui_state.hall_of_combos.push(ComboRecord {
+                                        author: author_s,
+                                        author_color: m.color,
+                                        formula_key: fkey,
+                                        runes: runes_v,
+                                        max_damage: total,
+                                        uses: 1,
+                                    });
+                                }
+                                self.ui_state.hall_of_combos.sort_by(|a, b| {
+                                    b.max_damage
+                                        .partial_cmp(&a.max_damage)
+                                        .unwrap_or(std::cmp::Ordering::Equal)
+                                });
+                                if self.ui_state.hall_of_combos.len() > 10 {
+                                    self.ui_state.hall_of_combos.truncate(10);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if sfx_active && self.sim.boulders.len() > prev_boulders {
+                self.audio.play(audio::SfxKind::ChunkBreak, audio_pitch);
+            }
+            if self.sim.visual_events.len() > prev_ev_len {
+                for ev in &self.sim.visual_events[prev_ev_len..] {
+                    match ev {
+                        VisualEvent::Popup { text, .. } => {
+                            let t = text.as_str();
+                            if t.contains("OIL BLAST") {
+                                if sfx_active { self.audio.play(audio::SfxKind::OilBlast, audio_pitch); }
+                            } else if t.contains("COLLAPSE") {
+                                trigger_cinema = true;
+                                if sfx_active { self.audio.play(audio::SfxKind::ChunkBreak, audio_pitch); }
+                            } else if t.contains("WALL SLAM") {
+                                if max_hp_drop >= 18.0 { trigger_cinema = true; }
+                                if sfx_active { self.audio.play(audio::SfxKind::WallSlam, audio_pitch); }
+                            } else if t.contains("SHIELD BREAK") {
+                                trigger_cinema = true;
+                                if sfx_active { self.audio.play(audio::SfxKind::ShieldBreak, audio_pitch); }
+                            } else if t.contains("CRYSTAL SHATTERED") {
+                                trigger_cinema = true;
+                                if sfx_active { self.audio.play(audio::SfxKind::CrystalShatter, audio_pitch); }
+                            } else if t.contains("WARP") || t.contains("ANCHOR") {
+                                if sfx_active { self.audio.play(audio::SfxKind::Warp, audio_pitch); }
+                            }
+                        }
+                        VisualEvent::PortalFlash { .. } => {
+                            if sfx_active { self.audio.play(audio::SfxKind::Warp, audio_pitch); }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if trigger_cinema && cinema_eligible && self.cinema_slowmo_cd <= 0.0 {
+                self.cinema_slowmo_timer = 0.25;
+                self.cinema_slowmo_cd = 1.8;
+            }
+
             self.accum -= crate::sim::FIXED_DT;
             steps += 1;
         }
@@ -3040,7 +3388,7 @@ impl RuneForgeApp {
                 }
             }
         } else if self.ui_state.auto_camera {
-            self.cam.update_auto(&self.sim, aspect, dt);
+            self.cam.update_auto(&self.sim, aspect, dt, is_p1, [p1_world_x, p1_world_y]);
         }
         self.cam.clamp_to_world(aspect);
 
@@ -3378,7 +3726,7 @@ impl ApplicationHandler for RuneForgeApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gpu.is_none() {
             let attrs = Window::default_attributes()
-                .with_title("RuneForge v3.4.1 — Fixed Sidebar, Anti-Oneshot Balance & Physical Shield")
+                .with_title("RuneForge v3.6.0 — Smart Heal, Multi-Map RL & All-Biomes Tournament")
                 .with_inner_size(LogicalSize::new(1440.0, 860.0));
             let window = Arc::new(
                 event_loop

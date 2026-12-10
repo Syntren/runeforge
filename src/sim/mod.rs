@@ -4,7 +4,7 @@ pub mod spells;
 pub mod terrain;
 
 pub use entities::{
-    TerrainChunk, CURSOR_MAX_RADIUS, MAX_CHUNKS,
+    ArcaneCrystal, TerrainChunk, CURSOR_MAX_RADIUS, MAX_CHUNKS,
     Boulder, GravityWell, MageState, OpponentStyleCounters, StatusEffects, CURSOR_MAX_ANGULAR_SPEED, MAGE_MAX_HP,
     MAGE_MAX_MANA, MAGE_RADIUS, MANA_REGEN_AIR, MANA_REGEN_GROUND,
 };
@@ -159,6 +159,8 @@ pub struct SimState {
     pub anchors: Vec<AnchorMark>,
     pub decoys: Vec<DecoyIllusion>,
     pub magnets: Vec<MagnetPoint>,
+    pub arcane_crystal: Option<ArcaneCrystal>,
+    pub crystal_spawned: bool,
     pub weave_counts: [u32; 6],
     pub rune_usage_counts: [u32; crate::runes::Rune::COUNT],
     pub total_live_spell_len: u64,
@@ -208,6 +210,8 @@ impl SimState {
             anchors: Vec::with_capacity(8),
             decoys: Vec::with_capacity(8),
             magnets: Vec::with_capacity(8),
+            arcane_crystal: None,
+            crystal_spawned: false,
             weave_counts: [0; 6],
             rune_usage_counts: [0; crate::runes::Rune::COUNT],
             total_live_spell_len: 0,
@@ -518,7 +522,91 @@ impl SimState {
         let effective = raw_heal * mult;
         let before = target.hp;
         target.hp = (target.hp + effective).min(MAGE_MAX_HP);
-        target.hp - before
+        let gained = (target.hp - before).max(0.0);
+        target.healed_hp_total += gained;
+        gained
+    }
+
+    pub fn spawn_arcane_crystal(&mut self) {
+        self.crystal_spawned = true;
+        let cx = WORLD_W * 0.5;
+        let mut cy = WORLD_H * 0.44;
+        // Pick a safe central open-air spot above solid terrain
+        let max_y = (self.terrain.playable_max_y() - 90.0).max(260.0);
+        let mut scan_y = 280.0_f32;
+        while scan_y < max_y {
+            if !self.terrain.is_solid_world(cx, scan_y)
+                && !self.terrain.is_solid_world(cx, scan_y - 28.0)
+                && self.terrain.is_solid_world(cx, scan_y + 96.0)
+            {
+                cy = scan_y;
+                break;
+            }
+            scan_y += 24.0;
+        }
+        self.arcane_crystal = Some(ArcaneCrystal {
+            x: cx,
+            y: cy,
+            radius: 22.0,
+            hp: 85.0,
+            max_hp: 85.0,
+            active: true,
+            pulse_phase: 0.0,
+        });
+        if self.record_visual_events {
+            self.push_popup(cx, cy - 38.0, "ARCANE CRYSTAL!", [0.42, 0.94, 1.0], 1.15);
+        }
+    }
+
+    /// Applies damage to the central ArcaneCrystal. Returns true if the crystal was hit.
+    pub fn damage_arcane_crystal(&mut self, attacker: Option<usize>, raw_dmg: f32) -> bool {
+        if raw_dmg <= 0.0 {
+            return false;
+        }
+        let Some((cx, cy, shattered)) = (match self.arcane_crystal.as_mut() {
+            Some(c) if c.active => {
+                c.hp = (c.hp - raw_dmg).max(0.0);
+                let sh = c.hp <= 0.0;
+                if sh {
+                    c.active = false;
+                }
+                Some((c.x, c.y, sh))
+            }
+            _ => None,
+        }) else {
+            return false;
+        };
+        if shattered {
+            self.arcane_crystal = None;
+            if let Some(aid) = attacker {
+                if let Some(m) = self.mages.get_mut(aid) {
+                    if m.alive {
+                        m.statuses.overcharge_timer = m.statuses.overcharge_timer.max(6.0);
+                        m.statuses.overcharge_max_bonus = m.statuses.overcharge_max_bonus.max(10.0);
+                        m.mana = (m.mana + 45.0).min(m.max_mana());
+                        m.crystals_shattered += 1;
+                    }
+                }
+            }
+            for k in 0..24 {
+                let ang = (k as f32 / 24.0) * std::f32::consts::TAU;
+                let spd = 140.0 + (k % 4) as f32 * 55.0;
+                self.fields.spawn_particle(
+                    cx,
+                    cy,
+                    ang.cos() * spd,
+                    ang.sin() * spd - 40.0,
+                    0.95,
+                    ParticleKind::Spark,
+                    attacker.map(|a| a as i8).unwrap_or(-1),
+                );
+            }
+            if self.record_visual_events {
+                self.push_popup(cx, cy - 32.0, "CRYSTAL SHATTERED!", [0.45, 0.98, 1.0], 1.35);
+                self.pending_shake = (self.pending_shake + 9.0).min(18.0);
+            }
+        }
+        true
     }
 
     fn process_oil_explosions(&mut self) {
@@ -732,9 +820,43 @@ impl SimState {
             self.visual_events.retain_mut(|ev| ev.tick(FIXED_DT));
         }
 
-        if self.time > SUDDEN_DEATH_START {
-            let elapsed = self.time - SUDDEN_DEATH_START;
+        // Once-per-round central Arcane Crystal objective (spawns at 18s or Sudden Death)
+        if !self.crystal_spawned && (self.time >= 18.0 || self.time >= SUDDEN_DEATH_START) {
+            self.spawn_arcane_crystal();
+        }
+        if let Some(ref mut cr) = self.arcane_crystal {
+            cr.pulse_phase += FIXED_DT * 3.2;
+        }
+
+        if self.time >= SUDDEN_DEATH_START {
+            let elapsed = (self.time - SUDDEN_DEATH_START).max(0.0);
             self.void_level_y = (WORLD_H - elapsed * 14.0).max(WORLD_H * 0.45);
+            match self.biome {
+                Biome::ShatteredSkyIslands => {
+                    // Strong inward gale winds from both outer edges toward center islands!
+                    if self.tick % 4 == 0 {
+                        let strength = (520.0 + elapsed * 18.0).min(1100.0);
+                        for y_step in 0..5 {
+                            let wy = 320.0 + (y_step as f32) * 220.0;
+                            self.fields.add_wind_impulse(140.0, wy, 360.0, strength, -35.0, 20.0);
+                            self.fields.add_wind_impulse(WORLD_W - 140.0, wy, 360.0, -strength, -35.0, 20.0);
+                        }
+                    }
+                }
+                _ => {
+                    // Rising physical Lava along the arena floor (strictly bounded by MAX_PARTICLES)
+                    if self.tick % 3 == 0 && self.fields.particle_count() + 16 < MAX_PARTICLES {
+                        let floor_y = self.terrain.playable_max_y();
+                        let lava_y = (floor_y - 10.0 - elapsed * 5.5).max(WORLD_H * 0.48);
+                        for _ in 0..4 {
+                            let lx = self.rng.gen_range(56.0..(WORLD_W - 56.0));
+                            let vy = self.rng.gen_range(-85.0..-30.0);
+                            let vx = self.rng.gen_range(-35.0..35.0);
+                            self.fields.spawn_particle(lx, lava_y, vx, vy, 6.5, ParticleKind::Lava, -1);
+                        }
+                    }
+                }
+            }
         }
 
         match self.weather {
@@ -1241,6 +1363,22 @@ impl SimState {
                 }
             }
 
+            if !bounced_by_barrier && spd2 > 11025.0 {
+                if let Some(ref cr) = self.arcane_crystal {
+                    if cr.active {
+                        let cdx = cr.x - b.x;
+                        let cdy = cr.y - b.y;
+                        let crr = cr.radius + b.radius;
+                        if cdx * cdx + cdy * cdy <= crr * crr {
+                            let speed = spd2.sqrt();
+                            let cdmg = (speed * 0.06 * b.mass).clamp(12.0, 36.0);
+                            let att = (b.owner < self.mages.len()).then_some(b.owner);
+                            self.damage_arcane_crystal(att, cdmg);
+                            b.hp = 0.0;
+                        }
+                    }
+                }
+            }
             let mut hit_mage = None;
             if !bounced_by_barrier && spd2 > 11025.0 {
                 let speed = spd2.sqrt();
@@ -1361,6 +1499,7 @@ impl SimState {
             let m_dt = FIXED_DT * m_stasis;
             let m = &mut self.mages[idx];
             m.statuses.tick(FIXED_DT);
+            m.heal_cd = (m.heal_cd - FIXED_DT).max(0.0);
             if m.burst_window_timer > 0.0 {
                 m.burst_window_timer = (m.burst_window_timer - FIXED_DT).max(0.0);
                 if m.burst_window_timer <= 0.0 {
@@ -3106,5 +3245,63 @@ x: 1000.0, y: 700.0, vx: 200.0, vy: 0.0, radius: 18.0, mass: 2.0,
             }
             assert!(sim_sb.mages[1].statuses.corroded > 0.0, "OnShieldBreak MUST trigger counter Acid when hitting Shield!");
         }
+    }
+
+    #[test]
+    fn test_physical_sudden_death_lava_and_sky_wind() {
+        // Floored biome: ObsidianMagmaRift spawns rising Lava during Sudden Death
+        let mut sim_floor = SimState::new(77, ArenaMode::Duel1v1, Biome::ObsidianMagmaRift);
+        sim_floor.time = SUDDEN_DEATH_START + 0.5;
+        let lava_before = sim_floor.fields.pkind.iter().filter(|&&k| k == ParticleKind::Lava).count();
+        for _ in 0..30 {
+            sim_floor.step();
+        }
+        let lava_after = sim_floor.fields.pkind.iter().filter(|&&k| k == ParticleKind::Lava).count();
+        assert!(
+            lava_after > lava_before,
+            "Physical Sudden Death must spawn rising Lava on floored biomes (before={lava_before}, after={lava_after})"
+        );
+        assert!(sim_floor.fields.particle_count() <= MAX_PARTICLES);
+
+        // Sky Islands: ShatteredSkyIslands applies inward storm wind from arena edges
+        let mut sim_sky = SimState::new(78, ArenaMode::Duel1v1, Biome::ShatteredSkyIslands);
+        sim_sky.time = SUDDEN_DEATH_START + 1.0;
+        sim_sky.mages[0].x = 120.0;
+        sim_sky.mages[0].y = 700.0;
+        sim_sky.mages[0].vx = 0.0;
+        sim_sky.mages[1].x = WORLD_W - 120.0;
+        sim_sky.mages[1].y = 700.0;
+        sim_sky.mages[1].vx = 0.0;
+        let mut gust_x_left = 0.0_f32;
+        let mut gust_x_right = 0.0_f32;
+        for _ in 0..20 {
+            sim_sky.step();
+            gust_x_left += sim_sky.mages[0].vx;
+            gust_x_right += sim_sky.mages[1].vx;
+        }
+        assert!(gust_x_left > 10.0, "Left edge storm wind must push mage inward (+x), got {gust_x_left}");
+        assert!(gust_x_right < -10.0, "Right edge storm wind must push mage inward (-x), got {gust_x_right}");
+    }
+
+    #[test]
+    fn test_mana_crystal_spawn_shatter_grants_overcharge() {
+        let mut sim = SimState::new(91, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+        assert!(!sim.arcane_crystal.as_ref().map(|c| c.active).unwrap_or(false));
+        // Advance time to trigger Arcane Crystal spawn at 18.0s
+        sim.time = 18.05;
+        sim.step();
+        let c = sim.arcane_crystal.as_ref().expect("ArcaneCrystal should spawn at 18.0s");
+        assert!(c.active);
+        assert_eq!(c.hp, 85.0);
+
+        // Shatter crystal via direct damage attribution to mage 0
+        sim.mages[0].mana = 60.0;
+        let shattered = sim.damage_arcane_crystal(Some(0), 95.0);
+        assert!(shattered, "95 damage must shatter 85 HP ArcaneCrystal");
+        assert!(!sim.arcane_crystal.as_ref().map(|c| c.active).unwrap_or(false));
+        assert_eq!(sim.mages[0].crystals_shattered, 1);
+        assert!(sim.mages[0].statuses.overcharge_timer >= 5.5, "Killer must receive Overcharge timer");
+        assert!(sim.mages[0].statuses.overcharge_max_bonus >= 10.0, "Overcharge max mana must reach 160");
+        assert!(sim.mages[0].mana >= 100.0, "Killer must receive +45 MP burst");
     }
 }

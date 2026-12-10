@@ -14,7 +14,7 @@ pub use fields::{
     FIELD_W, MAX_PARTICLES,
 };
 pub use spells::{
-    AnchorMark, AstralEchoEntity, BeamEvent, BlackHoleEntity, ClashFlash, CombatEvent,
+    ActiveBeam, AnchorMark, AstralEchoEntity, BeamEvent, BEAM_ACTIVE_TIME, BEAM_TELEGRAPH_TIME, BlackHoleEntity, ClashFlash, CombatEvent,
     DecoyIllusion, DelayedSegment, DomainField, GolemEntity, LevitatorZone, MaelstromEntity,
     MagnetPoint, MandalaEvent, NovaWave, ObeliskEntity, PortalPair, PrismNode, Projectile,
     ProjectileKind, QuakeWave, SpellZone, StasisField, TetherLink, WorldSlashEntity,
@@ -146,6 +146,7 @@ pub struct SimState {
     pub gravity_wells: Vec<GravityWell>,
     pub projectiles: Vec<Projectile>,
     pub beams: Vec<BeamEvent>,
+    pub active_beams: Vec<ActiveBeam>,
     pub zones: Vec<SpellZone>,
     pub delayed: Vec<DelayedSegment>,
     pub mandalas: Vec<MandalaEvent>,
@@ -206,6 +207,7 @@ impl SimState {
             gravity_wells: Vec::new(),
             projectiles: Vec::with_capacity(256),
             beams: Vec::with_capacity(64),
+            active_beams: Vec::with_capacity(16),
             zones: Vec::with_capacity(64),
             delayed: Vec::with_capacity(64),
             mandalas: Vec::with_capacity(64),
@@ -2234,9 +2236,13 @@ mod tests {
         sim.mages[1].aim_y = 650.0;
         sim.mages[1].grimoire.slots[0] = SpellFormula::new(vec![Rune::Beam, Rune::Lightning]);
 
-        // Crossing beams trigger Beam Clash!
+        // Crossing beams trigger Beam Clash after 0.12s (7-tick) telegraph!
         sim.cast_spell(0, 0);
         sim.cast_spell(1, 0);
+        assert_eq!(sim.beam_clashes, 0, "Telegraph phase must not clash or deal damage yet");
+        for _ in 0..9 {
+            sim.step_spells();
+        }
         assert!(sim.beam_clashes >= 1, "Crossing beams must trigger Beam Clash");
 
         // Reflect flips projectile owner!
@@ -2513,13 +2519,19 @@ mod tests {
             sim.step_spells();
         }
         assert!((sim.mages[0].x - 1600.0).abs() < 20.0, "Zone+AOE+Swap must swap caster with nearby enemy, got x={}", sim.mages[0].x);
+        sim.zones.clear();
 
         // 4. Beam -> Fire -> OnExpire -> Shatter schedules delayed expiration detonation!
         sim.mages[0].cooldowns[0] = 0.0;
         sim.mages[0].mana = 150.0;
         sim.mages[0].grimoire.slots[0] = SpellFormula::new(vec![Rune::Beam, Rune::Fire, Rune::OnExpire, Rune::Shatter]);
         assert!(sim.cast_spell(0, 0));
+        for _ in 0..9 {
+            sim.step_spells();
+        }
         assert!(!sim.delayed.is_empty(), "Beam -> OnExpire must schedule delayed detonation");
+        sim.delayed.clear();
+        sim.active_beams.clear();
 
         // 5. Bounce + Shatter damages wall on bounce!
         let wall_hp_before = sim.terrain.hp[220 * GRID_W + 320];
@@ -3218,12 +3230,16 @@ x: 1000.0, y: 700.0, vx: 200.0, vy: 0.0, radius: 18.0, mass: 2.0,
             // Move second prism away temporarily to test exact 1->3 split, OR test chain refraction!
             sim.prisms.pop();
             sim.beams.clear();
+            sim.active_beams.clear();
             sim.mages[0].aim_x = px0;
             sim.mages[0].aim_y = py0;
             sim.mages[0].mana = 200.0;
             assert!(cast_runes(&mut sim, 0, &[Rune::Beam, Rune::Lightning]));
-            // 1 incoming beam + 3 refracted beams = 4 BeamEvents!
-            assert_eq!(sim.beams.len(), 4, "Beam hitting Prism must split into 3 beams (1 + 3 = 4 total)");
+            for _ in 0..9 {
+                sim.step_spells();
+            }
+            // 1 incoming beam + 3 refracted beams = 4 ActiveBeams!
+            assert_eq!(sim.active_beams.len(), 4, "Beam hitting Prism must split into 3 beams (1 + 3 = 4 total)");
             let _ = (px1, py1);
         }
 
@@ -3647,4 +3663,254 @@ x: 1000.0, y: 700.0, vx: 200.0, vy: 0.0, radius: 18.0, mass: 2.0,
         assert!(sim2.boulders.len() > b_before, "Solidify must convert fluid particles into TerrainChunks");
     }
 
+
+    #[test]
+    fn test_beam_clash_annihilation_overpower_and_payload_release() {
+        use crate::runes::SpellFormula;
+
+        // 1) Mutual annihilation of equal-power crossing beams:
+        //    - No damage during 0.12s (7-tick) telegraph
+        //    - Both beams cut off at clash point (1000, 400); mage behind clash takes ZERO damage
+        //    - Rune payloads (Fire & Water) detonate at clash point (1000, 400)
+        {
+            let mut sim = SimState::new(37101, ArenaMode::Sandbox, Biome::ShatteredSkyIslands);
+            sim.record_visual_events = true;
+            // Clear terrain around test zone so nothing blocks beams
+            sim.mages[0].x = 750.0;
+            sim.mages[0].y = 400.0;
+            sim.mages[0].aim_x = 1300.0;
+            sim.mages[0].aim_y = 400.0;
+            sim.mages[0].mana = 200.0;
+            sim.mages[0].grimoire.slots[0] = SpellFormula::new(vec![Rune::Beam, Rune::Fire]);
+
+            sim.mages[1].x = 1000.0;
+            sim.mages[1].y = 220.0;
+            sim.mages[1].aim_x = 1000.0;
+            sim.mages[1].aim_y = 650.0;
+            sim.mages[1].mana = 200.0;
+            sim.mages[1].grimoire.slots[0] = SpellFormula::new(vec![Rune::Beam, Rune::Fire]);
+
+            // Mage 2 stands BEHIND clash point (1000, 400) on mage 0's beam line
+            sim.mages[2].x = 1220.0;
+            sim.mages[2].y = 400.0;
+            sim.mages[2].hp = 100.0;
+            // Move mage 3 far away
+            sim.mages[3].x = 2400.0;
+            sim.mages[3].y = 200.0;
+
+            assert!(sim.cast_spell(0, 0));
+            assert!(sim.cast_spell(1, 0));
+
+            // During telegraph (first 6 ticks): zero clash, zero damage
+            for _ in 0..6 {
+                sim.step_spells();
+            }
+            assert_eq!(sim.beam_clashes, 0, "Beams must still be telegraphing at tick 6");
+            assert!((sim.mages[2].hp - 100.0).abs() < 1e-4, "Telegraph must deal 0 damage");
+
+            let particles_before = sim.fields.particle_count();
+            // Step through activation + entire active window (20 more ticks)
+            for _ in 0..20 {
+                sim.step_spells();
+            }
+            assert_eq!(sim.beam_clashes, 1, "Equal crossing beams must clash once");
+            assert!(
+                (sim.mages[2].hp - 100.0).abs() < 1e-4,
+                "Mutually annihilated beam must NOT damage mage behind clash point (hp={})",
+                sim.mages[2].hp
+            );
+            assert!(
+                sim.fields.particle_count() > particles_before,
+                "Beam clash must release shockwave/sparks and rune effects at clash point"
+            );
+            assert!(
+                !sim.clash_flashes.is_empty() || sim.combat_log.iter().any(|e| e.text.contains("BEAM CLASH")),
+                "GUI visual events must record BEAM CLASH!"
+            );
+        }
+
+        // 2) Overpower by stronger beam (Amplify+Fire vs Fire):
+        //    - Stronger beam punches through clash point to hit target behind,
+        //      but with substantially reduced damage compared to an unblocked Amplify+Fire beam!
+        let unblocked_dmg = {
+            let mut sim = SimState::new(37102, ArenaMode::Duel1v1, Biome::ShatteredSkyIslands);
+            sim.mages[0].x = 750.0;
+            sim.mages[0].y = 400.0;
+            sim.mages[0].aim_x = 1220.0;
+            sim.mages[0].aim_y = 400.0;
+            sim.mages[0].mana = 200.0;
+            sim.mages[0].grimoire.slots[0] =
+                SpellFormula::new(vec![Rune::Beam, Rune::Amplify, Rune::Fire]);
+
+            sim.mages[1].x = 1220.0;
+            sim.mages[1].y = 400.0;
+            sim.mages[1].hp = 100.0;
+
+            assert!(sim.cast_spell(0, 0));
+            // Verify single-hit invariant across the entire 0.22s (13-tick) active window!
+            let mut hp_after_first_hit = 100.0;
+            let mut hit_seen = false;
+            for _ in 0..25 {
+                sim.step_spells();
+                if !hit_seen && sim.mages[1].hp < 100.0 {
+                    hit_seen = true;
+                    hp_after_first_hit = sim.mages[1].hp;
+                } else if hit_seen {
+                    assert!(
+                        (sim.mages[1].hp - hp_after_first_hit).abs() < 1e-3,
+                        "Beam must damage a target at most ONCE per cast, not every active tick (first={}, later={})",
+                        hp_after_first_hit,
+                        sim.mages[1].hp
+                    );
+                }
+            }
+            assert!(hit_seen, "Unblocked Beam must hit target after telegraph");
+            100.0 - hp_after_first_hit
+        };
+
+        let overpowered_dmg = {
+            let mut sim = SimState::new(37103, ArenaMode::Sandbox, Biome::ShatteredSkyIslands);
+            sim.mages[0].x = 750.0;
+            sim.mages[0].y = 400.0;
+            sim.mages[0].aim_x = 1220.0;
+            sim.mages[0].aim_y = 400.0;
+            sim.mages[0].mana = 200.0;
+            sim.mages[0].grimoire.slots[0] =
+                SpellFormula::new(vec![Rune::Beam, Rune::Amplify, Rune::Fire]);
+
+            // Mage 1 fires weaker un-amplified Beam crossing at (1000, 400)
+            sim.mages[1].x = 1000.0;
+            sim.mages[1].y = 220.0;
+            sim.mages[1].aim_x = 1000.0;
+            sim.mages[1].aim_y = 650.0;
+            sim.mages[1].mana = 200.0;
+            sim.mages[1].grimoire.slots[0] = SpellFormula::new(vec![Rune::Beam, Rune::Fire]);
+
+            // Target mage 2 behind clash point
+            sim.mages[2].x = 1220.0;
+            sim.mages[2].y = 400.0;
+            sim.mages[2].hp = 100.0;
+            sim.mages[3].x = 2400.0;
+            sim.mages[3].y = 200.0;
+
+            assert!(sim.cast_spell(0, 0));
+            assert!(sim.cast_spell(1, 0));
+            for _ in 0..25 {
+                sim.step_spells();
+            }
+            assert_eq!(sim.beam_clashes, 1, "Overpowering beams must register a Beam Clash");
+            100.0 - sim.mages[2].hp
+        };
+
+        assert!(
+            overpowered_dmg > 1.0,
+            "Stronger Amplify beam must punch through weaker beam (dmg={overpowered_dmg})"
+        );
+        assert!(
+            overpowered_dmg < unblocked_dmg * 0.55,
+            "Beam Clash must substantially absorb damage (overpowered={overpowered_dmg:.2} vs unblocked={unblocked_dmg:.2})"
+        );
+    }
+
+    #[test]
+    fn test_16_rune_cast_mana_feasibility_with_mana_font_and_mythics() {
+        use crate::runes::{compile_spell, valid_rune_mask, LiveRuneBuffer, MAX_SPELL_RUNES};
+
+        // Helper: verify every rune in a 16-rune sequence passes valid_rune_mask step-by-step and CAST is enabled
+        let verify_weave_and_cast = |seq: &[Rune], max_mana: f32, label: &str| -> f32 {
+            assert_eq!(seq.len(), MAX_SPELL_RUNES, "{label} must be 16 runes");
+            let mut buf = LiveRuneBuffer::default();
+            for (idx, &r) in seq.iter().enumerate() {
+                buf.channel_cd = 0;
+                let mask = valid_rune_mask(&buf, max_mana, max_mana, false, MAX_SPELL_RUNES);
+                assert!(
+                    mask[3 + (r as usize)],
+                    "{label}: rune #{idx} ({r:?}) blocked by valid_rune_mask at max_mana={max_mana}"
+                );
+                assert!(buf.push_rune(r, MAX_SPELL_RUNES));
+            }
+            buf.global_cd = 0.0;
+            let final_mask = valid_rune_mask(&buf, max_mana, max_mana, false, MAX_SPELL_RUNES);
+            assert!(
+                final_mask[1],
+                "{label}: CAST action must be allowed at max_mana={max_mana} (est={:.1})",
+                buf.estimated_mana()
+            );
+            let comp = compile_spell(seq).expect("16-rune formula must compile");
+            assert!(
+                comp.mana_cost <= max_mana * 0.95 + 1e-3,
+                "{label}: mana_cost={:.1} exceeds 0.95*max_mana ({:.1})",
+                comp.mana_cost,
+                max_mana * 0.95
+            );
+            comp.mana_cost
+        };
+
+        // 1a. 16-rune light formula on base 100 MP
+        let light_16 = [
+            Rune::Bolt, Rune::Accelerate, Rune::Wind,
+            Rune::OnHit, Rune::Oil, Rune::Fire,
+            Rune::Delay, Rune::Smoke, Rune::ForcePush,
+            Rune::OnExpire, Rune::Water, Rune::Ice,
+            Rune::Delay, Rune::Gather, Rune::Hurl, Rune::Transmute,
+        ];
+        let light_cost = verify_weave_and_cast(&light_16, 100.0, "16r Light (100 MP)");
+        assert!(light_cost <= 95.0);
+
+        // 1b. 16-rune Sacrifice formula on base 100 MP
+        let sac_16 = [
+            Rune::Bolt, Rune::Sacrifice, Rune::Fire, Rune::Oil,
+            Rune::OnHit, Rune::Sacrifice, Rune::Lightning, Rune::Water,
+            Rune::Delay, Rune::Sacrifice, Rune::Ice, Rune::FrostSpike,
+            Rune::OnExpire, Rune::Sacrifice, Rune::Shatter, Rune::ForcePush,
+        ];
+        let sac_cost = verify_weave_and_cast(&sac_16, 100.0, "16r Sacrifice (100 MP)");
+        assert!(sac_cost <= 95.0);
+
+        // 2. Heavy 16-rune Mythic + updated Beam (+4 MP) formula under ManaFont Overcharge (160-185 MP)
+        let mythic_beam_16 = [
+            Rune::Beam, Rune::Aoe, Rune::WorldSlash,
+            Rune::OnHit, Rune::AstralEcho, Rune::BlackHole,
+            Rune::Delay, Rune::Maelstrom, Rune::Lightning,
+            Rune::OnExpire, Rune::Obelisk, Rune::Fire,
+            Rune::Delay, Rune::Zone, Rune::Acid, Rune::Ice,
+        ];
+        let mythic_cost = verify_weave_and_cast(&mythic_beam_16, 160.0, "16r Mythic+Beam (160 MP Overcharge)");
+        assert!(mythic_cost <= 160.0 * 0.95);
+
+        // Also verify real in-sim ManaFont Overcharge -> weaving & casting all 16 mythic runes!
+        let mut sim = SimState::new(37104, ArenaMode::Duel1v1, Biome::ShatteredSkyIslands);
+        sim.max_live_buffer_len = MAX_SPELL_RUNES;
+        // Cast SelfCast -> Amplify -> ManaFont to enter Overcharge (max_mana = 185 MP)
+        sim.mages[0].mana = 100.0;
+        sim.mages[0].rune_buf.clear();
+        for &r in &[Rune::SelfCast, Rune::Amplify, Rune::ManaFont] {
+            sim.mages[0].rune_buf.channel_cd = 0;
+            assert!(sim.apply_live_rune_action(0, (r as u8) + 3, MAX_SPELL_RUNES));
+        }
+        assert!(sim.apply_live_rune_action(0, 1, MAX_SPELL_RUNES));
+        assert!(
+            sim.mages[0].max_mana() >= 180.0,
+            "Amplify+ManaFont must raise max_mana to 185 MP, got {}",
+            sim.mages[0].max_mana()
+        );
+        sim.mages[0].mana = sim.mages[0].max_mana();
+        sim.mages[0].rune_buf.global_cd = 0.0;
+
+        for &r in &mythic_beam_16 {
+            sim.mages[0].rune_buf.channel_cd = 0;
+            assert!(
+                sim.apply_live_rune_action(0, (r as u8) + 3, MAX_SPELL_RUNES),
+                "In-sim weaving failed for mythic rune {r:?}"
+            );
+        }
+        assert!(
+            sim.apply_live_rune_action(0, 1, MAX_SPELL_RUNES),
+            "In-sim CAST of 16-rune Mythic+Beam spell must succeed under ManaFont Overcharge"
+        );
+        assert!(
+            !sim.active_beams.is_empty(),
+            "Casting 16-rune Mythic+Beam must spawn an ActiveBeam"
+        );
+    }
 }

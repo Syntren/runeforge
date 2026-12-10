@@ -125,3 +125,14 @@ Measured on `research/v3.7-mythic-84runes` (`83/83` release unit/golden/WGSL tes
 - **`--bench --runs 5`**: `Arena_Chaos_4M = 119.02 ms` (`33,609 steps/s`, p95 `119.97 ms`), `Elemental_Stress = 154.78 ms` (`19,382 steps/s`, p95 `158.30 ms`), `Parallel_Rollout_Bo3 = 77.34 ms` (`25,860 steps/s`, p95 `184.22 ms`), `PPO_Update_v2 = 289.56 ms` (p95 `299.81 ms`).
 - **Real `v45 -> v46` Migration (`--migrate-v45 models/autosave_latest.rfv2 models/legend_v370_migrated.rfv2`, `0.41 s`)**: `4` agents + `24` HoF policies migrated (`313,405 -> 320,164` params/agent, `8,775,340` v45 params preserved bit-exact); immediate `--eval`: `SenseiWR_40 = 82.5%` (`T1 80% / T2 80% / T3 90% / T4 80%`, `Elo 1572.1`, `aim_err = 0.0°`).
 - **2-Min Post-Migration `--train --resume` (`278` updates, `120.13 s`)**: `43,042 agent_steps/s` active (`39,872` e2e), `0` NaN, all 5 biomes balanced (`19%–21%`), post-train `--eval`: **`SenseiWR_40 = 85.0%`** (`Left 90.0% | Right 80.0%`, `T1 80% / T2 90% / T3 80% / T4 90%`, `Mean Dmg Dealt/Tk = 238.6 / 26.0`, `aim_err = 0.0°`).
+
+---
+
+## 8. v3.7.1 Isolated `--save`, Physical `Beam Clash` & 16-Rune Mana Audit (`100% v46` Compatible)
+
+Measured on `main` (`86/86` release unit/golden/WGSL tests passing, `0` warnings, `0` `unsafe`, `CHECKPOINT_VERSION_V2 = 46`, `RUNE_COUNT = 84`, `MAX_SPELL_RUNES = 16`):
+
+- **`--save <custom_path>` Isolation**: `save_cli_periodic_checkpoint` and final save in `src/rl/cli_train.rs` write strictly to `<custom_path>` without touching `models/autosave_latest.rfv2` (`test_cli_save_custom_path_does_not_overwrite_autosave`).
+- **`Beam` Telegraph & Physical `Beam Clash`**: `Rune::Beam` (`18 MP`) spawns `ActiveBeam` (`0.12s` / 7-tick telegraph visible in `LocalGrid Ch4` & `effects.wgsl` + `0.22s` / 13-tick active window, max 1 hit per mage via `hit_mages_mask`). Crossing or head-on enemy beams trigger mutual annihilation (`<=20%` diff, both cut off at `(cx, cy)` with `0.5×` payload detonation) or overpower (`>20%` diff, residual `(p_strong - p_weak) * 0.65`), plus `SfxKind::BeamClash` (`COUNT = 22`).
+- **16-Rune Mana Scaling**: `segment_mana_mult` (`seg 0–1: 1.00×`, `seg 2: 0.78×`, `seg 3: 0.65×`, `seg 4+: 0.55×`) guarantees 16-rune light/Sacrifice combos fit `100 MP` (`<= 95 MP`) and heavy 16-rune Mythic + `Beam` combos fit `ManaFont` Overcharge (`160–185 MP`).
+- **`--bench --runs 5`**: `Arena_Chaos_4M = 116.64 ms` (`34,294 steps/s`, p95 `118.41 ms`), `Elemental_Stress = 155.27 ms` (`19,321 steps/s`, p95 `162.53 ms`), `Parallel_Rollout_Bo3 = 72.52 ms` (`27,580 steps/s`, p95 `76.27 ms`), `PPO_Update_v2 = 282.66 ms` (p95 `292.96 ms`).

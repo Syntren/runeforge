@@ -538,6 +538,23 @@ fn build_spatial_observation_inner(
             }
         }
     }
+    for b in &sim.active_beams {
+        if b.owner == mage_id {
+            continue;
+        }
+        let val = if b.is_telegraph() { 0.72 } else { 1.0 };
+        for step in 0..=6 {
+            let t = step as f32 / 6.0;
+            let bx = b.x0 + (b.x1 - b.x0) * t;
+            let by = b.y0 + (b.y1 - b.y0) * t;
+            if let Some((lx, ly)) = local_cell_xy(bx, by, origin_x, origin_y, inv_local) {
+                let idx = local_idx(4, ly, lx);
+                if val > out.local_grid[idx] {
+                    out.local_grid[idx] = val;
+                }
+            }
+        }
+    }
 
     // Ch5: GravityWells, Boulders, Prisms, Magnets, Tethers
     for g in &sim.gravity_wells {
@@ -1135,6 +1152,31 @@ fn build_spatial_observation_inner(
             0.0,
             0.0,
             (bm.life / 0.35).clamp(0.0, 1.0),
+        ]);
+    }
+    for bm in &sim.active_beams {
+        let mx = (bm.x0 + bm.x1) * 0.5;
+        let my = (bm.y0 + bm.y1) * 0.5;
+        let d2 = (mx - me.x).powi(2) + (my - me.y).powi(2);
+        let dx = bm.x1 - bm.x0;
+        let dy = bm.y1 - bm.y0;
+        let len = (dx * dx + dy * dy).sqrt().max(1.0);
+        let life_norm = if bm.is_telegraph() {
+            (bm.telegraph_left / 0.12).clamp(0.0, 1.0)
+        } else {
+            (bm.active_left / 0.22).clamp(0.0, 1.0)
+        };
+        push_ent(1, d2, [
+            ((mx - me.x) / 800.0).clamp(-2.0, 2.0),
+            ((my - me.y) / 800.0).clamp(-2.0, 2.0),
+            dx / len,
+            dy / len,
+            (len / 400.0).clamp(0.0, 2.5),
+            0.50, // Beam (telegraph & active)
+            team_sign_of(bm.owner),
+            if bm.is_telegraph() { 0.5 } else { 1.0 },
+            0.0,
+            life_norm,
         ]);
     }
     for gw in &sim.gravity_wells {

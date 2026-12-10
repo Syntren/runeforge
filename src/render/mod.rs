@@ -2116,6 +2116,63 @@ impl GpuState {
             push_light((b.x0 + b.x1) * 0.5, (b.y0 + b.y1) * 0.5, 260.0, 1.2 * alpha, b.color);
         }
 
+        // ActiveBeams: thin charging telegraph ray (0.12s) -> full wavy plasma beam (0.22s)
+        for b in &sim.active_beams {
+            let dx = b.x1 - b.x0;
+            let dy = b.y1 - b.y0;
+            let len = (dx * dx + dy * dy).sqrt().max(1.0);
+            let rot = dy.atan2(dx);
+            if b.is_telegraph() {
+                let charge = (1.0 - b.telegraph_left / crate::sim::BEAM_TELEGRAPH_TIME).clamp(0.0, 1.0);
+                let alpha = 0.45 + 0.45 * charge;
+                self.instances.push(InstanceGpu {
+                    pos: [(b.x0 + b.x1) * 0.5, (b.y0 + b.y1) * 0.5],
+                    size: [len, 4.5 + 3.5 * charge],
+                    color_a: [b.color[0], b.color[1], b.color[2], alpha],
+                    color_b: [1.0, 0.98, 0.90, alpha],
+                    rot,
+                    kind: 3,
+                    aux: 1.2,
+                    _pad: 0.0,
+                });
+                // Charging flare at caster staff tip
+                self.instances.push(InstanceGpu {
+                    pos: [b.x0, b.y0],
+                    size: [14.0 + 14.0 * charge; 2],
+                    color_a: [b.color[0], b.color[1], b.color[2], alpha],
+                    color_b: [1.0; 4],
+                    rot: 0.0,
+                    kind: 0,
+                    aux: 2.0,
+                    _pad: 0.0,
+                });
+                push_light(b.x0, b.y0, 140.0, 0.75 * alpha, b.color);
+            } else {
+                let alpha = (b.active_left / crate::sim::BEAM_ACTIVE_TIME).clamp(0.0, 1.0);
+                self.instances.push(InstanceGpu {
+                    pos: [(b.x0 + b.x1) * 0.5, (b.y0 + b.y1) * 0.5],
+                    size: [len, 22.0 * alpha + 7.0],
+                    color_a: [b.color[0], b.color[1], b.color[2], alpha],
+                    color_b: [1.0; 4],
+                    rot,
+                    kind: 3,
+                    aux: 1.8,
+                    _pad: 0.0,
+                });
+                self.instances.push(InstanceGpu {
+                    pos: [b.x1, b.y1],
+                    size: [34.0 * alpha + 12.0; 2],
+                    color_a: [b.color[0], b.color[1], b.color[2], alpha],
+                    color_b: [1.0; 4],
+                    rot: 0.0,
+                    kind: 0,
+                    aux: 2.5,
+                    _pad: 0.0,
+                });
+                push_light((b.x0 + b.x1) * 0.5, (b.y0 + b.y1) * 0.5, 260.0, 1.2 * alpha, b.color);
+            }
+        }
+
         // Jagged Lightning Arcs (kind 3, aux = 2.5)
         for arc in &sim.fields.lightning_arcs {
             let dx = arc.x1 - arc.x0;
@@ -3343,6 +3400,7 @@ impl RuneForgeApp {
         let cam_sz_now = self.cam.view_size(aspect);
         let p1_world_x = self.cam.x + ((self.input.cursor_px[0] / win_w) - 0.5) * cam_sz_now[0];
         let p1_world_y = self.cam.y + ((self.input.cursor_px[1] / win_h) - 0.5) * cam_sz_now[1];
+        let prev_beam_clashes = self.sim.beam_clashes;
         let prev_clashes = self.sim.beam_clashes + self.sim.spell_clashes;
         let mut audio_pitch = if cinema_scale < 0.98 {
             0.55 + 0.45 * cinema_scale
@@ -3635,6 +3693,19 @@ impl RuneForgeApp {
             if self.sim.beam_clashes + self.sim.spell_clashes > prev_clashes {
                 self.cam.shake = (self.cam.shake + 6.5).min(16.0);
             }
+        }
+        if self.sim.beam_clashes > prev_beam_clashes
+            && matches!(
+                self.ui_state.speed,
+                SimSpeed::Quarter | SimSpeed::Half | SimSpeed::Normal | SimSpeed::Double
+            )
+        {
+            let slowmo = match self.ui_state.speed {
+                SimSpeed::Quarter => 0.55,
+                SimSpeed::Half => 0.75,
+                _ => 1.0,
+            };
+            self.audio.play(audio::SfxKind::BeamClash, slowmo);
         }
         self.sim.pending_shake = 0.0;
         self.cam.shake = (self.cam.shake - dt * 38.0).max(0.0);
@@ -3986,7 +4057,7 @@ impl ApplicationHandler for RuneForgeApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gpu.is_none() {
             let attrs = Window::default_attributes()
-                .with_title("RuneForge v3.7.0 — 84-Rune Mythic Expansion, Upgraded Vision & Multi-Map RL")
+                .with_title("RuneForge v3.7.1 — 84-Rune Mythic Expansion, Physical Beam Clash & Multi-Map RL")
                 .with_inner_size(LogicalSize::new(1440.0, 860.0));
             let window = Arc::new(
                 event_loop

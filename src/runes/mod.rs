@@ -441,7 +441,7 @@ impl Rune {
             Rune::SelfCast => 4.0,
             Rune::Touch => 7.0,
             Rune::Bolt => 8.0,
-            Rune::Beam => 14.0,
+            Rune::Beam => 18.0,
             Rune::Orb => 12.0,
             Rune::Zone => 15.0,
             Rune::Orbit => 13.0,
@@ -797,6 +797,18 @@ pub struct CompiledSpell {
 /// `estimate_partial_mana`, and `valid_rune_mask`.
 /// Starting from the 3rd segment (`seg_idx >= 2`), base rune mana is scaled by `0.85×`
 /// so deep 10–16 rune trigger combos are castable under ManaFont Overcharge without spam.
+/// Segment-depth mana multiplier: keeps short 2-4 rune casts (segments 0 & 1) at 1.0x
+/// while scaling deep 3rd/4th/5th+ trigger segments so 16-rune Mythic formulas stay castable.
+#[inline]
+pub const fn segment_mana_mult(seg_idx: usize) -> f32 {
+    match seg_idx {
+        0 | 1 => 1.0,
+        2 => 0.78,
+        3 => 0.65,
+        _ => 0.55,
+    }
+}
+
 #[inline]
 pub fn estimate_mana_with_extra(runes: &[Rune], extra: Option<Rune>) -> f32 {
     if runes.is_empty() && extra.is_none() {
@@ -830,13 +842,13 @@ pub fn estimate_mana_with_extra(runes: &[Rune], extra: Option<Rune>) -> f32 {
                 *has_warp_mod = false;
                 *seg_idx += 1;
                 *seg_has_effect = false;
-                let mult = if *seg_idx >= 2 { 0.85 } else { 1.0 };
+                let mult = segment_mana_mult(*seg_idx);
                 let cost = r.base_mana() * mult;
                 *base_mana += cost;
                 *seg_raw_mana += cost;
             }
             RuneCategory::Modifier => {
-                let mult = if *seg_idx >= 2 { 0.85 } else { 1.0 };
+                let mult = segment_mana_mult(*seg_idx);
                 if r == Rune::Amplify {
                     *amps += 1;
                 } else if r == Rune::Sacrifice {
@@ -848,7 +860,7 @@ pub fn estimate_mana_with_extra(runes: &[Rune], extra: Option<Rune>) -> f32 {
                 }
             }
             RuneCategory::Delivery => {
-                let mult = if *seg_idx >= 2 { 0.85 } else { 1.0 };
+                let mult = segment_mana_mult(*seg_idx);
                 let cost = r.base_mana() * mult;
                 *base_mana += cost;
                 *seg_raw_mana += cost;
@@ -863,7 +875,7 @@ pub fn estimate_mana_with_extra(runes: &[Rune], extra: Option<Rune>) -> f32 {
                     }
                     *seg_has_effect = true;
                 }
-                let mult = if *seg_idx >= 2 { 0.85 } else { 1.0 };
+                let mult = segment_mana_mult(*seg_idx);
                 let cost = r.base_mana() * mult;
                 *base_mana += cost;
                 *seg_raw_mana += cost;
@@ -1774,7 +1786,7 @@ impl Rune {
             },
             Rune::Beam => RuneMeta {
                 cooldown: "-",
-                description: "Instant hitscan energy ray; can clash mid-air against enemy Beams or refract off Prisms.",
+                description: "Telegraphed (0.12s) energy ray active for 0.22s; clashes physically with enemy Beams or refracts off Prisms.",
                 synergy: "Devastating with Lightning vs Wet targets or bounced through Prism.",
             },
             Rune::Orb => RuneMeta {

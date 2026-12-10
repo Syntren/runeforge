@@ -72,6 +72,65 @@ pub struct BeamEvent {
     pub clashed: bool,
 }
 
+pub const BEAM_TELEGRAPH_TIME: f32 = 0.12; // 7 ticks at 60 Hz
+pub const BEAM_ACTIVE_TIME: f32 = 0.22;    // 13 ticks at 60 Hz
+
+#[derive(Debug, Clone)]
+pub struct ActiveBeam {
+    pub owner: usize,
+    pub x0: f32,
+    pub y0: f32,
+    pub dx: f32,
+    pub dy: f32,
+    pub x1: f32,
+    pub y1: f32,
+    pub telegraph_left: f32,
+    pub active_left: f32,
+    pub power_bonus: f32,
+    pub base_power: f32,
+    pub color: [f32; 3],
+    pub segment: SpellSegment,
+    pub tail_segments: Vec<SpellSegment>,
+    pub cast_seq: u32,
+    pub reflects_left: u8,
+    pub hit_mages_mask: u8,
+    pub hit_world_done: bool,
+    pub clashed: bool,
+    pub annihilated: bool,
+    pub clash_x: f32,
+    pub clash_y: f32,
+}
+
+impl ActiveBeam {
+    #[inline]
+    pub fn is_telegraph(&self) -> bool {
+        self.telegraph_left > 0.005
+    }
+}
+
+/// Computes physical Beam power (`base_dmg * power_mult * power_bonus`) used for Beam Clash resolution.
+pub fn segment_beam_power(seg: &SpellSegment, power_bonus: f32) -> f32 {
+    let mut base_dmg = 0.0_f32;
+    for &e in &seg.effects {
+        base_dmg += match e {
+            Rune::WorldSlash => 26.0,
+            Rune::BlackHole => 24.0,
+            Rune::Lightning | Rune::Shatter | Rune::Maelstrom => 22.0,
+            Rune::Fire | Rune::Earth | Rune::Quake => 20.0,
+            Rune::Acid | Rune::FrostSpike => 18.0,
+            Rune::Ice => 16.0,
+            Rune::ForcePush | Rune::Wind => 14.0,
+            Rune::Water => 12.0,
+            Rune::Oil | Rune::Smoke => 10.0,
+            _ => 18.0,
+        };
+    }
+    if base_dmg <= 0.0 {
+        base_dmg = 18.0;
+    }
+    base_dmg * seg.power_mult() * power_bonus
+}
+
 #[derive(Debug, Clone)]
 pub struct SpellZone {
     pub owner: usize,
@@ -1138,7 +1197,19 @@ x: ox + dx * 32.0,
                     };
                     let bdx = dx * ang_off.cos() - dy * ang_off.sin();
                     let bdy = dx * ang_off.sin() + dy * ang_off.cos();
-                    self.fire_beam(owner, &seg, &tail, ox, oy, bdx, bdy, fan_power, color, 3);
+                    self.spawn_active_beam(
+                        owner,
+                        &seg,
+                        &tail,
+                        ox,
+                        oy,
+                        bdx,
+                        bdy,
+                        fan_power,
+                        color,
+                        3,
+                        BEAM_TELEGRAPH_TIME,
+                    );
                 }
             }
             Rune::Bolt | Rune::Orb | Rune::RuneTrap | Rune::Boomerang | Rune::Tether => {
@@ -1479,8 +1550,85 @@ x: ox + dx * 32.0,
         }
     }
 
+    fn raycast_beam_terrain(
+        &self,
+        x0: f32,
+        y0: f32,
+        dx: f32,
+        dy: f32,
+        max_len: f32,
+        phase: bool,
+    ) -> (f32, f32) {
+        let step_sz = 6.0_f32;
+        let steps = (max_len / step_sz).max(1.0) as usize;
+        let mut ex = x0 + dx * max_len;
+        let mut ey = y0 + dy * max_len;
+        for s in 1..=steps {
+            let px = x0 + dx * (s as f32 * step_sz);
+            let py = y0 + dy * (s as f32 * step_sz);
+            if px < 0.0 || px >= WORLD_W || py < 0.0 || py >= WORLD_H {
+                ex = px.clamp(0.0, WORLD_W - 1.0);
+                ey = py.clamp(0.0, WORLD_H - 1.0);
+                break;
+            }
+            if !phase && self.terrain.is_solid_world(px, py) {
+                ex = px;
+                ey = py;
+                break;
+            }
+        }
+        (ex, ey)
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn fire_beam(
+    fn make_active_beam(
+        &self,
+        owner: usize,
+        seg: &SpellSegment,
+        tail: &[SpellSegment],
+        ox: f32,
+        oy: f32,
+        dx: f32,
+        dy: f32,
+        power_bonus: f32,
+        color: [f32; 3],
+        reflects_left: u8,
+        telegraph_time: f32,
+    ) -> ActiveBeam {
+        let d_len = (dx * dx + dy * dy).sqrt().max(1e-4);
+        let ndx = dx / d_len;
+        let ndy = dy / d_len;
+        let x0 = ox + ndx * 18.0;
+        let y0 = oy + ndy * 18.0;
+        let (x1, y1) = self.raycast_beam_terrain(x0, y0, ndx, ndy, 860.0, seg.phase);
+        ActiveBeam {
+            owner,
+            x0,
+            y0,
+            dx: ndx,
+            dy: ndy,
+            x1,
+            y1,
+            telegraph_left: telegraph_time,
+            active_left: BEAM_ACTIVE_TIME,
+            power_bonus,
+            base_power: segment_beam_power(seg, power_bonus),
+            color,
+            segment: seg.clone(),
+            tail_segments: tail.to_vec(),
+            cast_seq: self.active_cast_seq,
+            reflects_left,
+            hit_mages_mask: 0,
+            hit_world_done: false,
+            clashed: false,
+            annihilated: false,
+            clash_x: x1,
+            clash_y: y1,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_active_beam(
         &mut self,
         owner: usize,
         seg: &SpellSegment,
@@ -1492,454 +1640,770 @@ x: ox + dx * 32.0,
         power_bonus: f32,
         color: [f32; 3],
         reflects_left: u8,
+        telegraph_time: f32,
     ) {
-        let max_len = 860.0_f32;
-        let step_sz = 6.0_f32;
-        let mut ex = ox + dx * max_len;
-        let mut ey = oy + dy * max_len;
-        let mut hit_mage: Option<usize> = None;
-        let mut reflected_by: Option<usize> = None;
-        let mut hit_barrier_idx: Option<usize> = None;
-        let mut hit_prism_idx: Option<usize> = None;
-        let mut hit_decoy_idx: Option<usize> = None;
-        let mut hit_crystal = false;
-        let mut hit_golem_idx: Option<usize> = None;
-        let mut hit_obelisk_idx: Option<usize> = None;
-        let mut devoured_by: Option<usize> = None;
-        let mut hit_portal_exit: Option<(f32, f32)> = None;
-        let has_barriers = self.zones.iter().any(|z| z.is_barrier && z.barrier_hp > 0.0 && z.owner != owner);
-        let has_prisms = !self.prisms.is_empty();
-        let has_decoys = !self.decoys.is_empty();
-        let has_portals = !self.portals.is_empty();
-        let has_golems = !self.golems.is_empty();
-        let has_obelisks = !self.obelisks.is_empty();
+        let beam = self.make_active_beam(
+            owner,
+            seg,
+            tail,
+            ox,
+            oy,
+            dx,
+            dy,
+            power_bonus,
+            color,
+            reflects_left,
+            telegraph_time,
+        );
+        self.active_beams.push(beam);
+    }
 
-        let steps = (max_len / step_sz) as usize;
-        for s in 3..steps {
-            let px = ox + dx * (s as f32 * step_sz);
-            let py = oy + dy * (s as f32 * step_sz);
-            if px < 0.0 || px >= WORLD_W || py < 0.0 || py >= WORLD_H {
-                ex = px;
-                ey = py;
-                break;
-            }
-            if !seg.phase && self.terrain.is_solid_world(px, py) {
-                ex = px;
-                ey = py;
-                break;
-            }
-            if has_prisms && reflects_left > 0 {
-                for (pri, pr) in self.prisms.iter().enumerate() {
-                    if pr.refract_cd > 0.0 {
+    /// Steps all ActiveBeams: 0.12s telegraph aiming phase -> 0.22s active firing phase,
+    /// physical Beam Clash (mutual annihilation <=20% diff + payload detonation, or overpower
+    /// with residual `(p_strong - p_weak) * 0.65`), and max-1-hit-per-mage enforcement.
+    /// Zero-alloc fast path when `self.active_beams` is empty.
+    fn step_active_beams(&mut self) {
+        if self.active_beams.is_empty() {
+            return;
+        }
+
+        // Phase A: Advance telegraph & active timers, update geometry against terrain
+        let n = self.active_beams.len();
+        for i in 0..n {
+            if self.active_beams[i].telegraph_left > 0.005 {
+                self.active_beams[i].telegraph_left =
+                    (self.active_beams[i].telegraph_left - FIXED_DT).max(0.0);
+                let owner = self.active_beams[i].owner;
+                let (dx, dy, phase) = (
+                    self.active_beams[i].dx,
+                    self.active_beams[i].dy,
+                    self.active_beams[i].segment.phase,
+                );
+                if let Some(m) = self.mages.get(owner) {
+                    if m.alive {
+                        let x0 = m.x + dx * 18.0;
+                        let y0 = m.y + dy * 18.0;
+                        let (x1, y1) = self.raycast_beam_terrain(x0, y0, dx, dy, 860.0, phase);
+                        self.active_beams[i].x0 = x0;
+                        self.active_beams[i].y0 = y0;
+                        self.active_beams[i].x1 = x1;
+                        self.active_beams[i].y1 = y1;
+                    } else {
+                        self.active_beams[i].active_left = 0.0;
                         continue;
                     }
-                    let pdx = px - pr.x;
-                    let pdy = py - pr.y;
-                    if pdx * pdx + pdy * pdy <= 22.0 * 22.0 {
-                        ex = pr.x;
-                        ey = pr.y;
-                        hit_prism_idx = Some(pri);
-                        break;
-                    }
-                }
-                if hit_prism_idx.is_some() {
-                    break;
-                }
-            }
-            if has_barriers {
-                for (zi, z) in self.zones.iter().enumerate() {
-                    if !z.is_barrier || z.barrier_hp <= 0.0 || z.owner == owner {
-                        continue;
-                    }
-                    let bdx = px - z.x;
-                    let bdy = py - z.y;
-                    if bdx * bdx + bdy * bdy <= z.radius * z.radius {
-                        ex = px;
-                        ey = py;
-                        hit_barrier_idx = Some(zi);
-                        break;
-                    }
-                }
-                if hit_barrier_idx.is_some() {
-                    break;
-                }
-            }
-            if has_decoys {
-                for (di, dc) in self.decoys.iter().enumerate() {
-                    if dc.owner == owner || dc.hp <= 0.0 {
-                        continue;
-                    }
-                    let ddx = dc.x - px;
-                    let ddy = dc.y - py;
-                    if ddx * ddx + ddy * ddy <= (MAGE_RADIUS + 8.0).powi(2) {
-                        ex = px;
-                        ey = py;
-                        hit_decoy_idx = Some(di);
-                        break;
-                    }
-                }
-                if hit_decoy_idx.is_some() {
-                    break;
-                }
-            }
-            if has_portals && reflects_left > 0 {
-                for pp in &self.portals {
-                    let da2 = (px - pp.ax).powi(2) + (py - pp.ay).powi(2);
-                    let db2 = (px - pp.bx).powi(2) + (py - pp.by).powi(2);
-                    let pr2 = pp.radius * pp.radius;
-                    if da2 <= pr2 {
-                        ex = pp.ax;
-                        ey = pp.ay;
-                        hit_portal_exit = Some((pp.bx + dx * (pp.radius + 10.0), pp.by + dy * (pp.radius + 10.0)));
-                        break;
-                    } else if db2 <= pr2 {
-                        ex = pp.bx;
-                        ey = pp.by;
-                        hit_portal_exit = Some((pp.ax + dx * (pp.radius + 10.0), pp.ay + dy * (pp.radius + 10.0)));
-                        break;
-                    }
-                }
-                if hit_portal_exit.is_some() {
-                    break;
-                }
-            }
-            if has_golems {
-                for (gi, g) in self.golems.iter().enumerate() {
-                    if g.owner == owner || g.hp <= 0.0 {
-                        continue;
-                    }
-                    if (g.x - px).powi(2) + (g.y - py).powi(2) <= (g.radius + 6.0).powi(2) {
-                        ex = px;
-                        ey = py;
-                        hit_golem_idx = Some(gi);
-                        break;
-                    }
-                }
-                if hit_golem_idx.is_some() {
-                    break;
-                }
-            }
-            if has_obelisks {
-                for (oi, ob) in self.obelisks.iter().enumerate() {
-                    if ob.owner == owner || ob.hp <= 0.0 {
-                        continue;
-                    }
-                    if (ob.x - px).powi(2) + (ob.y - py).powi(2) <= (ob.radius + 6.0).powi(2) {
-                        ex = px;
-                        ey = py;
-                        hit_obelisk_idx = Some(oi);
-                        break;
-                    }
-                }
-                if hit_obelisk_idx.is_some() {
-                    break;
-                }
-            }
-            for m in &self.mages {
-                if !m.alive || m.id == owner || m.statuses.spirit_walk_timer > 0.0 {
+                } else {
+                    self.active_beams[i].active_left = 0.0;
                     continue;
                 }
-                let mdx = m.x - px;
-                let mdy = m.y - py;
-                let d2 = mdx * mdx + mdy * mdy;
-                if m.statuses.devour_timer > 0.0 && d2 <= 68.0 * 68.0 {
-                    // Check 110-deg cone in front of staff toward cursor
-                    let fx = px - m.x;
-                    let fy = py - m.y;
-                    let fd = (fx * fx + fy * fy).sqrt().max(1e-4);
-                    let ax = m.aim_angle.cos();
-                    let ay = m.aim_angle.sin();
-                    if (fx / fd) * ax + (fy / fd) * ay >= 0.5736 {
-                        ex = px;
-                        ey = py;
-                        devoured_by = Some(m.id);
-                        break;
-                    }
-                }
-                if d2 <= (MAGE_RADIUS + 8.0).powi(2) {
-                    ex = px;
-                    ey = py;
-                    if m.statuses.reflect_timer > 0.0 {
-                        reflected_by = Some(m.id);
-                    } else {
-                        hit_mage = Some(m.id);
-                    }
-                    break;
+                if self.active_beams[i].telegraph_left > 0.005 {
+                    continue;
                 }
             }
-            if devoured_by.is_some() {
-                break;
-            }
-            if let Some(ref cr) = self.arcane_crystal {
-                if cr.active {
-                    let cdx = cr.x - px;
-                    let cdy = cr.y - py;
-                    if cdx * cdx + cdy * cdy <= (cr.radius + 10.0).powi(2) {
-                        ex = px;
-                        ey = py;
-                        hit_crystal = true;
-                        break;
-                    }
-                }
-            }
-            if hit_mage.is_some() || reflected_by.is_some() {
-                break;
-            }
-        }
 
-        if hit_crystal {
-            self.damage_arcane_crystal(Some(owner), 24.0 * seg.power_mult() * power_bonus);
-        }
-        if let Some(gi) = hit_golem_idx {
-            if let Some(g) = self.golems.get_mut(gi) {
-                g.hp -= (24.0 * seg.power_mult() * power_bonus).clamp(10.0, 55.0);
-            }
-        }
-        if let Some(oi) = hit_obelisk_idx {
-            if let Some(ob) = self.obelisks.get_mut(oi) {
-                ob.hp -= (24.0 * seg.power_mult() * power_bonus).clamp(10.0, 55.0);
-            }
-        }
-        if let Some(did) = devoured_by {
-            let abs_dmg = (22.0 * seg.power_mult() * power_bonus).clamp(8.0, 45.0);
-            if let Some(m) = self.mages.get_mut(did) {
-                let mp_add = (abs_dmg * 0.8).min((50.0 - m.statuses.devour_mana_gained).max(0.0));
-                m.statuses.devour_mana_gained += mp_add;
-                m.mana = (m.mana + mp_add).min(m.max_mana());
-                let hp_add = (abs_dmg * 0.5).min((35.0 - m.statuses.devour_hp_gained).max(0.0));
-                m.statuses.devour_hp_gained += hp_add;
-                m.statuses.devour_stored_dmg += abs_dmg;
-                if hp_add > 0.0 {
-                    let _ = self.apply_heal(did, hp_add);
-                }
-            }
-            self.beams.push(BeamEvent {
-                owner, x0: ox + dx * 18.0, y0: oy + dy * 18.0, x1: ex, y1: ey,
-                power: seg.power_mult() * power_bonus, color, life: 0.20, max_life: 0.20, clashed: false,
-            });
-            return;
-        }
-        if let Some((px_out, py_out)) = hit_portal_exit {
-            self.beams.push(BeamEvent {
-                owner, x0: ox + dx * 18.0, y0: oy + dy * 18.0, x1: ex, y1: ey,
-                power: seg.power_mult() * power_bonus, color, life: 0.22, max_life: 0.22, clashed: false,
-            });
-            self.fire_beam(owner, seg, tail, px_out, py_out, dx, dy, power_bonus, color, reflects_left - 1);
-            return;
-        }
-        // Check Mid-Air Beam Clash against any active enemy beam!
-        let my_power = seg.power_mult() * power_bonus;
-        let mut clashed = false;
-        for other in &mut self.beams {
-            if other.owner == owner || other.life <= 0.0 {
+            if self.active_beams[i].active_left <= 0.0 {
                 continue;
             }
-            if let Some((ix, iy)) = segment_intersection(ox, oy, ex, ey, other.x0, other.y0, other.x1, other.y1) {
-                clashed = true;
-                other.clashed = true;
-                if my_power <= other.power * 1.15 {
-                    ex = ix;
-                    ey = iy;
-                }
-                if other.power <= my_power * 1.15 {
-                    other.x1 = ix;
-                    other.y1 = iy;
-                }
-                if self.record_visual_events {
-                    self.clash_flashes.push(ClashFlash {
-                        x: ix,
-                        y: iy,
-                        radius: 42.0,
-                        color: [1.0, 0.96, 0.72],
-                        life: 0.35,
-                    });
-                }
-                self.fields.add_wind_impulse(ix, iy, 120.0, 0.0, 0.0, 240.0);
-                for k in 0..10 {
-                    let a = (k as f32) * std::f32::consts::TAU / 10.0;
-                    self.fields.spawn_particle(
-                        ix,
-                        iy,
-                        a.cos() * 280.0,
-                        a.sin() * 280.0,
-                        0.45,
-                        ParticleKind::Spark,
-                        -1,
-                    );
-                }
-                self.beam_clashes += 1;
-                self.push_event("BEAM CLASH!".to_string(), [1.0, 0.92, 0.45]);
-                self.push_popup(ix, iy - 26.0, "BEAM CLASH!", [1.0, 0.94, 0.42], 1.35);
-                self.add_shake(11.0);
-                break;
+            self.active_beams[i].active_left -= FIXED_DT;
+
+            if self.active_beams[i].annihilated {
+                let (cx, cy) = (self.active_beams[i].clash_x, self.active_beams[i].clash_y);
+                self.active_beams[i].x1 = cx;
+                self.active_beams[i].y1 = cy;
+            } else {
+                let (x0, y0, dx, dy, phase) = (
+                    self.active_beams[i].x0,
+                    self.active_beams[i].y0,
+                    self.active_beams[i].dx,
+                    self.active_beams[i].dy,
+                    self.active_beams[i].segment.phase,
+                );
+                let (x1, y1) = self.raycast_beam_terrain(x0, y0, dx, dy, 860.0, phase);
+                self.active_beams[i].x1 = x1;
+                self.active_beams[i].y1 = y1;
             }
         }
 
-        self.beams.push(BeamEvent {
-            owner,
-            x0: ox + dx * 18.0,
-            y0: oy + dy * 18.0,
-            x1: ex,
-            y1: ey,
-            power: my_power,
-            color,
-            life: 0.22,
-            max_life: 0.22,
-            clashed,
-        });
-
-        if let Some(pri) = hit_prism_idx {
-            let (pr_x, pr_y, damaged) = if let Some(pr) = self.prisms.get_mut(pri) {
-                pr.refract_cd = 0.14;
-                let enemy_beam = pr.owner != owner;
-                if enemy_beam {
-                    pr.hp -= (18.0 * my_power).clamp(8.0, 30.0);
+        // Phase B: Physical Beam Clash between active enemy beams BEFORE target damage!
+        let mut clash_payloads: Vec<(usize, SpellSegment, f32, f32, f32, f32, f32)> = Vec::new();
+        for i in 0..n {
+            if self.active_beams[i].is_telegraph()
+                || self.active_beams[i].active_left <= 0.0
+                || self.active_beams[i].clashed
+            {
+                continue;
+            }
+            for j in (i + 1)..n {
+                if self.active_beams[j].is_telegraph()
+                    || self.active_beams[j].active_left <= 0.0
+                    || self.active_beams[j].clashed
+                    || self.active_beams[i].clashed
+                {
+                    continue;
                 }
-                (pr.x, pr.y, pr.hp <= 0.0)
-            } else {
-                (ex, ey, false)
-            };
-            if damaged && pri < self.prisms.len() {
-                self.prisms.swap_remove(pri);
-            }
-            for k in 0..8 {
-                let a = (k as f32) * std::f32::consts::TAU / 8.0;
-                self.fields.spawn_particle(
-                    pr_x, pr_y, a.cos() * 140.0, a.sin() * 140.0, 0.42, ParticleKind::Spark, owner as i8,
-                );
-            }
-            if reflects_left > 0 {
-                // Aim center refracted ray toward nearest enemy from prism (or bounce symmetrically)
-                let owner_team = self.mages.get(owner).map(|m| m.team).unwrap_or(0);
-                let mut best_dir = (dx, -dy);
-                let mut best_d2 = 1200.0 * 1200.0;
-                for m in &self.mages {
-                    if !m.alive || m.id == owner || (self.mode == crate::sim::ArenaMode::Team2v2 && m.team == owner_team) {
+                let o1 = self.active_beams[i].owner;
+                let o2 = self.active_beams[j].owner;
+                if o1 == o2 {
+                    continue;
+                }
+                if self.mode == crate::sim::ArenaMode::Team2v2 {
+                    let t1 = self.mages.get(o1).map(|m| m.team).unwrap_or(0);
+                    let t2 = self.mages.get(o2).map(|m| m.team).unwrap_or(1);
+                    if t1 == t2 {
                         continue;
                     }
-                    let tx = m.x - pr_x;
-                    let ty = m.y - pr_y;
-                    let d2 = tx * tx + ty * ty;
-                    if d2 > 4.0 && d2 < best_d2 {
-                        best_d2 = d2;
-                        let d = d2.sqrt();
-                        best_dir = (tx / d, ty / d);
+                }
+                let (ax0, ay0, ax1, ay1) = (
+                    self.active_beams[i].x0,
+                    self.active_beams[i].y0,
+                    self.active_beams[i].x1,
+                    self.active_beams[i].y1,
+                );
+                let (bx0, by0, bx1, by1) = (
+                    self.active_beams[j].x0,
+                    self.active_beams[j].y0,
+                    self.active_beams[j].x1,
+                    self.active_beams[j].y1,
+                );
+                if let Some((cx, cy)) =
+                    beam_segment_clash_point(ax0, ay0, ax1, ay1, bx0, by0, bx1, by1)
+                {
+                    let p1 = self.active_beams[i].base_power;
+                    let p2 = self.active_beams[j].base_power;
+                    let p_max = p1.max(p2).max(1e-4);
+
+                    if (p1 - p2).abs() <= p_max * 0.20 {
+                        // Mutual annihilation: both beams cut off at (cx, cy), no hits behind!
+                        for &idx in &[i, j] {
+                            self.active_beams[idx].clashed = true;
+                            self.active_beams[idx].annihilated = true;
+                            self.active_beams[idx].clash_x = cx;
+                            self.active_beams[idx].clash_y = cy;
+                            self.active_beams[idx].x1 = cx;
+                            self.active_beams[idx].y1 = cy;
+                            self.active_beams[idx].hit_world_done = true;
+                        }
+                        clash_payloads.push((
+                            o1,
+                            self.active_beams[i].segment.clone(),
+                            cx,
+                            cy,
+                            self.active_beams[i].dx,
+                            self.active_beams[i].dy,
+                            self.active_beams[i].power_bonus * 0.50,
+                        ));
+                        clash_payloads.push((
+                            o2,
+                            self.active_beams[j].segment.clone(),
+                            cx,
+                            cy,
+                            self.active_beams[j].dx,
+                            self.active_beams[j].dy,
+                            self.active_beams[j].power_bonus * 0.50,
+                        ));
+                    } else {
+                        // Overpower: weaker beam stops at (cx, cy); stronger passes with (p_strong - p_weak) * 0.65
+                        let (strong_idx, weak_idx, p_strong, p_weak) = if p1 > p2 {
+                            (i, j, p1, p2)
+                        } else {
+                            (j, i, p2, p1)
+                        };
+                        self.active_beams[weak_idx].clashed = true;
+                        self.active_beams[weak_idx].annihilated = true;
+                        self.active_beams[weak_idx].clash_x = cx;
+                        self.active_beams[weak_idx].clash_y = cy;
+                        self.active_beams[weak_idx].x1 = cx;
+                        self.active_beams[weak_idx].y1 = cy;
+                        self.active_beams[weak_idx].hit_world_done = true;
+
+                        let residual = ((p_strong - p_weak) * 0.65).max(1.0);
+                        let ratio = (residual / p_strong.max(1e-4)).clamp(0.05, 0.65);
+                        self.active_beams[strong_idx].clashed = true;
+                        self.active_beams[strong_idx].power_bonus *= ratio;
+                        self.active_beams[strong_idx].base_power = residual;
+
+                        clash_payloads.push((
+                            self.active_beams[weak_idx].owner,
+                            self.active_beams[weak_idx].segment.clone(),
+                            cx,
+                            cy,
+                            self.active_beams[weak_idx].dx,
+                            self.active_beams[weak_idx].dy,
+                            self.active_beams[weak_idx].power_bonus * 0.45,
+                        ));
+                    }
+
+                    // Shockwave + sparks + GUI flash/popup
+                    self.fields.add_wind_impulse(cx, cy, 140.0, 0.0, 0.0, 260.0);
+                    for k in 0..12 {
+                        let a = (k as f32) * std::f32::consts::TAU / 12.0;
+                        self.fields.spawn_particle(
+                            cx,
+                            cy,
+                            a.cos() * 290.0,
+                            a.sin() * 290.0,
+                            0.45,
+                            ParticleKind::Spark,
+                            -1,
+                        );
+                    }
+                    self.beam_clashes += 1;
+                    if self.record_visual_events {
+                        self.clash_flashes.push(ClashFlash {
+                            x: cx,
+                            y: cy,
+                            radius: 52.0,
+                            color: [1.0, 0.96, 0.72],
+                            life: 0.38,
+                        });
+                        self.push_event("BEAM CLASH!".to_string(), [1.0, 0.92, 0.45]);
+                        self.push_popup(cx, cy - 26.0, "BEAM CLASH!", [1.0, 0.94, 0.42], 1.45);
+                        self.add_shake(12.0);
                     }
                 }
-                let angles = [-28.0_f32.to_radians(), 0.0, 28.0_f32.to_radians()];
-                for ang in angles {
-                    let ca = ang.cos();
-                    let sa = ang.sin();
-                    let rx = best_dir.0 * ca - best_dir.1 * sa;
-                    let ry = best_dir.0 * sa + best_dir.1 * ca;
-                    self.fire_beam(
-                        owner,
-                        seg,
-                        tail,
-                        pr_x + rx * 14.0,
-                        pr_y + ry * 14.0,
-                        rx,
-                        ry,
-                        power_bonus * 0.65,
-                        color,
-                        reflects_left - 1,
-                    );
-                }
             }
-            return;
+        }
+        for (owner, seg, cx, cy, dx, dy, pb) in clash_payloads {
+            let _ = self.apply_segment_effects(owner, &seg, cx, cy, dx, dy, None, pb);
         }
 
-        if let Some(di) = hit_decoy_idx {
-            self.shatter_decoy(di);
-            return;
-        }
-
-        if let Some(ref_id) = reflected_by {
-            if let Some(m) = self.mages.get_mut(ref_id) {
-                m.reflects += 1;
-            }
-            if self.record_visual_events {
-                let rname = self
-                    .mages
-                    .get(ref_id)
-                    .map(|m| m.name.clone())
-                    .unwrap_or_else(|| format!("M{}", ref_id + 1));
-                self.push_event(
-                    format!("{rname} REFLECTED BEAM!"),
-                    [0.9, 0.96, 1.0],
-                );
-            }
-            self.dispatch_tail_triggers_full(owner, tail, ex, ey, dx, dy, false, true, None, power_bonus);
-            // Mirror beam back toward original caster (bounded to prevent Reflect<->Reflect infinite ping-pong!)
-            if reflects_left > 0 {
-                self.fire_beam(ref_id, seg, &[], ex, ey, -dx, -dy, power_bonus * 1.1, color, reflects_left - 1);
-            }
-            return;
-        }
-
-        // Check Beam vs enemy Projectile mid-air clash!
-        let mut beam_proj_remove: Vec<usize> = Vec::new();
-        for (pi, p) in self.projectiles.iter_mut().enumerate() {
-            if p.owner == owner {
+        // Phase C: Resolve active beam interactions (targets hit at most once per cast)
+        let mut spawned_children: Vec<ActiveBeam> = Vec::new();
+        for i in 0..n {
+            if self.active_beams[i].is_telegraph()
+                || self.active_beams[i].active_left <= 0.0
+                || self.active_beams[i].annihilated
+            {
                 continue;
             }
-            let abx = ex - ox;
-            let aby = ey - oy;
-            let ab2 = (abx * abx + aby * aby).max(1.0);
-            let t = (((p.x - ox) * abx + (p.y - oy) * aby) / ab2).clamp(0.0, 1.0);
-            let cx = ox + abx * t;
-            let cy = oy + aby * t;
-            let d2 = (p.x - cx).powi(2) + (p.y - cy).powi(2);
-            if d2 <= (p.radius + 20.0).powi(2) {
-                let pe = p.segment.effects.first().copied().unwrap_or(Rune::Fire);
-                if pe == Rune::Water {
-                    beam_proj_remove.push(pi);
-                    for k in 0..10 {
-                        let a = (k as f32) * std::f32::consts::TAU / 10.0;
-                        self.fields.spawn_particle(cx, cy, a.cos() * 120.0, a.sin() * 120.0 - 70.0, 2.0, ParticleKind::Steam, -1);
+            let owner = self.active_beams[i].owner;
+            let x0 = self.active_beams[i].x0;
+            let y0 = self.active_beams[i].y0;
+            let dx = self.active_beams[i].dx;
+            let dy = self.active_beams[i].dy;
+            let mut ex = self.active_beams[i].x1;
+            let mut ey = self.active_beams[i].y1;
+            let power_bonus = self.active_beams[i].power_bonus;
+            let color = self.active_beams[i].color;
+            let reflects_left = self.active_beams[i].reflects_left;
+            let hit_world_done = self.active_beams[i].hit_world_done;
+            let pierce = self.active_beams[i].segment.pierce_count > 0;
+            let sticky = self.active_beams[i].segment.sticky;
+            let seg_len = ((ex - x0).powi(2) + (ey - y0).powi(2)).sqrt();
+            let step_sz = 6.0_f32;
+            let steps = (seg_len / step_sz).max(1.0) as usize;
+
+            let has_barriers = self
+                .zones
+                .iter()
+                .any(|z| z.is_barrier && z.barrier_hp > 0.0 && z.owner != owner);
+            let has_prisms = !self.prisms.is_empty();
+            let has_decoys = !self.decoys.is_empty();
+            let has_portals = !self.portals.is_empty();
+            let has_golems = !self.golems.is_empty();
+            let has_obelisks = !self.obelisks.is_empty();
+
+            let mut hit_mages_this_tick: Vec<(usize, f32, f32)> = Vec::new();
+            let mut reflected_by: Option<usize> = None;
+            let mut hit_barrier_idx: Option<usize> = None;
+            let mut hit_prism_idx: Option<usize> = None;
+            let mut hit_decoy_idx: Option<usize> = None;
+            let mut hit_crystal = false;
+            let mut hit_golem_idx: Option<usize> = None;
+            let mut hit_obelisk_idx: Option<usize> = None;
+            let mut devoured_by: Option<usize> = None;
+            let mut hit_portal_exit: Option<(f32, f32)> = None;
+            let mut stopped = false;
+
+            for s in 1..=steps {
+                let dist = (s as f32 * step_sz).min(seg_len);
+                let px = x0 + dx * dist;
+                let py = y0 + dy * dist;
+
+                if has_prisms && reflects_left > 0 && !hit_world_done {
+                    for (pri, pr) in self.prisms.iter().enumerate() {
+                        if pr.refract_cd > 0.0 {
+                            continue;
+                        }
+                        if (px - pr.x).powi(2) + (py - pr.y).powi(2) <= 22.0 * 22.0 {
+                            ex = pr.x;
+                            ey = pr.y;
+                            hit_prism_idx = Some(pri);
+                            stopped = true;
+                            break;
+                        }
                     }
-                    self.spell_clashes += 1;
-                } else if matches!(pe, Rune::Fire | Rune::Acid) {
-                    beam_proj_remove.push(pi);
-                    if self.record_visual_events {
-                        self.clash_flashes.push(ClashFlash { x: cx, y: cy, radius: 34.0, color: p.color, life: 0.25 });
+                    if stopped {
+                        break;
                     }
-                    self.spell_clashes += 1;
-                } else {
-                    p.vx += dx * 280.0;
-                    p.vy += dy * 280.0 - 90.0;
-                    self.spell_clashes += 1;
+                }
+                if has_barriers {
+                    for (zi, z) in self.zones.iter().enumerate() {
+                        if !z.is_barrier || z.barrier_hp <= 0.0 || z.owner == owner {
+                            continue;
+                        }
+                        if (px - z.x).powi(2) + (py - z.y).powi(2) <= z.radius * z.radius {
+                            ex = px;
+                            ey = py;
+                            hit_barrier_idx = Some(zi);
+                            stopped = true;
+                            break;
+                        }
+                    }
+                    if stopped {
+                        break;
+                    }
+                }
+                if has_decoys {
+                    for (di, dc) in self.decoys.iter().enumerate() {
+                        if dc.owner == owner || dc.hp <= 0.0 {
+                            continue;
+                        }
+                        if (dc.x - px).powi(2) + (dc.y - py).powi(2) <= (MAGE_RADIUS + 8.0).powi(2) {
+                            ex = px;
+                            ey = py;
+                            hit_decoy_idx = Some(di);
+                            stopped = true;
+                            break;
+                        }
+                    }
+                    if stopped {
+                        break;
+                    }
+                }
+                if has_portals && reflects_left > 0 && !hit_world_done {
+                    for pp in &self.portals {
+                        let da2 = (px - pp.ax).powi(2) + (py - pp.ay).powi(2);
+                        let db2 = (px - pp.bx).powi(2) + (py - pp.by).powi(2);
+                        let pr2 = pp.radius * pp.radius;
+                        if da2 <= pr2 {
+                            ex = pp.ax;
+                            ey = pp.ay;
+                            hit_portal_exit = Some((
+                                pp.bx + dx * (pp.radius + 10.0),
+                                pp.by + dy * (pp.radius + 10.0),
+                            ));
+                            stopped = true;
+                            break;
+                        } else if db2 <= pr2 {
+                            ex = pp.bx;
+                            ey = pp.by;
+                            hit_portal_exit = Some((
+                                pp.ax + dx * (pp.radius + 10.0),
+                                pp.ay + dy * (pp.radius + 10.0),
+                            ));
+                            stopped = true;
+                            break;
+                        }
+                    }
+                    if stopped {
+                        break;
+                    }
+                }
+                if has_golems {
+                    for (gi, g) in self.golems.iter().enumerate() {
+                        if g.owner == owner || g.hp <= 0.0 {
+                            continue;
+                        }
+                        if (g.x - px).powi(2) + (g.y - py).powi(2) <= (g.radius + 6.0).powi(2) {
+                            ex = px;
+                            ey = py;
+                            hit_golem_idx = Some(gi);
+                            stopped = true;
+                            break;
+                        }
+                    }
+                    if stopped {
+                        break;
+                    }
+                }
+                if has_obelisks {
+                    for (oi, ob) in self.obelisks.iter().enumerate() {
+                        if ob.owner == owner || ob.hp <= 0.0 {
+                            continue;
+                        }
+                        if (ob.x - px).powi(2) + (ob.y - py).powi(2) <= (ob.radius + 6.0).powi(2) {
+                            ex = px;
+                            ey = py;
+                            hit_obelisk_idx = Some(oi);
+                            stopped = true;
+                            break;
+                        }
+                    }
+                    if stopped {
+                        break;
+                    }
+                }
+                for m in &self.mages {
+                    if !m.alive || m.id == owner || m.statuses.spirit_walk_timer > 0.0 {
+                        continue;
+                    }
+                    let d2 = (m.x - px).powi(2) + (m.y - py).powi(2);
+                    if m.statuses.devour_timer > 0.0 && d2 <= 68.0 * 68.0 {
+                        let fx = px - m.x;
+                        let fy = py - m.y;
+                        let fd = (fx * fx + fy * fy).sqrt().max(1e-4);
+                        let ax = m.aim_angle.cos();
+                        let ay = m.aim_angle.sin();
+                        if (fx / fd) * ax + (fy / fd) * ay >= 0.5736 {
+                            ex = px;
+                            ey = py;
+                            devoured_by = Some(m.id);
+                            stopped = true;
+                            break;
+                        }
+                    }
+                    if d2 <= (MAGE_RADIUS + 8.0).powi(2) {
+                        if m.statuses.reflect_timer > 0.0 {
+                            ex = px;
+                            ey = py;
+                            reflected_by = Some(m.id);
+                            stopped = true;
+                            break;
+                        }
+                        let bit = 1u8 << (m.id.min(7));
+                        if (self.active_beams[i].hit_mages_mask & bit) == 0
+                            && !hit_mages_this_tick.iter().any(|(id, _, _)| *id == m.id)
+                        {
+                            hit_mages_this_tick.push((m.id, px, py));
+                        }
+                        if !pierce {
+                            ex = px;
+                            ey = py;
+                            stopped = true;
+                            break;
+                        }
+                    }
+                }
+                if stopped {
+                    break;
+                }
+                if let Some(ref cr) = self.arcane_crystal {
+                    if cr.active {
+                        if (cr.x - px).powi(2) + (cr.y - py).powi(2) <= (cr.radius + 10.0).powi(2) {
+                            ex = px;
+                            ey = py;
+                            hit_crystal = true;
+                            break;
+                        }
+                    }
                 }
             }
-        }
-        for pi in beam_proj_remove.into_iter().rev() {
-            self.projectiles.swap_remove(pi);
+
+            self.active_beams[i].x1 = ex;
+            self.active_beams[i].y1 = ey;
+
+            let my_power = self.active_beams[i].segment.power_mult() * power_bonus;
+
+            // Beam vs enemy Projectile mid-air clash along (x0, y0) -> (ex, ey)
+            let mut beam_proj_remove: Vec<usize> = Vec::new();
+            for (pi, p) in self.projectiles.iter_mut().enumerate() {
+                if p.owner == owner {
+                    continue;
+                }
+                let abx = ex - x0;
+                let aby = ey - y0;
+                let ab2 = (abx * abx + aby * aby).max(1.0);
+                let t = (((p.x - x0) * abx + (p.y - y0) * aby) / ab2).clamp(0.0, 1.0);
+                let cx = x0 + abx * t;
+                let cy = y0 + aby * t;
+                let d2 = (p.x - cx).powi(2) + (p.y - cy).powi(2);
+                if d2 <= (p.radius + 20.0).powi(2) {
+                    let pe = p.segment.effects.first().copied().unwrap_or(Rune::Fire);
+                    if pe == Rune::Water {
+                        beam_proj_remove.push(pi);
+                        for k in 0..10 {
+                            let a = (k as f32) * std::f32::consts::TAU / 10.0;
+                            self.fields.spawn_particle(
+                                cx,
+                                cy,
+                                a.cos() * 120.0,
+                                a.sin() * 120.0 - 70.0,
+                                2.0,
+                                ParticleKind::Steam,
+                                -1,
+                            );
+                        }
+                        self.spell_clashes += 1;
+                    } else if matches!(pe, Rune::Fire | Rune::Acid) {
+                        beam_proj_remove.push(pi);
+                        if self.record_visual_events {
+                            self.clash_flashes.push(ClashFlash {
+                                x: cx,
+                                y: cy,
+                                radius: 34.0,
+                                color: p.color,
+                                life: 0.25,
+                            });
+                        }
+                        self.spell_clashes += 1;
+                    } else {
+                        p.vx += dx * 280.0;
+                        p.vy += dy * 280.0 - 90.0;
+                        self.spell_clashes += 1;
+                    }
+                }
+            }
+            for pi in beam_proj_remove.into_iter().rev() {
+                self.projectiles.swap_remove(pi);
+            }
+
+            if let Some(did) = devoured_by {
+                if !hit_world_done {
+                    let abs_dmg = (22.0 * my_power).clamp(8.0, 45.0);
+                    if let Some(m) = self.mages.get_mut(did) {
+                        let mp_add = (abs_dmg * 0.8)
+                            .min((50.0 - m.statuses.devour_mana_gained).max(0.0));
+                        m.statuses.devour_mana_gained += mp_add;
+                        m.mana = (m.mana + mp_add).min(m.max_mana());
+                        let hp_add = (abs_dmg * 0.5)
+                            .min((35.0 - m.statuses.devour_hp_gained).max(0.0));
+                        m.statuses.devour_hp_gained += hp_add;
+                        m.statuses.devour_stored_dmg += abs_dmg;
+                        if hp_add > 0.0 {
+                            let _ = self.apply_heal(did, hp_add);
+                        }
+                    }
+                    self.active_beams[i].annihilated = true;
+                    self.active_beams[i].clash_x = ex;
+                    self.active_beams[i].clash_y = ey;
+                    self.active_beams[i].hit_world_done = true;
+                }
+                continue;
+            }
+
+            if let Some((px_out, py_out)) = hit_portal_exit {
+                let seg = self.active_beams[i].segment.clone();
+                let tail = self.active_beams[i].tail_segments.clone();
+                self.active_beams[i].hit_world_done = true;
+                spawned_children.push(self.make_active_beam(
+                    owner,
+                    &seg,
+                    &tail,
+                    px_out,
+                    py_out,
+                    dx,
+                    dy,
+                    power_bonus,
+                    color,
+                    reflects_left - 1,
+                    0.0,
+                ));
+                continue;
+            }
+
+            if let Some(pri) = hit_prism_idx {
+                let (pr_x, pr_y, damaged) = if let Some(pr) = self.prisms.get_mut(pri) {
+                    pr.refract_cd = 0.14;
+                    let enemy_beam = pr.owner != owner;
+                    if enemy_beam {
+                        pr.hp -= (18.0 * my_power).clamp(8.0, 30.0);
+                    }
+                    (pr.x, pr.y, pr.hp <= 0.0)
+                } else {
+                    (ex, ey, false)
+                };
+                if damaged && pri < self.prisms.len() {
+                    self.prisms.swap_remove(pri);
+                }
+                for k in 0..8 {
+                    let a = (k as f32) * std::f32::consts::TAU / 8.0;
+                    self.fields.spawn_particle(
+                        pr_x,
+                        pr_y,
+                        a.cos() * 140.0,
+                        a.sin() * 140.0,
+                        0.42,
+                        ParticleKind::Spark,
+                        owner as i8,
+                    );
+                }
+                self.active_beams[i].hit_world_done = true;
+                if reflects_left > 0 {
+                    let owner_team = self.mages.get(owner).map(|m| m.team).unwrap_or(0);
+                    let mut best_dir = (dx, -dy);
+                    let mut best_d2 = 1200.0 * 1200.0;
+                    for m in &self.mages {
+                        if !m.alive
+                            || m.id == owner
+                            || (self.mode == crate::sim::ArenaMode::Team2v2
+                                && m.team == owner_team)
+                        {
+                            continue;
+                        }
+                        let tx = m.x - pr_x;
+                        let ty = m.y - pr_y;
+                        let d2 = tx * tx + ty * ty;
+                        if d2 > 4.0 && d2 < best_d2 {
+                            best_d2 = d2;
+                            let d = d2.sqrt();
+                            best_dir = (tx / d, ty / d);
+                        }
+                    }
+                    let seg = self.active_beams[i].segment.clone();
+                    let tail = self.active_beams[i].tail_segments.clone();
+                    let angles = [-28.0_f32.to_radians(), 0.0, 28.0_f32.to_radians()];
+                    for ang in angles {
+                        let ca = ang.cos();
+                        let sa = ang.sin();
+                        let rx = best_dir.0 * ca - best_dir.1 * sa;
+                        let ry = best_dir.0 * sa + best_dir.1 * ca;
+                        spawned_children.push(self.make_active_beam(
+                            owner,
+                            &seg,
+                            &tail,
+                            pr_x + rx * 14.0,
+                            pr_y + ry * 14.0,
+                            rx,
+                            ry,
+                            power_bonus * 0.65,
+                            color,
+                            reflects_left - 1,
+                            0.0,
+                        ));
+                    }
+                }
+                continue;
+            }
+
+            if let Some(di) = hit_decoy_idx {
+                self.shatter_decoy(di);
+                self.active_beams[i].hit_world_done = true;
+                continue;
+            }
+
+            if let Some(ref_id) = reflected_by {
+                if !hit_world_done {
+                    if let Some(m) = self.mages.get_mut(ref_id) {
+                        m.reflects += 1;
+                    }
+                    if self.record_visual_events {
+                        let rname = self
+                            .mages
+                            .get(ref_id)
+                            .map(|m| m.name.clone())
+                            .unwrap_or_else(|| format!("M{}", ref_id + 1));
+                        self.push_event(format!("{rname} REFLECTED BEAM!"), [0.9, 0.96, 1.0]);
+                    }
+                    let seg = self.active_beams[i].segment.clone();
+                    let tail = self.active_beams[i].tail_segments.clone();
+                    self.active_beams[i].hit_world_done = true;
+                    self.dispatch_tail_triggers_full(
+                        owner, &tail, ex, ey, dx, dy, false, true, None, power_bonus,
+                    );
+                    if reflects_left > 0 {
+                        spawned_children.push(self.make_active_beam(
+                            ref_id,
+                            &seg,
+                            &[],
+                            ex,
+                            ey,
+                            -dx,
+                            -dy,
+                            power_bonus * 1.1,
+                            color,
+                            reflects_left - 1,
+                            0.0,
+                        ));
+                    }
+                }
+                continue;
+            }
+
+            if let Some(zi) = hit_barrier_idx {
+                if !hit_world_done {
+                    if let Some(z) = self.zones.get_mut(zi) {
+                        let b_dmg = (26.0 * my_power * 0.85).clamp(14.0, 65.0);
+                        z.barrier_hp = (z.barrier_hp - b_dmg).max(0.0);
+                    }
+                    if self.record_visual_events {
+                        self.clash_flashes.push(ClashFlash {
+                            x: ex,
+                            y: ey,
+                            radius: 30.0,
+                            color: [0.42, 0.90, 1.0],
+                            life: 0.22,
+                        });
+                    }
+                    let tail = self.active_beams[i].tail_segments.clone();
+                    self.active_beams[i].hit_world_done = true;
+                    self.dispatch_tail_triggers_full(
+                        owner, &tail, ex, ey, dx, dy, false, true, None, power_bonus,
+                    );
+                }
+                continue;
+            }
+
+            if hit_crystal && !hit_world_done {
+                self.damage_arcane_crystal(Some(owner), 24.0 * my_power);
+                self.active_beams[i].hit_world_done = true;
+            }
+            if let Some(gi) = hit_golem_idx {
+                if !hit_world_done {
+                    if let Some(g) = self.golems.get_mut(gi) {
+                        g.hp -= (24.0 * my_power).clamp(10.0, 55.0);
+                    }
+                    self.active_beams[i].hit_world_done = true;
+                }
+            }
+            if let Some(oi) = hit_obelisk_idx {
+                if !hit_world_done {
+                    if let Some(ob) = self.obelisks.get_mut(oi) {
+                        ob.hp -= (24.0 * my_power).clamp(10.0, 55.0);
+                    }
+                    self.active_beams[i].hit_world_done = true;
+                }
+            }
+
+            // Apply damage to newly hit mages (strictly max 1 hit per mage per cast!)
+            if !hit_mages_this_tick.is_empty() {
+                let seg = self.active_beams[i].segment.clone();
+                let tail = self.active_beams[i].tail_segments.clone();
+                for (mid, hx, hy) in hit_mages_this_tick {
+                    self.active_beams[i].hit_mages_mask |= 1u8 << (mid.min(7));
+                    let hit_def = self.apply_segment_effects(
+                        owner,
+                        &seg,
+                        hx,
+                        hy,
+                        dx,
+                        dy,
+                        Some(mid),
+                        power_bonus * 0.85,
+                    );
+                    if !self.active_beams[i].hit_world_done {
+                        self.active_beams[i].hit_world_done = true;
+                        let sticky_m = if sticky { Some(mid) } else { None };
+                        self.dispatch_tail_triggers_full(
+                            owner, &tail, hx, hy, dx, dy, false, hit_def, sticky_m, power_bonus,
+                        );
+                    }
+                }
+            } else if !self.active_beams[i].hit_world_done {
+                // World/terrain endpoint detonation once when beam activates
+                let seg = self.active_beams[i].segment.clone();
+                let tail = self.active_beams[i].tail_segments.clone();
+                self.active_beams[i].hit_world_done = true;
+                let hit_def = self.apply_segment_effects(
+                    owner,
+                    &seg,
+                    ex,
+                    ey,
+                    dx,
+                    dy,
+                    None,
+                    power_bonus * 0.85,
+                );
+                self.dispatch_tail_triggers_full(
+                    owner, &tail, ex, ey, dx, dy, false, hit_def, None, power_bonus,
+                );
+            }
         }
 
-        if let Some(zi) = hit_barrier_idx {
-            if let Some(z) = self.zones.get_mut(zi) {
-                let b_dmg = (26.0 * my_power * 0.85).clamp(14.0, 65.0);
-                z.barrier_hp = (z.barrier_hp - b_dmg).max(0.0);
-            }
-            if self.record_visual_events {
-                self.clash_flashes.push(ClashFlash {
-                    x: ex,
-                    y: ey,
-                    radius: 30.0,
-                    color: [0.42, 0.90, 1.0],
-                    life: 0.22,
-                });
-            }
-            self.dispatch_tail_triggers_full(owner, tail, ex, ey, dx, dy, false, true, None, power_bonus);
-            return;
+        if !spawned_children.is_empty() {
+            self.active_beams.extend(spawned_children);
         }
-
-        if !clashed {
-            // Instant hitscan Beam gets 0.85x base damage multiplier so projectiles/manipulators stay competitive.
-            let hit_def = self.apply_segment_effects(owner, seg, ex, ey, dx, dy, hit_mage, power_bonus * 0.85);
-            let sticky_m = if seg.sticky { hit_mage } else { None };
-            self.dispatch_tail_triggers_full(owner, tail, ex, ey, dx, dy, false, hit_def, sticky_m, power_bonus);
-        }
+        self.active_beams.retain(|b| b.active_left > 0.0);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4134,6 +4598,9 @@ x,
 
     /// Steps all active projectiles, zones, delayed triggers, beams, mandalas, and Mid-Air Spell Clashing!
     pub fn step_spells(&mut self) {
+        // 0. Step ActiveBeams (0.12s telegraph -> 0.22s active + physical Beam Clash)
+        self.step_active_beams();
+
         // 1. Decay visual beams, mandalas, clash flashes
         if !self.beams.is_empty() {
             self.beams.retain_mut(|b| {
@@ -4887,7 +5354,7 @@ x,
 
     fn resolve_mid_air_clashes(&mut self) {
         let n = self.projectiles.len();
-        if n < 2 {
+        if n == 0 || (n < 2 && self.boulders.is_empty()) {
             return;
         }
         let mut stack_rm = [false; 64];
@@ -6538,4 +7005,51 @@ fn segment_intersection(
     } else {
         None
     }
+}
+
+/// Detects 2D Beam Clash intersection between two beam segments:
+/// handles both crossing segments (`segment_intersection`) AND near-collinear head-on opposing beams.
+fn beam_segment_clash_point(
+    x1: f32,
+    y1: f32,
+    x2: f32,
+    y2: f32,
+    x3: f32,
+    y3: f32,
+    x4: f32,
+    y4: f32,
+) -> Option<(f32, f32)> {
+    if let Some(pt) = segment_intersection(x1, y1, x2, y2, x3, y3, x4, y4) {
+        return Some(pt);
+    }
+    let vx1 = x2 - x1;
+    let vy1 = y2 - y1;
+    let len1 = (vx1 * vx1 + vy1 * vy1).sqrt();
+    let vx2 = x4 - x3;
+    let vy2 = y4 - y3;
+    let len2 = (vx2 * vx2 + vy2 * vy2).sqrt();
+    if len1 < 1.0 || len2 < 1.0 {
+        return None;
+    }
+    let dx1 = vx1 / len1;
+    let dy1 = vy1 / len1;
+    let dx2 = vx2 / len2;
+    let dy2 = vy2 / len2;
+    // Head-on opposing beams within 24px lateral tolerance
+    if dx1 * dx2 + dy1 * dy2 < -0.85 {
+        let rx = x3 - x1;
+        let ry = y3 - y1;
+        let perp = (rx * dy1 - ry * dx1).abs();
+        if perp <= 24.0 {
+            let t_a = rx * dx1 + ry * dy1;
+            let t_b = (x4 - x1) * dx1 + (y4 - y1) * dy1;
+            let lo = 0.0_f32.max(t_a.min(t_b));
+            let hi = len1.min(t_a.max(t_b));
+            if lo <= hi {
+                let mid = (lo + hi) * 0.5;
+                return Some((x1 + dx1 * mid, y1 + dy1 * mid));
+            }
+        }
+    }
+    None
 }

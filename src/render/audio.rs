@@ -30,10 +30,11 @@ pub enum SfxKind {
     GolemConstruct = 18,
     Devour = 19,
     Domain = 20,
+    BeamClash = 21,
 }
 
 impl SfxKind {
-    pub const COUNT: usize = 21;
+    pub const COUNT: usize = 22;
     pub const ALL: [SfxKind; Self::COUNT] = [
         SfxKind::Fire,
         SfxKind::Water,
@@ -56,6 +57,7 @@ impl SfxKind {
         SfxKind::GolemConstruct,
         SfxKind::Devour,
         SfxKind::Domain,
+        SfxKind::BeamClash,
     ];
 }
 
@@ -97,6 +99,7 @@ pub fn synthesize_sfx(kind: SfxKind, pitch_scale: f32) -> Vec<f32> {
         SfxKind::GolemConstruct => 0.40,
         SfxKind::Devour => 0.36,
         SfxKind::Domain => 0.56,
+        SfxKind::BeamClash => 0.42,
     } / pitch.min(1.0).max(0.55);
 
     let n = ((dur_s * SAMPLE_RATE as f32) as usize).clamp(512, 44_100);
@@ -295,6 +298,18 @@ pub fn synthesize_sfx(kind: SfxKind, pitch_scale: f32) -> Vec<f32> {
                 phase2 += TAU * (root * 1.5) * dt;
                 let oct = (t * TAU * root * 2.0).sin() * 0.20 + (t * TAU * root * 3.0).sin() * 0.14;
                 (phase.sin() * 0.42 + phase2.sin() * 0.28 + oct) * env * 0.88
+            }
+            SfxKind::BeamClash => {
+                // Resonant electric-arcane impact: sharp sub-punch + metallic FM crackle + ring
+                let env = (u * 45.0).min(1.0) * (-u * 4.2).exp();
+                let sub_freq = (240.0 * (-u * 5.0).exp() + 72.0) * pitch;
+                let arc_freq = (620.0 + 420.0 * (u * 22.0).sin()) * pitch;
+                phase += TAU * sub_freq * dt;
+                phase2 += TAU * arc_freq * dt;
+                let crackle = (phase2 * 2.1 + noise * 0.85).sin() * 0.34;
+                let ring = (t * TAU * 980.0 * pitch).sin() * 0.18 * (-u * 6.5).exp();
+                lp += (noise - lp) * 0.32;
+                (phase.sin() * 0.52 + crackle + ring + lp * 0.24) * env * 0.96
             }
         };
 

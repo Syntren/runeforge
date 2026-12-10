@@ -1,10 +1,15 @@
-# RuneForge (v3.7.0)
+# RuneForge (v3.7.1)
 
 **RuneForge** is a high-performance 2D Deep RL elemental mage combat arena built from scratch in **100% stable Rust**. Mages weave custom **2–16 rune** spells **live during combat from all 84 physical runes** in a single focused weaving buffer, aim with **direct bounded 2D cursor control**, cancel spells instantaneously with tactical `CLEAR`, pour continuous PIC/FLIP-lite fluids rendered via **Screen-Space Metaball Iso-Surfaces**, hide behind stealth `Smoke` screens, shatter platforms into **real material `TerrainChunk`s**, fight across a **4-Tier Sensei Ladder (`T1 Novice` → `T4 Grandmaster`)**, and render inside a **Dark Arcane** custom `wgpu` WGSL pipeline with ornate SDF crystal staves and 54 procedural rune glyphs.
 
 ---
 
-## Highlights (v2.0.0 – v3.7.0)
+## Highlights (v2.0.0 – v3.7.1)
+
+- **v3.7.1 Isolated `--save`, Physical `Beam Clash` & 16-Rune Mana Audit (`100% v46` Compatible, `86/86` Tests, `0` Warnings, `0` `unsafe`)**:
+  - **Strict `--save <custom_path>` Isolation (`src/rl/cli_train.rs`)**: Passing `--save <custom_path>` saves both periodic autosaves and final checkpoints strictly to `<custom_path>` without ever calling `autosave_default()` over `models/autosave_latest.rfv2`; default `./train.sh` / `--train` without `--save` preserves standard `models/autosave_latest.rfv2` autosaving.
+  - **Balanced `Beam` (`+4 MP`, `0.12s` Telegraph + `0.22s` Active) & Physical `Beam Clash` (`src/sim/spells.rs`, `src/render/`)**: `Rune::Beam` base mana raised `14 → 18 MP` with zero cooldown; casting spawns a compact `ActiveBeam` (zero-alloc when empty) with a `0.12s` (7-tick) thin aiming telegraph visible in `LocalGrid Ch4`, `FieldEnc`, and `effects.wgsl` followed by a `0.22s` (13-tick) active ray hitting each target at most once per cast. Intersecting enemy beams (crossing or head-on) resolve physically by `power = base_dmg * power_mult`: **Mutual Annihilation** (`|p1 - p2| <= 20%`) cuts both beams at `(cx, cy)` with zero damage behind and detonates both rune payloads at `0.5×`; **Overpower** (`> 20%`) stops the weaker ray and reduces the stronger ray's residual power to `(p_strong - p_weak) * 0.65`, accompanied by GUI `BEAM CLASH!` flash/popup and procedural `SfxKind::BeamClash` DSP audio (`0%` headless overhead).
+  - **16-Rune Spell Mana Economy Audit (`src/runes/mod.rs`)**: Deep trigger-segment scaling (`seg 0–1: 1.00×`, `seg 2: 0.78×`, `seg 3: 0.65×`, `seg 4+: 0.55×`) keeps 2–4 rune spam casts untouched while ensuring 16-rune light/Sacrifice spells fit on base `100 MP` (`<= 95 MP` mask cap) and heavy 16-rune Mythic + `Beam` combos pass `valid_rune_mask` and cast reliably under `ManaFont` Overcharge (`160–185 MP`).
 
 - **v3.7.0 84-Rune Mythic Expansion, Upgraded Entity Vision (`v46`) & Seamless `--migrate-v45` (`83/83` Tests, `0` Warnings, `0` `unsafe`)**:
   - **15 Physical Mythic Runes (`69 → 84` Total, `RUNE_VOCAB_SIZE = 85`, `RUNE_ACTION_COUNT = 87`)**:

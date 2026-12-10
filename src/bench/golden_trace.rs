@@ -549,7 +549,7 @@ mod tests {
                 0.0,
             ],
             mage_mana: [
-                62.783775,
+                65.93383,
                 9.7671,
                 11.783644,
                 47.933628,
@@ -582,8 +582,8 @@ mod tests {
             wsum_local: 293.58566328287117,
             sum_global: 38.75,
             wsum_global: 55.22500000000001,
-            sum_scalar: 17.74482608883409,
-            wsum_scalar: 29.59044238324277,
+            sum_scalar: 17.76582644431619,
+            wsum_scalar: 29.60934270317666,
             rune_buf_ids: [
                 3,
                 18,
@@ -653,7 +653,7 @@ mod tests {
                 0.0,
             ],
             mage_mana: [
-                98.41764,
+                101.567635,
                 30.66703,
                 81.41702,
                 56.433613,
@@ -686,8 +686,8 @@ mod tests {
             wsum_local: 188.67169413119552,
             sum_global: 36.5,
             wsum_global: 48.425,
-            sum_scalar: 61.929223751067184,
-            wsum_scalar: 94.73009211629397,
+            sum_scalar: 61.950223719119094,
+            wsum_scalar: 94.7489920875407,
             rune_buf_ids: [
                 3,
                 18,
@@ -730,7 +730,6 @@ mod tests {
             manip_used: 16,
             total_live_casts: 47,
         };
-
         let t42 = run_sim_trace(42);
         let t1337 = run_sim_trace(1337);
         assert_sim_trace_eq("seed42", &t42, &exp42);

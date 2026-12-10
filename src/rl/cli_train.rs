@@ -23,6 +23,39 @@ pub struct CliTrainConfig {
 }
 
 
+pub const DEFAULT_AUTOSAVE_PATH: &str = "models/autosave_latest.rfv2";
+
+/// Returns `true` when `save_path` targets the default `models/autosave_latest.rfv2` checkpoint.
+pub fn is_default_autosave_path(save_path: &Path) -> bool {
+    let default_p = Path::new(DEFAULT_AUTOSAVE_PATH);
+    if save_path == default_p {
+        return true;
+    }
+    save_path
+        .strip_prefix(".")
+        .map(|p| p == default_p)
+        .unwrap_or(false)
+}
+
+/// Saves a periodic CLI autosave strictly to `save_path`.
+/// When `--save <custom_path>` is used, NEVER overwrites `models/autosave_latest.rfv2`.
+pub fn save_cli_periodic_checkpoint(league: &LeagueManager, save_path: &Path) -> Result<(), String> {
+    if is_default_autosave_path(save_path) {
+        league.autosave_default()
+    } else {
+        let save_name = save_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("cli_trained");
+        league.save_full_league_rfv2(
+            save_name,
+            &format!("Periodic CLI v3.7.1 autosave ({} upd)", league.ppo_updates),
+            save_path,
+        )
+            .map(|_| ())
+    }
+}
+
 pub fn run_cli_migrate_v44(src_path: &Path, dst_path: &Path) -> Result<(), String> {
     let t0 = Instant::now();
     let rep = migrate_checkpoint_v44_to_v45(src_path, dst_path)?;
@@ -123,7 +156,7 @@ pub fn run_cli_training(cfg: CliTrainConfig) -> Result<(), String> {
             league.sensei_tier = t as u8;
         }
         println!(
-            "[CLI] Resumed RuneForge v3.7.0 '{}' ({:?}) | Gen {} | {} steps | {} updates | Elo {:.0} | Mode: {} | Biomes: All 5 | reset_opt={}",
+            "[CLI] Resumed RuneForge v3.7.1 '{}' ({:?}) | Gen {} | {} steps | {} updates | Elo {:.0} | Mode: {} | Biomes: All 5 | reset_opt={}",
             meta.name,
             meta.kind,
             league.generation,
@@ -142,7 +175,7 @@ pub fn run_cli_training(cfg: CliTrainConfig) -> Result<(), String> {
             format!("{} updates", cfg.updates.unwrap_or(0))
         };
         println!(
-            "[CLI] Starting fresh RuneForge v3.7.0 training | pop={} | Mode: {} | Biomes: All 5 | envs={} | {} | bc_steps={} | save={}",
+            "[CLI] Starting fresh RuneForge v3.7.1 training | pop={} | Mode: {} | Biomes: All 5 | envs={} | {} | bc_steps={} | save={}",
             LEAGUE_SIZE,
             mode_banner,
             cfg.envs,
@@ -197,7 +230,7 @@ pub fn run_cli_training(cfg: CliTrainConfig) -> Result<(), String> {
         let mut io_ms = 0.0_f64;
         if cfg.autosave_every > 0 && u % cfg.autosave_every == 0 {
             let tio = Instant::now();
-            if let Err(e) = league.autosave_default() {
+            if let Err(e) = save_cli_periodic_checkpoint(&league, &cfg.save_path) {
                 eprintln!("[CLI] Autosave warning: {e}");
             }
             io_ms = tio.elapsed().as_secs_f64() * 1000.0;
@@ -274,14 +307,13 @@ pub fn run_cli_training(cfg: CliTrainConfig) -> Result<(), String> {
     league.save_full_league_rfv2(
         &save_name,
         &format!(
-            "CLI v3.0 ({:?}, {} upd, WR30 {:.0}%)",
+            "CLI v3.7.1 ({:?}, {} upd, WR30 {:.0}%)",
             cfg.mode,
             league.ppo_updates,
             report.sensei_wr_30 * 100.0
         ),
         &cfg.save_path,
     )?;
-    let _ = league.autosave_default();
     if report.sensei_wr_30 >= league.best_sensei_winrate && report.sensei_wr_30 > 0.0 {
         let _ = league.save_best_champion(report.sensei_wr_30);
     }
@@ -293,7 +325,7 @@ pub fn run_cli_training(cfg: CliTrainConfig) -> Result<(), String> {
     };
     let heal_casts = league.rune_usage_totals[crate::runes::Rune::Heal as usize];
 
-    println!("\n=== RuneForge v3.7.0 CLI Training Summary ===");
+    println!("\n=== RuneForge v3.7.1 CLI Training Summary ===");
     println!("  Saved checkpoint : {}", cfg.save_path.display());
     println!("  Train Elapsed    : {:.2} s ({} updates)", train_elapsed, done_updates);
     println!(
@@ -322,4 +354,46 @@ pub fn run_cli_training(cfg: CliTrainConfig) -> Result<(), String> {
     report.print_report("Post-Train Top Agent");
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_cli_save_custom_path_does_not_overwrite_autosave() {
+        assert!(is_default_autosave_path(Path::new("models/autosave_latest.rfv2")));
+        assert!(is_default_autosave_path(Path::new("./models/autosave_latest.rfv2")));
+        assert!(!is_default_autosave_path(Path::new("models/custom_exp.rfv2")));
+        assert!(!is_default_autosave_path(Path::new("/tmp/runeforge_custom_test.rfv2")));
+
+        let default_p = Path::new(DEFAULT_AUTOSAVE_PATH);
+        let default_meta_before = std::fs::metadata(default_p).ok().and_then(|m| m.modified().ok());
+        let default_len_before = std::fs::metadata(default_p).ok().map(|m| m.len());
+
+        let tmp_dir = std::env::temp_dir().join("runeforge_cli_save_isolation_test");
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let custom_path = tmp_dir.join("isolated_exp.rfv2");
+        let _ = std::fs::remove_file(&custom_path);
+
+        let league = LeagueManager::new(LEAGUE_SIZE, 371);
+        save_cli_periodic_checkpoint(&league, &custom_path)
+            .expect("Periodic save to custom path must succeed");
+        assert!(custom_path.is_file(), "Custom checkpoint file must be created");
+
+        // Verify default autosave_latest.rfv2 was NOT created or modified
+        let default_meta_after = std::fs::metadata(default_p).ok().and_then(|m| m.modified().ok());
+        let default_len_after = std::fs::metadata(default_p).ok().map(|m| m.len());
+        assert_eq!(
+            default_meta_before, default_meta_after,
+            "models/autosave_latest.rfv2 mtime must remain untouched when --save <custom> is used"
+        );
+        assert_eq!(
+            default_len_before, default_len_after,
+            "models/autosave_latest.rfv2 size must remain untouched when --save <custom> is used"
+        );
+
+        let _ = std::fs::remove_file(&custom_path);
+        let _ = std::fs::remove_dir(&tmp_dir);
+    }
 }

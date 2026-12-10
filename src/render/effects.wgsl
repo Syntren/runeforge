@@ -119,8 +119,18 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     // kind 3: Beam / Lightning / Staff / Cape Segment
+    // aux in [1.10, 1.30) -> thin pulsing Beam telegraph aiming ray
     // aux >= 1.5 -> animated wavy/zigzag plasma beam or lightning arc!
     if (in.kind == 3u) {
+        if (in.aux >= 1.10 && in.aux < 1.30) {
+            let dash = 0.62 + 0.38 * sin(in.uv.x * 30.0 - cam.time * 34.0);
+            let edge = 1.0 - abs(in.uv.y);
+            if (edge <= 0.0) { discard; }
+            let core = pow(edge, 2.6);
+            let white_line = pow(edge, 7.0);
+            let col = mix(in.color_a.rgb, vec3<f32>(1.0, 0.98, 0.92), white_line * 0.85);
+            return vec4<f32>(col * 1.9, core * dash * in.color_a.a);
+        }
         var y_off = in.uv.y;
         if (in.aux >= 2.2) {
             // Jagged lightning arc

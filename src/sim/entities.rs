@@ -242,6 +242,9 @@ pub struct MageState {
     // Combat telemetry for honest PPO reward & analytics
     pub damage_dealt: f32,
     pub damage_taken: f32,
+    pub heal_cd: f32,
+    pub healed_hp_total: f32,
+    pub ally_healed_hp_total: f32,
     pub kills: u32,
     pub reflects: u32,
     pub weaves: u32,
@@ -302,6 +305,9 @@ impl MageState {
             cape_prev: cape,
             damage_dealt: 0.0,
             damage_taken: 0.0,
+            heal_cd: 0.0,
+            healed_hp_total: 0.0,
+            ally_healed_hp_total: 0.0,
             kills: 0,
             reflects: 0,
             weaves: 0,
@@ -321,6 +327,11 @@ impl MageState {
         };
         m.refresh_grimoire_cache();
         m
+    }
+
+    #[inline]
+    pub fn max_hp(&self) -> f32 {
+        MAGE_MAX_HP
     }
 
     #[inline]

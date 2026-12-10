@@ -14,7 +14,7 @@ use std::path::PathBuf;
 #[command(
     name = "runeforge",
     version,
-    about = "RuneForge v3.5.0: Continuous Fluids, 2D Deep RL Mage Arena with Structured Encoders, Discrete Polar Aim, HL-Gauss Critic & 69-Rune Live Weaving"
+    about = "RuneForge v3.6.0: Smart Heal, Multi-Map/Multi-Mode RL, Continuous Fluids, All-Biomes Tournament & 69-Rune Live Weaving"
 )]
 struct Cli {
     /// Migrate a v44 (45-rune) checkpoint to v45 (69-rune) preserving all weights & SimTime

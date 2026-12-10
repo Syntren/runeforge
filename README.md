@@ -1,10 +1,15 @@
-# RuneForge (v3.5.0)
+# RuneForge (v3.6.0)
 
 **RuneForge** is a high-performance 2D Deep RL elemental mage combat arena built from scratch in **100% stable Rust**. Mages weave custom **2–16 rune** spells **live during combat from all 69 physical runes** in a single focused weaving buffer, aim with **direct bounded 2D cursor control**, cancel spells instantaneously with tactical `CLEAR`, pour continuous PIC/FLIP-lite fluids rendered via **Screen-Space Metaball Iso-Surfaces**, hide behind stealth `Smoke` screens, shatter platforms into **real material `TerrainChunk`s**, fight across a **4-Tier Sensei Ladder (`T1 Novice` → `T4 Grandmaster`)**, and render inside a **Dark Arcane** custom `wgpu` WGSL pipeline with ornate SDF crystal staves and 39 procedural rune glyphs.
 
 ---
 
-## Highlights (v2.0.0 – v3.5.0)
+## Highlights (v2.0.0 – v3.6.0)
+
+- **v3.6.0 Smart Self/Ally Healing, Guaranteed Multi-Map/Multi-Mode Training & All-Biomes Tournament (`100% v45` Compatible)**:
+  - **Smart Anti-Abuse `Rune::Heal` (`4.5s` CD, Full-HP Mask, Non-Exploitable Reward)**: `MageState::heal_cd` ticks down in `step_mages`; `compute_live_action_mask` blocks `Rune::Heal` (and `CAST` with `Heal` in buffer) whenever `heal_cd > 0` or `hp >= max_hp - 8.0`. Real HP restored (`d_healed`, capped at `max_hp`) awards `+d_healed * 0.025 < d_taken * 0.042` (making self-damage farming strictly net-negative) plus `+d_ally_healed * 0.030` for healing teammates in `2v2 Team`; `Sensei T2–T4` weaves `Self -> Heal` / `Self -> Heal -> Duration` below `55%` HP.
+  - **Guaranteed 5-Biome × 3-Mode Training & CLI Telemetry (`--mode all`)**: All 16 persistent arenas initialize evenly across all 5 biomes (`env_idx % 5`) and all 3 modes (`50% 1v1 / 25% 2v2 / 25% FFA4`), strictly switching to a new biome plus rotating `TimeOfDay`/`Weather` on every `round_over` (including GUI `TURBO TRAIN`). CLI startup and summary report `Modes Played` and `Biomes Played` percentages, and `train.sh` auto-rebuilds whenever `src/` or `Cargo.toml` is newer than `./target/release/runeforge`.
+  - **All-5-Biomes Live Tournament (`All Maps / Lock Map`)**: `LiveTournament` (Semifinals → 3rd Place Match → Grand Final, Bo3/Bo1) draws from a shuffled 5-biome bag with zero consecutive repeats, auto-syncing the active arena biome, top-bar selector, live banner, and bracket cards.
 
 - **v3.5.0 True Continuous Fluids + 24-Rune Mega-Expansion (`69` Runes Total, Screen-Space Metaball WGSL Pipeline, Smoke Stealth Vision, `CHECKPOINT_VERSION_V2 = 45`)**:
   - **Continuous PIC/FLIP-Lite Fluids & Gases (`src/sim/fields.rs`, `oil_density`, `smoke_density`)**: Cell-level pressure equalization across 4+ neighbors, overflow upward lift (incompressibility), per-fluid velocity cohesion, and distinct rheology for **`Water`** (fast pooling), **`Acid`** (terrain corrosion), **`Lava`** (viscous magma that solidifies on contact with `Water` into `Material::Stone` + `Steam`), **`Oil`** (heavy tar slowing movement/jumps `0.48× / 0.60×` with **chain fire detonation** on sparks/flame/lightning), and buoyant **`Smoke`** (wind-swept stealth cloud).

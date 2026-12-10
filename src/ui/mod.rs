@@ -98,6 +98,7 @@ pub struct UiState {
     pub next_tournament_match_req: bool,
     pub sim_rest_tournament_req: bool,
     pub tournament_bo3: bool,
+    pub tournament_rotate_all_biomes: bool,
     pub tourney_score_a: u8,
     pub tourney_score_b: u8,
     pub tourney_round: u8,
@@ -165,6 +166,7 @@ impl Default for UiState {
             next_tournament_match_req: false,
             sim_rest_tournament_req: false,
             tournament_bo3: true,
+            tournament_rotate_all_biomes: true,
             tourney_score_a: 0,
             tourney_score_b: 0,
             tourney_round: 1,
@@ -306,7 +308,7 @@ pub fn draw_ui(
     egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
         // ROW 1: Navigation tabs + always-visible Save/Load buttons + Active Trainer Badge
         ui.horizontal_wrapped(|ui| {
-            ui.strong(egui::RichText::new("RuneForge v3.4.1").color(egui::Color32::from_rgb(235, 224, 255)));
+            ui.strong(egui::RichText::new("RuneForge v3.6.0").color(egui::Color32::from_rgb(235, 224, 255)));
             ui.separator();
 
             for (tab, label) in [
@@ -590,9 +592,9 @@ pub fn draw_ui(
                             ui.colored_label(
                                 egui::Color32::GOLD,
                                 format!(
-                                    "LIVE TOURNAMENT ({}) — {}: {} {} - {} {} (Round {})",
+                                    "LIVE TOURNAMENT ({}) — {}: {} {} - {} {} (Round {} · Map: {})",
                                     if ui_state.tournament_bo3 { "Bo3" } else { "Bo1" },
-                                    tm.round_name, a.name, ui_state.tourney_score_a, ui_state.tourney_score_b, b.name, ui_state.tourney_round
+                                    tm.round_name, a.name, ui_state.tourney_score_a, ui_state.tourney_score_b, b.name, ui_state.tourney_round, tm.biome.name()
                                 ),
                             );
                             if let Some(wid) = tm.winner_id {
@@ -1257,6 +1259,12 @@ fn draw_league_tab(ctx: &egui::Context, league: &mut LeagueManager, ui_state: &m
             }
             ui.separator();
             ui.checkbox(&mut ui_state.tournament_bo3, "Bo3 Format");
+            if ui.selectable_label(ui_state.tournament_rotate_all_biomes, "All Maps").clicked() {
+                ui_state.tournament_rotate_all_biomes = true;
+            }
+            if ui.selectable_label(!ui_state.tournament_rotate_all_biomes, "Lock Map").clicked() {
+                ui_state.tournament_rotate_all_biomes = false;
+            }
             if ui.button("Start Live Tournament (4 Mages)").clicked() {
                 ui_state.start_live_tournament_req = true;
             }
@@ -1305,7 +1313,7 @@ fn draw_league_tab(ctx: &egui::Context, league: &mut LeagueManager, ui_state: &m
                 });
             });
 
-            cols[1].strong("Live Tournament Bracket (4-Mage SF -> Grand Final)");
+            cols[1].strong("Live Tournament Bracket (4-Mage SF -> 3rd Place -> Grand Final)");
             if let Some(tourney) = &ui_state.tournament {
                 egui::ScrollArea::vertical().show(&mut cols[1], |ui| {
                     for (idx, tm) in tourney.matches.iter().enumerate() {
@@ -1322,6 +1330,10 @@ fn draw_league_tab(ctx: &egui::Context, league: &mut LeagueManager, ui_state: &m
                                 ui.colored_label(
                                     if is_cur { egui::Color32::GOLD } else { egui::Color32::WHITE },
                                     title,
+                                );
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(165, 215, 255),
+                                    format!("· {}", tm.biome.name()),
                                 );
                             });
                             ui.label(format!(

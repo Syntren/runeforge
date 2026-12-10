@@ -109,6 +109,9 @@ pub fn compute_live_action_mask(sim: &SimState, mage_id: usize) -> LiveActionMas
     if m.statuses.shield_cd > 0.0 || m.statuses.shield_hp > 10.0 {
         block_rune(Rune::Shield);
     }
+    if m.heal_cd > 0.0 || m.hp >= m.max_hp() - 8.0 {
+        block_rune(Rune::Heal);
+    }
     if m.statuses.cleanse_cd > 0.0 || !m.statuses.has_any_debuff() {
         block_rune(Rune::Cleanse);
     }

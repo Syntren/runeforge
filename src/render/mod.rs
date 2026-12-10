@@ -2467,10 +2467,12 @@ impl RuneForgeApp {
         self.ui_state.selected_mode = ArenaMode::Tournament;
         self.ui_state.fighter_controllers[0] = FighterController::NeuralNet(tm.a_id);
         self.ui_state.fighter_controllers[1] = FighterController::NeuralNet(tm.b_id);
+        let match_biome = tm.biome;
+        self.ui_state.selected_biome = match_biome;
         self.ui_state.tourney_score_a = 0;
         self.ui_state.tourney_score_b = 0;
         self.ui_state.tourney_round = 1;
-        self.sim = SimState::new(self.seed, ArenaMode::Tournament, self.ui_state.selected_biome);
+        self.sim = SimState::new(self.seed, ArenaMode::Tournament, match_biome);
         self.sim.record_visual_events = true;
         self.sync_sim_fighters();
         self.ui_state.auto_camera = true;
@@ -2742,7 +2744,12 @@ impl RuneForgeApp {
         }
         if self.ui_state.start_live_tournament_req {
             self.ui_state.start_live_tournament_req = false;
-            self.ui_state.tournament = Some(LiveTournament::start_from_league(&self.league));
+            self.ui_state.tournament = Some(LiveTournament::start_from_league_with_maps(
+                &self.league,
+                self.ui_state.tournament_rotate_all_biomes,
+                self.ui_state.selected_biome,
+                self.seed,
+            ));
             self.ui_state.tab = UiTab::Arena;
             self.spawn_current_tournament_match();
         }
@@ -2751,8 +2758,9 @@ impl RuneForgeApp {
             if let Some(tourney) = self.ui_state.tournament.as_mut() {
                 if tourney.active {
                     let tm = tourney.matches[tourney.current_match].clone();
+                    self.ui_state.selected_biome = tm.biome;
                     let (a_won, da, db, wa, wb) =
-                        self.league.fast_sim_1v1(tm.a_id, tm.b_id, self.ui_state.selected_biome);
+                        self.league.fast_sim_1v1(tm.a_id, tm.b_id, tm.biome);
                     tourney.record_match_result(a_won, da, db, wa, wb);
                     if tourney.active && tourney.advance_to_next_match() {
                         self.spawn_current_tournament_match();
@@ -2765,8 +2773,9 @@ impl RuneForgeApp {
             if let Some(tourney) = self.ui_state.tournament.as_mut() {
                 while tourney.active {
                     let tm = tourney.matches[tourney.current_match].clone();
+                    self.ui_state.selected_biome = tm.biome;
                     let (a_won, da, db, wa, wb) =
-                        self.league.fast_sim_1v1(tm.a_id, tm.b_id, self.ui_state.selected_biome);
+                        self.league.fast_sim_1v1(tm.a_id, tm.b_id, tm.biome);
                     tourney.record_match_result(a_won, da, db, wa, wb);
                     if tourney.active {
                         tourney.advance_to_next_match();
@@ -2815,13 +2824,14 @@ impl RuneForgeApp {
                             self.sim.mages[1].weaves,
                         );
                     } else {
-                        // Next round of the SAME Bo3 series: preserve self.gru_h!
+                        // Next round of the SAME Bo3 series: rotate to next map & preserve self.gru_h!
                         self.ui_state.tourney_round += 1;
                         self.seed = self.seed.wrapping_add(1);
+                        let next_biome = tourney.next_round_biome();
+                        self.ui_state.selected_biome = next_biome;
                         let saved_h = self.gru_h;
-                        self.sim = SimState::new(self.seed, ArenaMode::Tournament, self.ui_state.selected_biome);
+                        self.sim = SimState::new(self.seed, ArenaMode::Tournament, next_biome);
                         self.sim.record_visual_events = true;
-        self.sim.record_visual_events = true;
                         self.sync_sim_fighters();
                         self.gru_h = saved_h;
                     }
@@ -3378,7 +3388,7 @@ impl ApplicationHandler for RuneForgeApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gpu.is_none() {
             let attrs = Window::default_attributes()
-                .with_title("RuneForge v3.4.1 — Fixed Sidebar, Anti-Oneshot Balance & Physical Shield")
+                .with_title("RuneForge v3.6.0 — Smart Heal, Multi-Map RL & All-Biomes Tournament")
                 .with_inner_size(LogicalSize::new(1440.0, 860.0));
             let window = Arc::new(
                 event_loop

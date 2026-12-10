@@ -229,6 +229,8 @@ pub fn build_observation(sim: &SimState, mage_id: usize) -> [f32; OBS_DIM] {
 pub struct RewardSnapshot {
     pub damage_dealt: f32,
     pub damage_taken: f32,
+    pub healed_hp_total: f32,
+    pub ally_healed_hp_total: f32,
     pub kills: u32,
     pub reflects: u32,
     pub weaves: u32,
@@ -270,6 +272,8 @@ impl RewardSnapshot {
         Self {
             damage_dealt: m.damage_dealt,
             damage_taken: m.damage_taken,
+            healed_hp_total: m.healed_hp_total,
+            ally_healed_hp_total: m.ally_healed_hp_total,
             kills: m.kills,
             reflects: m.reflects,
             weaves: m.weaves,
@@ -296,6 +300,8 @@ pub fn compute_step_reward(
     let mut r = 0.0_f32;
     let d_dealt = (curr.damage_dealt - prev.damage_dealt).max(0.0);
     let d_taken = (curr.damage_taken - prev.damage_taken).max(0.0);
+    let d_healed = (curr.healed_hp_total - prev.healed_hp_total).max(0.0);
+    let d_ally_healed = (curr.ally_healed_hp_total - prev.ally_healed_hp_total).max(0.0);
     let d_kills = curr.kills.saturating_sub(prev.kills);
     let d_reflects = curr.reflects.saturating_sub(prev.reflects);
     let d_weaves = curr.weaves.saturating_sub(prev.weaves);
@@ -309,9 +315,10 @@ pub fn compute_step_reward(
     r += (d_weaves as f32) * 0.025;
     r += (d_manip as f32) * 0.05;
 
-    // Effective clutch heal only when genuinely low HP (no self-damage farming)
-    if prev.alive && curr.alive && prev.hp < MAGE_MAX_HP * 0.45 && curr.hp > prev.hp + 1.0 && d_taken == 0.0 {
-        r += (curr.hp - prev.hp) * 0.015;
+    // Non-exploitable reward for real HP restoration (0.025 < 0.042 damage penalty -> self-damage farming is net-negative)
+    if prev.alive && curr.alive {
+        r += d_healed * 0.025;
+        r += d_ally_healed * 0.030;
     }
 
     // Mild engagement & aiming signal so early updates have non-zero gradients before first kill

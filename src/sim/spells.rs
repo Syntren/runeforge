@@ -1,3 +1,4 @@
+use crate::sim::ArenaMode;
 use crate::runes::{
     detect_spell_fusion, CompiledSpell, Rune, SpellSegment, WeaveType,
 };
@@ -300,6 +301,17 @@ impl SimState {
             if rune == Rune::Sacrifice && self.mages[mage_id].hp <= 30.0 {
                 return false;
             }
+            if rune == Rune::Heal {
+                let m = &self.mages[mage_id];
+                let has_wounded_ally = self.mode == ArenaMode::Team2v2
+                    && self
+                        .mages
+                        .iter()
+                        .any(|o| o.alive && o.id != mage_id && o.team == m.team && o.hp < o.max_hp() - 8.0);
+                if m.heal_cd > 0.0 || (m.hp >= m.max_hp() - 8.0 && !has_wounded_ally) {
+                    return false;
+                }
+            }
             let pushed = self.mages[mage_id].rune_buf.push_rune(rune, max_len);
             if pushed {
                 self.mages[mage_id].hand_glow = 0.65;
@@ -327,6 +339,16 @@ impl SimState {
             }
             if comp.runes.contains(&Rune::Shield) && (m.statuses.shield_cd > 0.0 || m.statuses.shield_hp > 10.0) {
                 return false;
+            }
+            if comp.runes.contains(&Rune::Heal) {
+                let has_wounded_ally = self.mode == ArenaMode::Team2v2
+                    && self
+                        .mages
+                        .iter()
+                        .any(|o| o.alive && o.id != mage_id && o.team == m.team && o.hp < o.max_hp() - 8.0);
+                if m.heal_cd > 0.0 || (m.hp >= m.max_hp() - 8.0 && !has_wounded_ally) {
+                    return false;
+                }
             }
             if comp.runes.contains(&Rune::Cleanse) && (m.statuses.cleanse_cd > 0.0 || !m.statuses.has_any_debuff()) {
                 return false;
@@ -417,7 +439,9 @@ impl SimState {
             m.mana -= compiled.mana_cost;
             let sac_segs = compiled.segments.iter().filter(|s| s.sacrifice).count();
             if sac_segs > 0 {
+                let before_hp = m.hp;
                 m.hp = (m.hp - 15.0 * sac_segs as f32).max(1.0);
+                m.damage_taken += (before_hp - m.hp).max(0.0);
             }
             m.vx -= dir_x * compiled.recoil * 0.45;
             m.vy -= dir_y * compiled.recoil * 0.45;
@@ -441,6 +465,9 @@ impl SimState {
             }
             if compiled.runes.contains(&Rune::Cleanse) {
                 m.statuses.cleanse_cd = 4.5;
+            }
+            if compiled.runes.contains(&Rune::Heal) {
+                m.heal_cd = 4.5;
             }
             if compiled.runes.contains(&Rune::ManaFont) {
                 m.statuses.mana_font_cd = 8.5;
@@ -1987,9 +2014,21 @@ x,
                             })
                             .map(|m| m.id)
                             .collect();
+                        let mut ally_healed_sum = 0.0_f32;
                         for aid in allies {
-                            self.apply_heal(aid, 28.0 * pwr);
+                            let gained = self.apply_heal(aid, 28.0 * pwr);
+                            if self.mode == ArenaMode::Team2v2 && aid != owner && gained > 0.0 {
+                                ally_healed_sum += gained;
+                            }
                         }
+                        if ally_healed_sum > 0.0 {
+                            if let Some(caster) = self.mages.get_mut(owner) {
+                                caster.ally_healed_hp_total += ally_healed_sum;
+                            }
+                        }
+                    }
+                    if let Some(caster) = self.mages.get_mut(owner) {
+                        caster.heal_cd = caster.heal_cd.max(4.5);
                     }
                 }
                 Rune::Siphon => {

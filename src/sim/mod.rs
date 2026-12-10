@@ -518,7 +518,9 @@ impl SimState {
         let effective = raw_heal * mult;
         let before = target.hp;
         target.hp = (target.hp + effective).min(MAGE_MAX_HP);
-        target.hp - before
+        let gained = (target.hp - before).max(0.0);
+        target.healed_hp_total += gained;
+        gained
     }
 
     fn process_oil_explosions(&mut self) {
@@ -1361,6 +1363,7 @@ impl SimState {
             let m_dt = FIXED_DT * m_stasis;
             let m = &mut self.mages[idx];
             m.statuses.tick(FIXED_DT);
+            m.heal_cd = (m.heal_cd - FIXED_DT).max(0.0);
             if m.burst_window_timer > 0.0 {
                 m.burst_window_timer = (m.burst_window_timer - FIXED_DT).max(0.0);
                 if m.burst_window_timer <= 0.0 {

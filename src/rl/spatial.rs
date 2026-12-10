@@ -163,7 +163,8 @@ pub fn fill_arena_global_grid(sim: &SimState, out: &mut [f32; GLOBAL_FLAT]) {
             ParticleKind::Fire
             | ParticleKind::BlueFire
             | ParticleKind::Acid
-            | ParticleKind::Lava => 2,
+            | ParticleKind::Lava
+            | ParticleKind::Oil => 2,
             _ => continue,
         };
         let gx = ((sim.fields.px[i] * inv_gw) as usize).min(GLOBAL_W - 1);
@@ -350,7 +351,7 @@ fn build_spatial_observation_inner(
             match kind {
                 ParticleKind::Water => near_water += 1,
                 ParticleKind::Fire | ParticleKind::BlueFire => near_fire += 1,
-                ParticleKind::Acid => near_acid += 1,
+                ParticleKind::Acid | ParticleKind::Oil => near_acid += 1,
                 ParticleKind::Lava => near_lava += 1,
                 ParticleKind::IceShard | ParticleKind::Debris => near_ice_deb += 1,
                 _ => {}
@@ -363,6 +364,7 @@ fn build_spatial_observation_inner(
                 ParticleKind::Water
                     | ParticleKind::Acid
                     | ParticleKind::Lava
+                    | ParticleKind::Oil
                     | ParticleKind::Fire
                     | ParticleKind::BlueFire
                     | ParticleKind::IceShard
@@ -373,7 +375,7 @@ fn build_spatial_observation_inner(
             if dc2 <= 42.0 * 42.0 {
                 match kind {
                     ParticleKind::Water => c_water = true,
-                    ParticleKind::Acid => c_acid = true,
+                    ParticleKind::Acid | ParticleKind::Oil => c_acid = true,
                     ParticleKind::Lava => c_lava = true,
                     ParticleKind::Fire | ParticleKind::BlueFire => c_fire = true,
                     _ => {}
@@ -384,7 +386,7 @@ fn build_spatial_observation_inner(
         let (lch, gch) = match kind {
             ParticleKind::Water => (8, 4),
             ParticleKind::Fire | ParticleKind::BlueFire => (2, 2),
-            ParticleKind::Acid | ParticleKind::Lava => (3, 2),
+            ParticleKind::Acid | ParticleKind::Lava | ParticleKind::Oil => (3, 2),
             _ => continue,
         };
         if let Some((lx, ly)) = local_cell_xy(px, py, origin_x, origin_y, inv_local) {

@@ -47,6 +47,17 @@ use winit::window::{Window, WindowId};
 
 const MAX_LIGHTS: usize = 48;
 const MAX_INSTANCES: usize = 16_384;
+const MAX_FLUID_SPLATS: usize = crate::sim::MAX_PARTICLES;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct FluidSplatGpu {
+    pos: [f32; 2],
+    radius: f32,
+    kind: u32,
+    speed: f32,
+    weight: f32,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -175,9 +186,13 @@ impl Camera2D {
 }
 
 struct PostTargets {
+    bg_scene_view: wgpu::TextureView,
+    fluid_a_view: wgpu::TextureView,
+    fluid_b_view: wgpu::TextureView,
     scene_view: wgpu::TextureView,
     bloom_a_view: wgpu::TextureView,
     bloom_b_view: wgpu::TextureView,
+    fluid_resolve_bg: wgpu::BindGroup,
     bloom_down_bg: wgpu::BindGroup,
     bloom_up_bg: wgpu::BindGroup,
     composite_bg: wgpu::BindGroup,
@@ -190,27 +205,36 @@ struct GpuState {
     targets: PostTargets,
     arena_pipeline: wgpu::RenderPipeline,
     effects_pipeline: wgpu::RenderPipeline,
+    fluid_splat_pipeline: wgpu::RenderPipeline,
+    fluid_resolve_pipeline: wgpu::RenderPipeline,
     bloom_down_pipeline: wgpu::RenderPipeline,
     bloom_up_pipeline: wgpu::RenderPipeline,
     composite_pipeline: wgpu::RenderPipeline,
     camera_buf: wgpu::Buffer,
     lights_buf: wgpu::Buffer,
     instance_buf: wgpu::Buffer,
+    fluid_splat_buf: wgpu::Buffer,
     bloom_down_buf: wgpu::Buffer,
     bloom_up_buf: wgpu::Buffer,
     composite_buf: wgpu::Buffer,
     terrain_tex: wgpu::Texture,
+    terrain_view: wgpu::TextureView,
     arena_bind_group: wgpu::BindGroup,
     effects_bind_group: wgpu::BindGroup,
+    fluid_splat_bg: wgpu::BindGroup,
+    fluid_resolve_bgl: wgpu::BindGroupLayout,
     bloom_bgl: wgpu::BindGroupLayout,
     composite_bgl: wgpu::BindGroupLayout,
     lin_sampler: wgpu::Sampler,
+    near_sampler: wgpu::Sampler,
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
     terrain_rgba: Vec<u8>,
     instances: Vec<InstanceGpu>,
+    world_instance_count: u32,
+    fluid_splats: Vec<FluidSplatGpu>,
     lights: Vec<LightGpu>,
     window: Arc<Window>,
 }
@@ -272,12 +296,16 @@ impl GpuState {
         device: &wgpu::Device,
         width: u32,
         height: u32,
+        fluid_resolve_bgl: &wgpu::BindGroupLayout,
         bloom_bgl: &wgpu::BindGroupLayout,
         composite_bgl: &wgpu::BindGroupLayout,
+        camera_buf: &wgpu::Buffer,
+        terrain_view: &wgpu::TextureView,
         bloom_down_buf: &wgpu::Buffer,
         bloom_up_buf: &wgpu::Buffer,
         composite_buf: &wgpu::Buffer,
         lin_sampler: &wgpu::Sampler,
+        near_sampler: &wgpu::Sampler,
     ) -> PostTargets {
         let mk_tex = |label: &str, w: u32, h: u32| {
             let tex = device.create_texture(&wgpu::TextureDescriptor {
@@ -297,9 +325,47 @@ impl GpuState {
             tex.create_view(&wgpu::TextureViewDescriptor::default())
         };
 
+        let bg_scene_view = mk_tex("hdr_bg_scene", width, height);
+        let fluid_a_view = mk_tex("fluid_density_a", (width / 2).max(1), (height / 2).max(1));
+        let fluid_b_view = mk_tex("fluid_density_b", (width / 2).max(1), (height / 2).max(1));
         let scene_view = mk_tex("hdr_scene", width, height);
         let bloom_a_view = mk_tex("bloom_a", (width / 2).max(1), (height / 2).max(1));
         let bloom_b_view = mk_tex("bloom_b", (width / 4).max(1), (height / 4).max(1));
+
+        let fluid_resolve_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("fluid_resolve_bg"),
+            layout: fluid_resolve_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: camera_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&bg_scene_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&fluid_a_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&fluid_b_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(terrain_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::Sampler(lin_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::Sampler(near_sampler),
+                },
+            ],
+        });
 
         let bloom_down_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("bloom_down_bg"),
@@ -363,9 +429,13 @@ impl GpuState {
         });
 
         PostTargets {
+            bg_scene_view,
+            fluid_a_view,
+            fluid_b_view,
             scene_view,
             bloom_a_view,
             bloom_b_view,
+            fluid_resolve_bg,
             bloom_down_bg,
             bloom_up_bg,
             composite_bg,
@@ -442,6 +512,13 @@ impl GpuState {
             mapped_at_creation: false,
         });
 
+        let fluid_splat_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("fluid_splats_vb"),
+            size: (std::mem::size_of::<FluidSplatGpu>() * MAX_FLUID_SPLATS) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
         let bloom_down_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("bloom_down_u"),
             size: std::mem::size_of::<BloomUniform>() as u64,
@@ -486,6 +563,14 @@ impl GpuState {
             label: Some("lin_sampler"),
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            ..Default::default()
+        });
+        let near_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("near_sampler"),
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
             address_mode_u: wgpu::AddressMode::ClampToEdge,
             address_mode_v: wgpu::AddressMode::ClampToEdge,
             ..Default::default()
@@ -832,16 +917,224 @@ impl GpuState {
             cache: None,
         });
 
+        let fluid_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("fluid_resolve_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("fluid_resolve.wgsl").into()),
+        });
+        let fluid_splat_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("fluid_splat_bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let fluid_splat_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("fluid_splat_bg"),
+            layout: &fluid_splat_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: camera_buf.as_entire_binding(),
+            }],
+        });
+        let fluid_splat_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("fluid_splat_pl"),
+            bind_group_layouts: &[&fluid_splat_bgl],
+            push_constant_ranges: &[],
+        });
+        let splat_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<FluidSplatGpu>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &[
+                wgpu::VertexAttribute {
+                    offset: 0,
+                    shader_location: 0,
+                    format: wgpu::VertexFormat::Float32x2,
+                },
+                wgpu::VertexAttribute {
+                    offset: 8,
+                    shader_location: 1,
+                    format: wgpu::VertexFormat::Float32,
+                },
+                wgpu::VertexAttribute {
+                    offset: 12,
+                    shader_location: 2,
+                    format: wgpu::VertexFormat::Uint32,
+                },
+                wgpu::VertexAttribute {
+                    offset: 16,
+                    shader_location: 3,
+                    format: wgpu::VertexFormat::Float32,
+                },
+                wgpu::VertexAttribute {
+                    offset: 20,
+                    shader_location: 4,
+                    format: wgpu::VertexFormat::Float32,
+                },
+            ],
+        };
+        let additive_blend = wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+        };
+        let fluid_splat_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("fluid_splat_pipeline"),
+            layout: Some(&fluid_splat_pl),
+            vertex: wgpu::VertexState {
+                module: &fluid_shader,
+                entry_point: "vs_splat",
+                buffers: &[splat_layout],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &fluid_shader,
+                entry_point: "fs_splat",
+                targets: &[
+                    Some(wgpu::ColorTargetState {
+                        format: hdr_format,
+                        blend: Some(additive_blend),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    }),
+                    Some(wgpu::ColorTargetState {
+                        format: hdr_format,
+                        blend: Some(additive_blend),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    }),
+                ],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let fluid_resolve_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("fluid_resolve_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        multisampled: false,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        multisampled: false,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        multisampled: false,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        multisampled: false,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let fluid_resolve_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("fluid_resolve_pl"),
+            bind_group_layouts: &[&fluid_resolve_bgl],
+            push_constant_ranges: &[],
+        });
+        let fluid_resolve_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("fluid_resolve_pipeline"),
+            layout: Some(&fluid_resolve_pl),
+            vertex: wgpu::VertexState {
+                module: &fluid_shader,
+                entry_point: "vs_resolve",
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &fluid_shader,
+                entry_point: "fs_resolve",
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: hdr_format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
         let targets = Self::create_targets(
             &device,
             config.width,
             config.height,
+            &fluid_resolve_bgl,
             &bloom_bgl,
             &composite_bgl,
+            &camera_buf,
+            &terrain_view,
             &bloom_down_buf,
             &bloom_up_buf,
             &composite_buf,
             &lin_sampler,
+            &near_sampler,
         );
 
         let egui_ctx = egui::Context::default();
@@ -862,27 +1155,36 @@ impl GpuState {
             targets,
             arena_pipeline,
             effects_pipeline,
+            fluid_splat_pipeline,
+            fluid_resolve_pipeline,
             bloom_down_pipeline,
             bloom_up_pipeline,
             composite_pipeline,
             camera_buf,
             lights_buf,
             instance_buf,
+            fluid_splat_buf,
             bloom_down_buf,
             bloom_up_buf,
             composite_buf,
             terrain_tex,
+            terrain_view,
             arena_bind_group,
             effects_bind_group,
+            fluid_splat_bg,
+            fluid_resolve_bgl,
             bloom_bgl,
             composite_bgl,
             lin_sampler,
+            near_sampler,
             surface,
             device,
             queue,
             config,
             terrain_rgba: vec![0u8; GRID_W * GRID_H * 4],
             instances: Vec::with_capacity(MAX_INSTANCES),
+            world_instance_count: 0,
+            fluid_splats: Vec::with_capacity(MAX_FLUID_SPLATS),
             lights: Vec::with_capacity(MAX_LIGHTS),
             window,
         })
@@ -917,6 +1219,7 @@ impl GpuState {
 
     fn build_scene_instances_and_lights(&mut self, sim: &SimState) {
         self.instances.clear();
+        self.fluid_splats.clear();
         self.lights.clear();
 
         let mut push_light = |x: f32, y: f32, rad: f32, intensity: f32, col: [f32; 3]| {
@@ -995,25 +1298,123 @@ impl GpuState {
             push_light(g.x, g.y, g.radius * 1.5, 0.95, [0.55, 0.22, 1.0]);
         }
 
-        // Specialized particle SDF shaders: Fluids(12), Flames(11), Crystals/Debris(9), Soft(0)
+        // Continuous fluid & volumetric smoke splats (resolved in screen-space metaball pass) + flame/crystal/debris SDFs
         for pi in 0..sim.fields.particle_count() {
-            if self.instances.len() + 140 >= MAX_INSTANCES {
-                break;
-            }
             let pkind = sim.fields.pkind[pi];
             let px = sim.fields.px[pi];
             let py = sim.fields.py[pi];
+            match pkind {
+                ParticleKind::Water => {
+                    if self.fluid_splats.len() < MAX_FLUID_SPLATS {
+                        let vx = sim.fields.pvx[pi];
+                        let vy = sim.fields.pvy[pi];
+                        let spd = ((vx * vx + vy * vy).sqrt() / 280.0).clamp(0.0, 1.4);
+                        self.fluid_splats.push(FluidSplatGpu {
+                            pos: [px, py],
+                            radius: 28.0,
+                            kind: 0,
+                            speed: spd,
+                            weight: 0.52,
+                        });
+                    }
+                    continue;
+                }
+                ParticleKind::Acid => {
+                    if self.fluid_splats.len() < MAX_FLUID_SPLATS {
+                        self.fluid_splats.push(FluidSplatGpu {
+                            pos: [px, py],
+                            radius: 27.0,
+                            kind: 1,
+                            speed: 0.0,
+                            weight: 0.54,
+                        });
+                    }
+                    continue;
+                }
+                ParticleKind::Lava => {
+                    if self.fluid_splats.len() < MAX_FLUID_SPLATS {
+                        self.fluid_splats.push(FluidSplatGpu {
+                            pos: [px, py],
+                            radius: 29.0,
+                            kind: 2,
+                            speed: 0.0,
+                            weight: 0.56,
+                        });
+                    }
+                    push_light(px, py, 140.0, 0.55, [1.0, 0.24, 0.04]);
+                    continue;
+                }
+                ParticleKind::Oil => {
+                    if self.fluid_splats.len() < MAX_FLUID_SPLATS {
+                        self.fluid_splats.push(FluidSplatGpu {
+                            pos: [px, py],
+                            radius: 28.0,
+                            kind: 3,
+                            speed: 0.0,
+                            weight: 0.56,
+                        });
+                    }
+                    continue;
+                }
+                ParticleKind::Smoke => {
+                    if self.fluid_splats.len() < MAX_FLUID_SPLATS {
+                        self.fluid_splats.push(FluidSplatGpu {
+                            pos: [px, py],
+                            radius: 56.0,
+                            kind: 4,
+                            speed: 0.0,
+                            weight: 0.40,
+                        });
+                    }
+                    continue;
+                }
+                ParticleKind::Steam => {
+                    if self.fluid_splats.len() < MAX_FLUID_SPLATS {
+                        self.fluid_splats.push(FluidSplatGpu {
+                            pos: [px, py],
+                            radius: 44.0,
+                            kind: 5,
+                            speed: 0.0,
+                            weight: 0.30,
+                        });
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            if self.instances.len() + 140 >= MAX_INSTANCES {
+                continue;
+            }
             let (sx, sy, ca, cb, kind, rot, glow) = match pkind {
-                ParticleKind::Water => (28.0, 24.0, [0.12, 0.56, 0.98, 0.84], [0.78, 0.96, 1.0, 1.0], 12u32, 0.0, 0.35),
-                ParticleKind::Acid => (26.0, 23.0, [0.30, 0.94, 0.16, 0.88], [0.84, 1.0, 0.45, 1.0], 12u32, 0.0, 0.95),
-                ParticleKind::Lava => (28.0, 24.0, [1.0, 0.24, 0.04, 0.95], [1.0, 0.86, 0.28, 1.0], 12u32, 0.0, 1.55),
-                ParticleKind::Fire => (19.0, 32.0, [1.0, 0.38, 0.06, 0.88], [1.0, 0.94, 0.52, 1.0], 11u32, 0.0, 1.45),
-                ParticleKind::BlueFire => (22.0, 36.0, [0.08, 0.56, 1.0, 0.95], [0.76, 0.98, 1.0, 1.0], 11u32, 0.0, 2.35),
-                ParticleKind::Steam => (30.0, 30.0, [0.82, 0.88, 0.94, 0.26], [0.95, 0.98, 1.0, 0.34], 0u32, 0.0, 0.0),
+                ParticleKind::Fire => {
+                    if self.fluid_splats.len() < MAX_FLUID_SPLATS {
+                        self.fluid_splats.push(FluidSplatGpu {
+                            pos: [px, py],
+                            radius: 34.0,
+                            kind: 6,
+                            speed: 0.0,
+                            weight: 0.34,
+                        });
+                    }
+                    (19.0, 32.0, [1.0, 0.38, 0.06, 0.88], [1.0, 0.94, 0.52, 1.0], 11u32, 0.0, 1.45)
+                }
+                ParticleKind::BlueFire => {
+                    if self.fluid_splats.len() < MAX_FLUID_SPLATS {
+                        self.fluid_splats.push(FluidSplatGpu {
+                            pos: [px, py],
+                            radius: 40.0,
+                            kind: 6,
+                            speed: 0.0,
+                            weight: 0.42,
+                        });
+                    }
+                    (22.0, 36.0, [0.08, 0.56, 1.0, 0.95], [0.76, 0.98, 1.0, 1.0], 11u32, 0.0, 2.35)
+                }
                 ParticleKind::IceShard => (16.0, 16.0, [0.46, 0.88, 1.0, 0.96], [0.96, 1.0, 1.0, 1.0], 9u32, sim.time * 4.0 + (pi as f32), 0.75),
                 ParticleKind::Ember => (9.0, 9.0, [1.0, 0.52, 0.15, 0.85], [1.0, 0.90, 0.50, 1.0], 0u32, 0.0, 1.1),
                 ParticleKind::Spark => (10.0, 10.0, [1.0, 0.96, 0.55, 0.95], [1.0, 1.0, 1.0, 1.0], 0u32, 0.0, 2.0),
                 ParticleKind::Debris => (13.0, 13.0, [0.54, 0.50, 0.45, 0.96], [0.80, 0.76, 0.70, 1.0], 9u32, sim.time * 3.0 + (pi as f32) * 1.7, 0.10),
+                _ => continue,
             };
             self.instances.push(InstanceGpu {
                 pos: [px, py],
@@ -1025,7 +1426,7 @@ impl GpuState {
                 aux: glow,
                 _pad: 0.0,
             });
-            if matches!(pkind, ParticleKind::BlueFire | ParticleKind::Lava) {
+            if pkind == ParticleKind::BlueFire {
                 push_light(px, py, 140.0, 0.55, [ca[0], ca[1], ca[2]]);
             }
         }
@@ -1505,12 +1906,24 @@ impl GpuState {
                 let by = -8.0 - (sim.time * 18.0 + m.id as f32 * 7.0) % 24.0;
                 self.instances.push(InstanceGpu {
                     pos: [m.x + bx, m.y + by],
-                    size: [12.0, 12.0],
+                    size: [11.0, 11.0],
                     color_a: [0.36, 0.98, 0.22, 0.85],
                     color_b: [0.88, 1.0, 0.55, 1.0],
                     rot: 0.0,
-                    kind: 12,
+                    kind: 0,
                     aux: 1.1,
+                    _pad: 0.0,
+                });
+            }
+            if m.statuses.oiled > 0.0 {
+                self.instances.push(InstanceGpu {
+                    pos: [m.x, m.y + 4.0],
+                    size: [54.0, 56.0],
+                    color_a: [0.34, 0.16, 0.52, 0.48],
+                    color_b: [0.16, 0.45, 0.56, 0.70],
+                    rot: sim.time * 1.4,
+                    kind: 4,
+                    aux: 0.10,
                     _pad: 0.0,
                 });
             }
@@ -1551,7 +1964,16 @@ impl GpuState {
                     _pad: 0.0,
                 });
             }
+        }
 
+        // Everything pushed above is drawn BEFORE screen-space fluid/smoke resolve!
+        // Cursors and HP/Mana/Shield bars are drawn AFTER fluid_resolve so HUD stays crisp.
+        self.world_instance_count = self.instances.len() as u32;
+
+        for m in &sim.mages {
+            if !m.alive {
+                continue;
+            }
             // Informative 2D Runic Cursor: pulses purple when Warp is queued, gold when matter is under cursor!
             let has_warp = m.rune_buf.runes.contains(&Rune::Warp);
             let matter_under_cursor = !has_warp
@@ -1650,12 +2072,16 @@ impl GpuState {
                 &self.device,
                 width,
                 height,
+                &self.fluid_resolve_bgl,
                 &self.bloom_bgl,
                 &self.composite_bgl,
+                &self.camera_buf,
+                &self.terrain_view,
                 &self.bloom_down_buf,
                 &self.bloom_up_buf,
                 &self.composite_buf,
                 &self.lin_sampler,
+                &self.near_sampler,
             );
         }
     }
@@ -2433,6 +2859,10 @@ impl RuneForgeApp {
             gpu.queue
                 .write_buffer(&gpu.instance_buf, 0, bytemuck::cast_slice(&gpu.instances));
         }
+        if !gpu.fluid_splats.is_empty() {
+            gpu.queue
+                .write_buffer(&gpu.fluid_splat_buf, 0, bytemuck::cast_slice(&gpu.fluid_splats));
+        }
 
         let bloom_down_u = BloomUniform {
             texel_size: [
@@ -2524,9 +2954,9 @@ impl RuneForgeApp {
 
         {
             let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("hdr_scene_pass"),
+                label: Some("bg_hdr_scene_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &gpu.targets.scene_view,
+                    view: &gpu.targets.bg_scene_view,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
@@ -2541,11 +2971,72 @@ impl RuneForgeApp {
             rpass.set_bind_group(0, &gpu.arena_bind_group, &[]);
             rpass.draw(0..3, 0..1);
 
-            if !gpu.instances.is_empty() {
+            if gpu.world_instance_count > 0 {
                 rpass.set_pipeline(&gpu.effects_pipeline);
                 rpass.set_bind_group(0, &gpu.effects_bind_group, &[]);
                 rpass.set_vertex_buffer(0, gpu.instance_buf.slice(..));
-                rpass.draw(0..6, 0..gpu.instances.len() as u32);
+                rpass.draw(0..6, 0..gpu.world_instance_count);
+            }
+        }
+
+        {
+            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("fluid_splat_pass"),
+                color_attachments: &[
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &gpu.targets.fluid_a_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &gpu.targets.fluid_b_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
+                ],
+                depth_stencil_attachment: None,
+                occlusion_query_set: None,
+                timestamp_writes: None,
+            });
+            if !gpu.fluid_splats.is_empty() {
+                rpass.set_pipeline(&gpu.fluid_splat_pipeline);
+                rpass.set_bind_group(0, &gpu.fluid_splat_bg, &[]);
+                rpass.set_vertex_buffer(0, gpu.fluid_splat_buf.slice(..));
+                rpass.draw(0..6, 0..gpu.fluid_splats.len() as u32);
+            }
+        }
+
+        {
+            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("hdr_scene_resolve_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &gpu.targets.scene_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                occlusion_query_set: None,
+                timestamp_writes: None,
+            });
+            rpass.set_pipeline(&gpu.fluid_resolve_pipeline);
+            rpass.set_bind_group(0, &gpu.targets.fluid_resolve_bg, &[]);
+            rpass.draw(0..3, 0..1);
+
+            let total_inst = gpu.instances.len() as u32;
+            if total_inst > gpu.world_instance_count {
+                rpass.set_pipeline(&gpu.effects_pipeline);
+                rpass.set_bind_group(0, &gpu.effects_bind_group, &[]);
+                rpass.set_vertex_buffer(0, gpu.instance_buf.slice(..));
+                rpass.draw(0..6, gpu.world_instance_count..total_inst);
             }
         }
 
@@ -2839,6 +3330,7 @@ mod tests {
         for (label, src) in [
             ("arena.wgsl", include_str!("arena.wgsl")),
             ("effects.wgsl", include_str!("effects.wgsl")),
+            ("fluid_resolve.wgsl", include_str!("fluid_resolve.wgsl")),
             ("bloom_kawase.wgsl", include_str!("bloom_kawase.wgsl")),
             ("composite.wgsl", include_str!("composite.wgsl")),
         ] {
@@ -2847,6 +3339,170 @@ mod tests {
                 source: wgpu::ShaderSource::Wgsl(src.into()),
             });
         }
+
+        let fluid_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("fluid_resolve_validate"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("fluid_resolve.wgsl").into()),
+        });
+        let fluid_splat_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("fluid_splat_bgl_test"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let fluid_resolve_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("fluid_resolve_bgl_test"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        multisampled: false,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        multisampled: false,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        multisampled: false,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        multisampled: false,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let fluid_splat_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("fluid_splat_pl_test"),
+            bind_group_layouts: &[&fluid_splat_bgl],
+            push_constant_ranges: &[],
+        });
+        let fluid_resolve_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("fluid_resolve_pl_test"),
+            bind_group_layouts: &[&fluid_resolve_bgl],
+            push_constant_ranges: &[],
+        });
+        let hdr_format = wgpu::TextureFormat::Rgba16Float;
+        let splat_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<super::FluidSplatGpu>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &[
+                wgpu::VertexAttribute { offset: 0, shader_location: 0, format: wgpu::VertexFormat::Float32x2 },
+                wgpu::VertexAttribute { offset: 8, shader_location: 1, format: wgpu::VertexFormat::Float32 },
+                wgpu::VertexAttribute { offset: 12, shader_location: 2, format: wgpu::VertexFormat::Uint32 },
+                wgpu::VertexAttribute { offset: 16, shader_location: 3, format: wgpu::VertexFormat::Float32 },
+                wgpu::VertexAttribute { offset: 20, shader_location: 4, format: wgpu::VertexFormat::Float32 },
+            ],
+        };
+        let _splat_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("fluid_splat_pipeline_test"),
+            layout: Some(&fluid_splat_pl),
+            vertex: wgpu::VertexState {
+                module: &fluid_shader,
+                entry_point: "vs_splat",
+                buffers: &[splat_layout],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &fluid_shader,
+                entry_point: "fs_splat",
+                targets: &[
+                    Some(wgpu::ColorTargetState {
+                        format: hdr_format,
+                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    }),
+                    Some(wgpu::ColorTargetState {
+                        format: hdr_format,
+                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    }),
+                ],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+        let _resolve_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("fluid_resolve_pipeline_test"),
+            layout: Some(&fluid_resolve_pl),
+            vertex: wgpu::VertexState {
+                module: &fluid_shader,
+                entry_point: "vs_resolve",
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &fluid_shader,
+                entry_point: "fs_resolve",
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: hdr_format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
 
         let _bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("arena_bgl_test"),

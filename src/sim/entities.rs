@@ -44,6 +44,8 @@ pub struct StatusEffects {
     pub overcharge_max_bonus: f32,
     #[serde(default)]
     pub leyline_max_bonus: f32,
+    #[serde(default)]
+    pub oiled: f32,
 }
 
 impl StatusEffects {
@@ -54,6 +56,7 @@ impl StatusEffects {
         self.frozen = (self.frozen - dt).max(0.0);
         self.corroded = (self.corroded - dt).max(0.0);
         self.silenced = (self.silenced - dt).max(0.0);
+        self.oiled = (self.oiled - dt).max(0.0);
         self.cleanse_immunity = (self.cleanse_immunity - dt).max(0.0);
         self.shield_timer = (self.shield_timer - dt).max(0.0);
         if self.shield_timer <= 0.0 {
@@ -81,6 +84,7 @@ impl StatusEffects {
             || self.frozen > 0.0
             || self.corroded > 0.0
             || self.silenced > 0.0
+            || self.oiled > 0.0
     }
 
     pub fn cleanse(&mut self) {
@@ -90,6 +94,7 @@ impl StatusEffects {
         self.frozen = 0.0;
         self.corroded = 0.0;
         self.silenced = 0.0;
+        self.oiled = 0.0;
         self.cleanse_immunity = 1.5;
     }
 }

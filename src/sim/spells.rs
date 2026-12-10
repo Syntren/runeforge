@@ -1192,9 +1192,9 @@ x: ox + dx * 32.0,
                     }
                 }
                 Rune::Water => {
-                    for k in 0..26 {
-                        let a = (k as f32) * std::f32::consts::TAU / 26.0;
-                        let spd = 75.0 + (k % 4) as f32 * 35.0;
+                    for k in 0..42 {
+                        let a = (k as f32) * std::f32::consts::TAU / 42.0;
+                        let spd = 65.0 + (k % 5) as f32 * 30.0;
                         self.fields.spawn_particle(
                             x,
                             y,
@@ -1346,9 +1346,9 @@ x,
                 }
                 Rune::Acid => {
                     self.terrain.corrode_area(x, y, rad * 0.85);
-                    for k in 0..22 {
-                        let a = (k as f32) * std::f32::consts::TAU / 22.0;
-                        let spd = 80.0 + (k % 3) as f32 * 38.0;
+                    for k in 0..34 {
+                        let a = (k as f32) * std::f32::consts::TAU / 34.0;
+                        let spd = 70.0 + (k % 4) as f32 * 34.0;
                         self.fields.spawn_particle(
                             x,
                             y,
@@ -1668,7 +1668,7 @@ x,
                     for pi in 0..self.fields.px.len() {
                         if !matches!(
                             self.fields.pkind[pi],
-                            ParticleKind::Water | ParticleKind::Acid | ParticleKind::Lava
+                            ParticleKind::Water | ParticleKind::Acid | ParticleKind::Lava | ParticleKind::Oil
                             | ParticleKind::Fire | ParticleKind::BlueFire | ParticleKind::IceShard | ParticleKind::Debris
                         ) {
                             continue;
@@ -1769,7 +1769,7 @@ x,
                     for pi in 0..self.fields.px.len() {
                         if !matches!(
                             self.fields.pkind[pi],
-                            ParticleKind::Water | ParticleKind::Acid | ParticleKind::Lava
+                            ParticleKind::Water | ParticleKind::Acid | ParticleKind::Lava | ParticleKind::Oil
                             | ParticleKind::Fire | ParticleKind::BlueFire | ParticleKind::IceShard | ParticleKind::Debris
                         ) {
                             continue;
@@ -1862,6 +1862,17 @@ x,
                                 self.fields.pvx[pi] += (px - cx) * 1.4;
                                 self.fields.pvy[pi] -= 110.0;
                                 self.fields.plife[pi] = 10.0;
+                                self.fields.powner[pi] = owner as i8;
+                            }
+                            ParticleKind::Oil => {
+                                if fire_nearby {
+                                    self.fields.pkind[pi] = ParticleKind::Fire;
+                                    self.fields.pvy[pi] = -165.0;
+                                    self.fields.plife[pi] = 1.4;
+                                } else {
+                                    self.fields.pkind[pi] = ParticleKind::Acid;
+                                    self.fields.plife[pi] = 10.0;
+                                }
                                 self.fields.powner[pi] = owner as i8;
                             }
                             _ => {}

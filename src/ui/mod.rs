@@ -1102,6 +1102,8 @@ fn draw_arena_overlay(
                     ParticleKind::Water => egui::Color32::from_rgb(45, 145, 245),
                     ParticleKind::Lava => egui::Color32::from_rgb(245, 90, 25),
                     ParticleKind::Acid => egui::Color32::from_rgb(100, 235, 55),
+                    ParticleKind::Oil => egui::Color32::from_rgb(75, 45, 95),
+                    ParticleKind::Smoke => egui::Color32::from_rgb(120, 125, 138),
                     _ => continue,
                 };
                 let px = rect.left() + (sim.fields.px[i] / WORLD_W) * rect.width();

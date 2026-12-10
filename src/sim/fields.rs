@@ -29,13 +29,15 @@ pub enum ParticleKind {
     Water = 0,
     Acid = 1,
     Lava = 2,
-    Fire = 3,
-    BlueFire = 4,
-    Steam = 5,
-    IceShard = 6,
-    Ember = 7,
-    Spark = 8,
-    Debris = 9,
+    Oil = 3,
+    Fire = 4,
+    BlueFire = 5,
+    Steam = 6,
+    Smoke = 7,
+    IceShard = 8,
+    Ember = 9,
+    Spark = 10,
+    Debris = 11,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -61,6 +63,7 @@ pub const DOME_HIT_ACID: u8 = 1;
 pub const DOME_HIT_LAVA: u8 = 2;
 pub const DOME_HIT_FIRE: u8 = 4;
 pub const DOME_HIT_BFIRE: u8 = 8;
+pub const DOME_HIT_OIL: u8 = 16;
 
 #[derive(Debug, Clone)]
 pub struct LightningArc {
@@ -72,7 +75,7 @@ pub struct LightningArc {
     pub intensity: f32,
 }
 
-/// Layer 2: 2D Eulerian wind/pressure/temperature/steam fields + hybrid fluid/elemental particles + lightning conductivity.
+/// Layer 2: 2D Eulerian wind/pressure/temperature/steam fields + PIC/FLIP-lite fluid/smoke solver + lightning conductivity.
 pub struct ElementalFields {
     pub wind_x: Vec<f32>,
     pub wind_y: Vec<f32>,
@@ -82,8 +85,13 @@ pub struct ElementalFields {
     pub water_density: Vec<u16>,
     pub acid_density: Vec<u16>,
     pub lava_density: Vec<u16>,
+    pub oil_density: Vec<u16>,
     pub fire_density: Vec<u16>,
     pub blue_fire_density: Vec<u16>,
+    pub smoke_density: Vec<u16>,
+    pub fluid_vx: Vec<[f32; 4]>,
+    pub fluid_vy: Vec<[f32; 4]>,
+    pub oil_explosions: Vec<(f32, f32, i8)>,
     pub ring_cursor: usize,
     pub px: Vec<f32>,
     pub py: Vec<f32>,
@@ -100,6 +108,7 @@ pub struct ElementalFields {
     pub active_fidxs: Vec<u16>,
     pub dense_reset: bool,
     pub spawn_scratch: Vec<Particle>,
+    pub step_seq: u32,
 }
 
 impl ElementalFields {
@@ -114,8 +123,13 @@ impl ElementalFields {
             water_density: vec![0; n],
             acid_density: vec![0; n],
             lava_density: vec![0; n],
+            oil_density: vec![0; n],
             fire_density: vec![0; n],
             blue_fire_density: vec![0; n],
+            smoke_density: vec![0; n],
+            fluid_vx: vec![[0.0; 4]; n],
+            fluid_vy: vec![[0.0; 4]; n],
+            oil_explosions: Vec::with_capacity(16),
             ring_cursor: 0,
             px: Vec::with_capacity(MAX_PARTICLES),
             py: Vec::with_capacity(MAX_PARTICLES),
@@ -132,6 +146,7 @@ impl ElementalFields {
             active_fidxs: Vec::with_capacity(4096),
             dense_reset: false,
             spawn_scratch: Vec::with_capacity(256),
+            step_seq: 0,
         }
     }
 
@@ -381,24 +396,42 @@ impl ElementalFields {
         dome_hits: &mut [u8],
     ) {
         let has_domes = !domes.is_empty();
+        self.step_seq = self.step_seq.wrapping_add(1);
         const F_FIRE: u8 = 1;
         const F_BLUE: u8 = 2;
         const F_WATER: u8 = 4;
         const F_ICE: u8 = 8;
         const F_LAVA: u8 = 16;
+        const F_OIL: u8 = 32;
+        const F_OIL_IGNITE: u8 = 64;
         const F_TRACKED: u8 = 0x80;
 
-        // Branchless physics LUT indexed by ParticleKind as usize (includes Debris = 9)
-        const GRAV_LUT: [f32; 10] = [720.0, 680.0, 640.0, -120.0, -165.0, -160.0, 520.0, -40.0, 200.0, 820.0];
-        const WIND_LUT: [f32; 10] = [0.42, 0.36, 0.20, 1.10, 1.15, 1.25, 0.55, 1.05, 0.65, 0.35];
-        const DRAG_LUT: [f32; 10] = [0.986, 0.986, 0.972, 0.965, 0.972, 0.955, 0.990, 0.970, 0.950, 0.992];
+        // Branchless physics LUT indexed by ParticleKind as usize (0..12)
+        // [Water, Acid, Lava, Oil, Fire, BlueFire, Steam, Smoke, IceShard, Ember, Spark, Debris]
+        const GRAV_LUT: [f32; 12] = [
+            740.0, 680.0, 620.0, 740.0, -120.0, -165.0, -160.0, -35.0, 520.0, -40.0, 200.0, 820.0,
+        ];
+        const WIND_LUT: [f32; 12] = [
+            0.42, 0.36, 0.18, 0.26, 1.10, 1.15, 1.25, 1.75, 0.55, 1.05, 0.65, 0.35,
+        ];
+        const DRAG_LUT: [f32; 12] = [
+            0.990, 0.986, 0.968, 0.974, 0.965, 0.972, 0.955, 0.962, 0.990, 0.970, 0.950, 0.992,
+        ];
+        // PIC/FLIP-lite rheology for liquids [Water, Acid, Lava, Oil]
+        const VISC_LUT: [f32; 4] = [0.08, 0.18, 0.44, 0.36];
+        const P_STRENGTH_LUT: [f32; 4] = [520.0, 380.0, 210.0, 260.0];
+        const INCOMP_LUT: [f32; 4] = [260.0, 190.0, 140.0, 170.0];
 
         if self.dense_reset {
             self.water_density.fill(0);
             self.acid_density.fill(0);
             self.lava_density.fill(0);
+            self.oil_density.fill(0);
             self.fire_density.fill(0);
             self.blue_fire_density.fill(0);
+            self.smoke_density.fill(0);
+            self.fluid_vx.fill([0.0; 4]);
+            self.fluid_vy.fill([0.0; 4]);
             self.cell_flags.fill(0);
             self.dense_reset = false;
         } else if !self.active_fidxs.is_empty() {
@@ -407,19 +440,26 @@ impl ElementalFields {
                 self.water_density[fidx] = 0;
                 self.acid_density[fidx] = 0;
                 self.lava_density[fidx] = 0;
+                self.oil_density[fidx] = 0;
                 self.fire_density[fidx] = 0;
                 self.blue_fire_density[fidx] = 0;
+                self.smoke_density[fidx] = 0;
+                self.fluid_vx[fidx] = [0.0; 4];
+                self.fluid_vy[fidx] = [0.0; 4];
                 self.cell_flags[fidx] = 0;
             }
             self.active_fidxs.clear();
         }
         self.spawn_scratch.clear();
+        self.oil_explosions.clear();
 
         let n = self.px.len();
         if n == 0 {
             return;
         }
-        if n > 2800 {
+        let mut has_oil = false;
+        let use_dense = n > 2800;
+        if use_dense {
             self.dense_reset = true;
             for idx in 0..n {
                 let (fx, fy) = Self::field_coords(self.px[idx], self.py[idx]);
@@ -428,13 +468,26 @@ impl ElementalFields {
                     ParticleKind::Water => {
                         self.cell_flags[fidx] |= F_WATER;
                         self.water_density[fidx] = self.water_density[fidx].saturating_add(1);
+                        self.fluid_vx[fidx][0] += self.pvx[idx];
+                        self.fluid_vy[fidx][0] += self.pvy[idx];
                     }
                     ParticleKind::Acid => {
                         self.acid_density[fidx] = self.acid_density[fidx].saturating_add(1);
+                        self.fluid_vx[fidx][1] += self.pvx[idx];
+                        self.fluid_vy[fidx][1] += self.pvy[idx];
                     }
                     ParticleKind::Lava => {
                         self.cell_flags[fidx] |= F_LAVA;
                         self.lava_density[fidx] = self.lava_density[fidx].saturating_add(1);
+                        self.fluid_vx[fidx][2] += self.pvx[idx];
+                        self.fluid_vy[fidx][2] += self.pvy[idx];
+                    }
+                    ParticleKind::Oil => {
+                        has_oil = true;
+                        self.cell_flags[fidx] |= F_OIL;
+                        self.oil_density[fidx] = self.oil_density[fidx].saturating_add(1);
+                        self.fluid_vx[fidx][3] += self.pvx[idx];
+                        self.fluid_vy[fidx][3] += self.pvy[idx];
                     }
                     ParticleKind::Fire => {
                         self.cell_flags[fidx] |= F_FIRE;
@@ -443,6 +496,9 @@ impl ElementalFields {
                     ParticleKind::BlueFire => {
                         self.cell_flags[fidx] |= F_BLUE;
                         self.blue_fire_density[fidx] = self.blue_fire_density[fidx].saturating_add(1);
+                    }
+                    ParticleKind::Smoke => {
+                        self.smoke_density[fidx] = self.smoke_density[fidx].saturating_add(1);
                     }
                     ParticleKind::IceShard => self.cell_flags[fidx] |= F_ICE,
                     _ => {}
@@ -460,6 +516,8 @@ impl ElementalFields {
                         }
                         self.cell_flags[fidx] = cf | F_WATER | F_TRACKED;
                         self.water_density[fidx] = self.water_density[fidx].saturating_add(1);
+                        self.fluid_vx[fidx][0] += self.pvx[idx];
+                        self.fluid_vy[fidx][0] += self.pvy[idx];
                     }
                     ParticleKind::Acid => {
                         let cf = self.cell_flags[fidx];
@@ -468,6 +526,8 @@ impl ElementalFields {
                             self.active_fidxs.push(fidx as u16);
                         }
                         self.acid_density[fidx] = self.acid_density[fidx].saturating_add(1);
+                        self.fluid_vx[fidx][1] += self.pvx[idx];
+                        self.fluid_vy[fidx][1] += self.pvy[idx];
                     }
                     ParticleKind::Lava => {
                         let cf = self.cell_flags[fidx];
@@ -476,6 +536,19 @@ impl ElementalFields {
                         }
                         self.cell_flags[fidx] = cf | F_LAVA | F_TRACKED;
                         self.lava_density[fidx] = self.lava_density[fidx].saturating_add(1);
+                        self.fluid_vx[fidx][2] += self.pvx[idx];
+                        self.fluid_vy[fidx][2] += self.pvy[idx];
+                    }
+                    ParticleKind::Oil => {
+                        has_oil = true;
+                        let cf = self.cell_flags[fidx];
+                        if (cf & F_TRACKED) == 0 {
+                            self.active_fidxs.push(fidx as u16);
+                        }
+                        self.cell_flags[fidx] = cf | F_OIL | F_TRACKED;
+                        self.oil_density[fidx] = self.oil_density[fidx].saturating_add(1);
+                        self.fluid_vx[fidx][3] += self.pvx[idx];
+                        self.fluid_vy[fidx][3] += self.pvy[idx];
                     }
                     ParticleKind::Fire => {
                         let cf = self.cell_flags[fidx];
@@ -493,6 +566,14 @@ impl ElementalFields {
                         self.cell_flags[fidx] = cf | F_BLUE | F_TRACKED;
                         self.blue_fire_density[fidx] = self.blue_fire_density[fidx].saturating_add(1);
                     }
+                    ParticleKind::Smoke => {
+                        let cf = self.cell_flags[fidx];
+                        if (cf & F_TRACKED) == 0 {
+                            self.cell_flags[fidx] = cf | F_TRACKED;
+                            self.active_fidxs.push(fidx as u16);
+                        }
+                        self.smoke_density[fidx] = self.smoke_density[fidx].saturating_add(1);
+                    }
                     ParticleKind::IceShard => {
                         let cf = self.cell_flags[fidx];
                         if (cf & F_TRACKED) == 0 {
@@ -503,6 +584,138 @@ impl ElementalFields {
                     _ => {}
                 }
             }
+        }
+
+        // Pass 1.5a: Normalize grid fluid velocity field (O(active_cells)) for PIC/FLIP-lite viscosity
+        if use_dense {
+            let total_cells = FIELD_W * FIELD_H;
+            for fidx in 0..total_cells {
+                let wd = self.water_density[fidx];
+                if wd > 1 {
+                    let inv = 1.0 / (wd as f32);
+                    self.fluid_vx[fidx][0] *= inv;
+                    self.fluid_vy[fidx][0] *= inv;
+                }
+                let ad = self.acid_density[fidx];
+                if ad > 1 {
+                    let inv = 1.0 / (ad as f32);
+                    self.fluid_vx[fidx][1] *= inv;
+                    self.fluid_vy[fidx][1] *= inv;
+                }
+                let ld = self.lava_density[fidx];
+                if ld > 1 {
+                    let inv = 1.0 / (ld as f32);
+                    self.fluid_vx[fidx][2] *= inv;
+                    self.fluid_vy[fidx][2] *= inv;
+                }
+                let od = self.oil_density[fidx];
+                if od > 1 {
+                    let inv = 1.0 / (od as f32);
+                    self.fluid_vx[fidx][3] *= inv;
+                    self.fluid_vy[fidx][3] *= inv;
+                }
+            }
+        } else {
+            for &fidx_u16 in &self.active_fidxs {
+                let fidx = fidx_u16 as usize;
+                let wd = self.water_density[fidx];
+                if wd > 1 {
+                    let inv = 1.0 / (wd as f32);
+                    self.fluid_vx[fidx][0] *= inv;
+                    self.fluid_vy[fidx][0] *= inv;
+                }
+                let ad = self.acid_density[fidx];
+                if ad > 1 {
+                    let inv = 1.0 / (ad as f32);
+                    self.fluid_vx[fidx][1] *= inv;
+                    self.fluid_vy[fidx][1] *= inv;
+                }
+                let ld = self.lava_density[fidx];
+                if ld > 1 {
+                    let inv = 1.0 / (ld as f32);
+                    self.fluid_vx[fidx][2] *= inv;
+                    self.fluid_vy[fidx][2] *= inv;
+                }
+                let od = self.oil_density[fidx];
+                if od > 1 {
+                    let inv = 1.0 / (od as f32);
+                    self.fluid_vx[fidx][3] *= inv;
+                    self.fluid_vy[fidx][3] *= inv;
+                }
+            }
+        }
+
+        // Pass 1.5b: Connected-puddle Oil chain detonation when ignited by Fire / BlueFire / Lava / High Heat
+        if has_oil {
+            let mut queue = [(0usize, 0usize); 256];
+            let check_len = if use_dense { FIELD_W * FIELD_H } else { self.active_fidxs.len() };
+            for k in 0..check_len {
+                let s_fidx = if use_dense { k } else { self.active_fidxs[k] as usize };
+                if self.oil_density[s_fidx] == 0 {
+                    continue;
+                }
+                let cf = self.cell_flags[s_fidx];
+                if (cf & F_OIL_IGNITE) != 0 {
+                    continue;
+                }
+                let has_spark = (cf & (F_FIRE | F_BLUE | F_LAVA)) != 0 || self.temp[s_fidx] >= 350.0;
+                if !has_spark {
+                    continue;
+                }
+                let sx = s_fidx % FIELD_W;
+                let sy = s_fidx / FIELD_W;
+                self.cell_flags[s_fidx] |= F_OIL_IGNITE;
+                queue[0] = (sx, sy);
+                let mut q_head = 0usize;
+                let mut q_tail = 1usize;
+                let mut sum_x = 0.0_f32;
+                let mut sum_y = 0.0_f32;
+                let mut cnt = 0.0_f32;
+                while q_head < q_tail {
+                    let (cx, cy) = queue[q_head];
+                    q_head += 1;
+                    let cidx = cy * FIELD_W + cx;
+                    let wx_c = (cx as f32 + 0.5) * FIELD_CELL;
+                    let wy_c = (cy as f32 + 0.5) * FIELD_CELL;
+                    sum_x += wx_c;
+                    sum_y += wy_c;
+                    cnt += 1.0;
+                    self.temp[cidx] = self.temp[cidx].max(650.0);
+                    self.pressure[cidx] = (self.pressure[cidx] + 220.0).min(500.0);
+                    for dy in -1isize..=1 {
+                        for dx in -1isize..=1 {
+                            if dx == 0 && dy == 0 {
+                                continue;
+                            }
+                            let nx = cx as isize + dx;
+                            let ny = cy as isize + dy;
+                            if nx < 0 || ny < 0 || nx >= FIELD_W as isize || ny >= FIELD_H as isize {
+                                continue;
+                            }
+                            let nux = nx as usize;
+                            let nuy = ny as usize;
+                            let nidx = nuy * FIELD_W + nux;
+                            if self.oil_density[nidx] > 0 && (self.cell_flags[nidx] & F_OIL_IGNITE) == 0 {
+                                self.cell_flags[nidx] |= F_OIL_IGNITE;
+                                if q_tail < queue.len() {
+                                    queue[q_tail] = (nux, nuy);
+                                    q_tail += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                if cnt > 0.0 {
+                    self.oil_explosions.push((sum_x / cnt, sum_y / cnt, -1));
+                }
+            }
+        }
+
+        #[inline(always)]
+        fn cell_solid_at_gy(terrain: &TerrainGrid, fx: usize, gy: usize) -> bool {
+            let gx = (fx * 5 + 2).min(GRID_W - 1);
+            let gyc = gy.min(GRID_H - 1);
+            terrain.cells[gyc * GRID_W + gx] != Material::Empty
         }
 
         let mut i = 0;
@@ -577,16 +790,47 @@ impl ElementalFields {
                             terrain.set(gx, gy, Material::Stone);
                         }
                         kind = ParticleKind::Steam;
-                        vy = -110.0;
-                        life = 1.6;
-                        self.steam[fidx] = (self.steam[fidx] + 1.0).min(3.0);
+                        vy = -120.0;
+                        life = 1.7;
+                        self.steam[fidx] = (self.steam[fidx] + 1.1).min(3.0);
+                    }
+                }
+                ParticleKind::Lava => {
+                    if self.temp[fidx] < 900.0 { self.temp[fidx] = 900.0; }
+                    if (cflags & F_WATER) != 0 {
+                        let gx = (x / CELL_SIZE) as usize;
+                        let gy = (y / CELL_SIZE) as usize;
+                        if gx < GRID_W && gy < GRID_H && terrain.get(gx, gy) == Material::Empty {
+                            terrain.set(gx, gy, Material::Stone);
+                        }
+                        kind = ParticleKind::Steam;
+                        vy = -135.0;
+                        life = 1.8;
+                        self.steam[fidx] = (self.steam[fidx] + 1.2).min(3.0);
+                        self.spawn_scratch.push(Particle {
+                            x,
+                            y: (y - 6.0).max(4.0),
+                            vx: -vx * 0.35 + if (i & 1) == 0 { 55.0 } else { -55.0 },
+                            vy: -145.0,
+                            life: 1.7,
+                            max_life: 1.7,
+                            kind: ParticleKind::Steam,
+                            owner,
+                        });
+                    }
+                }
+                ParticleKind::Oil => {
+                    if (cflags & F_OIL_IGNITE) != 0 {
+                        kind = ParticleKind::Fire;
+                        let spread = if (i & 1) == 0 { 1.0 } else { -1.0 };
+                        vx = vx * 0.4 + spread * (110.0 + ((i % 7) as f32) * 24.0);
+                        vy = -175.0 - ((i % 5) as f32) * 32.0;
+                        life = 1.35;
+                        self.temp[fidx] = self.temp[fidx].max(650.0);
                     }
                 }
                 ParticleKind::IceShard => {
                     if self.temp[fidx] > -35.0 { self.temp[fidx] = -35.0; }
-                }
-                ParticleKind::Lava => {
-                    if self.temp[fidx] < 900.0 { self.temp[fidx] = 900.0; }
                 }
                 ParticleKind::Steam => {
                     self.steam[fidx] = (self.steam[fidx] + 0.25 * dt).min(3.0);
@@ -602,28 +846,99 @@ impl ElementalFields {
             vx = (vx + wx_f * wind_k * dt) * drag;
             vy = (vy + (grav + wy_f * wind_k) * dt) * drag;
 
-            // True 4-neighbor pressure gradient for ALL 3 fluids (Water, Acid, Lava) -> puddles & flow!
-            if ki <= 2 {
+            // PIC/FLIP-lite viscosity/cohesion + multi-neighbor pressure + upward incompressibility for ALL 4 liquids
+            if ki < 4 {
                 let grid: &[u16] = match ki {
                     0 => &self.water_density,
                     1 => &self.acid_density,
-                    _ => &self.lava_density,
+                    2 => &self.lava_density,
+                    _ => &self.oil_density,
                 };
                 let cur_d = grid[fidx];
                 if cur_d >= 2 {
-                    let left_d = if fx > 0 { grid[fidx - 1] } else { cur_d + 4 };
-                    let right_d = if fx + 1 < FIELD_W { grid[fidx + 1] } else { cur_d + 4 };
-                    let up_d = if fy > 0 { grid[fidx - FIELD_W] } else { cur_d };
-                    let down_d = if fy + 1 < FIELD_H { grid[fidx + FIELD_W] } else { cur_d + 4 };
-                    let p_strength = if ki == 2 { 190.0 } else { 320.0 };
-                    let grad_x = (left_d as f32 - right_d as f32).clamp(-8.0, 8.0);
-                    vx += grad_x * p_strength * 0.25 * dt;
-                    if left_d == right_d && cur_d >= 3 {
-                        vx += if (i & 1) == 0 { 95.0 } else { -95.0 } * dt;
+                    // Velocity cohesion / rheology from Eulerian fluid velocity grid
+                    let avg_vx = self.fluid_vx[fidx][ki];
+                    let avg_vy = self.fluid_vy[fidx][ki];
+                    let visc = VISC_LUT[ki];
+                    vx += (avg_vx - vx) * visc;
+                    vy += (avg_vy - vy) * visc;
+
+                    // Multi-neighbor pressure gradient (4 cardinal + 2 far-horizontal + 2 lower diagonals + wall check)
+                    let gy_p = ((y * 0.25) as usize).min(GRID_H - 1);
+                    let wall_p = cur_d + 5;
+                    let left_solid = fx == 0 || cell_solid_at_gy(terrain, fx - 1, gy_p);
+                    let right_solid = fx + 1 >= FIELD_W || cell_solid_at_gy(terrain, fx + 1, gy_p);
+                    let up_solid = fy == 0 || cell_solid_at_gy(terrain, fx, gy_p.saturating_sub(3));
+                    let down_solid = fy + 1 >= FIELD_H || cell_solid_at_gy(terrain, fx, (gy_p + 2).min(GRID_H - 1));
+
+                    let left_d = if left_solid { wall_p } else { grid[fidx - 1] };
+                    let right_d = if right_solid { wall_p } else { grid[fidx + 1] };
+                    let up_d = if up_solid { wall_p } else { grid[fidx - FIELD_W] };
+                    let down_d = if down_solid { wall_p } else { grid[fidx + FIELD_W] };
+
+                    let far_l = if fx >= 2 && !left_solid && !cell_solid_at_gy(terrain, fx - 2, gy_p) {
+                        grid[fidx - 2]
+                    } else {
+                        left_d
+                    };
+                    let far_r = if fx + 2 < FIELD_W && !right_solid && !cell_solid_at_gy(terrain, fx + 2, gy_p) {
+                        grid[fidx + 2]
+                    } else {
+                        right_d
+                    };
+                    let gy_below = (gy_p + 4).min(GRID_H - 1);
+                    let (dl_d, dr_d) = if fy + 1 < FIELD_H {
+                        let dl = if fx > 0 && !cell_solid_at_gy(terrain, fx - 1, gy_below) {
+                            grid[fidx + FIELD_W - 1]
+                        } else {
+                            wall_p
+                        };
+                        let dr = if fx + 1 < FIELD_W && !cell_solid_at_gy(terrain, fx + 1, gy_below) {
+                            grid[fidx + FIELD_W + 1]
+                        } else {
+                            wall_p
+                        };
+                        (dl, dr)
+                    } else {
+                        (wall_p, wall_p)
+                    };
+
+                    let p_str = P_STRENGTH_LUT[ki];
+                    let grad_x = (left_d as f32 - right_d as f32)
+                        + 0.35 * (far_l as f32 - far_r as f32)
+                        + 0.35 * (dl_d as f32 - dr_d as f32);
+                    vx += grad_x.clamp(-14.0, 14.0) * p_str * 0.25 * dt;
+
+                    // Multi-lane sub-cell repulsion when symmetric so coincident droplets spread cleanly
+                    if left_d == right_d {
+                        let lane = ((i % 7) as f32 - 3.0) * 0.35;
+                        let push_dir = if lane != 0.0 {
+                            lane
+                        } else if (i & 1) == 0 {
+                            0.55
+                        } else {
+                            -0.55
+                        };
+                        vx += push_dir * p_str * 0.45 * dt;
                     }
-                    if down_d > cur_d + 2 && up_d < cur_d {
-                        vy -= 120.0 * dt;
+
+                    // Upward incompressibility from overfilled cells on floors/pools
+                    if cur_d >= 3 && (down_solid || down_d >= 2) && up_d < cur_d {
+                        let excess = (cur_d - 2).min(8) as f32;
+                        vy -= excess * INCOMP_LUT[ki] * dt;
+                    } else if down_d > cur_d + 1 && up_d < cur_d {
+                        vy -= (down_d - cur_d).min(6) as f32 * INCOMP_LUT[ki] * 0.65 * dt;
                     }
+                }
+            } else if ki == 7 {
+                // Smoke lateral billow dispersion
+                let sd = self.smoke_density[fidx];
+                if sd >= 3 {
+                    let ld = if fx > 0 { self.smoke_density[fidx - 1] } else { sd + 2 };
+                    let rd = if fx + 1 < FIELD_W { self.smoke_density[fidx + 1] } else { sd + 2 };
+                    vx += ((ld as f32 - rd as f32).clamp(-6.0, 6.0) * 18.0
+                        + if (i & 1) == 0 { 22.0 } else { -22.0 })
+                        * dt;
                 }
             }
 
@@ -633,7 +948,9 @@ impl ElementalFields {
             if terrain.is_solid_world(nx, ny) {
                 match kind {
                     ParticleKind::Acid => {
-                        terrain.corrode_area(nx, ny, 8.0);
+                        if vx * vx + vy * vy > 9000.0 || ((i + self.step_seq as usize) & 3) == 0 {
+                            terrain.corrode_area(nx, ny, 8.0);
+                        }
                         if !terrain.is_solid_world(nx, y) {
                             x = nx;
                             vy = 0.0;
@@ -650,16 +967,31 @@ impl ElementalFields {
                         vx *= 0.5;
                         vy = -vy.abs() * 0.3;
                     }
-                    ParticleKind::Water | ParticleKind::Lava => {
+                    ParticleKind::Water | ParticleKind::Lava | ParticleKind::Oil => {
                         if !terrain.is_solid_world(nx, y) {
                             x = nx;
                             vy = 0.0;
+                            if kind == ParticleKind::Oil {
+                                vx *= 0.94;
+                            }
                         } else if !terrain.is_solid_world(x, ny) {
                             y = ny;
                             vx = -vx * 0.35;
                         } else {
-                            vx = if (i & 1) == 0 { 45.0 } else { -45.0 };
+                            vx = if (i & 1) == 0 { 48.0 } else { -48.0 };
                             vy = 0.0;
+                        }
+                    }
+                    ParticleKind::Smoke | ParticleKind::Steam => {
+                        if !terrain.is_solid_world(nx, y) {
+                            x = nx;
+                            vy = -vy * 0.25;
+                        } else if !terrain.is_solid_world(x, ny) {
+                            y = ny;
+                            vx = -vx * 0.35;
+                        } else {
+                            vx *= -0.35;
+                            vy *= -0.25;
                         }
                     }
                     _ => {
@@ -678,6 +1010,7 @@ impl ElementalFields {
                     ParticleKind::Water
                         | ParticleKind::Acid
                         | ParticleKind::Lava
+                        | ParticleKind::Oil
                         | ParticleKind::Fire
                         | ParticleKind::BlueFire
                         | ParticleKind::IceShard
@@ -694,6 +1027,7 @@ impl ElementalFields {
                             match kind {
                                 ParticleKind::Acid => dome_hits[di] |= DOME_HIT_ACID,
                                 ParticleKind::Lava => dome_hits[di] |= DOME_HIT_LAVA,
+                                ParticleKind::Oil => dome_hits[di] |= DOME_HIT_OIL,
                                 ParticleKind::Fire => dome_hits[di] |= DOME_HIT_FIRE,
                                 ParticleKind::BlueFire => dome_hits[di] |= DOME_HIT_BFIRE,
                                 _ => {}
@@ -732,6 +1066,114 @@ impl ElementalFields {
             let sp = self.spawn_scratch[k];
             self.spawn_particle(sp.x, sp.y, sp.vx, sp.vy, sp.life, sp.kind, sp.owner);
         }
+    }
+
+    /// Ignites any Oil puddle connected to `(wx, wy)` (used by Lightning & instant spark triggers).
+    /// Zero heap allocation; converts connected Oil particles into Fire and records shockwave centroid.
+    pub fn ignite_oil_at(&mut self, wx: f32, wy: f32, owner: i8) -> bool {
+        let n = self.px.len();
+        if n == 0 {
+            return false;
+        }
+        let r2 = 52.0 * 52.0;
+        let mut seed_cell = None;
+        for i in 0..n {
+            if self.pkind[i] == ParticleKind::Oil {
+                let dx = self.px[i] - wx;
+                let dy = self.py[i] - wy;
+                if dx * dx + dy * dy <= r2 {
+                    seed_cell = Some(Self::field_coords(self.px[i], self.py[i]));
+                    break;
+                }
+            }
+        }
+        let Some((sx, sy)) = seed_cell else {
+            return false;
+        };
+
+        self.current_stamp = self.current_stamp.wrapping_add(2);
+        if self.current_stamp <= 2 {
+            self.visited_stamp.fill(0);
+            self.current_stamp = 3;
+        }
+        let oil_stamp = self.current_stamp - 1;
+        let ign_stamp = self.current_stamp;
+
+        for i in 0..n {
+            if self.pkind[i] == ParticleKind::Oil {
+                let (fx, fy) = Self::field_coords(self.px[i], self.py[i]);
+                self.visited_stamp[fy * FIELD_W + fx] = oil_stamp;
+            }
+        }
+
+        let mut queue = [(0usize, 0usize); 256];
+        let sidx = sy * FIELD_W + sx;
+        self.visited_stamp[sidx] = ign_stamp;
+        queue[0] = (sx, sy);
+        let mut q_head = 0usize;
+        let mut q_tail = 1usize;
+        let mut sum_x = 0.0_f32;
+        let mut sum_y = 0.0_f32;
+        let mut cnt = 0.0_f32;
+
+        while q_head < q_tail {
+            let (cx, cy) = queue[q_head];
+            q_head += 1;
+            let cidx = cy * FIELD_W + cx;
+            sum_x += (cx as f32 + 0.5) * FIELD_CELL;
+            sum_y += (cy as f32 + 0.5) * FIELD_CELL;
+            cnt += 1.0;
+            self.temp[cidx] = self.temp[cidx].max(650.0);
+            self.pressure[cidx] = (self.pressure[cidx] + 220.0).min(500.0);
+
+            for dy in -1isize..=1 {
+                for dx in -1isize..=1 {
+                    if dx == 0 && dy == 0 {
+                        continue;
+                    }
+                    let nx = cx as isize + dx;
+                    let ny = cy as isize + dy;
+                    if nx < 0 || ny < 0 || nx >= FIELD_W as isize || ny >= FIELD_H as isize {
+                        continue;
+                    }
+                    let nux = nx as usize;
+                    let nuy = ny as usize;
+                    let nidx = nuy * FIELD_W + nux;
+                    if self.visited_stamp[nidx] == oil_stamp {
+                        self.visited_stamp[nidx] = ign_stamp;
+                        if q_tail < queue.len() {
+                            queue[q_tail] = (nux, nuy);
+                            q_tail += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        let cx_w = if cnt > 0.0 { sum_x / cnt } else { wx };
+        let cy_w = if cnt > 0.0 { sum_y / cnt } else { wy };
+        let mut ignited = false;
+        for i in 0..n {
+            if self.pkind[i] == ParticleKind::Oil {
+                let (fx, fy) = Self::field_coords(self.px[i], self.py[i]);
+                if self.visited_stamp[fy * FIELD_W + fx] == ign_stamp {
+                    ignited = true;
+                    self.pkind[i] = ParticleKind::Fire;
+                    let spread = if (i & 1) == 0 { 1.0 } else { -1.0 };
+                    self.pvx[i] = self.pvx[i] * 0.4 + spread * (110.0 + ((i % 7) as f32) * 24.0);
+                    self.pvy[i] = -175.0 - ((i % 5) as f32) * 32.0;
+                    self.plife[i] = 1.35;
+                    self.pmax_life[i] = 1.35;
+                    if owner >= 0 {
+                        self.powner[i] = owner;
+                    }
+                }
+            }
+        }
+        if ignited {
+            self.oil_explosions.push((cx_w, cy_w, owner));
+        }
+        ignited
     }
 
     /// Conducts lightning across connected Water cells and Metal terrain cells via stamped BFS.

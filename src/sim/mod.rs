@@ -10,8 +10,8 @@ pub use entities::{
 };
 pub use fields::{
     ElementalFields, LightningArc, Particle, ParticleKind, ShieldDome, TimeOfDay, Weather,
-    DOME_HIT_ACID, DOME_HIT_BFIRE, DOME_HIT_FIRE, DOME_HIT_LAVA, FIELD_CELL, FIELD_H, FIELD_W,
-    MAX_PARTICLES,
+    DOME_HIT_ACID, DOME_HIT_BFIRE, DOME_HIT_FIRE, DOME_HIT_LAVA, DOME_HIT_OIL, FIELD_CELL, FIELD_H,
+    FIELD_W, MAX_PARTICLES,
 };
 pub use spells::{
     BeamEvent, ClashFlash, CombatEvent, DelayedSegment, MandalaEvent, Projectile, ProjectileKind,
@@ -502,6 +502,60 @@ impl SimState {
         target.hp - before
     }
 
+    fn process_oil_explosions(&mut self) {
+        if self.fields.oil_explosions.is_empty() {
+            return;
+        }
+        let n_exp = self.fields.oil_explosions.len();
+        for idx in 0..n_exp {
+            let (ex, ey, owner) = self.fields.oil_explosions[idx];
+            self.fields.add_wind_impulse(ex, ey, 165.0, 0.0, -140.0, 260.0);
+            self.fields.add_heat(ex, ey, 145.0, 680.0);
+            let att = if owner >= 0 { Some(owner as usize) } else { None };
+            let r2 = 135.0 * 135.0;
+            let mut hit_ids = [usize::MAX; 4];
+            let mut hit_n = 0usize;
+            for m in &mut self.mages {
+                if !m.alive {
+                    continue;
+                }
+                let dx = m.x - ex;
+                let dy = m.y - ey;
+                let d2 = dx * dx + dy * dy;
+                if d2 <= r2 {
+                    let d = d2.sqrt().max(1.0);
+                    let kb = if m.statuses.shield_hp > 0.0 { 0.35 } else { 1.0 };
+                    m.vx += (dx / d) * 380.0 * kb;
+                    m.vy += (dy / d) * 240.0 * kb - 160.0 * kb;
+                    m.last_knockback_time = self.time;
+                    if m.statuses.shield_hp <= 0.0 && m.statuses.cleanse_immunity <= 0.0 {
+                        m.statuses.burning = m.statuses.burning.max(3.5);
+                        m.statuses.oiled = 0.0;
+                    }
+                    if hit_n < 4 {
+                        hit_ids[hit_n] = m.id;
+                        hit_n += 1;
+                    }
+                }
+            }
+            for &tid in &hit_ids[..hit_n] {
+                self.apply_damage(tid, att, 16.0);
+            }
+            if self.record_visual_events {
+                self.clash_flashes.push(ClashFlash {
+                    x: ex,
+                    y: ey,
+                    radius: 78.0,
+                    color: [1.0, 0.45, 0.08],
+                    life: 0.30,
+                });
+                self.push_popup(ex, ey - 32.0, "OIL BLAST!", [1.0, 0.48, 0.10], 1.15);
+            }
+            self.add_shake(7.0);
+        }
+        self.fields.oil_explosions.clear();
+    }
+
     pub fn trigger_lightning_strike(
         &mut self,
         x: f32,
@@ -510,6 +564,12 @@ impl SimState {
         attacker_id: Option<usize>,
     ) -> usize {
         let nodes = self.fields.conduct_lightning(x, y, &self.terrain, 64);
+        let owner_i8 = attacker_id.map(|id| id as i8).unwrap_or(-1);
+        self.fields.ignite_oil_at(x, y, owner_i8);
+        for &(nx, ny) in &nodes {
+            self.fields.ignite_oil_at(nx, ny, owner_i8);
+        }
+        self.process_oil_explosions();
         let mut hit_count = 0;
         let mut hits: Vec<(usize, f32)> = Vec::new();
 
@@ -675,6 +735,7 @@ impl SimState {
             &domes[..dome_count],
             &mut dome_hits[..dome_count],
         );
+        self.process_oil_explosions();
         let mut mage_dome_hits = [0u8; 4];
         for di in 0..dome_count {
             let mid = dome_mage_map[di];
@@ -868,10 +929,11 @@ impl SimState {
                     if speed > 320.0 {
                         self.terrain.carve_crater(nx, ny, b.radius * 1.35, 48, &mut debris);
                         if b.is_magma {
-                            for k in 0..16 {
-                                let ang = (k as f32) * std::f32::consts::TAU / 16.0;
+                            for k in 0..32 {
+                                let ang = (k as f32) * std::f32::consts::TAU / 32.0;
+                                let spd = 135.0 + (k % 3) as f32 * 45.0;
                                 self.fields.spawn_particle(
-                                    nx, ny, ang.cos() * 190.0, ang.sin() * 170.0 - 95.0,
+                                    nx, ny, ang.cos() * spd, ang.sin() * spd * 0.85 - 95.0,
                                     10.0, ParticleKind::Lava, b.owner as i8,
                                 );
                             }
@@ -1116,6 +1178,7 @@ impl SimState {
             let water_d = self.fields.water_density[fidx];
             let acid_d = self.fields.acid_density[fidx];
             let lava_d = self.fields.lava_density[fidx];
+            let oil_d = self.fields.oil_density[fidx];
             let fire_d = self.fields.fire_density[fidx];
             let bfire_d = self.fields.blue_fire_density[fidx];
             let wet_here = water_d > 0;
@@ -1144,8 +1207,8 @@ impl SimState {
             m.steer_cursor_toward_clamped(inp.aim_target_x, inp.aim_target_y, FIXED_DT, max_cursor_y);
 
             if m.statuses.shield_hp > 0.0 {
-                // Physical Shield blocks Wet/Burning/Frozen/Corroded and absorbs environmental hazards first:
-                // 0.0x for Water, 0.6x for Fire/BlueFire/Lava, 1.4x for Acid (shield counter).
+                // Physical Shield blocks Wet/Burning/Frozen/Corroded/Oiled and absorbs environmental hazards first:
+                // 0.0x for Water/Oil, 0.6x for Fire/BlueFire/Lava, 1.4x for Acid (shield counter).
                 if acid_d > 0 || (dome_hit & DOME_HIT_ACID) != 0 {
                     m.statuses.shield_hp = (m.statuses.shield_hp - (18.0 * 1.4) * FIXED_DT).max(0.0);
                 }
@@ -1161,6 +1224,9 @@ impl SimState {
                 if wet_here && m.statuses.cleanse_immunity <= 0.0 {
                     m.statuses.wet = m.statuses.wet.max(3.5);
                     m.statuses.burning = 0.0;
+                }
+                if oil_d > 0 && m.statuses.cleanse_immunity <= 0.0 {
+                    m.statuses.oiled = m.statuses.oiled.max(0.75);
                 }
                 if acid_d > 0 {
                     dot_damage.push((idx, m.last_hit_by, 18.0 * FIXED_DT));
@@ -1191,6 +1257,9 @@ impl SimState {
                 }
             }
             if m.statuses.burning > 0.0 {
+                if m.statuses.oiled > 0.0 {
+                    m.statuses.burning = m.statuses.burning.max(4.0);
+                }
                 dot_damage.push((idx, m.last_hit_by, 14.0 * FIXED_DT));
             }
             if m.y > self.void_level_y {
@@ -1206,6 +1275,10 @@ impl SimState {
             };
             if water_d >= 3 {
                 speed_mult *= 0.82;
+            }
+            let in_oil = oil_d > 0 || m.statuses.oiled > 0.0;
+            if in_oil {
+                speed_mult *= 0.48;
             }
             let accel = if m.grounded {
                 if m.on_ice { 700.0 } else { 2200.0 }
@@ -1225,7 +1298,8 @@ impl SimState {
             }
 
             if inp.jump && m.jumps_left > 0 && m.statuses.frozen <= 0.0 {
-                m.vy = -490.0;
+                let jump_mult = if in_oil { 0.60 } else { 1.0 };
+                m.vy = -490.0 * jump_mult;
                 m.grounded = false;
                 m.jumps_left -= 1;
             }
@@ -1439,7 +1513,7 @@ impl SimState {
                 ParticleKind::Lava | ParticleKind::IceShard => 11.5,
                 ParticleKind::Fire | ParticleKind::Acid => 10.0,
                 ParticleKind::Debris => 9.0,
-                ParticleKind::Water => 7.5,
+                ParticleKind::Water | ParticleKind::Oil => 7.5,
                 _ => 5.0,
             };
             let dealt = self.apply_damage(tid, Some(oid), dmg);
@@ -1455,6 +1529,7 @@ impl SimState {
                 if m.statuses.shield_hp <= 0.0 && m.statuses.cleanse_immunity <= 0.0 {
                     match kind {
                         ParticleKind::Water => m.statuses.wet = m.statuses.wet.max(4.0),
+                        ParticleKind::Oil => m.statuses.oiled = m.statuses.oiled.max(3.5),
                         ParticleKind::IceShard => {
                             m.statuses.chilled = m.statuses.chilled.max(3.0);
                             m.statuses.frozen = m.statuses.frozen.max(0.45);
@@ -2410,5 +2485,121 @@ x: 1000.0, y: 700.0, vx: 200.0, vy: 0.0, radius: 18.0, mass: 2.0,
             sim.zones[0].barrier_hp < dome_hp_before_rock,
             "BarrierDome must lose HP when deflecting TerrainChunk"
         );
+    }
+
+    #[test]
+    fn test_continuous_fluid_physics_oil_ignition_and_lava_water_stone() {
+        // 1. Flat puddle spreading: Water spreads significantly wider than viscous Lava
+        let mut sim = SimState::new(3501, ArenaMode::Sandbox, Biome::GrandMageSpire);
+        sim.terrain.cells.fill(Material::Empty);
+        sim.terrain.fill_rect(50, 300, 750, 320, Material::Stone);
+        sim.fields.clear_particles();
+        for _ in 0..32 {
+            sim.fields.spawn_particle(1000.0, 1185.0, 0.0, 0.0, 12.0, ParticleKind::Water, -1);
+            sim.fields.spawn_particle(2000.0, 1185.0, 0.0, 0.0, 12.0, ParticleKind::Lava, -1);
+        }
+        for _ in 0..36 {
+            sim.step();
+        }
+        let (mut min_w, mut max_w) = (f32::MAX, f32::MIN);
+        let (mut min_l, mut max_l) = (f32::MAX, f32::MIN);
+        for i in 0..sim.fields.particle_count() {
+            match sim.fields.pkind[i] {
+                ParticleKind::Water => {
+                    min_w = min_w.min(sim.fields.px[i]);
+                    max_w = max_w.max(sim.fields.px[i]);
+                }
+                ParticleKind::Lava => {
+                    min_l = min_l.min(sim.fields.px[i]);
+                    max_l = max_l.max(sim.fields.px[i]);
+                }
+                _ => {}
+            }
+        }
+        let span_w = max_w - min_w;
+        let span_l = max_l - min_l;
+        assert!(span_w > 40.0, "Water must spread into wide flat puddle, got span_w={span_w:.1}");
+        assert!(span_w > span_l, "Low-viscosity Water ({span_w:.1}) must spread wider than viscous Lava ({span_l:.1})");
+
+        // 2. Oil slows mage movement (0.48x) & jump (0.60x) and triggers chain detonation with Fire!
+        sim.fields.clear_particles();
+        sim.mages[0].x = 1200.0;
+        sim.mages[0].y = 1200.0 - MAGE_RADIUS - 0.1;
+        sim.mages[0].grounded = true;
+        sim.mages[0].vx = 0.0;
+        sim.mages[0].vy = 0.0;
+        sim.mages[0].statuses.shield_hp = 0.0;
+        sim.mages[1].x = 1800.0;
+        sim.mages[1].y = 1200.0 - MAGE_RADIUS - 0.1;
+        sim.mages[1].grounded = true;
+        sim.mages[1].vx = 0.0;
+        sim.mages[1].vy = 0.0;
+        for k in 0..38 {
+            sim.fields.spawn_particle(1180.0 + (k as f32) * 2.5, 1188.0, 0.0, 0.0, 12.0, ParticleKind::Oil, 1);
+        }
+        let mut run_inps = [MageInput::default(); 2];
+        run_inps[0].move_dir = 1;
+        run_inps[0].aim_target_x = 1400.0;
+        run_inps[0].aim_target_y = 1100.0;
+        run_inps[1].move_dir = 1;
+        run_inps[1].aim_target_x = 2000.0;
+        run_inps[1].aim_target_y = 1100.0;
+        // Let oil density populate for 1 tick, then run on flat ground to steady-state speed
+        sim.step();
+        for _ in 0..15 {
+            sim.step_with_inputs(&run_inps);
+        }
+        assert!(sim.mages[0].statuses.oiled > 0.0, "Standing in Oil puddle must apply Oiled status");
+        assert!(
+            (sim.mages[0].vx - 320.0 * 0.48).abs() < 2.0 && sim.mages[0].vx < sim.mages[1].vx * 0.55,
+            "Oiled mage run speed must be slowed (~0.48x): oiled vx={:.1}, normal vx={:.1}",
+            sim.mages[0].vx, sim.mages[1].vx
+        );
+        // Now verify jump impulse dampening (~0.60x)
+        run_inps[0].jump = true;
+        run_inps[1].jump = true;
+        sim.step_with_inputs(&run_inps);
+        assert!(
+            sim.mages[0].vy > sim.mages[1].vy + 100.0,
+            "Oiled mage jump impulse must be dampened (~0.60x): oiled vy={:.1}, normal vy={:.1}",
+            sim.mages[0].vy, sim.mages[1].vy
+        );
+
+        // Chain detonation across connected Oil puddle from a single Fire spark at one edge
+        sim.fields.clear_particles();
+        for k in 0..38 {
+            sim.fields.spawn_particle(1400.0 + (k as f32) * 3.0, 1188.0, 0.0, 0.0, 12.0, ParticleKind::Oil, 0);
+        }
+        sim.fields.spawn_particle(1402.0, 1185.0, 0.0, 0.0, 1.5, ParticleKind::Fire, 0);
+        for _ in 0..4 {
+            sim.step();
+        }
+        let oil_left = sim.fields.pkind.iter().filter(|&&k| k == ParticleKind::Oil).count();
+        let fire_cnt = sim.fields.pkind.iter().filter(|&&k| k == ParticleKind::Fire).count();
+        assert_eq!(oil_left, 0, "Connected Oil puddle must chain-detonate completely on Fire contact");
+        assert!(fire_cnt >= 30, "Detonated Oil puddle must erupt into Fire, got {fire_cnt}");
+
+        // 3. Lava + Water -> solid Material::Stone + Steam cloud
+        sim.fields.clear_particles();
+        for k in 0..10 {
+            sim.fields.spawn_particle(900.0 + (k as f32) * 1.5, 900.0, 0.0, 0.0, 8.0, ParticleKind::Lava, -1);
+            sim.fields.spawn_particle(902.0 + (k as f32) * 1.5, 900.0, 0.0, 0.0, 8.0, ParticleKind::Water, -1);
+        }
+        sim.step();
+        let stone_formed = (0..10).any(|k| sim.terrain.material_at_world(900.0 + (k as f32) * 1.5, 900.0) == Material::Stone);
+        let steam_cnt = sim.fields.pkind.iter().filter(|&&k| k == ParticleKind::Steam).count();
+        assert!(stone_formed, "Lava + Water contact must solidify into Material::Stone");
+        assert!(steam_cnt >= 10, "Lava + Water contact must erupt into a cloud of Steam (got {steam_cnt})");
+
+        // 4. Smoke buoyancy (grav = -35) + wind transport
+        sim.fields.clear_particles();
+        sim.fields.add_wind_impulse(1600.0, 800.0, 140.0, 320.0, 0.0, 0.0);
+        sim.fields.spawn_particle(1600.0, 800.0, 0.0, 0.0, 5.5, ParticleKind::Smoke, 0);
+        for _ in 0..10 {
+            sim.step();
+        }
+        assert_eq!(sim.fields.pkind[0], ParticleKind::Smoke);
+        assert!(sim.fields.py[0] < 800.0, "Smoke must rise buoyantly (y={:.1})", sim.fields.py[0]);
+        assert!(sim.fields.px[0] > 1605.0, "Smoke must drift strongly with wind (x={:.1})", sim.fields.px[0]);
     }
 }

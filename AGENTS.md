@@ -59,6 +59,9 @@ RUSTFLAGS="-C target-cpu=native" cargo build --release
 # Deterministic 40-Match Gauntlet Eval Suite (10 matches per tier T1–T4, 5L+5R)
 ./target/release/runeforge --eval models/best_champion.rfv2
 
+# Seamless v44 (45 runes) -> v45 (69 runes) checkpoint weight migration (preserves SimTime & all 4 agents + HoF)
+./target/release/runeforge --migrate-v44 models/legend_v341_82d.rfv2 models/legend_v350_migrated.rfv2
+
 # Launch Dark Arcane GUI (press V for AI Vision Inspector)
 ./target/release/runeforge
 ```

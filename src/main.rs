@@ -5,7 +5,7 @@ use clap::Parser;
 use runeforge::bench::{run_benchmarks, BenchConfig};
 use runeforge::render::run_app;
 use runeforge::rl::{
-    find_best_checkpoint_in_dir, resolve_model_path, run_cli_eval, run_cli_training,
+    find_best_checkpoint_in_dir, resolve_model_path, run_cli_eval, run_cli_migrate_v44, run_cli_training,
     CliTrainConfig, SenseiSetting, SenseiTier, TrainMode,
 };
 use std::path::PathBuf;
@@ -17,6 +17,10 @@ use std::path::PathBuf;
     about = "RuneForge v3.5.0: Continuous Fluids, 2D Deep RL Mage Arena with Structured Encoders, Discrete Polar Aim, HL-Gauss Critic & 69-Rune Live Weaving"
 )]
 struct Cli {
+    /// Migrate a v44 (45-rune) checkpoint to v45 (69-rune) preserving all weights & SimTime
+    #[arg(long = "migrate-v44", num_args = 2, value_names = ["SRC_V44", "DST_V45"])]
+    migrate_v44: Option<Vec<String>>,
+
     /// Run reproducible headless benchmarks instead of launching the GUI
     #[arg(long)]
     bench: bool,
@@ -96,7 +100,14 @@ struct Cli {
 
 fn main() {
     let cli = Cli::parse();
-    if cli.bench {
+    if let Some(ref paths) = cli.migrate_v44 {
+        let src = resolve_model_path(&paths[0]);
+        let dst = resolve_model_path(&paths[1]);
+        if let Err(err) = run_cli_migrate_v44(&src, &dst) {
+            eprintln!("RuneForge migration error: {err}");
+            std::process::exit(1);
+        }
+    } else if cli.bench {
         run_benchmarks(BenchConfig {
             runs: cli.runs.max(1),
             seed: cli.seed,

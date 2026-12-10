@@ -7,12 +7,12 @@ pub mod ppo_v2;
 pub mod spatial;
 
 pub use checkpoint::{
-    find_best_checkpoint_in_dir, load_checkpoint_any, load_playable_snapshot, read_checkpoint_meta,
+    find_best_checkpoint_in_dir, load_checkpoint_any, load_playable_snapshot, migrate_checkpoint_v44_to_v45, read_checkpoint_meta,
     resolve_model_path, save_checkpoint_rfv2, scan_checkpoints_dir, AdamStateData, CheckpointKind,
-    CheckpointMeta, CheckpointPayload, FullLeaguePayload, SingleModelPayload,
+    CheckpointMeta, CheckpointPayload, FullLeaguePayload, MigrationReport, SingleModelPayload,
     format_sim_time, format_sim_time_long, CHECKPOINT_VERSION_V21, CHECKPOINT_VERSION_V3,
 };
-pub use cli_train::{run_cli_eval, run_cli_training, CliTrainConfig};
+pub use cli_train::{run_cli_eval, run_cli_migrate_v44, run_cli_training, CliTrainConfig};
 pub use league::{
     scan_models_dir, sensei_action, sensei_action_tier, CurriculumOverride, EvalReport, FighterController, HallOfFameEntry, SenseiSetting, SenseiTier, LEAGUE_SIZE, TrainStepProfile,
     LeagueAgent, LeagueManager, LiveTournament, ModelSnapshot, TournamentMatch, TrainMetricPoint,
@@ -25,7 +25,7 @@ pub use obs::{
     OBS_RAY_MAX_DIST, PRIV_CRITIC_DIM,
 };
 pub use ppo_v2::{
-    compute_gae_segment, is_directional_cast, softmax_masked_43, softmax_masked_47, BcSampleV2,
+    compute_gae_segment, is_directional_cast, migrate_policy_v44_to_v45, softmax_masked_43, softmax_masked_47, BcSampleV2,
     Bo3SeriesState, SampledStepV2, SpatialGRUActorCritic, TransitionV2, CHECKPOINT_VERSION_V2,
     CRITIC_DIM_V2, GRU_DIM_V2,
 };
@@ -1999,4 +1999,275 @@ mod tests {
         // 2. Finite-difference gradient check with f64 loss accumulation on v45 (70 vocab / 72 act)
         debug_verify_finite_diff_gradients().expect("v45 finite-diff gradient check failed");
     }
+
+    #[test]
+    fn test_migrate_v44_to_v45_preserves_old_logits_and_metadata() {
+        use crate::rl::ppo_v2::{
+            AIM_HIDDEN_DIM, ACTOR_GRU_DIM, BUF_POOL_DIM, BUF_TOKEN_DIM, OLD_V44_ACTION_COUNT,
+            OLD_V44_RUNE_COUNT, OLD_V44_VOCAB_SIZE,
+        };
+        use crate::runes::Rune;
+        use crate::sim::{ArenaMode, Biome, SimState, WORLD_W};
+        use rand::SeedableRng;
+        use rand_xoshiro::Xoshiro256PlusPlus;
+
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(0xCAFE_BEEF_4445);
+
+        // Build a valid v45 league, then construct a faithful v44 snapshot (45 runes, vocab 46, act 48)
+        let mut league = LeagueManager::new(LEAGUE_SIZE, 99);
+        let mut ref_v45_like_policies = Vec::with_capacity(LEAGUE_SIZE);
+
+        let truncate_to_v44 = |pol: &mut SpatialGRUActorCritic| {
+            pol.version = 44;
+            pol.enc.buf_emb.truncate(OLD_V44_VOCAB_SIZE * BUF_TOKEN_DIM);
+            pol.enc.buf_pool_emb.truncate(OLD_V44_VOCAB_SIZE * BUF_POOL_DIM);
+            pol.critic.enc.buf_emb.truncate(OLD_V44_VOCAB_SIZE * BUF_TOKEN_DIM);
+            pol.critic.enc.buf_pool_emb.truncate(OLD_V44_VOCAB_SIZE * BUF_POOL_DIM);
+            pol.aim_rune_emb.truncate(OLD_V44_ACTION_COUNT * AIM_HIDDEN_DIM);
+            pol.head_rune.out_dim = OLD_V44_ACTION_COUNT;
+            pol.head_rune.w.truncate(OLD_V44_ACTION_COUNT * ACTOR_GRU_DIM);
+            pol.head_rune.b.truncate(OLD_V44_ACTION_COUNT);
+            pol.capture_bc_anchor();
+            pol.reset_adam();
+            // Dirty AdamW moments so migration must explicitly zero them
+            for m in &mut pol.adam_m {
+                *m = 0.123;
+            }
+            for v in &mut pol.adam_v {
+                *v = 0.456;
+            }
+            pol.adam_t = 777;
+            pol.critic.adam_t = 888;
+        };
+
+        for ag in &mut league.agents {
+            ag.rl_cfg.lr = 4.5e-4;
+            ag.elo = 1620.0 + ag.id as f32 * 5.0;
+            // Save a reference copy with identical v44 weights in 0..46 / 0..48 for exact forward comparison
+            ref_v45_like_policies.push(ag.policy.clone());
+            truncate_to_v44(&mut ag.policy);
+        }
+
+        let mut hof_pol = SpatialGRUActorCritic::new(&mut rng);
+        truncate_to_v44(&mut hof_pol);
+        let hof = vec![HallOfFameEntry {
+            generation: 50_000,
+            name: "Vaelor_HoF".to_string(),
+            elo: 1580.0,
+            grimoire: league.agents[0].grimoire.clone(),
+            policy: Some(hof_pol),
+        }];
+
+        let meta_v44 = CheckpointMeta {
+            format_version: 44,
+            kind: CheckpointKind::FullLeague,
+            name: "legend_test_v44".to_string(),
+            description: "Synthetic v44 82d checkpoint".to_string(),
+            saved_at: "2026-12-10 12:00".to_string(),
+            generation: 73_999,
+            total_env_steps: 425_000_000,
+            total_sim_ticks: 426_500_000,
+            sensei_tier: 4,
+            ppo_updates: 73_999,
+            elo: 1635.0,
+            curriculum_max_runes: 16,
+            sensei_pretrained: true,
+            agent_count: LEAGUE_SIZE,
+            grimoire_preview: "Beam -> Earth -> Chain".to_string(),
+            file_path: None,
+            file_size_bytes: 0,
+        };
+        let adam_states: Vec<AdamStateData> = league
+            .agents
+            .iter()
+            .map(|a| a.policy.pack_adam_state())
+            .collect();
+        let payload_v44 = CheckpointPayload::FullLeague(FullLeaguePayload {
+            meta: meta_v44.clone(),
+            agents: league.agents.clone(),
+            adam_states,
+            hall_of_fame: hof,
+            elo_history: vec![(73_999, 1635.0, 1610.0)],
+            weave_totals: [10, 20, 30, 40, 50, 60],
+            rune_usage_totals: vec![7; OLD_V44_RUNE_COUNT],
+            total_live_spell_len: 1000,
+            total_live_casts: 200,
+            bo3_r1_wins: 10,
+            bo3_r1_games: 15,
+            bo3_adapt_wins: 12,
+            bo3_adapt_games: 15,
+            train_history: Vec::new(),
+            train_mode: TrainMode::All,
+            curriculum_override: CurriculumOverride::Auto,
+            global_lr: 3.5e-4,
+            global_entropy_coef: 0.02,
+            last_sensei_winrate: 0.85,
+            sensei_tier: 4,
+        });
+
+        let src_path = std::env::temp_dir().join("runeforge_test_v44_src.rfv2");
+        let dst_path = std::env::temp_dir().join("runeforge_test_v45_dst.rfv2");
+        let _ = std::fs::remove_file(&src_path);
+        let _ = std::fs::remove_file(&dst_path);
+        save_checkpoint_rfv2(&src_path, &meta_v44, &payload_v44).expect("save synthetic v44");
+
+        // Loading v44 directly with load_checkpoint_any must fail with actionable --migrate-v44 hint
+        let err_msg = load_checkpoint_any(&src_path).unwrap_err();
+        assert!(
+            err_msg.contains("--migrate-v44"),
+            "Expected --migrate-v44 hint, got: {err_msg}"
+        );
+
+        // Migrate v44 -> v45
+        let rep = migrate_checkpoint_v44_to_v45(&src_path, &dst_path)
+            .expect("v44 -> v45 migration must succeed");
+        assert_eq!(rep.agent_count, LEAGUE_SIZE);
+        assert_eq!(rep.hof_total, 1);
+        assert_eq!(rep.hof_migrated, 1);
+        assert_eq!(rep.generation, 73_999);
+        assert_eq!(rep.total_sim_ticks, 426_500_000);
+        assert_eq!(rep.sensei_tier, 4);
+        assert_eq!(rep.curriculum_max_runes, 16);
+
+        let loaded = load_checkpoint_any(&dst_path).expect("load migrated v45 checkpoint");
+        let CheckpointPayload::FullLeague(lp) = loaded else {
+            panic!("Expected FullLeaguePayload");
+        };
+        assert_eq!(lp.meta.format_version, CHECKPOINT_VERSION_V2);
+        assert_eq!(lp.meta.total_sim_ticks, 426_500_000);
+        assert_eq!(lp.meta.generation, 73_999);
+        assert_eq!(lp.meta.sensei_tier, 4);
+        assert_eq!(lp.meta.curriculum_max_runes, 16);
+        assert_eq!(lp.rune_usage_totals.len(), Rune::COUNT);
+        assert!(lp.rune_usage_totals[..45].iter().all(|&c| c == 7));
+        assert!(lp.rune_usage_totals[45..].iter().all(|&c| c == 0));
+        assert!(lp.global_lr <= crate::rl::checkpoint::MIGRATE_MAX_LR + 1e-9);
+        assert_eq!(lp.hall_of_fame.len(), 1);
+        assert_eq!(
+            lp.hall_of_fame[0].policy.as_ref().unwrap().version,
+            CHECKPOINT_VERSION_V2
+        );
+
+        for (i, ag) in lp.agents.iter().enumerate() {
+            assert_eq!(ag.policy.version, CHECKPOINT_VERSION_V2);
+            assert!(ag.policy.kl_anchor.is_none());
+            assert!(ag.rl_cfg.lr <= crate::rl::checkpoint::MIGRATE_MAX_LR + 1e-9);
+            assert_eq!(lp.adam_states[i].t, 0);
+            assert_eq!(lp.adam_states[i].critic_t, 0);
+            assert_eq!(lp.adam_states[i].m.len(), ag.policy.param_count());
+            assert!(lp.adam_states[i].m.iter().all(|&x| x == 0.0));
+            assert!(lp.adam_states[i].v.iter().all(|&x| x == 0.0));
+        }
+
+        // Verify bit-exact parity (<= 1e-6) on CriticNet, head_move, head_jump, head_aux, polar aim, and head_rune[0..48]
+        let mut sim = SimState::new(42, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+        sim.mages[0].rune_buf.runes = vec![Rune::Beam, Rune::Earth, Rune::Chain, Rune::Fire];
+        let mut obs = SpatialObservation::default();
+        build_spatial_observation_into(&sim, 0, false, 0, 0, &mut obs);
+        let priv_c = compute_critic_privileged_features(&sim, 0);
+        let h_a = [0.0_f32; GRU_DIM_V2];
+        let h_c = [0.0_f32; CRITIC_DIM_V2];
+
+        let ref_pol = &ref_v45_like_policies[0];
+        let mig_pol = &lp.agents[0].policy;
+        let out_ref = ref_pol.forward(&obs, &h_a);
+        let out_mig = mig_pol.forward(&obs, &h_a);
+
+        for k in 0..3 {
+            assert!((out_ref.logits_move[k] - out_mig.logits_move[k]).abs() <= 1e-6);
+        }
+        for k in 0..2 {
+            assert!((out_ref.logits_jump[k] - out_mig.logits_jump[k]).abs() <= 1e-6);
+        }
+        for k in 0..OLD_V44_ACTION_COUNT {
+            assert!(
+                (out_ref.logits_rune[k] - out_mig.logits_rune[k]).abs() <= 1e-6,
+                "Old rune logit {k} drifted: {} vs {}",
+                out_ref.logits_rune[k],
+                out_mig.logits_rune[k]
+            );
+        }
+        for k in OLD_V44_ACTION_COUNT..crate::runes::RUNE_ACTION_COUNT {
+            assert!(
+                out_mig.logits_rune[k].is_finite(),
+                "New rune logit {k} is non-finite: {}",
+                out_mig.logits_rune[k]
+            );
+        }
+
+        let aux_ref = ref_pol.eval_head_aux(&out_ref.h_actor);
+        let aux_mig = mig_pol.eval_head_aux(&out_mig.h_actor);
+        for k in 0..aux_ref.len() {
+            assert!((aux_ref[k] - aux_mig[k]).abs() <= 1e-6);
+        }
+
+        let v_ref = ref_pol.critic_value_priv(&obs, &priv_c, &h_c);
+        let v_mig = mig_pol.critic_value_priv(&obs, &priv_c, &h_c);
+        assert!((v_ref - v_mig).abs() <= 1e-6, "Critic drifted: {v_ref} vs {v_mig}");
+
+        // Polar aim exact parity on old rune actions & finite on new rune actions
+        for old_act in [1u8, 3 + Rune::Bolt as u8, 3 + Rune::Beam as u8, 3 + Rune::ManaFont as u8] {
+            let (m1, r1, e1, d1) = ref_pol.eval_aim_conditioned(&out_ref.aim_ctx_pre, old_act);
+            let (m2, r2, e2, d2) = mig_pol.eval_aim_conditioned(&out_mig.aim_ctx_pre, old_act);
+            for k in 0..m1.len() { assert!((m1[k] - m2[k]).abs() <= 1e-6); }
+            for k in 0..r1.len() { assert!((r1[k] - r2[k]).abs() <= 1e-6); }
+            for k in 0..e1.len() { assert!((e1[k] - e2[k]).abs() <= 1e-6); }
+            for k in 0..d1.len() { assert!((d1[k] - d2[k]).abs() <= 1e-6); }
+        }
+        for new_act in OLD_V44_ACTION_COUNT..crate::runes::RUNE_ACTION_COUNT {
+            let (m2, r2, e2, d2) = mig_pol.eval_aim_conditioned(&out_mig.aim_ctx_pre, new_act as u8);
+            assert!(m2.iter().chain(r2.iter()).chain(e2.iter()).chain(d2.iter()).all(|x| x.is_finite()));
+        }
+
+        // Left <-> Right mirror symmetry check on migrated policy with new runes in buffer
+        let mut sim_l = SimState::new(77, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+        let mut sim_r = SimState::new(77, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+        sim_l.terrain.fill_rect(0, 0, crate::sim::GRID_W, crate::sim::GRID_H, crate::sim::Material::Empty);
+        sim_r.terrain.fill_rect(0, 0, crate::sim::GRID_W, crate::sim::GRID_H, crate::sim::Material::Empty);
+        sim_l.mages[0].x = 700.0;
+        sim_l.mages[0].y = 1100.0;
+        sim_l.mages[0].aim_x = 920.0;
+        sim_l.mages[0].aim_y = 1080.0;
+        sim_l.mages[0].aim_angle = (1080.0_f32 - 1100.0).atan2(920.0 - 700.0);
+        sim_l.mages[1].x = 1300.0;
+        sim_l.mages[1].y = 1100.0;
+        sim_l.mages[1].aim_x = 1100.0;
+        sim_l.mages[1].aim_y = 1090.0;
+        sim_l.mages[1].aim_angle = (1090.0_f32 - 1100.0).atan2(1100.0 - 1300.0);
+        sim_l.mages[0].rune_buf.runes = vec![Rune::Meteor, Rune::Oil, Rune::Dispel];
+
+        sim_r.mages[0].x = WORLD_W - 700.0;
+        sim_r.mages[0].y = 1100.0;
+        sim_r.mages[0].aim_x = WORLD_W - 920.0;
+        sim_r.mages[0].aim_y = 1080.0;
+        sim_r.mages[0].aim_angle = (1080.0_f32 - 1100.0).atan2((WORLD_W - 920.0) - (WORLD_W - 700.0));
+        sim_r.mages[1].x = WORLD_W - 1300.0;
+        sim_r.mages[1].y = 1100.0;
+        sim_r.mages[1].aim_x = WORLD_W - 1100.0;
+        sim_r.mages[1].aim_y = 1090.0;
+        sim_r.mages[1].aim_angle = (1090.0_f32 - 1100.0).atan2((WORLD_W - 1100.0) - (WORLD_W - 1300.0));
+        sim_r.mages[0].rune_buf.runes = vec![Rune::Meteor, Rune::Oil, Rune::Dispel];
+
+        let mut obs_l = SpatialObservation::default();
+        let mut obs_r = SpatialObservation::default();
+        build_spatial_observation_into(&sim_l, 0, false, 0, 0, &mut obs_l);
+        build_spatial_observation_into(&sim_r, 0, false, 0, 0, &mut obs_r);
+        let mir_l = mirror_spatial_obs(&obs_l);
+        let out_ml = mig_pol.forward(&mir_l, &h_a);
+        let out_r = mig_pol.forward(&obs_r, &h_a);
+        assert!(out_ml.logits_rune.iter().all(|x| x.is_finite()));
+        assert!(out_r.logits_rune.iter().all(|x| x.is_finite()));
+        for k in 0..3 {
+            assert!(
+                (out_ml.logits_move[k] - out_r.logits_move[k]).abs() <= 1e-4,
+                "Mirror move logit {k} mismatch: {} vs {}",
+                out_ml.logits_move[k],
+                out_r.logits_move[k]
+            );
+        }
+
+        let _ = std::fs::remove_file(&src_path);
+        let _ = std::fs::remove_file(&dst_path);
+    }
+
 }

@@ -79,6 +79,7 @@ cargo run --release
 cargo run --release -- --train --fresh --minutes 10 --sensei auto --save pro_v3
 cargo run --release -- --train --resume pro_v3 --updates 300 --profile-train --save pro_v3_cont
 cargo run --release -- --eval pro_v3
+./target/release/runeforge --migrate-v44 models/legend_v341_82d.rfv2 models/legend_v350_migrated.rfv2
 
 # Run all 72 unit, Golden-Trace & GPU WGSL validation tests
 RUSTFLAGS="-C target-cpu=native" cargo test --release

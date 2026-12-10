@@ -5256,3 +5256,215 @@ pub fn debug_verify_finite_diff_gradients() -> Result<(), String> {
     }
     Ok(())
 }
+
+
+pub const OLD_V44_RUNE_COUNT: usize = 45;
+pub const OLD_V44_VOCAB_SIZE: usize = OLD_V44_RUNE_COUNT + 1; // 46
+pub const OLD_V44_ACTION_COUNT: usize = OLD_V44_RUNE_COUNT + 3; // 48
+
+#[inline]
+fn det_gauss_noise(rng: &mut rand_xoshiro::Xoshiro256PlusPlus, std: f32) -> f32 {
+    let u1: f32 = rng.gen::<f32>().clamp(1e-7, 1.0 - 1e-7);
+    let u2: f32 = rng.gen::<f32>();
+    let z0 = (-2.0_f32 * u1.ln()).sqrt() * (std::f32::consts::TAU * u2).cos();
+    z0 * std
+}
+
+fn expand_rune_embedding_table_v44_to_v45(
+    old_table: &[f32],
+    old_rows: usize,
+    new_rows: usize,
+    dim: usize,
+    rune_row_offset: usize,
+    std: f32,
+    seed_id: u64,
+    table_salt: u64,
+) -> Result<Vec<f32>, String> {
+    if old_table.len() != old_rows * dim {
+        return Err(format!(
+            "v44 embedding table size mismatch: expected {} ({}x{}), got {}",
+            old_rows * dim,
+            old_rows,
+            dim,
+            old_table.len()
+        ));
+    }
+    let mut new_table = vec![0.0_f32; new_rows * dim];
+    // 1:1 bit-exact copy of all existing v44 rows (0..old_rows)
+    new_table[..old_rows * dim].copy_from_slice(old_table);
+
+    for r_idx in OLD_V44_RUNE_COUNT..crate::runes::Rune::COUNT {
+        let new_rune = crate::runes::Rune::ALL[r_idx];
+        let cat = new_rune.category();
+        let mut mean = vec![0.0_f32; dim];
+        let mut cnt = 0usize;
+        for old_r in 0..OLD_V44_RUNE_COUNT {
+            if crate::runes::Rune::ALL[old_r].category() == cat {
+                let row = rune_row_offset + old_r;
+                let src = &old_table[row * dim..(row + 1) * dim];
+                for d in 0..dim {
+                    mean[d] += src[d];
+                }
+                cnt += 1;
+            }
+        }
+        if cnt > 0 {
+            let inv = 1.0 / (cnt as f32);
+            for m in &mut mean {
+                *m *= inv;
+            }
+        }
+        let seed = seed_id
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ ((r_idx as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9))
+            ^ (table_salt.wrapping_mul(0x94D0_49BB_1331_11EB))
+            ^ 0x5634_3435_5634_3501;
+        let mut rng = <rand_xoshiro::Xoshiro256PlusPlus as rand::SeedableRng>::seed_from_u64(seed);
+        let dst_row = rune_row_offset + r_idx;
+        let dst = &mut new_table[dst_row * dim..(dst_row + 1) * dim];
+        for d in 0..dim {
+            dst[d] = mean[d] + det_gauss_noise(&mut rng, std);
+        }
+    }
+    Ok(new_table)
+}
+
+fn migrate_structured_encoder_v44_to_v45(
+    enc: &mut StructuredEncoder,
+    agent_seed: u64,
+    enc_salt: u64,
+) -> Result<(), String> {
+    enc.buf_emb = expand_rune_embedding_table_v44_to_v45(
+        &enc.buf_emb,
+        OLD_V44_VOCAB_SIZE,
+        RUNE_VOCAB_SIZE,
+        BUF_TOKEN_DIM,
+        1, // token 0 = Empty, tokens 1..=69 = Rune[0..69]
+        0.02,
+        agent_seed,
+        enc_salt * 10 + 1,
+    )?;
+    enc.buf_pool_emb = expand_rune_embedding_table_v44_to_v45(
+        &enc.buf_pool_emb,
+        OLD_V44_VOCAB_SIZE,
+        RUNE_VOCAB_SIZE,
+        BUF_POOL_DIM,
+        1,
+        0.02,
+        agent_seed,
+        enc_salt * 10 + 2,
+    )?;
+    Ok(())
+}
+
+impl SpatialGRUActorCritic {
+    /// Evaluates the 5-dim self-supervised auxiliary head directly from `h_actor`.
+    pub fn eval_head_aux(&self, h_actor: &[f32; GRU_DIM_V2]) -> [f32; AUX_DIM] {
+        let h2 = &h_actor[ACTOR_GRU_DIM..];
+        let mut out = [0.0_f32; AUX_DIM];
+        gemm_fwd_1row(
+            h2,
+            ACTOR_GRU_DIM,
+            &self.head_aux.w,
+            &self.head_aux.b,
+            AUX_DIM,
+            &mut out,
+        );
+        out
+    }
+}
+
+/// Seamless weight migration of a `SpatialGRUActorCritic` from `v44` (45 runes, vocab 46, act 48)
+/// to `v45` (69 runes, vocab 70, act 72).
+///
+/// All unchanged layers (`SpatialConv`, `DeepSets`, `fc_fused`, `SwiGLU`, `2x minGRU(128)`,
+/// `CriticNet` trunk/value, `head_move`, `head_jump`, `head_aux`, `aim_ctx`, polar aim heads)
+/// are preserved 1:1 bit-exact. Expanded rune embeddings (`buf_emb`, `buf_pool_emb`, `aim_rune_emb`)
+/// are initialized to the mean of same-`RuneCategory` v44 runes + deterministic noise (`std = 0.02`),
+/// `head_rune` new rows get zero-mean deterministic noise (`std = 0.03`) and bias `mean(old_rune_bias) - 0.65`,
+/// `kl_anchor` is cleared (`None`), and `AdamW` moments are reset to zero.
+pub fn migrate_policy_v44_to_v45(
+    policy: &mut SpatialGRUActorCritic,
+    agent_seed: u64,
+) -> Result<(usize, usize), String> {
+    if policy.version != 44 {
+        return Err(format!(
+            "Expected v44 policy for migration, found version {}",
+            policy.version
+        ));
+    }
+    if policy.head_rune.in_dim != ACTOR_GRU_DIM || policy.head_rune.out_dim != OLD_V44_ACTION_COUNT {
+        return Err(format!(
+            "Unexpected v44 head_rune shape {}x{} (expected {}x{})",
+            policy.head_rune.out_dim,
+            policy.head_rune.in_dim,
+            OLD_V44_ACTION_COUNT,
+            ACTOR_GRU_DIM
+        ));
+    }
+    if policy.head_rune.w.len() != OLD_V44_ACTION_COUNT * ACTOR_GRU_DIM
+        || policy.head_rune.b.len() != OLD_V44_ACTION_COUNT
+    {
+        return Err("Corrupted v44 head_rune weights/biases length".to_string());
+    }
+    let old_params = policy.param_count();
+
+    // 1. Expand RuneBufSeq embeddings in both Actor & Critic encoders (0..46 exact, 46..70 category mean + std=0.02)
+    migrate_structured_encoder_v44_to_v45(&mut policy.enc, agent_seed, 1)?;
+    migrate_structured_encoder_v44_to_v45(&mut policy.critic.enc, agent_seed, 2)?;
+
+    // 2. Expand aim_rune_emb (0..48 exact, 48..72 category mean + std=0.02)
+    policy.aim_rune_emb = expand_rune_embedding_table_v44_to_v45(
+        &policy.aim_rune_emb,
+        OLD_V44_ACTION_COUNT,
+        RUNE_ACTION_COUNT,
+        AIM_HIDDEN_DIM,
+        3, // actions 0=Idle, 1=CAST, 2=CLEAR, 3..=71 = Rune[0..69]
+        0.02,
+        agent_seed,
+        31,
+    )?;
+
+    // 3. Expand head_rune (128 -> 48 into 128 -> 72)
+    let mut new_w = vec![0.0_f32; RUNE_ACTION_COUNT * ACTOR_GRU_DIM];
+    new_w[..OLD_V44_ACTION_COUNT * ACTOR_GRU_DIM].copy_from_slice(&policy.head_rune.w);
+    let mut new_b = vec![0.0_f32; RUNE_ACTION_COUNT];
+    new_b[..OLD_V44_ACTION_COUNT].copy_from_slice(&policy.head_rune.b);
+
+    let old_rune_bias_mean =
+        policy.head_rune.b[3..OLD_V44_ACTION_COUNT].iter().sum::<f32>() / (OLD_V44_RUNE_COUNT as f32);
+    let new_rune_bias = old_rune_bias_mean - 0.65;
+
+    for r_idx in OLD_V44_RUNE_COUNT..crate::runes::Rune::COUNT {
+        let act = 3 + r_idx;
+        let seed = agent_seed
+            .wrapping_mul(0xD1B5_4A32_D192_ED03)
+            ^ ((r_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+            ^ 0x4845_4144_5255_4E45;
+        let mut rng = <rand_xoshiro::Xoshiro256PlusPlus as rand::SeedableRng>::seed_from_u64(seed);
+        let row = &mut new_w[act * ACTOR_GRU_DIM..(act + 1) * ACTOR_GRU_DIM];
+        let mut sum = 0.0_f32;
+        for v in row.iter_mut() {
+            let g = det_gauss_noise(&mut rng, 0.03);
+            *v = g;
+            sum += g;
+        }
+        let mean = sum / (ACTOR_GRU_DIM as f32);
+        for v in row.iter_mut() {
+            *v -= mean;
+        }
+        new_b[act] = new_rune_bias;
+    }
+
+    policy.head_rune.out_dim = RUNE_ACTION_COUNT;
+    policy.head_rune.w = new_w;
+    policy.head_rune.b = new_b;
+
+    // 4. Clear stale v44 kl_anchor, bump version to v45, and reset AdamW moments
+    policy.kl_anchor = None;
+    policy.version = CHECKPOINT_VERSION_V2;
+    policy.reset_adam();
+
+    let new_params = policy.param_count();
+    Ok((old_params, new_params))
+}

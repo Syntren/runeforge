@@ -1,4 +1,4 @@
-use crate::rl::checkpoint::{format_sim_time, format_sim_time_long};
+use crate::rl::checkpoint::{format_sim_time, format_sim_time_long, migrate_checkpoint_v44_to_v45};
 use crate::rl::{LeagueManager, SenseiSetting, TrainMode, TrainStepProfile, LEAGUE_SIZE};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,6 +20,37 @@ pub struct CliTrainConfig {
     pub autosave_every: usize,
     pub seed: u64,
     pub sensei: SenseiSetting,
+}
+
+
+pub fn run_cli_migrate_v44(src_path: &Path, dst_path: &Path) -> Result<(), String> {
+    let t0 = Instant::now();
+    let rep = migrate_checkpoint_v44_to_v45(src_path, dst_path)?;
+    println!(
+        "[MIGRATE] v44 -> v45 ({:?}) saved to {} in {:.2}s",
+        rep.kind,
+        dst_path.display(),
+        t0.elapsed().as_secs_f64()
+    );
+    println!(
+        "  Agents: {} | HoF: {} ({} policies migrated) | Gen {} | SimTime {} ({} ticks) | TopElo {:.1} | Tier T{} | MaxRunes {}",
+        rep.agent_count,
+        rep.hof_total,
+        rep.hof_migrated,
+        rep.generation,
+        format_sim_time(rep.total_sim_ticks),
+        rep.total_sim_ticks,
+        rep.top_elo,
+        rep.sensei_tier,
+        rep.curriculum_max_runes
+    );
+    println!(
+        "  Params transferred: {} -> {} per agent ({} total v44 params preserved bit-exact, AdamW reset, kl_anchor=None)",
+        rep.old_params_per_agent,
+        rep.new_params_per_agent,
+        rep.total_params_transferred
+    );
+    Ok(())
 }
 
 pub fn run_cli_eval(path: &Path) -> Result<(), String> {

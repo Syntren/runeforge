@@ -3432,4 +3432,219 @@ x: 1000.0, y: 700.0, vx: 200.0, vy: 0.0, radius: 18.0, mass: 2.0,
         assert!(sim.mages[0].statuses.overcharge_max_bonus >= 10.0, "Overcharge max mana must reach 160");
         assert!(sim.mages[0].mana >= 100.0, "Killer must receive +45 MP burst");
     }
+    #[test]
+    fn test_15_mythic_runes_physics_and_antispam() {
+        use crate::rl::compute_live_action_mask;
+        use crate::runes::Rune;
+
+        // 1. Mimic blocked in mask before any enemy casts; unlocked after enemy casts!
+        let mut sim = SimState::new(42, ArenaMode::Duel1v1, Biome::ALL[0]);
+        sim.mages[0].x = 400.0;
+        sim.mages[0].y = 500.0;
+        sim.mages[0].mana = 200.0;
+        sim.mages[0].rune_buf.global_cd = 0.0;
+        sim.mages[1].x = 760.0;
+        sim.mages[1].y = 500.0;
+        sim.mages[1].mana = 200.0;
+        sim.mages[0].rune_buf.runes.push(Rune::SelfCast);
+        let mask_pre = compute_live_action_mask(&sim, 0);
+        assert!(!mask_pre.rune[3 + Rune::Mimic as usize], "Mimic must be masked before enemy casts");
+
+        // Enemy casts Bolt + Fire
+        sim.mages[1].rune_buf.runes.push(Rune::Bolt);
+        sim.mages[1].rune_buf.runes.push(Rune::Fire);
+        sim.apply_live_rune_action(1, 1, 16);
+        let mask_post = compute_live_action_mask(&sim, 0);
+        assert!(mask_post.rune[3 + Rune::Mimic as usize], "Mimic must unlock after enemy casts");
+        // Mage 0 casts Self -> Mimic (replays enemy spell at -35% mana, no recursion)
+        sim.mages[0].rune_buf.runes.push(Rune::Mimic);
+        let projs_before = sim.projectiles.len();
+        sim.apply_live_rune_action(0, 1, 16);
+        assert!(sim.projectiles.len() > projs_before, "Mimic should replay enemy Bolt+Fire");
+        assert!(sim.mages[0].statuses.mimic_cd > 0.0);
+
+        // 2. Obelisk: spawns turret (hp=65, max 1) and auto-fires at enemy
+        sim.mages[0].mana = 200.0;
+        sim.mages[0].rune_buf.global_cd = 0.0;
+        sim.mages[0].aim_x = 520.0;
+        sim.mages[0].aim_y = 460.0;
+        sim.mages[0].rune_buf.runes.push(Rune::Obelisk);
+        sim.mages[0].rune_buf.runes.push(Rune::Lightning);
+        sim.apply_live_rune_action(0, 1, 16);
+        assert_eq!(sim.obelisks.len(), 1);
+        assert!(!compute_live_action_mask(&sim, 0).rune[3 + Rune::Obelisk as usize], "Obelisk max 1 masked");
+        for _ in 0..70 {
+            sim.step_with_inputs(&[MageInput::default(); 4]);
+        }
+        assert!(sim.obelisks[0].shots_left < 5 || sim.projectiles.len() > 0, "Obelisk should auto-fire");
+
+        // 3. AstralEcho: spawns echo and replays after 1.1s without spawning a second echo
+        sim.mages[0].mana = 200.0;
+        sim.mages[0].rune_buf.global_cd = 0.0;
+        sim.mages[0].rune_buf.runes.push(Rune::Bolt);
+        sim.mages[0].rune_buf.runes.push(Rune::AstralEcho);
+        sim.mages[0].rune_buf.runes.push(Rune::Ice);
+        sim.apply_live_rune_action(0, 1, 16);
+        assert_eq!(sim.astral_echoes.len(), 1);
+        for _ in 0..75 {
+            sim.step_with_inputs(&[MageInput::default(); 4]);
+        }
+        assert_eq!(sim.astral_echoes.len(), 0, "AstralEcho must fire and NOT recurse");
+
+        // 4. BlackHole: eats solid terrain/chunks & builds absorbed_mass, then explodes Supernova
+        sim.mages[0].mana = 200.0;
+        sim.mages[0].rune_buf.global_cd = 0.0;
+        sim.mages[0].aim_x = 600.0;
+        sim.mages[0].aim_y = 580.0;
+        sim.mages[0].rune_buf.runes.push(Rune::SelfCast);
+        sim.mages[0].rune_buf.runes.push(Rune::BlackHole);
+        sim.apply_live_rune_action(0, 1, 16);
+        assert_eq!(sim.black_holes.len(), 1);
+        for _ in 0..170 {
+            sim.step_with_inputs(&[MageInput::default(); 4]);
+        }
+        assert!(sim.black_holes.is_empty(), "BlackHole should complete and detonate Supernova");
+
+        // 5. Maelstrom: spawns tornado and mutates when exposed to Fire
+        sim.mages[0].mana = 200.0;
+        sim.mages[0].rune_buf.global_cd = 0.0;
+        sim.mages[0].rune_buf.runes.push(Rune::SelfCast);
+        sim.mages[0].rune_buf.runes.push(Rune::Fire);
+        sim.mages[0].rune_buf.runes.push(Rune::Maelstrom);
+        sim.apply_live_rune_action(0, 1, 16);
+        assert_eq!(sim.maelstroms.len(), 1);
+        for _ in 0..15 {
+            sim.step_with_inputs(&[MageInput::default(); 4]);
+        }
+        assert_eq!(sim.maelstroms[0].element, 1, "Maelstrom + Fire should mutate into Fire Tornado");
+
+        // 6. WorldSlash: 0.35s telegraph then slices solid terrain
+        sim.mages[0].mana = 200.0;
+        sim.mages[0].rune_buf.global_cd = 0.0;
+        sim.mages[0].aim_angle = 0.0;
+        sim.mages[0].aim_x = sim.mages[0].x + 300.0;
+        sim.mages[0].aim_y = sim.mages[0].y;
+        sim.mages[0].rune_buf.runes.push(Rune::SelfCast);
+        sim.mages[0].rune_buf.runes.push(Rune::WorldSlash);
+        sim.apply_live_rune_action(0, 1, 16);
+        assert_eq!(sim.world_slashes.len(), 1);
+        assert!(!sim.world_slashes[0].triggered);
+        for _ in 0..25 {
+            sim.step_with_inputs(&[MageInput::default(); 4]);
+        }
+        assert!(sim.world_slashes.is_empty() || sim.world_slashes[0].triggered);
+
+        // 7. Portal: opens linked pair & teleports mage with 0.25s anti-pingpong CD
+        sim.mages[0].mana = 200.0;
+        sim.mages[0].rune_buf.global_cd = 0.0;
+        sim.mages[0].aim_x = 900.0;
+        sim.mages[0].aim_y = 480.0;
+        sim.mages[0].rune_buf.runes.push(Rune::SelfCast);
+        sim.mages[0].rune_buf.runes.push(Rune::Portal);
+        sim.apply_live_rune_action(0, 1, 16);
+        assert_eq!(sim.portals.len(), 1);
+        let pax = sim.portals[0].ax;
+        let pay = sim.portals[0].ay;
+        let pbx = sim.portals[0].bx;
+        sim.mages[1].x = pax;
+        sim.mages[1].y = pay;
+        sim.mages[1].statuses.portal_tp_cd = 0.0;
+        sim.step_with_inputs(&[MageInput::default(); 4]);
+        assert!((sim.mages[1].x - pbx).abs() < 60.0, "Portal should teleport mage to exit B");
+        assert!(sim.mages[1].statuses.portal_tp_cd > 0.15, "Portal anti-pingpong CD must trigger");
+
+        // 8. Rewind: self-cast restores 65% of lost HP & moves back
+        let mut sim2 = SimState::new(7, ArenaMode::Duel1v1, Biome::ALL[0]);
+        sim2.mages[0].x = 420.0;
+        sim2.mages[0].y = 500.0;
+        sim2.mages[0].hp = MAGE_MAX_HP;
+        sim2.mages[0].mana = 200.0;
+        sim2.mages[0].rune_buf.global_cd = 0.0;
+        for _ in 0..160 {
+            sim2.step_with_inputs(&[MageInput::default(); 4]);
+        }
+        sim2.mages[0].hp = 100.0;
+        sim2.mages[0].x = 700.0;
+        sim2.mages[0].mana = 200.0;
+        sim2.mages[0].rune_buf.global_cd = 0.0;
+        sim2.mages[0].rune_buf.runes.push(Rune::SelfCast);
+        sim2.mages[0].rune_buf.runes.push(Rune::Rewind);
+        sim2.apply_live_rune_action(0, 1, 16);
+        assert!(sim2.mages[0].hp > 140.0, "Self->Rewind should restore 65% of lost HP");
+        assert!(sim2.mages[0].healed_hp_total > 40.0, "Rewind heal must count in healed_hp_total");
+
+        // 9. SpiritWalk, Domain, Devour, ChronoHaste, Golem, Architect, Solidify
+        sim2.mages[0].mana = 200.0;
+        sim2.mages[0].rune_buf.global_cd = 0.0;
+        sim2.mages[0].rune_buf.runes.push(Rune::SelfCast);
+        sim2.mages[0].rune_buf.runes.push(Rune::SpiritWalk);
+        sim2.apply_live_rune_action(0, 1, 16);
+        assert!(sim2.mages[0].statuses.spirit_walk_timer > 1.0);
+        assert!(!compute_live_action_mask(&sim2, 0).rune[3 + Rune::SpiritWalk as usize]);
+
+        sim2.mages[0].mana = 200.0;
+        sim2.mages[0].rune_buf.global_cd = 0.0;
+        sim2.mages[0].rune_buf.runes.push(Rune::SelfCast);
+        sim2.mages[0].rune_buf.runes.push(Rune::ChronoHaste);
+        sim2.apply_live_rune_action(0, 1, 16);
+        assert!(sim2.mages[0].statuses.chrono_haste_timer > 2.5);
+        assert!(!compute_live_action_mask(&sim2, 0).rune[3 + Rune::ChronoHaste as usize]);
+
+        sim2.mages[0].mana = 200.0;
+        sim2.mages[0].rune_buf.global_cd = 0.0;
+        sim2.mages[0].rune_buf.runes.push(Rune::SelfCast);
+        sim2.mages[0].rune_buf.runes.push(Rune::Devour);
+        sim2.apply_live_rune_action(0, 1, 16);
+        assert!(sim2.mages[0].statuses.devour_timer > 0.5);
+        assert!(!compute_live_action_mask(&sim2, 0).rune[3 + Rune::Devour as usize]);
+
+        sim2.mages[0].mana = 200.0;
+        sim2.mages[0].rune_buf.global_cd = 0.0;
+        sim2.mages[0].rune_buf.runes.push(Rune::SelfCast);
+        sim2.mages[0].rune_buf.runes.push(Rune::Wind);
+        sim2.mages[0].rune_buf.runes.push(Rune::Domain);
+        sim2.apply_live_rune_action(0, 1, 16);
+        assert_eq!(sim2.domains.len(), 1);
+        assert_eq!(sim2.domains[0].elem, 1);
+
+        sim2.mages[0].mana = 200.0;
+        sim2.mages[0].rune_buf.global_cd = 0.0;
+        sim2.mages[0].rune_buf.runes.push(Rune::SelfCast);
+        sim2.mages[0].rune_buf.runes.push(Rune::Golem);
+        sim2.apply_live_rune_action(0, 1, 16);
+        assert_eq!(sim2.golems.len(), 1);
+        assert!(!compute_live_action_mask(&sim2, 0).rune[3 + Rune::Golem as usize]);
+
+        sim2.mages[0].mana = 200.0;
+        sim2.mages[0].rune_buf.global_cd = 0.0;
+        sim2.mages[0].aim_x = 640.0;
+        sim2.mages[0].aim_y = 420.0;
+        sim2.mages[0].rune_buf.runes.push(Rune::SelfCast);
+        sim2.mages[0].rune_buf.runes.push(Rune::Architect);
+        sim2.apply_live_rune_action(0, 1, 16);
+        assert!(sim2.terrain.is_solid_world(640.0, 420.0), "Architect must build solid terrain");
+
+        // Solidify converts water particles into TerrainChunks
+        for k in 0..18 {
+            sim2.fields.spawn_particle(
+                520.0 + (k as f32) * 3.0,
+                420.0,
+                0.0,
+                0.0,
+                5.0,
+                ParticleKind::Water,
+                0,
+            );
+        }
+        let b_before = sim2.boulders.len();
+        sim2.mages[0].mana = 200.0;
+        sim2.mages[0].rune_buf.global_cd = 0.0;
+        sim2.mages[0].aim_x = 540.0;
+        sim2.mages[0].aim_y = 420.0;
+        sim2.mages[0].rune_buf.runes.push(Rune::SelfCast);
+        sim2.mages[0].rune_buf.runes.push(Rune::Solidify);
+        sim2.apply_live_rune_action(0, 1, 16);
+        assert!(sim2.boulders.len() > b_before, "Solidify must convert fluid particles into TerrainChunks");
+    }
+
 }

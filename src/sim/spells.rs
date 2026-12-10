@@ -755,7 +755,7 @@ impl SimState {
         };
 
         if mage_id < 4 && !compiled.runes.contains(&Rune::Mimic) {
-            self.last_cast_by_mage[mage_id] = (self.tick, compiled.runes.clone(), compiled.mana_cost);
+            self.last_cast_by_mage[mage_id] = (self.tick.max(1), compiled.runes.clone(), compiled.mana_cost);
         }
         self.active_cast_seq = cast_seq;
         self.emit_fusion_and_execute(

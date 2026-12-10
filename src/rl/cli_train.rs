@@ -123,7 +123,7 @@ pub fn run_cli_training(cfg: CliTrainConfig) -> Result<(), String> {
             league.sensei_tier = t as u8;
         }
         println!(
-            "[CLI] Resumed RuneForge v3.6.0 '{}' ({:?}) | Gen {} | {} steps | {} updates | Elo {:.0} | Mode: {} | Biomes: All 5 | reset_opt={}",
+            "[CLI] Resumed RuneForge v3.7.0 '{}' ({:?}) | Gen {} | {} steps | {} updates | Elo {:.0} | Mode: {} | Biomes: All 5 | reset_opt={}",
             meta.name,
             meta.kind,
             league.generation,
@@ -142,7 +142,7 @@ pub fn run_cli_training(cfg: CliTrainConfig) -> Result<(), String> {
             format!("{} updates", cfg.updates.unwrap_or(0))
         };
         println!(
-            "[CLI] Starting fresh RuneForge v3.6.0 training | pop={} | Mode: {} | Biomes: All 5 | envs={} | {} | bc_steps={} | save={}",
+            "[CLI] Starting fresh RuneForge v3.7.0 training | pop={} | Mode: {} | Biomes: All 5 | envs={} | {} | bc_steps={} | save={}",
             LEAGUE_SIZE,
             mode_banner,
             cfg.envs,
@@ -293,7 +293,7 @@ pub fn run_cli_training(cfg: CliTrainConfig) -> Result<(), String> {
     };
     let heal_casts = league.rune_usage_totals[crate::runes::Rune::Heal as usize];
 
-    println!("\n=== RuneForge v3.6.0 CLI Training Summary ===");
+    println!("\n=== RuneForge v3.7.0 CLI Training Summary ===");
     println!("  Saved checkpoint : {}", cfg.save_path.display());
     println!("  Train Elapsed    : {:.2} s ({} updates)", train_elapsed, done_updates);
     println!(

@@ -415,7 +415,7 @@ impl MageState {
             unstuck_dir: 0,
             rewind_hist: [RewindSample { x, y, hp: MAGE_MAX_HP, mana: MAGE_MAX_MANA }; REWIND_HIST_LEN],
             rewind_head: 0,
-            rewind_len: 1,
+            rewind_len: 0,
         };
         m.refresh_grimoire_cache();
         m

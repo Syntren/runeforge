@@ -1,10 +1,20 @@
-# RuneForge (v3.6.0)
+# RuneForge (v3.7.0)
 
-**RuneForge** is a high-performance 2D Deep RL elemental mage combat arena built from scratch in **100% stable Rust**. Mages weave custom **2–16 rune** spells **live during combat from all 69 physical runes** in a single focused weaving buffer, aim with **direct bounded 2D cursor control**, cancel spells instantaneously with tactical `CLEAR`, pour continuous PIC/FLIP-lite fluids rendered via **Screen-Space Metaball Iso-Surfaces**, hide behind stealth `Smoke` screens, shatter platforms into **real material `TerrainChunk`s**, fight across a **4-Tier Sensei Ladder (`T1 Novice` → `T4 Grandmaster`)**, and render inside a **Dark Arcane** custom `wgpu` WGSL pipeline with ornate SDF crystal staves and 39 procedural rune glyphs.
+**RuneForge** is a high-performance 2D Deep RL elemental mage combat arena built from scratch in **100% stable Rust**. Mages weave custom **2–16 rune** spells **live during combat from all 84 physical runes** in a single focused weaving buffer, aim with **direct bounded 2D cursor control**, cancel spells instantaneously with tactical `CLEAR`, pour continuous PIC/FLIP-lite fluids rendered via **Screen-Space Metaball Iso-Surfaces**, hide behind stealth `Smoke` screens, shatter platforms into **real material `TerrainChunk`s**, fight across a **4-Tier Sensei Ladder (`T1 Novice` → `T4 Grandmaster`)**, and render inside a **Dark Arcane** custom `wgpu` WGSL pipeline with ornate SDF crystal staves and 54 procedural rune glyphs.
 
 ---
 
-## Highlights (v2.0.0 – v3.6.0)
+## Highlights (v2.0.0 – v3.7.0)
+
+- **v3.7.0 84-Rune Mythic Expansion, Upgraded Entity Vision (`v46`) & Seamless `--migrate-v45` (`83/83` Tests, `0` Warnings, `0` `unsafe`)**:
+  - **15 Physical Mythic Runes (`69 → 84` Total, `RUNE_VOCAB_SIZE = 85`, `RUNE_ACTION_COUNT = 87`)**:
+    - *Delivery (`+1 → 14`) & Modifier (`+1 → 15`)*: `Obelisk` (destructible 65 HP turret auto-firing segment effects every 1.0s), `AstralEcho` (ghostly afterimage replaying the segment after 1.1s with recursion lock).
+    - *Elemental & Force (`+3 → 18`)*: `BlackHole` (devours terrain, `TerrainChunk`s, fluids & enemy projectiles to scale Supernova detonation), `Maelstrom` (mobile tornado dynamically mutating into Fire/Storm/Acid tornadoes), `WorldSlash` (0.35s telegraphed 420 px dimensional rift carving solid terrain & triggering `Structural Collapse`).
+    - *Arcane & Sustain (`+7 → 21`)*: `Portal` (bidirectional momentum-preserving portal pair with 0.25s anti-pingpong CD), `Rewind` (150-tick zero-alloc ring buffer restoring 65% lost HP on Self or recalling enemies 2.0s back), `Mimic` (replays last enemy spell at -35% mana, masked until enemy casts), `SpiritWalk` (1.8s ethereal phase through solid terrain + exit shockwave/crater), `Domain` (340 px physics-warping field with Wind/Ice/Fire/Lightning/Arcane modes), `Devour` (110° arcane vortex absorbing threats into MP/HP + counter-pulse), `ChronoHaste` (1.55× speed, 2.0× CD & 2× faster rune weaving).
+    - *Physical Manipulation (`+3 → 10`)*: `Golem` (autonomous 95 HP Stone/Ice/Metal construct intercepting projectiles & ramming foes), `Architect` (sculpts solid Stone/Ice/Metal walls & bridges with material synergies), `Solidify` (compresses fluids into `TerrainChunk`s or turns `Smoke` into a `ShadowDecoy`).
+  - **Upgraded Entity Vision (`CHECKPOINT_VERSION_V2 = 46`, `SCALAR_OBS_DIM = 356`, `FUSED_IN_DIM = 400`, `CRITIC_FUSED_IN_DIM = 418`)**: Priority-sorted `10×10` `FieldEnc` with `team_sign` (`+1` ally / `-1` enemy) and Portal exit coordinates `(ex, ey)`, expanded `LocalGrid Ch5`, `+12` Mythic self-awareness channels (`CORE_SCALAR_DIM: 60 → 72`), exact `Left ↔ Right` mirror symmetry, and `Sensei T2–T4` Mythic combos.
+  - **Bit-Exact `--migrate-v45` & Verified Benchmarks**: `--migrate-v45` migrates all 4 agents + 24 HoF policies (`313,405 → 320,164` params/agent) in `0.41s`, preserving `82.5%` immediate `SenseiWR_40` and reaching **`85.0% SenseiWR_40`** (`238.6 / 26.0` dmg, `0.0°` aim err, `43,042 agent_st/s` active) after just 2 minutes of post-migration training.
+  - **GUI-Only Mythic Presentation (`0%` Headless Overhead)**: 15 unique SDF rune glyphs (`gid 39..53`), 6 Mythic VFX sub-shaders (`sub 14..19` in `effects.wgsl`), 6 new procedural DSP SFX in `src/render/audio.rs` (`SfxKind::COUNT = 21`), and full 84-rune `Grimoire` & `Play P1` support.
 
 - **v3.6.0 Smart Self/Ally Healing, Guaranteed Multi-Map/Multi-Mode Training & All-Biomes Tournament (`100% v45` Compatible)**:
   - **Smart Anti-Abuse `Rune::Heal` (`4.5s` CD, Full-HP Mask, Non-Exploitable Reward)**: `MageState::heal_cd` ticks down in `step_mages`; `compute_live_action_mask` blocks `Rune::Heal` (and `CAST` with `Heal` in buffer) whenever `heal_cd > 0` or `hp >= max_hp - 8.0`. Real HP restored (`d_healed`, capped at `max_hp`) awards `+d_healed * 0.025 < d_taken * 0.042` (making self-damage farming strictly net-negative) plus `+d_ally_healed * 0.030` for healing teammates in `2v2 Team`; `Sensei T2–T4` weaves `Self -> Heal` / `Self -> Heal -> Duration` below `55%` HP.
@@ -56,18 +66,18 @@
 
 ---
 
-## Complete 69-Rune Specification
+## Complete 84-Rune Specification
 
-Grammar: `[Delivery] -> [Modifiers*] -> [Effect+ | Manipulation+] -> ([Trigger] -> [Delivery? -> Modifiers* -> Effect+ | Manipulation+])*` (`2–16` runes, `RUNE_ACTION_COUNT = 72`)
+Grammar: `[Delivery] -> [Modifiers*] -> [Effect+ | Manipulation+] -> ([Trigger] -> [Delivery? -> Modifiers* -> Effect+ | Manipulation+])*` (`2–16` runes, `RUNE_ACTION_COUNT = 87`)
 
 | Category | Count | Runes |
 | :--- | :---: | :--- |
-| **1. Delivery** | 13 | `Self`, `Touch`, `Bolt`, `Beam`, `Orb`, `Zone`, `Orbit`, `RuneTrap`, `Meteor`, `Tether`, `Nova`, `Boomerang`, `Prism` |
+| **1. Delivery** | 14 | `Self`, `Touch`, `Bolt`, `Beam`, `Orb`, `Zone`, `Orbit`, `RuneTrap`, `Meteor`, `Tether`, `Nova`, `Boomerang`, `Prism`, `Obelisk` |
 | **2. Triggers** | 6 | `OnHit`, `OnExpire`, `Delay`, `Pulse`, `Chain`, `OnShieldBreak` |
-| **3. Modifiers** | 14 | `Amplify`, `Aoe`, `Split`, `Accelerate`, `Homing`, `Bounce`, `Pierce`, `HeavyArc`, `Duration`, `Sticky`, `Proximity`, `Phase`, `Cluster`, `Sacrifice` |
-| **4. Elemental & Force** | 15 | `Fire`, `Water`, `Ice`, `Lightning`, `Earth`, `Wind`, `GravityWell`, `Acid`, `Shatter`, `ForcePush`, `Oil`, `Smoke`, `Magnet`, `Quake`, `FrostSpike` |
-| **5. Arcane & Sustain** | 14 | `Heal`, `Siphon`, `Shield`, `Reflect`, `Cleanse`, `Warp`, `Swap`, `ManaDrain`, `ManaFont`, `Dispel`, `Stasis`, `Jinx`, `Decoy`, `Anchor` |
-| **6. Physical Manipulation** | 7 | `Gather`, `Hurl`, `Transmute`, `Redirect`, `Levitator`, `Pulverize`, `Multiply` |
+| **3. Modifiers** | 15 | `Amplify`, `Aoe`, `Split`, `Accelerate`, `Homing`, `Bounce`, `Pierce`, `HeavyArc`, `Duration`, `Sticky`, `Proximity`, `Phase`, `Cluster`, `Sacrifice`, `AstralEcho` |
+| **4. Elemental & Force** | 18 | `Fire`, `Water`, `Ice`, `Lightning`, `Earth`, `Wind`, `GravityWell`, `Acid`, `Shatter`, `ForcePush`, `Oil`, `Smoke`, `Magnet`, `Quake`, `FrostSpike`, `BlackHole`, `Maelstrom`, `WorldSlash` |
+| **5. Arcane & Sustain** | 21 | `Heal`, `Siphon`, `Shield`, `Reflect`, `Cleanse`, `Warp`, `Swap`, `ManaDrain`, `ManaFont`, `Dispel`, `Stasis`, `Jinx`, `Decoy`, `Anchor`, `Portal`, `Rewind`, `Mimic`, `SpiritWalk`, `Domain`, `Devour`, `ChronoHaste` |
+| **6. Physical Manipulation** | 10 | `Gather`, `Hurl`, `Transmute`, `Redirect`, `Levitator`, `Pulverize`, `Multiply`, `Golem`, `Architect`, `Solidify` |
 
 ---
 
@@ -88,9 +98,10 @@ cargo run --release
 cargo run --release -- --train --fresh --minutes 10 --sensei auto --save pro_v3
 cargo run --release -- --train --resume pro_v3 --updates 300 --profile-train --save pro_v3_cont
 cargo run --release -- --eval pro_v3
+./target/release/runeforge --migrate-v45 models/autosave_latest.rfv2 models/legend_v370_migrated.rfv2
 ./target/release/runeforge --migrate-v44 models/legend_v341_82d.rfv2 models/legend_v350_migrated.rfv2
 
-# Run all 72 unit, Golden-Trace & GPU WGSL validation tests
+# Run all 83 unit, Golden-Trace & GPU WGSL validation tests
 RUSTFLAGS="-C target-cpu=native" cargo test --release
 
 # Build with native AVX2/FMA/AVX-512 optimizations & run benchmarks

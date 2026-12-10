@@ -3986,7 +3986,7 @@ impl ApplicationHandler for RuneForgeApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gpu.is_none() {
             let attrs = Window::default_attributes()
-                .with_title("RuneForge v3.6.0 — Smart Heal, Multi-Map RL & All-Biomes Tournament")
+                .with_title("RuneForge v3.7.0 — 84-Rune Mythic Expansion, Upgraded Vision & Multi-Map RL")
                 .with_inner_size(LogicalSize::new(1440.0, 860.0));
             let window = Arc::new(
                 event_loop

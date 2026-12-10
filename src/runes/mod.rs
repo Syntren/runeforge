@@ -77,12 +77,49 @@ pub enum Rune {
 
     // 5 (cont.). Arcane Overcharge & Ley-Line (appended at 44 to preserve indices 0..=43)
     ManaFont = 44,
+
+    // 7. v3.5.0 Expansion (24 new physical runes: 45..=68)
+    // Deliveries (+5)
+    Meteor = 45,
+    Tether = 46,
+    Nova = 47,
+    Boomerang = 48,
+    Prism = 49,
+
+    // Modifiers (+5)
+    Sticky = 50,
+    Proximity = 51,
+    Phase = 52,
+    Cluster = 53,
+    Sacrifice = 54,
+
+    // Trigger (+1)
+    OnShieldBreak = 55,
+
+    // Elemental & Matter (+5)
+    Oil = 56,
+    Smoke = 57,
+    Magnet = 58,
+    Quake = 59,
+    FrostSpike = 60,
+
+    // Arcane & Counterplay (+5)
+    Dispel = 61,
+    Stasis = 62,
+    Jinx = 63,
+    Decoy = 64,
+    Anchor = 65,
+
+    // Manipulation (+3)
+    Levitator = 66,
+    Pulverize = 67,
+    Multiply = 68,
 }
 
 impl Rune {
-    pub const COUNT: usize = 45;
+    pub const COUNT: usize = 69;
 
-    pub const ALL: [Rune; 45] = [
+    pub const ALL: [Rune; 69] = [
         Rune::SelfCast,
         Rune::Touch,
         Rune::Bolt,
@@ -128,9 +165,33 @@ impl Rune {
         Rune::Transmute,
         Rune::Redirect,
         Rune::ManaFont,
+        Rune::Meteor,
+        Rune::Tether,
+        Rune::Nova,
+        Rune::Boomerang,
+        Rune::Prism,
+        Rune::Sticky,
+        Rune::Proximity,
+        Rune::Phase,
+        Rune::Cluster,
+        Rune::Sacrifice,
+        Rune::OnShieldBreak,
+        Rune::Oil,
+        Rune::Smoke,
+        Rune::Magnet,
+        Rune::Quake,
+        Rune::FrostSpike,
+        Rune::Dispel,
+        Rune::Stasis,
+        Rune::Jinx,
+        Rune::Decoy,
+        Rune::Anchor,
+        Rune::Levitator,
+        Rune::Pulverize,
+        Rune::Multiply,
     ];
 
-    pub const DELIVERIES: [Rune; 8] = [
+    pub const DELIVERIES: [Rune; 13] = [
         Rune::SelfCast,
         Rune::Touch,
         Rune::Bolt,
@@ -139,17 +200,23 @@ impl Rune {
         Rune::Zone,
         Rune::Orbit,
         Rune::RuneTrap,
+        Rune::Meteor,
+        Rune::Tether,
+        Rune::Nova,
+        Rune::Boomerang,
+        Rune::Prism,
     ];
 
-    pub const TRIGGERS: [Rune; 5] = [
+    pub const TRIGGERS: [Rune; 6] = [
         Rune::OnHit,
         Rune::OnExpire,
         Rune::Delay,
         Rune::Pulse,
         Rune::Chain,
+        Rune::OnShieldBreak,
     ];
 
-    pub const MODIFIERS: [Rune; 9] = [
+    pub const MODIFIERS: [Rune; 14] = [
         Rune::Amplify,
         Rune::Aoe,
         Rune::Split,
@@ -159,9 +226,14 @@ impl Rune {
         Rune::Pierce,
         Rune::HeavyArc,
         Rune::Duration,
+        Rune::Sticky,
+        Rune::Proximity,
+        Rune::Phase,
+        Rune::Cluster,
+        Rune::Sacrifice,
     ];
 
-    pub const EFFECTS: [Rune; 19] = [
+    pub const EFFECTS: [Rune; 29] = [
         Rune::Fire,
         Rune::Water,
         Rune::Ice,
@@ -172,6 +244,11 @@ impl Rune {
         Rune::Acid,
         Rune::Shatter,
         Rune::ForcePush,
+        Rune::Oil,
+        Rune::Smoke,
+        Rune::Magnet,
+        Rune::Quake,
+        Rune::FrostSpike,
         Rune::Heal,
         Rune::Siphon,
         Rune::Shield,
@@ -181,23 +258,31 @@ impl Rune {
         Rune::Swap,
         Rune::ManaDrain,
         Rune::ManaFont,
+        Rune::Dispel,
+        Rune::Stasis,
+        Rune::Jinx,
+        Rune::Decoy,
+        Rune::Anchor,
     ];
 
-    pub const MANIPULATORS: [Rune; 4] = [
+    pub const MANIPULATORS: [Rune; 7] = [
         Rune::Gather,
         Rune::Hurl,
         Rune::Transmute,
         Rune::Redirect,
+        Rune::Levitator,
+        Rune::Pulverize,
+        Rune::Multiply,
     ];
 
     #[inline]
     pub const fn category(self) -> RuneCategory {
         match self as u8 {
-            0..=7 => RuneCategory::Delivery,
-            8..=12 => RuneCategory::Trigger,
-            13..=21 => RuneCategory::Modifier,
-            22..=31 => RuneCategory::Elemental,
-            32..=39 | 44 => RuneCategory::Arcane,
+            0..=7 | 45..=49 => RuneCategory::Delivery,
+            8..=12 | 55 => RuneCategory::Trigger,
+            13..=21 | 50..=54 => RuneCategory::Modifier,
+            22..=31 | 56..=60 => RuneCategory::Elemental,
+            32..=39 | 44 | 61..=65 => RuneCategory::Arcane,
             _ => RuneCategory::Manipulation,
         }
     }
@@ -257,6 +342,30 @@ impl Rune {
             Rune::Transmute => "Transmute",
             Rune::Redirect => "Redirect",
             Rune::ManaFont => "ManaFont",
+            Rune::Meteor => "Meteor",
+            Rune::Tether => "Tether",
+            Rune::Nova => "Nova",
+            Rune::Boomerang => "Boomerang",
+            Rune::Prism => "Prism",
+            Rune::Sticky => "Sticky",
+            Rune::Proximity => "Proximity",
+            Rune::Phase => "Phase",
+            Rune::Cluster => "Cluster",
+            Rune::Sacrifice => "Sacrifice",
+            Rune::OnShieldBreak => "OnShieldBreak",
+            Rune::Oil => "Oil",
+            Rune::Smoke => "Smoke",
+            Rune::Magnet => "Magnet",
+            Rune::Quake => "Quake",
+            Rune::FrostSpike => "FrostSpike",
+            Rune::Dispel => "Dispel",
+            Rune::Stasis => "Stasis",
+            Rune::Jinx => "Jinx",
+            Rune::Decoy => "Decoy",
+            Rune::Anchor => "Anchor",
+            Rune::Levitator => "Levitator",
+            Rune::Pulverize => "Pulverize",
+            Rune::Multiply => "Multiply",
         }
     }
 
@@ -270,11 +379,17 @@ impl Rune {
             Rune::Zone => 15.0,
             Rune::Orbit => 13.0,
             Rune::RuneTrap => 11.0,
+            Rune::Meteor => 15.0,
+            Rune::Tether => 11.0,
+            Rune::Nova => 13.0,
+            Rune::Boomerang => 10.0,
+            Rune::Prism => 12.0,
             Rune::OnHit => 5.0,
             Rune::OnExpire => 4.0,
             Rune::Delay => 3.0,
             Rune::Pulse => 10.0,
             Rune::Chain => 9.0,
+            Rune::OnShieldBreak => 4.0,
             Rune::Amplify => 0.0,
             Rune::Aoe => 7.0,
             Rune::Split => 11.0,
@@ -284,6 +399,11 @@ impl Rune {
             Rune::Pierce => 7.0,
             Rune::HeavyArc => 4.0,
             Rune::Duration => 7.0,
+            Rune::Sticky => 6.0,
+            Rune::Proximity => 6.0,
+            Rune::Phase => 9.0,
+            Rune::Cluster => 10.0,
+            Rune::Sacrifice => 0.0,
             Rune::Fire => 10.0,
             Rune::Water => 9.0,
             Rune::Ice => 11.0,
@@ -294,6 +414,11 @@ impl Rune {
             Rune::Acid => 11.0,
             Rune::Shatter => 13.0,
             Rune::ForcePush => 9.0,
+            Rune::Oil => 9.0,
+            Rune::Smoke => 8.0,
+            Rune::Magnet => 11.0,
+            Rune::Quake => 13.0,
+            Rune::FrostSpike => 11.0,
             Rune::Heal => 16.0,
             Rune::Siphon => 14.0,
             Rune::Shield => 14.0,
@@ -303,10 +428,18 @@ impl Rune {
             Rune::Swap => 16.0,
             Rune::ManaDrain => 12.0,
             Rune::ManaFont => 6.0,
+            Rune::Dispel => 12.0,
+            Rune::Stasis => 16.0,
+            Rune::Jinx => 9.0,
+            Rune::Decoy => 13.0,
+            Rune::Anchor => 11.0,
             Rune::Gather => 5.0,
             Rune::Hurl => 6.0,
             Rune::Transmute => 7.0,
             Rune::Redirect => 6.0,
+            Rune::Levitator => 12.0,
+            Rune::Pulverize => 10.0,
+            Rune::Multiply => 13.0,
         }
     }
 
@@ -320,6 +453,11 @@ impl Rune {
             Rune::Zone => 1.00,
             Rune::Orbit => 0.90,
             Rune::RuneTrap => 0.85,
+            Rune::Meteor => 0.85,
+            Rune::Tether => 0.70,
+            Rune::Nova => 0.75,
+            Rune::Boomerang => 0.50,
+            Rune::Prism => 0.80,
             Rune::Pulse => 0.45,
             Rune::Chain => 0.35,
             Rune::GravityWell => 1.35,
@@ -328,6 +466,17 @@ impl Rune {
             Rune::Reflect => 2.60,
             Rune::ManaFont => 0.35,
             Rune::Warp | Rune::Swap => 1.15,
+            Rune::Quake => 0.65,
+            Rune::FrostSpike => 0.40,
+            Rune::Magnet => 0.45,
+            Rune::Dispel => 0.60,
+            Rune::Stasis => 0.90,
+            Rune::Jinx => 0.45,
+            Rune::Decoy => 0.75,
+            Rune::Anchor => 0.55,
+            Rune::Levitator => 0.50,
+            Rune::Pulverize => 0.35,
+            Rune::Multiply => 0.60,
             Rune::Gather | Rune::Hurl | Rune::Transmute | Rune::Redirect => 0.18,
             _ => 0.12,
         }
@@ -345,6 +494,11 @@ impl Rune {
             Rune::Acid => [0.42, 0.96, 0.22],
             Rune::Shatter => [0.95, 0.72, 0.48],
             Rune::ForcePush => [0.85, 0.88, 1.0],
+            Rune::Oil => [0.24, 0.20, 0.32],
+            Rune::Smoke => [0.62, 0.66, 0.74],
+            Rune::Magnet => [0.52, 0.78, 1.0],
+            Rune::Quake => [0.82, 0.58, 0.32],
+            Rune::FrostSpike => [0.60, 0.94, 1.0],
             Rune::Heal => [0.30, 0.98, 0.55],
             Rune::Siphon => [0.88, 0.18, 0.42],
             Rune::Shield => [0.35, 0.78, 0.98],
@@ -354,10 +508,29 @@ impl Rune {
             Rune::Swap => [0.90, 0.36, 0.96],
             Rune::ManaDrain => [0.28, 0.46, 0.98],
             Rune::ManaFont => [0.45, 0.92, 1.0],
+            Rune::Dispel => [0.98, 0.92, 0.55],
+            Rune::Stasis => [0.46, 0.85, 0.98],
+            Rune::Jinx => [0.88, 0.30, 0.92],
+            Rune::Decoy => [0.58, 0.78, 0.98],
+            Rune::Anchor => [0.38, 0.96, 0.82],
             Rune::Gather => [0.38, 0.92, 0.86],
             Rune::Hurl => [1.0, 0.78, 0.28],
             Rune::Transmute => [0.82, 0.58, 1.0],
             Rune::Redirect => [0.50, 0.96, 0.68],
+            Rune::Levitator => [0.76, 0.62, 1.0],
+            Rune::Pulverize => [0.94, 0.66, 0.42],
+            Rune::Multiply => [0.42, 0.98, 0.72],
+            Rune::Meteor => [1.0, 0.55, 0.18],
+            Rune::Tether => [0.42, 0.88, 1.0],
+            Rune::Nova => [0.95, 0.65, 1.0],
+            Rune::Boomerang => [0.55, 0.96, 0.68],
+            Rune::Prism => [0.82, 0.96, 1.0],
+            Rune::Sacrifice => [0.92, 0.14, 0.24],
+            Rune::Sticky => [0.65, 0.95, 0.25],
+            Rune::Proximity => [1.0, 0.82, 0.30],
+            Rune::Phase => [0.68, 0.58, 1.0],
+            Rune::Cluster => [1.0, 0.52, 0.32],
+            Rune::OnShieldBreak => [0.45, 0.92, 1.0],
             _ => [0.75, 0.75, 0.85],
         }
     }
@@ -445,13 +618,23 @@ pub struct SpellSegment {
     #[serde(default)]
     pub warp_origin: bool,
     #[serde(default)]
+    pub sticky: bool,
+    #[serde(default)]
+    pub proximity: bool,
+    #[serde(default)]
+    pub phase: bool,
+    #[serde(default)]
+    pub cluster: bool,
+    #[serde(default)]
+    pub sacrifice: bool,
+    #[serde(default)]
     pub seg_idx: u8,
     pub effects: Vec<Rune>,
 }
 
 impl SpellSegment {
     pub fn power_mult(&self) -> f32 {
-        1.55_f32.powi(self.amplify_count as i32)
+        1.55_f32.powi(self.amplify_count as i32) * if self.sacrifice { 1.35 } else { 1.0 }
     }
 
     pub fn aoe_mult(&self) -> f32 {
@@ -511,6 +694,8 @@ pub fn estimate_mana_with_extra(runes: &[Rune], extra: Option<Rune>) -> f32 {
     let mut seg_idx = 0usize;
     let mut seg_has_effect = false;
     let mut has_warp_mod = false;
+    let mut seg_raw_mana = 0.0_f32;
+    let mut seg_sacrifice = false;
 
     let step = |r: Rune,
                 base_mana: &mut f32,
@@ -518,26 +703,41 @@ pub fn estimate_mana_with_extra(runes: &[Rune], extra: Option<Rune>) -> f32 {
                 warp_mod_count: &mut i32,
                 seg_idx: &mut usize,
                 seg_has_effect: &mut bool,
-                has_warp_mod: &mut bool| {
+                has_warp_mod: &mut bool,
+                seg_raw_mana: &mut f32,
+                seg_sacrifice: &mut bool| {
         match r.category() {
             RuneCategory::Trigger => {
+                if *seg_sacrifice {
+                    *base_mana -= 0.45 * *seg_raw_mana;
+                }
+                *seg_raw_mana = 0.0;
+                *seg_sacrifice = false;
                 *has_warp_mod = false;
                 *seg_idx += 1;
                 *seg_has_effect = false;
                 let mult = if *seg_idx >= 2 { 0.85 } else { 1.0 };
-                *base_mana += r.base_mana() * mult;
+                let cost = r.base_mana() * mult;
+                *base_mana += cost;
+                *seg_raw_mana += cost;
             }
             RuneCategory::Modifier => {
                 let mult = if *seg_idx >= 2 { 0.85 } else { 1.0 };
                 if r == Rune::Amplify {
                     *amps += 1;
+                } else if r == Rune::Sacrifice {
+                    *seg_sacrifice = true;
                 } else {
-                    *base_mana += r.base_mana() * mult;
+                    let cost = r.base_mana() * mult;
+                    *base_mana += cost;
+                    *seg_raw_mana += cost;
                 }
             }
             RuneCategory::Delivery => {
                 let mult = if *seg_idx >= 2 { 0.85 } else { 1.0 };
-                *base_mana += r.base_mana() * mult;
+                let cost = r.base_mana() * mult;
+                *base_mana += cost;
+                *seg_raw_mana += cost;
             }
             RuneCategory::Elemental | RuneCategory::Arcane | RuneCategory::Manipulation => {
                 if r == Rune::Warp && !*seg_has_effect {
@@ -550,7 +750,9 @@ pub fn estimate_mana_with_extra(runes: &[Rune], extra: Option<Rune>) -> f32 {
                     *seg_has_effect = true;
                 }
                 let mult = if *seg_idx >= 2 { 0.85 } else { 1.0 };
-                *base_mana += r.base_mana() * mult;
+                let cost = r.base_mana() * mult;
+                *base_mana += cost;
+                *seg_raw_mana += cost;
             }
         }
     };
@@ -564,6 +766,8 @@ pub fn estimate_mana_with_extra(runes: &[Rune], extra: Option<Rune>) -> f32 {
             &mut seg_idx,
             &mut seg_has_effect,
             &mut has_warp_mod,
+            &mut seg_raw_mana,
+            &mut seg_sacrifice,
         );
     }
     if let Some(r) = extra {
@@ -575,7 +779,12 @@ pub fn estimate_mana_with_extra(runes: &[Rune], extra: Option<Rune>) -> f32 {
             &mut seg_idx,
             &mut seg_has_effect,
             &mut has_warp_mod,
+            &mut seg_raw_mana,
+            &mut seg_sacrifice,
         );
+    }
+    if seg_sacrifice {
+        base_mana -= 0.45 * seg_raw_mana;
     }
 
     let warp_mult = if warp_mod_count > 0 {
@@ -613,6 +822,11 @@ pub fn compile_spell(runes: &[Rune]) -> Result<CompiledSpell, GrammarError> {
         heavy_arc: false,
         duration_count: 0,
         warp_origin: false,
+        sticky: false,
+        proximity: false,
+        phase: false,
+        cluster: false,
+        sacrifice: false,
         seg_idx: 0,
         effects: Vec::new(),
     };
@@ -636,6 +850,11 @@ pub fn compile_spell(runes: &[Rune]) -> Result<CompiledSpell, GrammarError> {
                 Rune::Pierce => cur.pierce_count += 1,
                 Rune::HeavyArc => cur.heavy_arc = true,
                 Rune::Duration => cur.duration_count += 1,
+                Rune::Sticky => cur.sticky = true,
+                Rune::Proximity => cur.proximity = true,
+                Rune::Phase => cur.phase = true,
+                Rune::Cluster => cur.cluster = true,
+                Rune::Sacrifice => cur.sacrifice = true,
                 _ => {}
             },
             RuneCategory::Elemental | RuneCategory::Arcane | RuneCategory::Manipulation => {
@@ -674,6 +893,11 @@ pub fn compile_spell(runes: &[Rune]) -> Result<CompiledSpell, GrammarError> {
                     heavy_arc: false,
                     duration_count: 0,
                     warp_origin: false,
+                    sticky: false,
+                    proximity: false,
+                    phase: false,
+                    cluster: false,
+                    sacrifice: false,
                     seg_idx: segments.len() as u8,
                     effects: Vec::new(),
                 };
@@ -745,25 +969,25 @@ fn compute_embedding(
     // [0..4] Delivery class
     match runes[0] {
         Rune::SelfCast => e[0] = 1.0,
-        Rune::Bolt | Rune::Orb | Rune::Touch => e[1] = 1.0,
-        Rune::Beam => e[2] = 1.0,
-        Rune::Zone | Rune::Orbit | Rune::RuneTrap => e[3] = 1.0,
+        Rune::Bolt | Rune::Orb | Rune::Touch | Rune::Boomerang | Rune::Tether => e[1] = 1.0,
+        Rune::Beam | Rune::Prism => e[2] = 1.0,
+        Rune::Zone | Rune::Orbit | Rune::RuneTrap | Rune::Meteor | Rune::Nova => e[3] = 1.0,
         _ => {}
     }
     // [4..10] Elemental signatures
     for seg in segments {
         for &ef in &seg.effects {
             match ef {
-                Rune::Fire => e[4] += 1.0,
-                Rune::Water | Rune::Ice => e[5] += 1.0,
-                Rune::Lightning => e[6] += 1.0,
-                Rune::Earth | Rune::Shatter => e[7] += 1.0,
-                Rune::Wind | Rune::ForcePush | Rune::GravityWell => e[8] += 1.0,
-                Rune::Acid | Rune::ManaDrain => e[9] += 1.0,
-                Rune::Heal | Rune::Siphon | Rune::Cleanse | Rune::ManaFont => e[10] += 1.0,
-                Rune::Shield | Rune::Reflect => e[11] += 1.0,
-                Rune::Warp | Rune::Swap => e[12] += 1.0,
-                Rune::Gather | Rune::Hurl | Rune::Transmute | Rune::Redirect => e[11] += 0.5,
+                Rune::Fire | Rune::Oil => e[4] += 1.0,
+                Rune::Water | Rune::Ice | Rune::FrostSpike => e[5] += 1.0,
+                Rune::Lightning | Rune::Magnet => e[6] += 1.0,
+                Rune::Earth | Rune::Shatter | Rune::Quake => e[7] += 1.0,
+                Rune::Wind | Rune::ForcePush | Rune::GravityWell | Rune::Levitator => e[8] += 1.0,
+                Rune::Acid | Rune::ManaDrain | Rune::Jinx | Rune::Dispel => e[9] += 1.0,
+                Rune::Heal | Rune::Siphon | Rune::Cleanse | Rune::ManaFont | Rune::Smoke => e[10] += 1.0,
+                Rune::Shield | Rune::Reflect | Rune::Stasis | Rune::Decoy => e[11] += 1.0,
+                Rune::Warp | Rune::Swap | Rune::Anchor => e[12] += 1.0,
+                Rune::Gather | Rune::Hurl | Rune::Transmute | Rune::Redirect | Rune::Pulverize | Rune::Multiply => e[11] += 0.5,
                 _ => {}
             }
         }
@@ -1164,7 +1388,7 @@ pub fn unique_mage_color(index: usize) -> [f32; 3] {
 }
 
 
-pub const RUNE_ACTION_COUNT: usize = 48; // 0=Idle, 1=CAST, 2=CLEAR, 3..48 = 45 Runes
+pub const RUNE_ACTION_COUNT: usize = 72; // 0=Idle, 1=CAST, 2=CLEAR, 3..72 = 69 Runes
 pub const RUNE_CHANNEL_TICKS: u8 = 4;    // ~0.067s per rune at 60 Hz
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1246,12 +1470,12 @@ impl LiveRuneBuffer {
         };
         for &r in &self.runes {
             match r {
-                Rune::Beam => t[2] = 1.0,
-                Rune::Bolt | Rune::Orb | Rune::Zone | Rune::RuneTrap => t[3] = 1.0,
-                Rune::Fire | Rune::Lightning | Rune::Acid | Rune::ManaDrain => t[4] = 1.0,
-                Rune::Water | Rune::Ice => t[5] = 1.0,
-                Rune::Earth | Rune::Shatter | Rune::GravityWell | Rune::Wind | Rune::ForcePush | Rune::Gather | Rune::Hurl | Rune::Transmute | Rune::Redirect => t[6] = 1.0,
-                Rune::Shield | Rune::Reflect | Rune::Heal | Rune::Siphon | Rune::Cleanse | Rune::Warp | Rune::Swap | Rune::ManaFont => t[7] = 1.0,
+                Rune::Beam | Rune::Prism => t[2] = 1.0,
+                Rune::Bolt | Rune::Orb | Rune::Zone | Rune::RuneTrap | Rune::Meteor | Rune::Boomerang | Rune::Nova | Rune::Tether => t[3] = 1.0,
+                Rune::Fire | Rune::Lightning | Rune::Acid | Rune::ManaDrain | Rune::Oil | Rune::Jinx | Rune::Dispel => t[4] = 1.0,
+                Rune::Water | Rune::Ice | Rune::FrostSpike | Rune::Stasis => t[5] = 1.0,
+                Rune::Earth | Rune::Shatter | Rune::GravityWell | Rune::Wind | Rune::ForcePush | Rune::Gather | Rune::Hurl | Rune::Transmute | Rune::Redirect | Rune::Magnet | Rune::Quake | Rune::Levitator | Rune::Pulverize | Rune::Multiply => t[6] = 1.0,
+                Rune::Shield | Rune::Reflect | Rune::Heal | Rune::Siphon | Rune::Cleanse | Rune::Warp | Rune::Swap | Rune::ManaFont | Rune::Smoke | Rune::Decoy | Rune::Anchor => t[7] = 1.0,
                 _ => {}
             }
         }
@@ -1265,8 +1489,8 @@ pub fn estimate_partial_mana(runes: &[Rune]) -> f32 {
     estimate_mana_with_extra(runes, None)
 }
 
-/// Exact step-wise grammar mask for Real-Time 45-Rune Weaving (`[bool; 48]`):
-/// `0 = Idle`, `1 = CAST`, `2 = CLEAR`, `3..48 = Rune::ALL[0..45]`.
+/// Exact step-wise grammar mask for Real-Time 69-Rune Weaving (`[bool; 72]`):
+/// `0 = Idle`, `1 = CAST`, `2 = CLEAR`, `3..72 = Rune::ALL[0..69]`.
 pub fn valid_rune_mask(
     buf: &LiveRuneBuffer,
     current_mana: f32,
@@ -1286,12 +1510,12 @@ pub fn valid_rune_mask(
     let max_len = max_len.clamp(MIN_SPELL_RUNES, MAX_SPELL_RUNES);
     let cur_len = buf.runes.len();
 
-    // Empty buffer: only Delivery runes (0..8) allowed when channel_cd == 0
+    // Empty buffer: only Delivery runes allowed when channel_cd == 0
     if cur_len == 0 {
         if buf.channel_cd == 0 {
-            for i in 0..8 {
-                if Rune::ALL[i].base_mana() <= max_mana {
-                    mask[3 + i] = true;
+            for &r in &Rune::DELIVERIES {
+                if r.base_mana() <= max_mana {
+                    mask[3 + (r as usize)] = true;
                 }
             }
         }
@@ -1304,19 +1528,11 @@ pub fn valid_rune_mask(
     let mut seg_has_warp = false;
     let mut seg_effect_count = 0usize;
     let mut seg_manip_count = 0usize;
-    let mut seg_used_effects: u32 = 0;
+    let mut seg_used_bits: u128 = 0;
     let mut seg_mod_count = 0usize;
-    let mut seg_used_mods: u16 = 0;
     let mut trigger_count = 0usize;
 
-    let mod_bit = |r: Rune| -> u16 {
-        let idx = (r as usize).saturating_sub(13);
-        if idx < 16 { 1u16 << idx } else { 0 }
-    };
-    let eff_bit = |r: Rune| -> u32 {
-        let idx = (r as usize).saturating_sub(22);
-        if idx < 32 { 1u32 << idx } else { 0 }
-    };
+    let rune_bit = |r: Rune| -> u128 { 1u128 << (r as u32) };
 
     for &r in &buf.runes[1..] {
         match r.category() {
@@ -1332,13 +1548,13 @@ pub fn valid_rune_mask(
                     seg_has_non_warp_effect = true;
                     seg_effect_count += 1;
                 }
-                seg_used_effects |= eff_bit(r);
+                seg_used_bits |= rune_bit(r);
             }
             RuneCategory::Manipulation => {
                 seg_has_effect = true;
                 seg_has_non_warp_effect = true;
                 seg_manip_count += 1;
-                seg_used_effects |= eff_bit(r);
+                seg_used_bits |= rune_bit(r);
             }
             RuneCategory::Trigger => {
                 trigger_count += 1;
@@ -1348,13 +1564,12 @@ pub fn valid_rune_mask(
                 seg_has_warp = false;
                 seg_effect_count = 0;
                 seg_manip_count = 0;
-                seg_used_effects = 0;
+                seg_used_bits = 0;
                 seg_mod_count = 0;
-                seg_used_mods = 0;
             }
             RuneCategory::Modifier => {
                 seg_mod_count += 1;
-                seg_used_mods |= mod_bit(r);
+                seg_used_bits |= rune_bit(r);
             }
         }
     }
@@ -1378,18 +1593,22 @@ pub fn valid_rune_mask(
                 }
                 RuneCategory::Modifier => {
                     seg_mod_count < 2
-                        && (seg_used_mods & mod_bit(r)) == 0
+                        && (seg_used_bits & rune_bit(r)) == 0
                         && (seg_has_effect || remaining_after >= 1)
                 }
                 RuneCategory::Elemental | RuneCategory::Arcane => {
                     if r == Rune::Warp {
                         !seg_has_warp && seg_effect_count < 2
                     } else {
-                        seg_manip_count == 0 && seg_effect_count < 2 && (seg_used_effects & eff_bit(r)) == 0
+                        seg_manip_count == 0
+                            && seg_effect_count < 2
+                            && (seg_used_bits & rune_bit(r)) == 0
                     }
                 }
                 RuneCategory::Manipulation => {
-                    seg_manip_count < 3 && seg_effect_count == 0 && (seg_used_effects & eff_bit(r)) == 0
+                    seg_manip_count < 3
+                        && seg_effect_count == 0
+                        && (seg_used_bits & rune_bit(r)) == 0
                 }
                 RuneCategory::Trigger => {
                     seg_has_effect && trigger_count < 5 && remaining_after >= 1
@@ -1558,8 +1777,13 @@ mod tests {
 
     #[test]
     fn all_40_runes_have_valid_categories() {
-        assert_eq!(Rune::ALL.len(), 45);
-        assert_eq!(Rune::COUNT, 45);
+        assert_eq!(Rune::ALL.len(), 69);
+        assert_eq!(Rune::COUNT, 69);
+        assert_eq!(Rune::DELIVERIES.len(), 13);
+        assert_eq!(Rune::TRIGGERS.len(), 6);
+        assert_eq!(Rune::MODIFIERS.len(), 14);
+        assert_eq!(Rune::EFFECTS.len(), 29);
+        assert_eq!(Rune::MANIPULATORS.len(), 7);
         let delivery = Rune::ALL
             .iter()
             .filter(|r| r.category() == RuneCategory::Delivery)
@@ -1584,7 +1808,7 @@ mod tests {
             .iter()
             .filter(|r| r.category() == RuneCategory::Manipulation)
             .count();
-        assert_eq!((delivery, triggers, modifiers, elemental, arcane, manip), (8, 5, 9, 10, 9, 4));
+        assert_eq!((delivery, triggers, modifiers, elemental, arcane, manip), (13, 6, 14, 15, 14, 7));
     }
 
     #[test]

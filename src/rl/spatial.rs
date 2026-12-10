@@ -21,7 +21,7 @@ pub const GLOBAL_FLAT: usize = GLOBAL_CH * GLOBAL_H * GLOBAL_W; // 768
 pub const SPATIAL_POOL_DIM: usize = 624;
 
 pub const RUNE_BUF_SLOTS: usize = 16;
-pub const RUNE_VOCAB_SIZE: usize = 46; // 0 = Empty, 1..45 = Rune as u8 + 1
+pub const RUNE_VOCAB_SIZE: usize = 70; // 0 = Empty, 1..69 = Rune as u8 + 1
 
 pub const MAX_OBS_PROJ: usize = 8;
 pub const PROJ_STRIDE: usize = 8;
@@ -79,10 +79,14 @@ pub fn global_idx(ch: usize, y: usize, x: usize) -> usize {
 }
 
 pub fn compute_live_action_mask(sim: &SimState, mage_id: usize) -> LiveActionMask {
+    use crate::runes::Rune;
     let Some(m) = sim.mages.get(mage_id) else {
         return LiveActionMask::default();
     };
-    let silenced = !m.alive || m.statuses.silenced > 0.0 || m.statuses.frozen > 0.0;
+    let silenced = !m.alive
+        || m.statuses.silenced > 0.0
+        || m.statuses.frozen > 0.0
+        || m.statuses.jinx_timer > 0.0;
     let mut rune = valid_rune_mask(
         &m.rune_buf,
         m.mana,
@@ -90,38 +94,77 @@ pub fn compute_live_action_mask(sim: &SimState, mage_id: usize) -> LiveActionMas
         silenced,
         sim.max_live_buffer_len,
     );
-    if m.statuses.reflect_timer > 0.0 || m.statuses.reflect_cd > 0.0 {
-        let ref_act = 3 + crate::runes::Rune::Reflect as usize;
-        rune[ref_act] = false;
-        if m.rune_buf.runes.contains(&crate::runes::Rune::Reflect) {
+    let mut block_rune = |r: Rune| {
+        rune[3 + r as usize] = false;
+        if m.rune_buf.runes.contains(&r) {
             rune[1] = false;
         }
+    };
+    if m.hp <= 30.0 {
+        block_rune(Rune::Sacrifice);
+    }
+    if m.statuses.reflect_timer > 0.0 || m.statuses.reflect_cd > 0.0 {
+        block_rune(Rune::Reflect);
     }
     if m.statuses.shield_cd > 0.0 || m.statuses.shield_hp > 10.0 {
-        let sh_act = 3 + crate::runes::Rune::Shield as usize;
-        rune[sh_act] = false;
-        if m.rune_buf.runes.contains(&crate::runes::Rune::Shield) {
-            rune[1] = false;
-        }
+        block_rune(Rune::Shield);
     }
     if m.statuses.cleanse_cd > 0.0 || !m.statuses.has_any_debuff() {
-        let cl_act = 3 + crate::runes::Rune::Cleanse as usize;
-        rune[cl_act] = false;
-        if m.rune_buf.runes.contains(&crate::runes::Rune::Cleanse) {
-            rune[1] = false;
-        }
+        block_rune(Rune::Cleanse);
     }
     if m.statuses.mana_font_cd > 0.0 || m.statuses.overcharge_timer > 0.0 {
-        let mf_act = 3 + crate::runes::Rune::ManaFont as usize;
-        rune[mf_act] = false;
-        if m.rune_buf.runes.contains(&crate::runes::Rune::ManaFont) {
-            rune[1] = false;
-        }
+        block_rune(Rune::ManaFont);
     }
-    if m.statuses.clear_cd > 0.0 {
+    if m.statuses.dispel_cd > 0.0 {
+        block_rune(Rune::Dispel);
+    }
+    if m.statuses.stasis_cd > 0.0 {
+        block_rune(Rune::Stasis);
+    }
+    if m.statuses.jinx_cd > 0.0 {
+        block_rune(Rune::Jinx);
+    }
+    if m.statuses.decoy_cd > 0.0 {
+        block_rune(Rune::Decoy);
+    }
+    if m.statuses.anchor_cd > 0.0 {
+        block_rune(Rune::Anchor);
+    }
+    if m.statuses.levitator_cd > 0.0 {
+        block_rune(Rune::Levitator);
+    }
+    if m.statuses.multiply_cd > 0.0 {
+        block_rune(Rune::Multiply);
+    }
+    if m.statuses.clear_cd > 0.0 || m.statuses.jinx_timer > 0.0 {
         rune[2] = false;
     }
     LiveActionMask { rune }
+}
+
+/// Checks if a segment `(x0, y0) -> (x1, y1)` intersects or terminates inside dense physical `Smoke` (`smoke_density >= 2`).
+#[inline]
+pub fn is_smoke_occluded(fields: &ElementalFields, x0: f32, y0: f32, x1: f32, y1: f32) -> bool {
+    let (fx1, fy1) = ElementalFields::field_coords(x1, y1);
+    if fields.smoke_density[fy1 * FIELD_W + fx1] >= 2 {
+        return true;
+    }
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let dist = (dx * dx + dy * dy).sqrt();
+    let steps = (dist / 15.0).ceil() as usize;
+    if steps == 0 {
+        return false;
+    }
+    let inv_steps = 1.0 / (steps as f32);
+    for s in 1..steps {
+        let t = (s as f32) * inv_steps;
+        let (fx, fy) = ElementalFields::field_coords(x0 + dx * t, y0 + dy * t);
+        if fields.smoke_density[fy * FIELD_W + fx] >= 2 {
+            return true;
+        }
+    }
+    false
 }
 
 #[inline(always)]
@@ -401,7 +444,7 @@ fn build_spatial_observation_inner(
         }
     }
 
-    // Ch4: enemy projectiles, traps, SpellZones, and BeamEvents!
+    // Ch4: enemy projectiles, traps, SpellZones, BeamEvents, Stasis, Levitator, Nova
     for p in &sim.projectiles {
         if p.owner == mage_id {
             continue;
@@ -418,6 +461,19 @@ fn build_spatial_observation_inner(
             out.local_grid[local_idx(4, ly, lx)] = 1.0;
         }
     }
+    for sf in &sim.stasis_fields {
+        if let Some((lx, ly)) = local_cell_xy(sf.x, sf.y, origin_x, origin_y, inv_local) {
+            out.local_grid[local_idx(4, ly, lx)] = if sf.owner == mage_id { -0.6 } else { 0.85 };
+        }
+    }
+    for lv in &sim.levitators {
+        if lv.owner == mage_id {
+            continue;
+        }
+        if let Some((lx, ly)) = local_cell_xy(lv.x, lv.y, origin_x, origin_y, inv_local) {
+            out.local_grid[local_idx(4, ly, lx)] = 0.85;
+        }
+    }
     for b in &sim.beams {
         if b.owner == mage_id {
             continue;
@@ -432,7 +488,7 @@ fn build_spatial_observation_inner(
         }
     }
 
-    // Ch5: GravityWells and Boulders
+    // Ch5: GravityWells, Boulders, Prisms, Magnets, Tethers
     for g in &sim.gravity_wells {
         if let Some((lx, ly)) = local_cell_xy(g.x, g.y, origin_x, origin_y, inv_local) {
             out.local_grid[local_idx(5, ly, lx)] = 1.0;
@@ -443,17 +499,28 @@ fn build_spatial_observation_inner(
             out.local_grid[local_idx(5, ly, lx)] = 1.0;
         }
     }
+    for pr in &sim.prisms {
+        if let Some((lx, ly)) = local_cell_xy(pr.x, pr.y, origin_x, origin_y, inv_local) {
+            out.local_grid[local_idx(5, ly, lx)] = 0.75;
+        }
+    }
+    for mp in &sim.magnets {
+        if let Some((lx, ly)) = local_cell_xy(mp.x, mp.y, origin_x, origin_y, inv_local) {
+            out.local_grid[local_idx(5, ly, lx)] = 0.75;
+        }
+    }
 
-    // Ch7: Living mages & GlobalGrid Ch3
+    // Ch7: Living mages & active Decoys (masked for enemies behind dense Smoke!) + GlobalGrid Ch3
     for m in &sim.mages {
         if !m.alive {
             continue;
         }
-        let sign = if m.id == mage_id || (sim.mode == ArenaMode::Team2v2 && m.team == me.team) {
-            1.0
-        } else {
-            -1.0
-        };
+        let is_ally = m.id == mage_id || (sim.mode == ArenaMode::Team2v2 && m.team == me.team);
+        let sign = if is_ally { 1.0 } else { -1.0 };
+        let occluded = !is_ally && is_smoke_occluded(&sim.fields, me.x, me.y, m.x, m.y);
+        if occluded {
+            continue;
+        }
         let gx = ((m.x * inv_gw) as usize).min(GLOBAL_W - 1);
         let gy = ((m.y * inv_gh) as usize).min(GLOBAL_H - 1);
         out.global_grid[global_idx(3, gy, gx)] = sign;
@@ -461,6 +528,22 @@ fn build_spatial_observation_inner(
             if let Some((lx, ly)) = local_cell_xy(m.x, m.y, origin_x, origin_y, inv_local) {
                 out.local_grid[local_idx(7, ly, lx)] = sign;
             }
+        }
+    }
+    for dc in &sim.decoys {
+        if dc.hp <= 0.0 || dc.owner == mage_id {
+            continue;
+        }
+        let is_ally = sim.mode == ArenaMode::Team2v2 && dc.team == me.team;
+        let sign = if is_ally { 1.0 } else { -1.0 };
+        if !is_ally && is_smoke_occluded(&sim.fields, me.x, me.y, dc.x, dc.y) {
+            continue;
+        }
+        let gx = ((dc.x * inv_gw) as usize).min(GLOBAL_W - 1);
+        let gy = ((dc.y * inv_gh) as usize).min(GLOBAL_H - 1);
+        out.global_grid[global_idx(3, gy, gx)] = sign;
+        if let Some((lx, ly)) = local_cell_xy(dc.x, dc.y, origin_x, origin_y, inv_local) {
+            out.local_grid[local_idx(7, ly, lx)] = sign;
         }
     }
 
@@ -611,12 +694,12 @@ fn build_spatial_observation_inner(
         };
     }
 
-    // 9. Explicit 4 Nearest Zones / Beams / Boulders / GravityWells [124..152]
+    // 9. Explicit 4 Nearest Zones / Beams / Boulders / GravityWells / Stasis / Prism / Levitator / Tether / Anchor / Magnet [124..152]
     // [rel_x/800, rel_y/800, dir_or_vx, dir_or_vy, radius/200, kind_code, is_enemy]
-    let mut ents: [(f32, [f32; FIELD_ENT_STRIDE]); 24] = [(f32::MAX, [0.0; FIELD_ENT_STRIDE]); 24];
+    let mut ents: [(f32, [f32; FIELD_ENT_STRIDE]); 40] = [(f32::MAX, [0.0; FIELD_ENT_STRIDE]); 40];
     let mut ec = 0usize;
     let mut push_ent = |d2: f32, feat: [f32; FIELD_ENT_STRIDE]| {
-        if ec < 24 {
+        if ec < 40 {
             ents[ec] = (d2, feat);
             ec += 1;
         }
@@ -631,6 +714,73 @@ fn build_spatial_observation_inner(
             (z.radius / 200.0).clamp(0.0, 2.0),
             if z.is_leyline { 0.15 } else { 0.25 }, // Zone (0.15 = Ley-Line, 0.25 = Standard)
             if z.owner == mage_id { -1.0 } else { 1.0 },
+        ]);
+    }
+    for sf in &sim.stasis_fields {
+        let d2 = (sf.x - me.x).powi(2) + (sf.y - me.y).powi(2);
+        push_ent(d2, [
+            ((sf.x - me.x) / 800.0).clamp(-2.0, 2.0),
+            ((sf.y - me.y) / 800.0).clamp(-2.0, 2.0),
+            0.0,
+            0.0,
+            (sf.radius / 200.0).clamp(0.0, 2.0),
+            0.35, // StasisField
+            if sf.owner == mage_id { -1.0 } else { 1.0 },
+        ]);
+    }
+    for pr in &sim.prisms {
+        let d2 = (pr.x - me.x).powi(2) + (pr.y - me.y).powi(2);
+        push_ent(d2, [
+            ((pr.x - me.x) / 800.0).clamp(-2.0, 2.0),
+            ((pr.y - me.y) / 800.0).clamp(-2.0, 2.0),
+            0.0,
+            0.0,
+            (22.0 / 200.0),
+            0.60, // PrismNode
+            if pr.owner == mage_id { -1.0 } else { 1.0 },
+        ]);
+    }
+    for lv in &sim.levitators {
+        let d2 = (lv.x - me.x).powi(2) + (lv.y - me.y).powi(2);
+        push_ent(d2, [
+            ((lv.x - me.x) / 800.0).clamp(-2.0, 2.0),
+            ((lv.y - me.y) / 800.0).clamp(-2.0, 2.0),
+            0.0,
+            0.0,
+            (lv.radius / 200.0).clamp(0.0, 2.0),
+            0.85, // LevitatorZone
+            if lv.owner == mage_id { -1.0 } else { 1.0 },
+        ]);
+    }
+    for tl in &sim.tethers {
+        let (ax, ay) = sim.tether_end_a(tl);
+        let (bx, by) = sim.tether_end_b(tl);
+        let mx = (ax + bx) * 0.5;
+        let my = (ay + by) * 0.5;
+        let d2 = (mx - me.x).powi(2) + (my - me.y).powi(2);
+        let dx = bx - ax;
+        let dy = by - ay;
+        let len = (dx * dx + dy * dy).sqrt().max(1.0);
+        push_ent(d2, [
+            ((mx - me.x) / 800.0).clamp(-2.0, 2.0),
+            ((my - me.y) / 800.0).clamp(-2.0, 2.0),
+            dx / len,
+            dy / len,
+            (len / 400.0).clamp(0.0, 2.5),
+            -0.35, // TetherLink
+            if tl.owner == mage_id { -1.0 } else { 1.0 },
+        ]);
+    }
+    for an in &sim.anchors {
+        let d2 = (an.x - me.x).powi(2) + (an.y - me.y).powi(2);
+        push_ent(d2, [
+            ((an.x - me.x) / 800.0).clamp(-2.0, 2.0),
+            ((an.y - me.y) / 800.0).clamp(-2.0, 2.0),
+            0.0,
+            0.0,
+            0.25,
+            -0.60, // AnchorMark
+            if an.owner == mage_id { -1.0 } else { 1.0 },
         ]);
     }
     for bm in &sim.beams {
@@ -682,8 +832,14 @@ fn build_spatial_observation_inner(
         s[b..b + FIELD_ENT_STRIDE].copy_from_slice(&feat);
     }
 
-    // 10. Opponent Perception [152..272] (up to 3 nearest mages x 40 floats each; enemies ALWAYS precede allies!)
-    let mut others: [(u8, f32, usize); 4] = [(2, f32::MAX, 0); 4];
+    // 10. Opponent Perception [152..272] (up to 3 nearest mages/decoys x 40 floats each; enemies ALWAYS precede allies!)
+    #[derive(Clone, Copy)]
+    enum OppRef {
+        None,
+        Mage(usize),
+        Decoy(usize),
+    }
+    let mut others: [(u8, f32, OppRef); 8] = [(2, f32::MAX, OppRef::None); 8];
     let mut oc = 0usize;
     for m in &sim.mages {
         if m.id == mage_id || !m.alive {
@@ -691,8 +847,22 @@ fn build_spatial_observation_inner(
         }
         let d2 = (m.x - me.x).powi(2) + (m.y - me.y).powi(2);
         let is_ally = u8::from(sim.mode == ArenaMode::Team2v2 && m.team == me.team);
-        if oc < 4 {
-            others[oc] = (is_ally, d2, m.id);
+        if oc < 8 {
+            others[oc] = (is_ally, d2, OppRef::Mage(m.id));
+            oc += 1;
+        }
+    }
+    for (di, dc) in sim.decoys.iter().enumerate() {
+        if dc.hp <= 0.0 || dc.owner == mage_id {
+            continue;
+        }
+        let is_ally = u8::from(sim.mode == ArenaMode::Team2v2 && dc.team == me.team);
+        if is_ally != 0 {
+            continue;
+        }
+        let d2 = (dc.x - me.x).powi(2) + (dc.y - me.y).powi(2);
+        if oc < 8 {
+            others[oc] = (0, d2, OppRef::Decoy(di));
             oc += 1;
         }
     }
@@ -700,56 +870,84 @@ fn build_spatial_observation_inner(
         others[..oc].sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
     }
 
-    for (slot, &(_, _, oid)) in others[..oc.min(3)].iter().enumerate() {
-        let o = &sim.mages[oid];
+    for (slot, &(_, _, oref)) in others[..oc.min(3)].iter().enumerate() {
         let base = OPP_BASE + slot * OPP_STRIDE;
-        s[base] = ((o.x - me.x) / 1000.0).clamp(-2.0, 2.0);
-        s[base + 1] = ((o.y - me.y) / 800.0).clamp(-2.0, 2.0);
-        s[base + 2] = (o.vx / 500.0).clamp(-2.0, 2.0);
-        s[base + 3] = (o.vy / 600.0).clamp(-2.0, 2.0);
-        s[base + 4] = o.aim_angle.cos();
-        s[base + 5] = o.aim_angle.sin();
-        s[base + 6] = o.hp / MAGE_MAX_HP;
-        s[base + 7] = o.mana / MAGE_MAX_MANA;
-        s[base + 8] = if o.grounded { 1.0 } else { 0.0 };
-        s[base + 9] = if sim.mode == ArenaMode::Team2v2 && o.team == me.team {
-            1.0
-        } else {
-            -1.0
-        };
-        s[base + 10] = if o.statuses.wet > 0.0 { 1.0 } else { 0.0 };
-        s[base + 11] = if o.statuses.burning > 0.0 { 1.0 } else { 0.0 };
-        s[base + 12] = if o.statuses.frozen > 0.0 { 1.0 } else { 0.0 };
-        s[base + 13] = if o.statuses.shield_hp > 0.0 { 1.0 } else { 0.0 };
-        s[base + 14] = if o.statuses.reflect_timer > 0.0 { 1.0 } else { 0.0 };
-        s[base + 15] = if sim.terrain.has_line_of_sight(me.x, me.y, o.x, o.y) {
-            1.0
-        } else {
-            0.0
-        };
+        match oref {
+            OppRef::Mage(oid) => {
+                let o = &sim.mages[oid];
+                let is_ally = sim.mode == ArenaMode::Team2v2 && o.team == me.team;
+                let occluded = !is_ally && is_smoke_occluded(&sim.fields, me.x, me.y, o.x, o.y);
+                let has_los = !occluded && sim.terrain.has_line_of_sight(me.x, me.y, o.x, o.y);
 
-        // Single-hand live telegraph [16..24]
-        let o_tel = o.rune_buf.telegraph_vec();
-        s[base + 16..base + 24].copy_from_slice(&o_tel);
+                s[base + 6] = o.hp / MAGE_MAX_HP;
+                s[base + 7] = o.mana / MAGE_MAX_MANA;
+                s[base + 8] = if o.grounded { 1.0 } else { 0.0 };
+                s[base + 9] = if is_ally { 1.0 } else { -1.0 };
+                s[base + 10] = if o.statuses.wet > 0.0 { 1.0 } else { 0.0 };
+                s[base + 11] = if o.statuses.burning > 0.0 { 1.0 } else { 0.0 };
+                s[base + 12] = if o.statuses.frozen > 0.0 { 1.0 } else { 0.0 };
+                s[base + 13] = if o.statuses.shield_hp > 0.0 { 1.0 } else { 0.0 };
+                s[base + 14] = if o.statuses.reflect_timer > 0.0 { 1.0 } else { 0.0 };
+                s[base + 15] = if has_los { 1.0 } else { 0.0 };
 
-        // Unit direction vector [24..26] + exact opponent cursor [26..28]
-        let odx = o.x - me.x;
-        let ody = o.y - me.y;
-        let odist = (odx * odx + ody * ody).sqrt().max(1.0);
-        s[base + 24] = odx / odist;
-        s[base + 25] = ody / odist;
-        s[base + 26] = ((o.aim_x - me.x) / 640.0).clamp(-2.0, 2.0);
-        s[base + 27] = ((o.aim_y - me.y) / 640.0).clamp(-2.0, 2.0);
+                if !occluded {
+                    s[base] = ((o.x - me.x) / 1000.0).clamp(-2.0, 2.0);
+                    s[base + 1] = ((o.y - me.y) / 800.0).clamp(-2.0, 2.0);
+                    s[base + 2] = (o.vx / 500.0).clamp(-2.0, 2.0);
+                    s[base + 3] = (o.vy / 600.0).clamp(-2.0, 2.0);
+                    s[base + 4] = o.aim_angle.cos();
+                    s[base + 5] = o.aim_angle.sin();
 
-        // Cast history [28..30]
-        for k in 0..2 {
-            let emb = &o.cast_history_embeds[2 + k];
-            s[base + 28 + k] = (emb[4] + emb[5] * 2.0 + emb[6] * 3.0 + emb[7] * 4.0 + emb[10] * 5.0 + emb[11] * 6.0) * 0.1;
+                    let o_tel = o.rune_buf.telegraph_vec();
+                    s[base + 16..base + 24].copy_from_slice(&o_tel);
+
+                    let odx = o.x - me.x;
+                    let ody = o.y - me.y;
+                    let odist = (odx * odx + ody * ody).sqrt().max(1.0);
+                    s[base + 24] = odx / odist;
+                    s[base + 25] = ody / odist;
+                    s[base + 26] = ((o.aim_x - me.x) / 640.0).clamp(-2.0, 2.0);
+                    s[base + 27] = ((o.aim_y - me.y) / 640.0).clamp(-2.0, 2.0);
+                }
+
+                // Cast history [28..30]
+                for k in 0..2 {
+                    let emb = &o.cast_history_embeds[2 + k];
+                    s[base + 28 + k] = (emb[4] + emb[5] * 2.0 + emb[6] * 3.0 + emb[7] * 4.0 + emb[10] * 5.0 + emb[11] * 6.0) * 0.1;
+                }
+
+                // Behavioral Style Profile [30..40]
+                let style = o.style_counters.to_feature_vec();
+                s[base + 30..base + 40].copy_from_slice(&style);
+            }
+            OppRef::Decoy(di) => {
+                let dc = &sim.decoys[di];
+                let occluded = is_smoke_occluded(&sim.fields, me.x, me.y, dc.x, dc.y);
+                let has_los = !occluded && sim.terrain.has_line_of_sight(me.x, me.y, dc.x, dc.y);
+                let owner_hp = sim.mages.get(dc.owner).map(|m| m.hp / MAGE_MAX_HP).unwrap_or(0.6);
+                let owner_mana = sim.mages.get(dc.owner).map(|m| m.mana / MAGE_MAX_MANA).unwrap_or(0.6);
+
+                s[base + 6] = owner_hp;
+                s[base + 7] = owner_mana;
+                s[base + 8] = if dc.grounded { 1.0 } else { 0.0 };
+                s[base + 9] = -1.0;
+                s[base + 15] = if has_los { 1.0 } else { 0.0 };
+                if !occluded {
+                    s[base] = ((dc.x - me.x) / 1000.0).clamp(-2.0, 2.0);
+                    s[base + 1] = ((dc.y - me.y) / 800.0).clamp(-2.0, 2.0);
+                    s[base + 2] = (dc.vx / 500.0).clamp(-2.0, 2.0);
+                    s[base + 3] = (dc.vy / 600.0).clamp(-2.0, 2.0);
+                    s[base + 4] = dc.facing;
+                    s[base + 5] = 0.0;
+                    let odx = dc.x - me.x;
+                    let ody = dc.y - me.y;
+                    let odist = (odx * odx + ody * ody).sqrt().max(1.0);
+                    s[base + 24] = odx / odist;
+                    s[base + 25] = ody / odist;
+                }
+            }
+            OppRef::None => {}
         }
-
-        // Behavioral Style Profile [30..40]
-        let style = o.style_counters.to_feature_vec();
-        s[base + 30..base + 40].copy_from_slice(&style);
     }
 }
 

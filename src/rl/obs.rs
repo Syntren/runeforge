@@ -261,7 +261,8 @@ impl RewardSnapshot {
             let ux = (tx - m.x) / d;
             let uy = (ty - m.y) / d;
             let align = ux * m.aim_angle.cos() + uy * m.aim_angle.sin();
-            let los = sim.terrain.has_line_of_sight(m.x, m.y, tx, ty);
+            let los = sim.terrain.has_line_of_sight(m.x, m.y, tx, ty)
+                && !crate::rl::spatial::is_smoke_occluded(&sim.fields, m.x, m.y, tx, ty);
             (d, align, los)
         } else {
             (1000.0, 0.0, false)

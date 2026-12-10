@@ -21,6 +21,30 @@ fn rune_glyph_id(r: Rune) -> u32 {
         Rune::Gather | Rune::Hurl | Rune::Transmute | Rune::Redirect => 9,
         Rune::Shield | Rune::Reflect => 10,
         Rune::Heal | Rune::Siphon | Rune::Cleanse | Rune::ManaFont => 11,
+        Rune::Meteor => 15,
+        Rune::Tether => 16,
+        Rune::Nova => 17,
+        Rune::Boomerang => 18,
+        Rune::Prism => 19,
+        Rune::Sticky => 20,
+        Rune::Proximity => 21,
+        Rune::Phase => 22,
+        Rune::Cluster => 23,
+        Rune::Sacrifice => 24,
+        Rune::OnShieldBreak => 25,
+        Rune::Oil => 26,
+        Rune::Smoke => 27,
+        Rune::Magnet => 28,
+        Rune::Quake => 29,
+        Rune::FrostSpike => 30,
+        Rune::Dispel => 31,
+        Rune::Stasis => 32,
+        Rune::Jinx => 33,
+        Rune::Decoy => 34,
+        Rune::Anchor => 35,
+        Rune::Levitator => 36,
+        Rune::Pulverize => 37,
+        Rune::Multiply => 38,
         _ => match r.category() {
             RuneCategory::Delivery => 12,
             RuneCategory::Trigger => 13,
@@ -1298,6 +1322,189 @@ impl GpuState {
             push_light(g.x, g.y, g.radius * 1.5, 0.95, [0.55, 0.22, 1.0]);
         }
 
+        // Stasis Chrono-Domes (kind 14, sub = 10)
+        for sf in &sim.stasis_fields {
+            let fade = (sf.life / sf.max_life.max(0.01)).clamp(0.0, 1.0);
+            self.instances.push(InstanceGpu {
+                pos: [sf.x, sf.y],
+                size: [sf.radius * 2.0, sf.radius * 2.0],
+                color_a: [0.42, 0.86, 1.0, 0.68 * fade],
+                color_b: [0.92, 0.98, 1.0, fade],
+                rot: sim.time * 0.4,
+                kind: 14,
+                aux: 10.0,
+                _pad: 0.0,
+            });
+            push_light(sf.x, sf.y, sf.radius * 1.35, 0.65 * fade, [0.42, 0.86, 1.0]);
+        }
+
+        // Levitator Anti-Gravity Fields (kind 14, sub = 11)
+        for lv in &sim.levitators {
+            let fade = (lv.life / lv.max_life.max(0.01)).clamp(0.0, 1.0);
+            self.instances.push(InstanceGpu {
+                pos: [lv.x, lv.y],
+                size: [lv.radius * 2.0, lv.radius * 2.0],
+                color_a: [0.76, 0.56, 1.0, 0.62 * fade],
+                color_b: [0.95, 0.88, 1.0, fade],
+                rot: 0.0,
+                kind: 14,
+                aux: 11.0,
+                _pad: 0.0,
+            });
+            push_light(lv.x, lv.y, lv.radius * 1.3, 0.65 * fade, [0.72, 0.52, 1.0]);
+        }
+
+        // Refracting Crystal Prism Nodes (kind 12 crystal + glyph)
+        for pr in &sim.prisms {
+            let hp_frac = (pr.hp / pr.max_hp.max(1.0)).clamp(0.15, 1.0);
+            self.instances.push(InstanceGpu {
+                pos: [pr.x, pr.y],
+                size: [46.0, 52.0],
+                color_a: [0.48, 0.88, 1.0, 0.92 * hp_frac],
+                color_b: [1.0, 0.96, 1.0, 1.0],
+                rot: (sim.time * 0.6).sin() * 0.14,
+                kind: 12,
+                aux: hp_frac,
+                _pad: 0.0,
+            });
+            self.instances.push(InstanceGpu {
+                pos: [pr.x, pr.y],
+                size: [22.0, 22.0],
+                color_a: [0.82, 0.96, 1.0, 0.88],
+                color_b: [1.0; 4],
+                rot: 0.0,
+                kind: 17,
+                aux: rune_glyph_id(Rune::Prism) as f32,
+                _pad: 0.0,
+            });
+            push_light(pr.x, pr.y, 170.0, 0.85, [0.70, 0.94, 1.0]);
+        }
+
+        // Anchor Spatial Beacons (kind 14, sub = 12 + Anchor glyph)
+        for an in &sim.anchors {
+            let fade = (an.life / an.max_life.max(0.01)).clamp(0.25, 1.0);
+            self.instances.push(InstanceGpu {
+                pos: [an.x, an.y],
+                size: [54.0, 54.0],
+                color_a: [0.38, 0.96, 0.82, 0.72 * fade],
+                color_b: [0.85, 1.0, 0.96, fade],
+                rot: sim.time * 2.0,
+                kind: 14,
+                aux: 12.0,
+                _pad: 0.0,
+            });
+            self.instances.push(InstanceGpu {
+                pos: [an.x, an.y],
+                size: [24.0, 24.0],
+                color_a: [0.38, 0.96, 0.82, 0.96],
+                color_b: [1.0; 4],
+                rot: 0.0,
+                kind: 17,
+                aux: rune_glyph_id(Rune::Anchor) as f32,
+                _pad: 0.0,
+            });
+            push_light(an.x, an.y, 150.0, 0.75 * fade, [0.38, 0.96, 0.82]);
+        }
+
+        // Active Magnet Nodes (rune glyph + pulse ring)
+        for mp in &sim.magnets {
+            let fade = (mp.life / mp.max_life.max(0.01)).clamp(0.2, 1.0);
+            self.instances.push(InstanceGpu {
+                pos: [mp.x, mp.y],
+                size: [48.0, 48.0],
+                color_a: [0.52, 0.78, 1.0, 0.65 * fade],
+                color_b: [1.0; 4],
+                rot: sim.time * 3.0,
+                kind: 4,
+                aux: 0.08,
+                _pad: 0.0,
+            });
+            self.instances.push(InstanceGpu {
+                pos: [mp.x, mp.y],
+                size: [24.0, 24.0],
+                color_a: [0.52, 0.78, 1.0, 0.94],
+                color_b: [0.95, 0.98, 1.0, 1.0],
+                rot: 0.0,
+                kind: 17,
+                aux: rune_glyph_id(Rune::Magnet) as f32,
+                _pad: 0.0,
+            });
+            push_light(mp.x, mp.y, 160.0, 0.7 * fade, [0.52, 0.78, 1.0]);
+        }
+
+        // Tether Harpoon Energy Wires
+        for tl in &sim.tethers {
+            let (ax, ay) = sim.tether_end_a(tl);
+            let (bx, by) = sim.tether_end_b(tl);
+            let dx = bx - ax;
+            let dy = by - ay;
+            let len = (dx * dx + dy * dy).sqrt().max(1.0);
+            let wire_col = if tl.lightning_conduct > 0.0 {
+                [0.95, 0.96, 0.42]
+            } else if tl.fire_conduct > 0.0 {
+                [1.0, 0.50, 0.14]
+            } else {
+                tl.color
+            };
+            self.instances.push(InstanceGpu {
+                pos: [(ax + bx) * 0.5, (ay + by) * 0.5],
+                size: [len, if tl.lightning_conduct > 0.0 || tl.fire_conduct > 0.0 { 11.0 } else { 7.0 }],
+                color_a: [wire_col[0], wire_col[1], wire_col[2], 0.92],
+                color_b: [1.0; 4],
+                rot: dy.atan2(dx),
+                kind: 3,
+                aux: 1.4,
+                _pad: 0.0,
+            });
+            push_light((ax + bx) * 0.5, (ay + by) * 0.5, 160.0, 0.75, wire_col);
+        }
+
+        // Expanding Nova Shockwave Rings
+        for nw in &sim.nova_waves {
+            let fade = (nw.life / nw.max_life.max(0.01)).clamp(0.0, 1.0);
+            self.instances.push(InstanceGpu {
+                pos: [nw.x, nw.y],
+                size: [nw.cur_r * 2.0, nw.cur_r * 2.0],
+                color_a: [nw.color[0], nw.color[1], nw.color[2], 0.90 * fade],
+                color_b: [1.0; 4],
+                rot: sim.time * 4.0,
+                kind: 14,
+                aux: 13.0,
+                _pad: 0.0,
+            });
+            push_light(nw.x, nw.y, nw.cur_r * 1.4, 1.2 * fade, nw.color);
+        }
+
+        // Quake Ground Tremor Pulses
+        for q in &sim.quake_waves {
+            self.instances.push(InstanceGpu {
+                pos: [q.x, q.y],
+                size: [46.0, 26.0],
+                color_a: [0.88, 0.64, 0.34, 0.92],
+                color_b: [1.0, 0.85, 0.55, 1.0],
+                rot: 0.0,
+                kind: 4,
+                aux: 0.14,
+                _pad: 0.0,
+            });
+            push_light(q.x, q.y, 120.0, 0.65, [0.90, 0.62, 0.30]);
+        }
+
+        // Decoy Illusions (translucent shimmering spectral mage silhouette)
+        for dc in &sim.decoys {
+            let flicker = 0.56 + 0.16 * (sim.time * 16.0).sin();
+            self.instances.push(InstanceGpu {
+                pos: [dc.x, dc.y - 4.0],
+                size: [50.0, 60.0],
+                color_a: [dc.color[0] * 0.75 + 0.25, dc.color[1] * 0.85 + 0.15, 1.0, flicker],
+                color_b: [0.58, 0.92, 1.0, 0.0],
+                rot: 0.0,
+                kind: 6,
+                aux: dc.facing,
+                _pad: 0.0,
+            });
+        }
+
         // Continuous fluid & volumetric smoke splats (resolved in screen-space metaball pass) + flame/crystal/debris SDFs
         for pi in 0..sim.fields.particle_count() {
             let pkind = sim.fields.pkind[pi];
@@ -1497,6 +1704,42 @@ impl GpuState {
                         _pad: 0.0,
                     });
                 }
+                ProjectileKind::Boomerang => {
+                    self.instances.push(InstanceGpu {
+                        pos: [p.x, p.y],
+                        size: [p.radius * 3.0, p.radius * 3.0],
+                        color_a: [p.color[0], p.color[1], p.color[2], 0.98],
+                        color_b: [1.0, 1.0, 1.0, 1.0],
+                        rot: sim.time * 18.0,
+                        kind: 17,
+                        aux: rune_glyph_id(Rune::Boomerang) as f32,
+                        _pad: 0.0,
+                    });
+                }
+                ProjectileKind::Meteor => {
+                    self.instances.push(InstanceGpu {
+                        pos: [p.x, p.y],
+                        size: [p.radius * 3.8, p.radius * 3.8],
+                        color_a: [p.color[0], p.color[1], p.color[2], 0.98],
+                        color_b: [1.0, 0.94, 0.62, 1.0],
+                        rot: p.vy.atan2(p.vx),
+                        kind: 7,
+                        aux: 2.3,
+                        _pad: 0.0,
+                    });
+                }
+                ProjectileKind::Tether => {
+                    self.instances.push(InstanceGpu {
+                        pos: [p.x, p.y],
+                        size: [p.radius * 3.6, p.radius * 1.9],
+                        color_a: [0.42, 0.92, 1.0, 0.98],
+                        color_b: [1.0; 4],
+                        rot: p.vy.atan2(p.vx),
+                        kind: 7,
+                        aux: 2.0,
+                        _pad: 0.0,
+                    });
+                }
                 _ => {
                     let ang = p.vy.atan2(p.vx);
                     self.instances.push(InstanceGpu {
@@ -1641,6 +1884,7 @@ impl GpuState {
                         sim.time * 2.5
                     };
                     let grow = if *kind == 2 { 0.5 + (1.0 - frac) * 0.8 } else { 1.0 };
+                    let sub_vfx = if *kind <= 3 { *kind as f32 } else { 13.0 };
                     self.instances.push(InstanceGpu {
                         pos: [*x0, *y0],
                         size: [radius * 2.0 * grow, radius * 2.0 * grow],
@@ -1648,7 +1892,7 @@ impl GpuState {
                         color_b: [1.0, 0.96, 0.85, frac],
                         rot,
                         kind: 14,
-                        aux: *kind as f32,
+                        aux: sub_vfx,
                         _pad: 0.0,
                     });
                     push_light(*x0, *y0, radius * 1.4, 0.9 * frac, *color);
@@ -2441,13 +2685,14 @@ impl RuneForgeApp {
                 Ok(meta) => {
                     let rep = tmp_league.evaluate_top_30_matches();
                     let summary = format!(
-                        "Eval30 [{}]: SenseiWR {:.1}% (L {:.1}% / R {:.1}%) | AvgSpell {:.2} | ActiveRunes {}/40 | Dmg {:.1}/{:.1}",
+                        "Eval40 [{}]: SenseiWR {:.1}% (L {:.1}% / R {:.1}%) | AvgSpell {:.2} | ActiveRunes {}/{} | Dmg {:.1}/{:.1}",
                         meta.name,
                         rep.sensei_wr_30 * 100.0,
                         rep.left_wr * 100.0,
                         rep.right_wr * 100.0,
                         rep.avg_spell_len,
                         rep.active_runes_count,
+                        Rune::COUNT,
                         rep.mean_damage_dealt,
                         rep.mean_damage_taken
                     );

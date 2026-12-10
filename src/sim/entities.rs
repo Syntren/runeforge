@@ -46,6 +46,24 @@ pub struct StatusEffects {
     pub leyline_max_bonus: f32,
     #[serde(default)]
     pub oiled: f32,
+    #[serde(default)]
+    pub jinx_timer: f32,
+    #[serde(default)]
+    pub magnetized_timer: f32,
+    #[serde(default)]
+    pub dispel_cd: f32,
+    #[serde(default)]
+    pub stasis_cd: f32,
+    #[serde(default)]
+    pub jinx_cd: f32,
+    #[serde(default)]
+    pub decoy_cd: f32,
+    #[serde(default)]
+    pub anchor_cd: f32,
+    #[serde(default)]
+    pub levitator_cd: f32,
+    #[serde(default)]
+    pub multiply_cd: f32,
 }
 
 impl StatusEffects {
@@ -57,6 +75,8 @@ impl StatusEffects {
         self.corroded = (self.corroded - dt).max(0.0);
         self.silenced = (self.silenced - dt).max(0.0);
         self.oiled = (self.oiled - dt).max(0.0);
+        self.jinx_timer = (self.jinx_timer - dt).max(0.0);
+        self.magnetized_timer = (self.magnetized_timer - dt).max(0.0);
         self.cleanse_immunity = (self.cleanse_immunity - dt).max(0.0);
         self.shield_timer = (self.shield_timer - dt).max(0.0);
         if self.shield_timer <= 0.0 {
@@ -70,6 +90,13 @@ impl StatusEffects {
         self.cleanse_cd = (self.cleanse_cd - dt).max(0.0);
         self.clear_cd = (self.clear_cd - dt).max(0.0);
         self.mana_font_cd = (self.mana_font_cd - dt).max(0.0);
+        self.dispel_cd = (self.dispel_cd - dt).max(0.0);
+        self.stasis_cd = (self.stasis_cd - dt).max(0.0);
+        self.jinx_cd = (self.jinx_cd - dt).max(0.0);
+        self.decoy_cd = (self.decoy_cd - dt).max(0.0);
+        self.anchor_cd = (self.anchor_cd - dt).max(0.0);
+        self.levitator_cd = (self.levitator_cd - dt).max(0.0);
+        self.multiply_cd = (self.multiply_cd - dt).max(0.0);
         self.overcharge_timer = (self.overcharge_timer - dt).max(0.0);
         if self.overcharge_timer <= 0.0 {
             self.overcharge_max_bonus = 0.0;
@@ -85,6 +112,8 @@ impl StatusEffects {
             || self.corroded > 0.0
             || self.silenced > 0.0
             || self.oiled > 0.0
+            || self.jinx_timer > 0.0
+            || self.magnetized_timer > 0.0
     }
 
     pub fn cleanse(&mut self) {
@@ -95,6 +124,8 @@ impl StatusEffects {
         self.corroded = 0.0;
         self.silenced = 0.0;
         self.oiled = 0.0;
+        self.jinx_timer = 0.0;
+        self.magnetized_timer = 0.0;
         self.cleanse_immunity = 1.5;
     }
 }
@@ -121,34 +152,34 @@ impl OpponentStyleCounters {
         for seg in &comp.segments {
             for &ef in &seg.effects {
                 match ef {
-                    Rune::Fire | Rune::Lightning => {
+                    Rune::Fire | Rune::Lightning | Rune::Oil | Rune::Magnet => {
                         self.offensive_casts += 1;
                         self.elem_counts[0] += 1;
                     }
-                    Rune::Water | Rune::Ice => {
+                    Rune::Water | Rune::Ice | Rune::FrostSpike => {
                         self.offensive_casts += 1;
                         self.elem_counts[1] += 1;
                     }
-                    Rune::Earth | Rune::Shatter => {
+                    Rune::Earth | Rune::Shatter | Rune::Quake | Rune::Pulverize => {
                         self.offensive_casts += 1;
                         self.elem_counts[2] += 1;
                     }
-                    Rune::Wind | Rune::GravityWell | Rune::ForcePush => {
+                    Rune::Wind | Rune::GravityWell | Rune::ForcePush | Rune::Levitator => {
                         self.mobility_casts += 1;
                         self.elem_counts[3] += 1;
                     }
-                    Rune::Acid | Rune::ManaDrain => {
+                    Rune::Acid | Rune::ManaDrain | Rune::Dispel | Rune::Jinx | Rune::Stasis => {
                         self.offensive_casts += 1;
                         self.elem_counts[4] += 1;
                     }
                     Rune::Heal | Rune::Siphon | Rune::Cleanse => {
                         self.heal_casts += 1;
                     }
-                    Rune::Shield | Rune::Reflect => {
+                    Rune::Shield | Rune::Reflect | Rune::Smoke | Rune::Decoy => {
                         self.defensive_casts += 1;
                         self.reflect_shield_casts += 1;
                     }
-                    Rune::Warp | Rune::Swap => {
+                    Rune::Warp | Rune::Swap | Rune::Anchor => {
                         self.mobility_casts += 1;
                     }
                     _ => {}

@@ -14,8 +14,9 @@ pub use fields::{
     FIELD_W, MAX_PARTICLES,
 };
 pub use spells::{
-    BeamEvent, ClashFlash, CombatEvent, DelayedSegment, MandalaEvent, Projectile, ProjectileKind,
-    SpellZone,
+    AnchorMark, BeamEvent, ClashFlash, CombatEvent, DecoyIllusion, DelayedSegment, LevitatorZone,
+    MagnetPoint, MandalaEvent, NovaWave, PrismNode, Projectile, ProjectileKind, QuakeWave,
+    SpellZone, StasisField, TetherLink,
 };
 pub use terrain::{
     Biome, DebrisSpawn, Material, TerrainGrid, CELL_SIZE, CHUNKS_X, CHUNKS_Y, CHUNK_SIZE, GRID_H,
@@ -149,6 +150,15 @@ pub struct SimState {
     pub mandalas: Vec<MandalaEvent>,
     pub clash_flashes: Vec<ClashFlash>,
     pub combat_log: Vec<CombatEvent>,
+    pub tethers: Vec<TetherLink>,
+    pub prisms: Vec<PrismNode>,
+    pub nova_waves: Vec<NovaWave>,
+    pub quake_waves: Vec<QuakeWave>,
+    pub stasis_fields: Vec<StasisField>,
+    pub levitators: Vec<LevitatorZone>,
+    pub anchors: Vec<AnchorMark>,
+    pub decoys: Vec<DecoyIllusion>,
+    pub magnets: Vec<MagnetPoint>,
     pub weave_counts: [u32; 6],
     pub rune_usage_counts: [u32; crate::runes::Rune::COUNT],
     pub total_live_spell_len: u64,
@@ -189,6 +199,15 @@ impl SimState {
             mandalas: Vec::with_capacity(64),
             clash_flashes: Vec::with_capacity(64),
             combat_log: Vec::with_capacity(32),
+            tethers: Vec::with_capacity(8),
+            prisms: Vec::with_capacity(8),
+            nova_waves: Vec::with_capacity(8),
+            quake_waves: Vec::with_capacity(16),
+            stasis_fields: Vec::with_capacity(8),
+            levitators: Vec::with_capacity(8),
+            anchors: Vec::with_capacity(8),
+            decoys: Vec::with_capacity(8),
+            magnets: Vec::with_capacity(8),
             weave_counts: [0; 6],
             rune_usage_counts: [0; crate::runes::Rune::COUNT],
             total_live_spell_len: 0,
@@ -556,6 +575,74 @@ impl SimState {
         self.fields.oil_explosions.clear();
     }
 
+    #[inline]
+    pub fn stasis_scale(&self, x: f32, y: f32) -> f32 {
+        for sf in &self.stasis_fields {
+            let dx = x - sf.x;
+            let dy = y - sf.y;
+            if dx * dx + dy * dy <= sf.radius * sf.radius {
+                return 0.25;
+            }
+        }
+        1.0
+    }
+
+    #[inline]
+    pub fn levitator_owner(&self, x: f32, y: f32) -> Option<usize> {
+        for lv in &self.levitators {
+            let dx = x - lv.x;
+            let dy = y - lv.y;
+            if dx * dx + dy * dy <= lv.radius * lv.radius {
+                return Some(lv.owner);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub fn collect_magnet_points(&self, out: &mut [(f32, f32); 12]) -> usize {
+        let mut n = 0usize;
+        for mp in &self.magnets {
+            if n < out.len() {
+                out[n] = (mp.x, mp.y);
+                n += 1;
+            }
+        }
+        for m in &self.mages {
+            if m.alive && m.statuses.magnetized_timer > 0.0 && n < out.len() {
+                out[n] = (m.x, m.y);
+                n += 1;
+            }
+        }
+        n
+    }
+
+    pub fn remove_boulder_swap(&mut self, idx: usize) {
+        let last = self.boulders.len().saturating_sub(1);
+        for t in &mut self.tethers {
+            if t.target_chunk_idx == Some(idx) {
+                t.target_chunk_idx = None;
+            } else if idx != last && t.target_chunk_idx == Some(last) {
+                t.target_chunk_idx = Some(idx);
+            }
+        }
+        for p in &mut self.projectiles {
+            if p.stuck_chunk_idx == Some(idx) {
+                p.stuck_chunk_idx = None;
+            } else if idx != last && p.stuck_chunk_idx == Some(last) {
+                p.stuck_chunk_idx = Some(idx);
+            }
+        }
+        for d in &mut self.delayed {
+            if d.attached_chunk_idx == Some(idx) {
+                d.attached_chunk_idx = None;
+            } else if idx != last && d.attached_chunk_idx == Some(last) {
+                d.attached_chunk_idx = Some(idx);
+            }
+        }
+        self.boulders.swap_remove(idx);
+    }
+
     pub fn trigger_lightning_strike(
         &mut self,
         x: f32,
@@ -563,7 +650,35 @@ impl SimState {
         base_damage: f32,
         attacker_id: Option<usize>,
     ) -> usize {
-        let nodes = self.fields.conduct_lightning(x, y, &self.terrain, 64);
+        let mut mag_pts = [(0.0_f32, 0.0_f32); 12];
+        let mag_n = self.collect_magnet_points(&mut mag_pts);
+        let mut nodes = self.fields.conduct_lightning_with_magnets(
+            x,
+            y,
+            &self.terrain,
+            64,
+            &mag_pts[..mag_n],
+        );
+        // Mark nearby tethers as lightning-conducting and push both wire endpoints into nodes!
+        for ti in 0..self.tethers.len() {
+            let (ax, ay) = self.tether_end_a(&self.tethers[ti]);
+            let (bx, by) = self.tether_end_b(&self.tethers[ti]);
+            let near_a = (ax - x).powi(2) + (ay - y).powi(2) <= 95.0 * 95.0;
+            let near_b = (bx - x).powi(2) + (by - y).powi(2) <= 95.0 * 95.0;
+            if near_a || near_b {
+                self.tethers[ti].lightning_conduct = self.tethers[ti].lightning_conduct.max(0.75);
+                self.fields.lightning_arcs.push(LightningArc {
+                    x0: ax,
+                    y0: ay,
+                    x1: bx,
+                    y1: by,
+                    life: 0.28,
+                    intensity: 1.0,
+                });
+                nodes.push((ax, ay));
+                nodes.push((bx, by));
+            }
+        }
         let owner_i8 = attacker_id.map(|id| id as i8).unwrap_or(-1);
         self.fields.ignite_oil_at(x, y, owner_i8);
         for &(nx, ny) in &nodes {
@@ -728,12 +843,34 @@ impl SimState {
                 dome_count += 1;
             }
         }
+        let mut stasis_circles = [(0.0_f32, 0.0_f32, 0.0_f32); 8];
+        let mut stasis_n = 0usize;
+        for sf in &self.stasis_fields {
+            if stasis_n < stasis_circles.len() {
+                stasis_circles[stasis_n] = (sf.x, sf.y, sf.radius);
+                stasis_n += 1;
+            }
+        }
+        let mut lev_circles = [(0.0_f32, 0.0_f32, 0.0_f32); 8];
+        let mut lev_n = 0usize;
+        for lv in &self.levitators {
+            if lev_n < lev_circles.len() {
+                lev_circles[lev_n] = (lv.x, lv.y, lv.radius);
+                lev_n += 1;
+            }
+        }
+        let mut mag_pts = [(0.0_f32, 0.0_f32); 12];
+        let mag_n = self.collect_magnet_points(&mut mag_pts);
+
         let mut dome_hits = [0u8; 12];
-        self.fields.step_particles_with_domes(
+        self.fields.step_particles_with_effects(
             FIXED_DT,
             &mut self.terrain,
             &domes[..dome_count],
             &mut dome_hits[..dome_count],
+            &stasis_circles[..stasis_n],
+            &lev_circles[..lev_n],
+            &mag_pts[..mag_n],
         );
         self.process_oil_explosions();
         let mut mage_dome_hits = [0u8; 4];
@@ -748,7 +885,7 @@ impl SimState {
         self.step_boulders();
         self.step_mages(inputs, &mage_dome_hits);
 
-        // Execute v3.0 single-hand 44-rune live weaving actions
+        // Execute v3.5 single-hand 69-rune live weaving actions
         let max_len = self.max_live_buffer_len;
         for idx in 0..self.mages.len() {
             if let Some(inp) = inputs.get(idx) {
@@ -762,6 +899,7 @@ impl SimState {
         }
 
         self.step_hurled_particles();
+        self.step_v35_entities();
         self.step_spells();
         self.check_round_end();
     }
@@ -871,12 +1009,22 @@ impl SimState {
             }
         }
 
+        let mut mag_pts = [(0.0_f32, 0.0_f32); 12];
+        let mag_n = self.collect_magnet_points(&mut mag_pts);
+        let has_lev = !self.levitators.is_empty();
+        let has_stasis = !self.stasis_fields.is_empty();
+
         let mut i = 0;
         while i < self.boulders.len() {
             let mut b = self.boulders[i].clone();
-            b.life -= FIXED_DT;
+            let b_dt = if has_stasis {
+                FIXED_DT * self.stasis_scale(b.x, b.y)
+            } else {
+                FIXED_DT
+            };
+            b.life -= b_dt;
             if b.hp <= 0.0 || b.y > WORLD_H + 100.0 {
-                self.boulders.swap_remove(i);
+                self.remove_boulder_swap(i);
                 continue;
             }
             let speed_now = (b.vx * b.vx + b.vy * b.vy).sqrt();
@@ -886,20 +1034,44 @@ impl SimState {
                 if matches!(b.material, Material::Stone | Material::Soil | Material::Ice | Material::Wood | Material::CorrodedStone) {
                     self.terrain.fill_circle(b.x, b.y, b.radius * 0.78, b.material);
                 }
-                self.boulders.swap_remove(i);
+                self.remove_boulder_swap(i);
                 continue;
             }
             if b.life <= 0.0 {
-                self.boulders.swap_remove(i);
+                self.remove_boulder_swap(i);
                 continue;
             }
 
             let (wx, wy) = self.fields.sample_wind(b.x, b.y);
-            b.vx += (wx * 0.12 / b.mass.max(0.5)) * FIXED_DT;
-            b.vy += (760.0 + wy * 0.12 / b.mass.max(0.5)) * FIXED_DT;
-            let nx = b.x + b.vx * FIXED_DT;
-            let ny = b.y + b.vy * FIXED_DT;
-            b.angle += b.ang_vel * FIXED_DT;
+            b.vx += (wx * 0.12 / b.mass.max(0.5)) * b_dt;
+            if has_lev {
+                if let Some(lev_owner) = self.levitator_owner(b.x, b.y) {
+                    b.vy += (-620.0 + wy * 0.12 / b.mass.max(0.5)) * b_dt;
+                    b.on_ground_time = 0.0;
+                    b.owner = lev_owner;
+                    b.is_hurled = true;
+                } else {
+                    b.vy += (760.0 + wy * 0.12 / b.mass.max(0.5)) * b_dt;
+                }
+            } else {
+                b.vy += (760.0 + wy * 0.12 / b.mass.max(0.5)) * b_dt;
+            }
+            if mag_n > 0 && b.material == Material::Metal {
+                for &(mx, my) in &mag_pts[..mag_n] {
+                    let mdx = mx - b.x;
+                    let mdy = my - b.y;
+                    let md2 = mdx * mdx + mdy * mdy;
+                    if md2 > 16.0 && md2 <= 260.0 * 260.0 {
+                        let md = md2.sqrt();
+                        b.vx += (mdx / md) * 1450.0 * b_dt;
+                        b.vy += (mdy / md) * 1450.0 * b_dt;
+                        b.on_ground_time = 0.0;
+                    }
+                }
+            }
+            let nx = b.x + b.vx * b_dt;
+            let ny = b.y + b.vy * b_dt;
+            b.angle += b.ang_vel * b_dt;
 
             if b.material == Material::Wood {
                 let (fx, fy) = ElementalFields::field_coords(b.x, b.y);
@@ -1184,6 +1356,9 @@ impl SimState {
             let wet_here = water_d > 0;
 
             let dome_hit = if idx < 4 { mage_dome_hits[idx] } else { 0 };
+            let m_stasis = self.stasis_scale(self.mages[idx].x, self.mages[idx].y);
+            let lev_att = self.levitator_owner(self.mages[idx].x, self.mages[idx].y);
+            let m_dt = FIXED_DT * m_stasis;
             let m = &mut self.mages[idx];
             m.statuses.tick(FIXED_DT);
             if m.burst_window_timer > 0.0 {
@@ -1280,6 +1455,7 @@ impl SimState {
             if in_oil {
                 speed_mult *= 0.48;
             }
+            speed_mult *= m_stasis;
             let accel = if m.grounded {
                 if m.on_ice { 700.0 } else { 2200.0 }
             } else {
@@ -1288,7 +1464,7 @@ impl SimState {
             let max_run = 320.0 * speed_mult;
             if inp.move_dir != 0 && speed_mult > 0.0 {
                 let target_vx = (inp.move_dir as f32) * max_run;
-                let dv = (target_vx - m.vx).clamp(-accel * FIXED_DT, accel * FIXED_DT);
+                let dv = (target_vx - m.vx).clamp(-accel * m_dt, accel * m_dt);
                 m.vx += dv;
             } else if m.grounded {
                 let fric = if m.on_ice { 0.985 } else { 0.80 };
@@ -1298,15 +1474,26 @@ impl SimState {
             }
 
             if inp.jump && m.jumps_left > 0 && m.statuses.frozen <= 0.0 {
-                let jump_mult = if in_oil { 0.60 } else { 1.0 };
+                let jump_mult = (if in_oil { 0.60 } else { 1.0 }) * if m_stasis < 1.0 { 0.50 } else { 1.0 };
                 m.vy = -490.0 * jump_mult;
                 m.grounded = false;
                 m.jumps_left -= 1;
             }
 
             let wind_k = if m.grounded { 0.25 } else { 0.85 };
-            m.vx += wx * wind_k * FIXED_DT;
-            m.vy += (880.0 + wy * wind_k) * FIXED_DT;
+            m.vx += wx * wind_k * m_dt;
+            if let Some(la) = lev_att {
+                if la != m.id {
+                    m.vy += (-560.0 + wy * wind_k) * m_dt;
+                    m.grounded = false;
+                    m.last_hit_by = Some(la);
+                    m.last_knockback_time = now;
+                } else {
+                    m.vy += (880.0 + wy * wind_k) * m_dt;
+                }
+            } else {
+                m.vy += (880.0 + wy * wind_k) * m_dt;
+            }
 
             if inp.move_dir != 0 && (m.x - m.last_x).abs() < 0.8 {
                 m.stuck_timer += FIXED_DT;
@@ -1315,7 +1502,7 @@ impl SimState {
             }
             m.last_x = m.x;
             let knocked_recently = (now - m.last_knockback_time) <= 2.2;
-            let nx = (m.x + m.vx * FIXED_DT).clamp(MAGE_RADIUS, WORLD_W - MAGE_RADIUS);
+            let nx = (m.x + m.vx * m_dt).clamp(MAGE_RADIUS, WORLD_W - MAGE_RADIUS);
             if !self.terrain.is_solid_world(nx + m.vx.signum() * MAGE_RADIUS, m.y) {
                 m.x = nx;
             } else {
@@ -1328,7 +1515,7 @@ impl SimState {
                 m.vx *= -0.18;
             }
 
-            let ny = m.y + m.vy * FIXED_DT;
+            let ny = m.y + m.vy * m_dt;
             if m.vy >= 0.0 && self.terrain.is_solid_world(m.x, ny + MAGE_RADIUS) {
                 let impact = m.vy.abs();
                 if impact > 460.0 && knocked_recently {

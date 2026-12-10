@@ -18,7 +18,7 @@ use std::cell::RefCell;
 use std::path::Path;
 use wide::{f32x8, CmpEq};
 
-pub const CHECKPOINT_VERSION_V2: u32 = 44; // v3.4.0: Ornate staff/glyphs, 16-rune cap, 45th rune ManaFont, 16-slot compact RuneBufSeq
+pub const CHECKPOINT_VERSION_V2: u32 = 45; // v3.5.0: True Continuous Fluids, 69 runes (vocab 70, act 72), Smoke stealth vision
 pub const AUX_DIM: usize = 5; // [Δopp_x, Δopp_y, next_opp_vx, next_opp_vy, net_step_dmg_signal]
 pub const LOCAL_POOL_H: usize = 6;
 pub const LOCAL_POOL_W: usize = 8;

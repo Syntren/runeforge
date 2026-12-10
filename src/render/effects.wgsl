@@ -317,14 +317,22 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(col * (1.2 + core * in.aux), clamp((1.0 - d * d) * base_fade, 0.0, 1.0) * in.color_a.a);
     }
 
-    // kind 12: Cohesive Metaball Fluid (Water / Acid / Lava) with top surface highlight
+    // kind 12: Refracting Crystal Prism Node (aux = hp_frac 0..1)
     if (in.kind == 12u) {
-        if (r > 1.0) { discard; }
-        let body = smoothstep(1.0, 0.32, r);
-        let top_spec = smoothstep(0.45, 0.0, length(in.uv - vec2<f32>(-0.18, -0.34))) * 0.72;
-        let surf_rim = smoothstep(-0.15, -0.68, in.uv.y) * smoothstep(1.0, 0.45, r) * 0.42;
-        let col = mix(in.color_a.rgb, in.color_b.rgb, clamp(top_spec + surf_rim, 0.0, 1.0));
-        return vec4<f32>(col * (1.0 + in.aux * 0.45), body * in.color_a.a);
+        let p = in.uv;
+        let tri = max(abs(p.x) * 1.15 + p.y * 0.55, -p.y);
+        let dia = abs(p.x) * 1.05 + abs(p.y) * 0.88;
+        let d = min(tri, dia);
+        if (d > 0.92) { discard; }
+        let core = smoothstep(0.55, 0.05, d);
+        let edge = smoothstep(0.68, 0.92, d);
+        let shimmer = vec3<f32>(
+            0.75 + 0.25 * sin(cam.time * 5.0 + p.x * 4.0),
+            0.85 + 0.15 * sin(cam.time * 5.0 + p.y * 4.0 + 2.09),
+            0.95 + 0.05 * sin(cam.time * 5.0 + 4.18)
+        );
+        let col = mix(in.color_a.rgb, shimmer * in.color_b.rgb, clamp(core + edge * 0.85, 0.0, 1.0));
+        return vec4<f32>(col * (1.25 + core * 0.9), clamp(0.45 + core * 0.4 + edge, 0.0, 1.0) * in.color_a.a);
     }
 
     // kind 13: Warp Portal Rift (aux < 0.5) / GravityWell Singularity (aux >= 0.5)
@@ -484,11 +492,154 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let n1 = abs(length(p - vec2<f32>(-0.22, 0.0)) - 0.30);
             let n2 = abs(length(p - vec2<f32>(0.22, 0.0)) - 0.30);
             gd = min(n1, n2);
-        } else {
+        } else if (gid == 14u) {
             // Modifiers: twin ascending chevrons
             let u1 = min(sd_seg(p, vec2<f32>(-0.46, 0.04), vec2<f32>(0.0, -0.44)), sd_seg(p, vec2<f32>(0.0, -0.44), vec2<f32>(0.46, 0.04)));
             let u2 = min(sd_seg(p, vec2<f32>(-0.46, 0.44), vec2<f32>(0.0, -0.04)), sd_seg(p, vec2<f32>(0.0, -0.04), vec2<f32>(0.46, 0.44)));
             gd = min(u1, u2);
+        } else if (gid == 15u) {
+            // Meteor: falling comet streaks onto ground bar
+            let m1 = sd_seg(p, vec2<f32>(-0.18, -0.60), vec2<f32>(-0.18, 0.24));
+            let m2 = sd_seg(p, vec2<f32>(0.18, -0.60), vec2<f32>(0.18, 0.24));
+            let m3 = sd_seg(p, vec2<f32>(-0.54, 0.48), vec2<f32>(0.54, 0.48));
+            gd = min(m1, min(m2, m3));
+        } else if (gid == 16u) {
+            // Tether: chained endpoint nodes with taut wire
+            let wire = sd_seg(p, vec2<f32>(-0.42, 0.34), vec2<f32>(0.42, -0.34));
+            let e1 = abs(length(p - vec2<f32>(-0.44, 0.36)) - 0.16);
+            let e2 = abs(length(p - vec2<f32>(0.44, -0.36)) - 0.16);
+            gd = min(wire, min(e1, e2));
+        } else if (gid == 17u) {
+            // Nova: 4-axis starburst rays
+            let h = sd_seg(p, vec2<f32>(-0.58, 0.0), vec2<f32>(0.58, 0.0));
+            let v = sd_seg(p, vec2<f32>(0.0, -0.58), vec2<f32>(0.0, 0.58));
+            let d1 = sd_seg(p, vec2<f32>(-0.42, -0.42), vec2<f32>(0.42, 0.42));
+            let d2 = sd_seg(p, vec2<f32>(-0.42, 0.42), vec2<f32>(0.42, -0.42));
+            gd = min(min(h, v), min(d1, d2));
+        } else if (gid == 18u) {
+            // Boomerang: curved swept V-blade
+            let b1 = sd_seg(p, vec2<f32>(-0.46, 0.44), vec2<f32>(0.36, -0.02));
+            let b2 = sd_seg(p, vec2<f32>(0.36, -0.02), vec2<f32>(-0.34, -0.50));
+            gd = min(b1, b2);
+        } else if (gid == 19u) {
+            // Prism: upright triangle + 3 outgoing split rays
+            let s1 = sd_seg(p, vec2<f32>(-0.42, 0.40), vec2<f32>(0.0, -0.52));
+            let s2 = sd_seg(p, vec2<f32>(0.0, -0.52), vec2<f32>(0.32, 0.40));
+            let s3 = sd_seg(p, vec2<f32>(-0.42, 0.40), vec2<f32>(0.32, 0.40));
+            let ray = sd_seg(p, vec2<f32>(0.18, -0.06), vec2<f32>(0.64, -0.26));
+            gd = min(min(s1, s2), min(s3, ray));
+        } else if (gid == 20u) {
+            // Sticky: 4-prong clamp around core dot
+            let c1 = abs(length(p) - 0.22);
+            let k1 = sd_seg(p, vec2<f32>(-0.48, -0.48), vec2<f32>(0.48, 0.48));
+            let k2 = sd_seg(p, vec2<f32>(-0.48, 0.48), vec2<f32>(0.48, -0.48));
+            gd = min(c1, min(k1, k2));
+        } else if (gid == 21u) {
+            // Proximity: concentric sonar rings + dot
+            let r1 = abs(length(p) - 0.56);
+            let r2 = abs(length(p) - 0.28);
+            gd = min(r1, r2);
+        } else if (gid == 22u) {
+            // Phase: wall bar crossed by pierce arrow
+            let wall_v = sd_seg(p, vec2<f32>(0.0, -0.56), vec2<f32>(0.0, 0.56));
+            let arr = sd_seg(p, vec2<f32>(-0.58, 0.0), vec2<f32>(0.58, 0.0));
+            let tip = sd_seg(p, vec2<f32>(0.32, -0.24), vec2<f32>(0.58, 0.0));
+            gd = min(wall_v, min(arr, tip));
+        } else if (gid == 23u) {
+            // Cluster: quartet of sub-node dots
+            let d1 = length(p - vec2<f32>(-0.28, -0.28)) - 0.14;
+            let d2 = length(p - vec2<f32>(0.28, -0.28)) - 0.14;
+            let d3 = length(p - vec2<f32>(-0.28, 0.28)) - 0.14;
+            let d4 = length(p - vec2<f32>(0.28, 0.28)) - 0.14;
+            gd = min(min(d1, d2), min(d3, d4));
+        } else if (gid == 24u) {
+            // Sacrifice: crimson droplet / altar triangle + slash
+            let l1 = sd_seg(p, vec2<f32>(0.0, -0.56), vec2<f32>(-0.42, 0.36));
+            let l2 = sd_seg(p, vec2<f32>(0.0, -0.56), vec2<f32>(0.42, 0.36));
+            let bar = sd_seg(p, vec2<f32>(-0.48, 0.08), vec2<f32>(0.48, 0.08));
+            gd = min(min(l1, l2), bar);
+        } else if (gid == 25u) {
+            // OnShieldBreak: cracked shield polygon
+            let sh = abs(max(abs(p.x) * 1.15, p.y * 0.95) - 0.50);
+            let cr1 = sd_seg(p, vec2<f32>(-0.18, -0.45), vec2<f32>(0.12, 0.0));
+            let cr2 = sd_seg(p, vec2<f32>(0.12, 0.0), vec2<f32>(-0.16, 0.48));
+            gd = min(sh, min(cr1, cr2));
+        } else if (gid == 26u) {
+            // Oil: viscous heavy droplet + wide slick pool
+            let drop = length(vec2<f32>(p.x * 1.1, (p.y + 0.14) * 0.9)) - 0.32;
+            let pool = sd_seg(p, vec2<f32>(-0.56, 0.44), vec2<f32>(0.56, 0.44));
+            gd = min(abs(drop), pool);
+        } else if (gid == 27u) {
+            // Smoke: overlapping billowing cloud rings
+            let c1 = abs(length(p - vec2<f32>(-0.20, 0.10)) - 0.28);
+            let c2 = abs(length(p - vec2<f32>(0.20, -0.08)) - 0.30);
+            gd = min(c1, c2);
+        } else if (gid == 28u) {
+            // Magnet: U-horseshoe + poles
+            let l1 = sd_seg(p, vec2<f32>(-0.36, -0.46), vec2<f32>(-0.36, 0.12));
+            let l2 = sd_seg(p, vec2<f32>(0.36, -0.46), vec2<f32>(0.36, 0.12));
+            let arc = abs(length(p - vec2<f32>(0.0, 0.12)) - 0.36);
+            let bot = max(arc, -p.y + 0.12);
+            gd = min(min(l1, l2), bot);
+        } else if (gid == 29u) {
+            // Quake: seismograph jagged surface fracture
+            let q1 = sd_seg(p, vec2<f32>(-0.62, 0.24), vec2<f32>(-0.22, -0.34));
+            let q2 = sd_seg(p, vec2<f32>(-0.22, -0.34), vec2<f32>(0.16, 0.32));
+            let q3 = sd_seg(p, vec2<f32>(0.16, 0.32), vec2<f32>(0.62, -0.24));
+            gd = min(q1, min(q2, q3));
+        } else if (gid == 30u) {
+            // FrostSpike: 3 sharp upward spires from base
+            let s1 = sd_seg(p, vec2<f32>(-0.38, 0.48), vec2<f32>(-0.32, -0.28));
+            let s2 = sd_seg(p, vec2<f32>(0.0, 0.48), vec2<f32>(0.0, -0.60));
+            let s3 = sd_seg(p, vec2<f32>(0.38, 0.48), vec2<f32>(0.32, -0.28));
+            let base = sd_seg(p, vec2<f32>(-0.56, 0.48), vec2<f32>(0.56, 0.48));
+            gd = min(min(s1, s2), min(s3, base));
+        } else if (gid == 31u) {
+            // Dispel: slash + negated circle
+            let circ = abs(length(p) - 0.46);
+            let sl1 = sd_seg(p, vec2<f32>(-0.54, 0.54), vec2<f32>(0.54, -0.54));
+            gd = min(circ, sl1);
+        } else if (gid == 32u) {
+            // Stasis: chrono clock dial + perpendicular hands
+            let circ = abs(length(p) - 0.54);
+            let h1 = sd_seg(p, vec2<f32>(0.0, 0.0), vec2<f32>(0.0, -0.42));
+            let h2 = sd_seg(p, vec2<f32>(0.0, 0.0), vec2<f32>(0.36, 0.14));
+            gd = min(circ, min(h1, h2));
+        } else if (gid == 33u) {
+            // Jinx: hexagram X-seal lock
+            let x1 = sd_seg(p, vec2<f32>(-0.48, -0.48), vec2<f32>(0.48, 0.48));
+            let x2 = sd_seg(p, vec2<f32>(-0.48, 0.48), vec2<f32>(0.48, -0.48));
+            let bar = sd_seg(p, vec2<f32>(-0.54, 0.0), vec2<f32>(0.54, 0.0));
+            gd = min(bar, min(x1, x2));
+        } else if (gid == 34u) {
+            // Decoy: mirrored twin diamond silhouettes
+            let d1 = abs(abs(p.x + 0.26) + abs(p.y) - 0.34);
+            let d2 = abs(abs(p.x - 0.26) + abs(p.y) - 0.34);
+            gd = min(d1, d2);
+        } else if (gid == 35u) {
+            // Anchor: vertical stem + crossbar + bottom flukes
+            let stem = sd_seg(p, vec2<f32>(0.0, -0.52), vec2<f32>(0.0, 0.52));
+            let bar = sd_seg(p, vec2<f32>(-0.34, -0.20), vec2<f32>(0.34, -0.20));
+            let f1 = sd_seg(p, vec2<f32>(-0.44, 0.22), vec2<f32>(0.0, 0.52));
+            let f2 = sd_seg(p, vec2<f32>(0.44, 0.22), vec2<f32>(0.0, 0.52));
+            gd = min(min(stem, bar), min(f1, f2));
+        } else if (gid == 36u) {
+            // Levitator: upward arrows beneath floating core
+            let u1 = min(sd_seg(p, vec2<f32>(-0.42, -0.06), vec2<f32>(0.0, -0.52)), sd_seg(p, vec2<f32>(0.0, -0.52), vec2<f32>(0.42, -0.06)));
+            let orb = abs(length(p - vec2<f32>(0.0, 0.32)) - 0.20);
+            gd = min(u1, orb);
+        } else if (gid == 37u) {
+            // Pulverize: heavy smash bar + fractured radial shards
+            let ham = sd_seg(p, vec2<f32>(-0.48, -0.28), vec2<f32>(0.48, -0.28));
+            let sh1 = sd_seg(p, vec2<f32>(-0.36, 0.42), vec2<f32>(-0.10, 0.06));
+            let sh2 = sd_seg(p, vec2<f32>(0.36, 0.42), vec2<f32>(0.10, 0.06));
+            gd = min(ham, min(sh1, sh2));
+        } else {
+            // Multiply (gid == 38u): mitosis twin overlapping circles + center bar
+            let m1 = abs(length(p - vec2<f32>(-0.24, 0.0)) - 0.34);
+            let m2 = abs(length(p - vec2<f32>(0.24, 0.0)) - 0.34);
+            let plus = min(sd_seg(p, vec2<f32>(-0.16, 0.0), vec2<f32>(0.16, 0.0)), sd_seg(p, vec2<f32>(0.0, -0.16), vec2<f32>(0.0, 0.16)));
+            gd = min(min(m1, m2), plus);
         }
 
         let glyph = smoothstep(0.115, 0.025, gd);
@@ -591,6 +742,36 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let a = clamp(rim * 0.95 + inner_ring + fill, 0.0, 1.0) * in.color_a.a;
         let col = mix(in.color_a.rgb, in.color_b.rgb, clamp(rim * 0.65 + hex_line * 0.25, 0.0, 1.0));
         return vec4<f32>(col * (1.15 + rim * 1.15), a);
+    }
+
+    if (sub == 10u) {
+        // Stasis Chrono-Dome: rotating gear/clockwork ticks + frost-cyan dome
+        if (r > 1.0) { discard; }
+        let rim = smoothstep(0.06, 0.0, abs(r - 0.94));
+        let inner = smoothstep(0.04, 0.0, abs(r - 0.62)) * step(0.15, sin(ang * 12.0 + cam.time * 1.2));
+        let hand1 = smoothstep(0.035, 0.0, sd_seg(in.uv, vec2<f32>(0.0), vec2<f32>(cos(cam.time * 0.6) * 0.55, sin(cam.time * 0.6) * 0.55)));
+        let fill = smoothstep(1.0, 0.2, r) * 0.14;
+        let a = clamp(rim + inner * 0.8 + hand1 * 0.9 + fill, 0.0, 1.0) * in.color_a.a;
+        return vec4<f32>(mix(in.color_a.rgb, in.color_b.rgb, rim + hand1) * 1.5, a);
+    }
+
+    if (sub == 11u) {
+        // Levitator Anti-Gravity Field: upward rippling chevrons inside violet aura
+        if (r > 1.0) { discard; }
+        let rim = smoothstep(0.07, 0.0, abs(r - 0.92));
+        let wave = smoothstep(0.45, 0.98, sin((in.uv.y - cam.time * 2.2) * 14.0)) * smoothstep(0.92, 0.2, r) * 0.45;
+        let a = clamp(rim * 0.85 + wave + 0.10 * smoothstep(1.0, 0.3, r), 0.0, 1.0) * in.color_a.a;
+        return vec4<f32>(in.color_a.rgb * 1.65, a);
+    }
+
+    if (sub == 12u || sub == 13u) {
+        // Anchor Beacon (12) / Expanding Burst Starburst Ring (13)
+        if (r > 1.0) { discard; }
+        let ring = smoothstep(0.09, 0.0, abs(r - 0.86));
+        let star = smoothstep(0.32, 0.98, sin(ang * 6.0 + cam.time * 7.0)) * smoothstep(0.95, 0.2, r) * 0.42;
+        let a = clamp(ring + star, 0.0, 1.0) * in.color_a.a;
+        if (a < 0.04) { discard; }
+        return vec4<f32>(mix(in.color_a.rgb, in.color_b.rgb, ring) * 1.85, a);
     }
 
     // sub == 8: Informative Runic 2D Cursor Reticle

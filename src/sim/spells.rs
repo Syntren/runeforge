@@ -14,6 +14,9 @@ pub enum ProjectileKind {
     Orb,
     Orbit,
     RuneTrap,
+    Boomerang,
+    Meteor,
+    Tether,
 }
 
 #[derive(Debug, Clone)]
@@ -40,6 +43,17 @@ pub struct Projectile {
     pub color: [f32; 3],
     pub power_bonus: f32,
     pub cast_seq: u32,
+    pub target_x: f32,
+    pub target_y: f32,
+    pub phase_state: u8,
+    pub state_timer: f32,
+    pub stuck_mage: Option<usize>,
+    pub stuck_off_x: f32,
+    pub stuck_off_y: f32,
+    pub is_cluster_child: bool,
+    pub boomerang_hit_mask: u8,
+    pub meteor_drop_y: f32,
+    pub stuck_chunk_idx: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -88,6 +102,126 @@ pub struct DelayedSegment {
     pub segment: SpellSegment,
     pub tail_segments: Vec<SpellSegment>,
     pub cast_seq: u32,
+    pub attached_mage: Option<usize>,
+    pub attached_chunk_idx: Option<usize>,
+    pub off_x: f32,
+    pub off_y: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct TetherLink {
+    pub owner: usize,
+    pub target_mage: Option<usize>,
+    pub target_chunk_idx: Option<usize>,
+    pub wall_x: f32,
+    pub wall_y: f32,
+    pub has_wall: bool,
+    pub max_dist: f32,
+    pub life: f32,
+    pub max_life: f32,
+    pub color: [f32; 3],
+    pub fire_conduct: f32,
+    pub lightning_conduct: f32,
+    pub tick_cd: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct PrismNode {
+    pub owner: usize,
+    pub x: f32,
+    pub y: f32,
+    pub hp: f32,
+    pub max_hp: f32,
+    pub life: f32,
+    pub max_life: f32,
+    pub refract_cd: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct NovaWave {
+    pub owner: usize,
+    pub x: f32,
+    pub y: f32,
+    pub cur_r: f32,
+    pub max_r: f32,
+    pub life: f32,
+    pub max_life: f32,
+    pub hit_mask: u8,
+    pub chunk_hit_done: bool,
+    pub segment: SpellSegment,
+    pub tail_segments: Vec<SpellSegment>,
+    pub color: [f32; 3],
+    pub power_bonus: f32,
+    pub cast_seq: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct QuakeWave {
+    pub owner: usize,
+    pub x: f32,
+    pub y: f32,
+    pub dir: f32,
+    pub remaining: f32,
+    pub step_acc: f32,
+    pub hit_mask: u8,
+    pub power: f32,
+    pub segment: SpellSegment,
+    pub cast_seq: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct StasisField {
+    pub owner: usize,
+    pub x: f32,
+    pub y: f32,
+    pub radius: f32,
+    pub life: f32,
+    pub max_life: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct LevitatorZone {
+    pub owner: usize,
+    pub x: f32,
+    pub y: f32,
+    pub radius: f32,
+    pub life: f32,
+    pub max_life: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct AnchorMark {
+    pub owner: usize,
+    pub x: f32,
+    pub y: f32,
+    pub life: f32,
+    pub max_life: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct DecoyIllusion {
+    pub owner: usize,
+    pub team: u8,
+    pub x: f32,
+    pub y: f32,
+    pub vx: f32,
+    pub vy: f32,
+    pub facing: f32,
+    pub hp: f32,
+    pub life: f32,
+    pub max_life: f32,
+    pub max_mana: f32,
+    pub grounded: bool,
+    pub color: [f32; 3],
+}
+
+#[derive(Debug, Clone)]
+pub struct MagnetPoint {
+    pub owner: usize,
+    pub x: f32,
+    pub y: f32,
+    pub life: f32,
+    pub max_life: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -155,11 +289,17 @@ impl SimState {
             }
             return true;
         }
-        if self.mages[mage_id].statuses.silenced > 0.0 || self.mages[mage_id].statuses.frozen > 0.0 {
+        if self.mages[mage_id].statuses.silenced > 0.0
+            || self.mages[mage_id].statuses.frozen > 0.0
+            || self.mages[mage_id].statuses.jinx_timer > 0.0
+        {
             return false;
         }
         if action >= 3 && (action as usize) < crate::runes::RUNE_ACTION_COUNT {
             let rune = Rune::ALL[(action - 3) as usize];
+            if rune == Rune::Sacrifice && self.mages[mage_id].hp <= 30.0 {
+                return false;
+            }
             let pushed = self.mages[mage_id].rune_buf.push_rune(rune, max_len);
             if pushed {
                 self.mages[mage_id].hand_glow = 0.65;
@@ -177,6 +317,9 @@ impl SimState {
             if m.mana < comp.mana_cost {
                 return false;
             }
+            if comp.runes.contains(&Rune::Sacrifice) && m.hp <= 30.0 {
+                return false;
+            }
             if comp.runes.contains(&Rune::Reflect)
                 && (m.statuses.reflect_timer > 0.0 || m.statuses.reflect_cd > 0.0)
             {
@@ -191,6 +334,27 @@ impl SimState {
             if comp.runes.contains(&Rune::ManaFont)
                 && (m.statuses.mana_font_cd > 0.0 || m.statuses.overcharge_timer > 0.0)
             {
+                return false;
+            }
+            if comp.runes.contains(&Rune::Dispel) && m.statuses.dispel_cd > 0.0 {
+                return false;
+            }
+            if comp.runes.contains(&Rune::Stasis) && m.statuses.stasis_cd > 0.0 {
+                return false;
+            }
+            if comp.runes.contains(&Rune::Jinx) && m.statuses.jinx_cd > 0.0 {
+                return false;
+            }
+            if comp.runes.contains(&Rune::Decoy) && m.statuses.decoy_cd > 0.0 {
+                return false;
+            }
+            if comp.runes.contains(&Rune::Anchor) && m.statuses.anchor_cd > 0.0 {
+                return false;
+            }
+            if comp.runes.contains(&Rune::Levitator) && m.statuses.levitator_cd > 0.0 {
+                return false;
+            }
+            if comp.runes.contains(&Rune::Multiply) && m.statuses.multiply_cd > 0.0 {
                 return false;
             }
             let mut dx = m.aim_x - m.x;
@@ -233,12 +397,28 @@ impl SimState {
                         | Rune::ManaDrain
                         | Rune::Hurl
                         | Rune::Redirect
+                        | Rune::Oil
+                        | Rune::Magnet
+                        | Rune::Quake
+                        | Rune::FrostSpike
+                        | Rune::Dispel
+                        | Rune::Jinx
+                        | Rune::Levitator
+                        | Rune::Pulverize
+                        | Rune::Nova
+                        | Rune::Meteor
+                        | Rune::Boomerang
+                        | Rune::Tether
                 )
             });
 
         let (fusion_triggered, cast_seq) = {
             let m = &mut self.mages[mage_id];
             m.mana -= compiled.mana_cost;
+            let sac_segs = compiled.segments.iter().filter(|s| s.sacrifice).count();
+            if sac_segs > 0 {
+                m.hp = (m.hp - 15.0 * sac_segs as f32).max(1.0);
+            }
             m.vx -= dir_x * compiled.recoil * 0.45;
             m.vy -= dir_y * compiled.recoil * 0.45;
             let cseq = if is_offensive {
@@ -264,6 +444,24 @@ impl SimState {
             }
             if compiled.runes.contains(&Rune::ManaFont) {
                 m.statuses.mana_font_cd = 8.5;
+            }
+            if compiled.runes.contains(&Rune::Dispel) {
+                m.statuses.dispel_cd = 4.5;
+            }
+            if compiled.runes.contains(&Rune::Stasis) {
+                m.statuses.stasis_cd = 6.0;
+            }
+            if compiled.runes.contains(&Rune::Jinx) {
+                m.statuses.jinx_cd = 4.0;
+            }
+            if compiled.runes.contains(&Rune::Decoy) {
+                m.statuses.decoy_cd = 6.5;
+            }
+            if compiled.runes.contains(&Rune::Levitator) {
+                m.statuses.levitator_cd = 3.5;
+            }
+            if compiled.runes.contains(&Rune::Multiply) {
+                m.statuses.multiply_cd = 4.5;
             }
             m.rune_buf.clear();
             m.rune_buf.global_cd = gcd;
@@ -622,14 +820,14 @@ x: ox + dx * 32.0,
 
         match delivery {
             Rune::SelfCast => {
-                self.apply_segment_effects(owner, &seg, ox, oy, dx, dy, Some(owner), fan_power);
-                self.dispatch_tail_triggers(owner, &tail, ox, oy, dx, dy, false, fan_power);
+                let hit_def = self.apply_segment_effects(owner, &seg, ox, oy, dx, dy, Some(owner), fan_power);
+                self.dispatch_tail_triggers_full(owner, &tail, ox, oy, dx, dy, false, hit_def, if seg.sticky { Some(owner) } else { None }, fan_power);
             }
             Rune::Touch => {
                 let hx = ox + dx * 84.0;
                 let hy = oy + dy * 84.0;
-                self.apply_segment_effects(owner, &seg, hx, hy, dx, dy, None, fan_power * 1.45);
-                self.dispatch_tail_triggers(owner, &tail, hx, hy, dx, dy, false, fan_power);
+                let hit_def = self.apply_segment_effects(owner, &seg, hx, hy, dx, dy, None, fan_power * 1.45);
+                self.dispatch_tail_triggers_full(owner, &tail, hx, hy, dx, dy, false, hit_def, None, fan_power);
             }
             Rune::Beam => {
                 for k in 0..fan_count {
@@ -643,31 +841,44 @@ x: ox + dx * 32.0,
                     self.fire_beam(owner, &seg, &tail, ox, oy, bdx, bdy, fan_power, color, 3);
                 }
             }
-            Rune::Bolt | Rune::Orb | Rune::RuneTrap => {
+            Rune::Bolt | Rune::Orb | Rune::RuneTrap | Rune::Boomerang | Rune::Tether => {
                 let kind = match delivery {
                     Rune::Orb => ProjectileKind::Orb,
                     Rune::RuneTrap => ProjectileKind::RuneTrap,
+                    Rune::Boomerang => ProjectileKind::Boomerang,
+                    Rune::Tether => ProjectileKind::Tether,
                     _ => ProjectileKind::Bolt,
                 };
+                let speed_scale = if seg.phase { 0.78 } else { 1.0 };
                 let base_speed = match kind {
                     ProjectileKind::Bolt => 720.0,
                     ProjectileKind::Orb => 280.0,
                     ProjectileKind::RuneTrap => 340.0,
-                    ProjectileKind::Orbit => 0.0,
-                } * seg.speed_mult();
+                    ProjectileKind::Boomerang => 680.0,
+                    ProjectileKind::Tether => 880.0,
+                    _ => 0.0,
+                } * seg.speed_mult() * speed_scale;
                 let radius = match kind {
                     ProjectileKind::Orb => 15.0,
                     ProjectileKind::RuneTrap => 11.0,
+                    ProjectileKind::Boomerang => 12.0,
+                    ProjectileKind::Tether => 9.0,
                     _ => 8.0,
                 } * seg.aoe_mult().sqrt();
                 let life = match kind {
                     ProjectileKind::Orb => 3.5,
                     ProjectileKind::RuneTrap => 10.0,
+                    ProjectileKind::Boomerang => 2.6,
+                    ProjectileKind::Tether => 0.65,
                     _ => 2.2,
                 } * seg.duration_mult();
 
-                for k in 0..fan_count {
-                    let ang_off = if fan_count == 3 {
+                let proj_count = if kind == ProjectileKind::Tether { 1 } else { fan_count };
+                let clamped_tx = tx.clamp(ox - 540.0, ox + 540.0).clamp(24.0, WORLD_W - 24.0);
+                let clamped_ty = ty.clamp(oy - 540.0, oy + 540.0).clamp(24.0, WORLD_H - 24.0);
+
+                for k in 0..proj_count {
+                    let ang_off = if proj_count == 3 {
                         (k as f32 - 1.0) * 0.18
                     } else {
                         0.0
@@ -689,7 +900,7 @@ x: ox + dx * 32.0,
                         },
                         life,
                         max_life: life,
-                        pulse_timer: 0.35,
+                        pulse_timer: if kind == ProjectileKind::Boomerang { 0.18 } else { 0.35 },
                         orbit_angle: 0.0,
                         armed: kind != ProjectileKind::RuneTrap,
                         bounces_left: seg.bounce_count * 3,
@@ -699,10 +910,117 @@ x: ox + dx * 32.0,
                         segment: seg.clone(),
                         tail_segments: tail.clone(),
                         color,
-                        power_bonus: fan_power,
+                        power_bonus: if kind == ProjectileKind::Tether { power_bonus } else { fan_power },
                         cast_seq: self.active_cast_seq,
+                        target_x: clamped_tx,
+                        target_y: clamped_ty,
+                        phase_state: 0,
+                        state_timer: if kind == ProjectileKind::Boomerang { 0.18 } else { 0.0 },
+                        stuck_mage: None,
+                        stuck_off_x: 0.0,
+                        stuck_off_y: 0.0,
+                        is_cluster_child: false,
+                        boomerang_hit_mask: 0,
+                        meteor_drop_y: 0.0,
+                        stuck_chunk_idx: None,
                     });
                 }
+            }
+            Rune::Meteor => {
+                let count: usize = if seg.split_count > 0 {
+                    5
+                } else if seg.amplify_count > 0 || seg.aoe_count > 0 {
+                    4
+                } else {
+                    3
+                };
+                let m_pwr = if seg.split_count > 0 { power_bonus * 0.52 } else { power_bonus * 0.72 };
+                let speed = 540.0 * seg.speed_mult() * if seg.phase { 0.78 } else { 1.0 };
+                let base_x = tx.clamp(40.0, WORLD_W - 40.0);
+                for k in 0..count {
+                    let spread_f = (k as f32) - (count as f32 - 1.0) * 0.5;
+                    let mx = (base_x + spread_f * 38.0).clamp(24.0, WORLD_W - 24.0);
+                    let my = 20.0 + spread_f.abs() * 14.0;
+                    self.projectiles.push(Projectile {
+                        kind: ProjectileKind::Meteor,
+                        owner,
+                        x: mx,
+                        y: my,
+                        vx: 0.0,
+                        vy: speed,
+                        radius: 13.0 * seg.aoe_mult().sqrt(),
+                        mass: 2.5,
+                        life: 3.2 * seg.duration_mult(),
+                        max_life: 3.2 * seg.duration_mult(),
+                        pulse_timer: 0.35,
+                        orbit_angle: 0.0,
+                        armed: true,
+                        bounces_left: seg.bounce_count * 2,
+                        pierce_left: seg.pierce_count * 2,
+                        homing: seg.homing,
+                        heavy_arc: true,
+                        segment: seg.clone(),
+                        tail_segments: if k == 0 { tail.clone() } else { Vec::new() },
+                        color,
+                        power_bonus: m_pwr,
+                        cast_seq: self.active_cast_seq,
+                        target_x: mx,
+                        target_y: ty,
+                        phase_state: 0,
+                        state_timer: 0.0,
+                        stuck_mage: None,
+                        stuck_off_x: 0.0,
+                        stuck_off_y: 0.0,
+                        is_cluster_child: false,
+                        boomerang_hit_mask: 0,
+                        meteor_drop_y: (ty - 220.0).clamp(96.0, 260.0),
+                        stuck_chunk_idx: None,
+                    });
+                }
+            }
+            Rune::Nova => {
+                let max_r = (190.0 + (seg.aoe_count as f32).min(2.0) * 80.0).min(270.0);
+                self.nova_waves.push(NovaWave {
+                    owner,
+                    x: ox,
+                    y: oy,
+                    cur_r: 30.0,
+                    max_r,
+                    life: 0.24,
+                    max_life: 0.24,
+                    hit_mask: 0,
+                    chunk_hit_done: false,
+                    segment: seg,
+                    tail_segments: tail,
+                    color,
+                    power_bonus: fan_power,
+                    cast_seq: self.active_cast_seq,
+                });
+            }
+            Rune::Prism => {
+                let (px, py) = self.find_safe_blink_pos(ox, oy, tx, ty);
+                let mut owned = self.prisms.iter().filter(|p| p.owner == owner).count();
+                while owned >= 2 {
+                    if let Some(pos) = self.prisms.iter().position(|p| p.owner == owner) {
+                        self.prisms.swap_remove(pos);
+                        owned -= 1;
+                    } else {
+                        break;
+                    }
+                }
+                let life = 8.0 * seg.duration_mult();
+                self.prisms.push(PrismNode {
+                    owner,
+                    x: px,
+                    y: py,
+                    hp: 45.0,
+                    max_hp: 45.0,
+                    life,
+                    max_life: life,
+                    refract_cd: 0.0,
+                });
+                let hit_def = self.apply_segment_effects(owner, &seg, px, py, dx, dy, None, fan_power * 0.65);
+                self.dispatch_tail_triggers_full(owner, &tail, px, py, dx, dy, false, hit_def, None, fan_power);
             }
             Rune::Orbit => {
                 let count = if seg.split_count > 0 { 5 } else { 3 };
@@ -732,6 +1050,17 @@ x: ox + dx * 32.0,
                         color,
                         power_bonus: fan_power,
                         cast_seq: self.active_cast_seq,
+                        target_x: tx,
+                        target_y: ty,
+                        phase_state: 0,
+                        state_timer: 0.0,
+                        stuck_mage: None,
+                        stuck_off_x: 0.0,
+                        stuck_off_y: 0.0,
+                        is_cluster_child: false,
+                        boomerang_hit_mask: 0,
+                        meteor_drop_y: 0.0,
+                        stuck_chunk_idx: None,
                     });
                 }
             }
@@ -813,7 +1142,11 @@ x: ox + dx * 32.0,
         let mut hit_mage: Option<usize> = None;
         let mut reflected_by: Option<usize> = None;
         let mut hit_barrier_idx: Option<usize> = None;
+        let mut hit_prism_idx: Option<usize> = None;
+        let mut hit_decoy_idx: Option<usize> = None;
         let has_barriers = self.zones.iter().any(|z| z.is_barrier && z.barrier_hp > 0.0 && z.owner != owner);
+        let has_prisms = !self.prisms.is_empty();
+        let has_decoys = !self.decoys.is_empty();
 
         let steps = (max_len / step_sz) as usize;
         for s in 3..steps {
@@ -824,10 +1157,28 @@ x: ox + dx * 32.0,
                 ey = py;
                 break;
             }
-            if self.terrain.is_solid_world(px, py) {
+            if !seg.phase && self.terrain.is_solid_world(px, py) {
                 ex = px;
                 ey = py;
                 break;
+            }
+            if has_prisms && reflects_left > 0 {
+                for (pri, pr) in self.prisms.iter().enumerate() {
+                    if pr.refract_cd > 0.0 {
+                        continue;
+                    }
+                    let pdx = px - pr.x;
+                    let pdy = py - pr.y;
+                    if pdx * pdx + pdy * pdy <= 22.0 * 22.0 {
+                        ex = pr.x;
+                        ey = pr.y;
+                        hit_prism_idx = Some(pri);
+                        break;
+                    }
+                }
+                if hit_prism_idx.is_some() {
+                    break;
+                }
             }
             if has_barriers {
                 for (zi, z) in self.zones.iter().enumerate() {
@@ -844,6 +1195,24 @@ x: ox + dx * 32.0,
                     }
                 }
                 if hit_barrier_idx.is_some() {
+                    break;
+                }
+            }
+            if has_decoys {
+                for (di, dc) in self.decoys.iter().enumerate() {
+                    if dc.owner == owner || dc.hp <= 0.0 {
+                        continue;
+                    }
+                    let ddx = dc.x - px;
+                    let ddy = dc.y - py;
+                    if ddx * ddx + ddy * ddy <= (MAGE_RADIUS + 8.0).powi(2) {
+                        ex = px;
+                        ey = py;
+                        hit_decoy_idx = Some(di);
+                        break;
+                    }
+                }
+                if hit_decoy_idx.is_some() {
                     break;
                 }
             }
@@ -930,6 +1299,72 @@ x: ox + dx * 32.0,
             clashed,
         });
 
+        if let Some(pri) = hit_prism_idx {
+            let (pr_x, pr_y, damaged) = if let Some(pr) = self.prisms.get_mut(pri) {
+                pr.refract_cd = 0.14;
+                let enemy_beam = pr.owner != owner;
+                if enemy_beam {
+                    pr.hp -= (18.0 * my_power).clamp(8.0, 30.0);
+                }
+                (pr.x, pr.y, pr.hp <= 0.0)
+            } else {
+                (ex, ey, false)
+            };
+            if damaged && pri < self.prisms.len() {
+                self.prisms.swap_remove(pri);
+            }
+            for k in 0..8 {
+                let a = (k as f32) * std::f32::consts::TAU / 8.0;
+                self.fields.spawn_particle(
+                    pr_x, pr_y, a.cos() * 140.0, a.sin() * 140.0, 0.42, ParticleKind::Spark, owner as i8,
+                );
+            }
+            if reflects_left > 0 {
+                // Aim center refracted ray toward nearest enemy from prism (or bounce symmetrically)
+                let owner_team = self.mages.get(owner).map(|m| m.team).unwrap_or(0);
+                let mut best_dir = (dx, -dy);
+                let mut best_d2 = 1200.0 * 1200.0;
+                for m in &self.mages {
+                    if !m.alive || m.id == owner || (self.mode == crate::sim::ArenaMode::Team2v2 && m.team == owner_team) {
+                        continue;
+                    }
+                    let tx = m.x - pr_x;
+                    let ty = m.y - pr_y;
+                    let d2 = tx * tx + ty * ty;
+                    if d2 > 4.0 && d2 < best_d2 {
+                        best_d2 = d2;
+                        let d = d2.sqrt();
+                        best_dir = (tx / d, ty / d);
+                    }
+                }
+                let angles = [-28.0_f32.to_radians(), 0.0, 28.0_f32.to_radians()];
+                for ang in angles {
+                    let ca = ang.cos();
+                    let sa = ang.sin();
+                    let rx = best_dir.0 * ca - best_dir.1 * sa;
+                    let ry = best_dir.0 * sa + best_dir.1 * ca;
+                    self.fire_beam(
+                        owner,
+                        seg,
+                        tail,
+                        pr_x + rx * 14.0,
+                        pr_y + ry * 14.0,
+                        rx,
+                        ry,
+                        power_bonus * 0.65,
+                        color,
+                        reflects_left - 1,
+                    );
+                }
+            }
+            return;
+        }
+
+        if let Some(di) = hit_decoy_idx {
+            self.shatter_decoy(di);
+            return;
+        }
+
         if let Some(ref_id) = reflected_by {
             if let Some(m) = self.mages.get_mut(ref_id) {
                 m.reflects += 1;
@@ -945,6 +1380,7 @@ x: ox + dx * 32.0,
                     [0.9, 0.96, 1.0],
                 );
             }
+            self.dispatch_tail_triggers_full(owner, tail, ex, ey, dx, dy, false, true, None, power_bonus);
             // Mirror beam back toward original caster (bounded to prevent Reflect<->Reflect infinite ping-pong!)
             if reflects_left > 0 {
                 self.fire_beam(ref_id, seg, &[], ex, ey, -dx, -dy, power_bonus * 1.1, color, reflects_left - 1);
@@ -1005,13 +1441,15 @@ x: ox + dx * 32.0,
                     life: 0.22,
                 });
             }
+            self.dispatch_tail_triggers_full(owner, tail, ex, ey, dx, dy, false, true, None, power_bonus);
             return;
         }
 
         if !clashed {
             // Instant hitscan Beam gets 0.85x base damage multiplier so projectiles/manipulators stay competitive.
-            self.apply_segment_effects(owner, seg, ex, ey, dx, dy, hit_mage, power_bonus * 0.85);
-            self.dispatch_tail_triggers(owner, tail, ex, ey, dx, dy, false, power_bonus);
+            let hit_def = self.apply_segment_effects(owner, seg, ex, ey, dx, dy, hit_mage, power_bonus * 0.85);
+            let sticky_m = if seg.sticky { hit_mage } else { None };
+            self.dispatch_tail_triggers_full(owner, tail, ex, ey, dx, dy, false, hit_def, sticky_m, power_bonus);
         }
     }
 
@@ -1027,12 +1465,32 @@ x: ox + dx * 32.0,
         on_expire: bool,
         power_bonus: f32,
     ) {
+        self.dispatch_tail_triggers_full(owner, tail, x, y, dx, dy, on_expire, false, None, power_bonus);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_tail_triggers_full(
+        &mut self,
+        owner: usize,
+        tail: &[SpellSegment],
+        x: f32,
+        y: f32,
+        dx: f32,
+        dy: f32,
+        on_expire: bool,
+        on_shield_break: bool,
+        sticky_mage: Option<usize>,
+        power_bonus: f32,
+    ) {
         if tail.is_empty() {
             return;
         }
         let next = tail[0].clone();
         let rest = tail[1..].to_vec();
         match next.trigger {
+            Some(Rune::OnShieldBreak) if on_shield_break => {
+                self.execute_segment(owner, next, rest, x, y, dx, dy, x + dx * 60.0, y + dy * 60.0, power_bonus);
+            }
             Some(Rune::OnHit) if !on_expire => {
                 self.execute_segment(owner, next, rest, x, y, dx, dy, x + dx * 60.0, y + dy * 60.0, power_bonus);
             }
@@ -1041,6 +1499,15 @@ x: ox + dx * 32.0,
                     self.execute_segment(owner, next, rest, x, y, dx, dy, x + dx * 60.0, y + dy * 60.0, power_bonus);
                 } else {
                     // For Beam/Touch/SelfCast or final impact: schedule 0.25s expiration detonation!
+                    let (off_x, off_y) = if let Some(mid) = sticky_mage {
+                        if let Some(m) = self.mages.get(mid) {
+                            (x - m.x, y - m.y)
+                        } else {
+                            (0.0, 0.0)
+                        }
+                    } else {
+                        (0.0, 0.0)
+                    };
                     self.delayed.push(DelayedSegment {
                         owner,
                         x,
@@ -1053,10 +1520,23 @@ x: ox + dx * 32.0,
                         segment: next,
                         tail_segments: rest,
                         cast_seq: self.active_cast_seq,
+                        attached_mage: sticky_mage,
+                        attached_chunk_idx: None,
+                        off_x,
+                        off_y,
                     });
                 }
             }
             Some(Rune::Delay) => {
+                let (off_x, off_y) = if let Some(mid) = sticky_mage {
+                    if let Some(m) = self.mages.get(mid) {
+                        (x - m.x, y - m.y)
+                    } else {
+                        (0.0, 0.0)
+                    }
+                } else {
+                    (0.0, 0.0)
+                };
                 self.delayed.push(DelayedSegment {
                     owner,
                     x,
@@ -1069,9 +1549,22 @@ x: ox + dx * 32.0,
                     segment: next,
                     tail_segments: rest,
                     cast_seq: self.active_cast_seq,
+                    attached_mage: sticky_mage,
+                    attached_chunk_idx: None,
+                    off_x,
+                    off_y,
                 });
             }
             Some(Rune::Pulse) => {
+                let (off_x, off_y) = if let Some(mid) = sticky_mage {
+                    if let Some(m) = self.mages.get(mid) {
+                        (x - m.x, y - m.y)
+                    } else {
+                        (0.0, 0.0)
+                    }
+                } else {
+                    (0.0, 0.0)
+                };
                 self.delayed.push(DelayedSegment {
                     owner,
                     x,
@@ -1084,6 +1577,10 @@ x: ox + dx * 32.0,
                     segment: next,
                     tail_segments: rest,
                     cast_seq: self.active_cast_seq,
+                    attached_mage: sticky_mage,
+                    attached_chunk_idx: None,
+                    off_x,
+                    off_y,
                 });
             }
             Some(Rune::Chain) => {
@@ -1109,7 +1606,9 @@ x: ox + dx * 32.0,
                         life: 0.2,
                         intensity: 0.9,
                     });
-                    self.apply_segment_effects(owner, &next, tx, ty, dx, dy, Some(tid), power_bonus * 0.75);
+                    let hd = self.apply_segment_effects(owner, &next, tx, ty, dx, dy, Some(tid), power_bonus * 0.75);
+                    let sm = if next.sticky { Some(tid) } else { None };
+                    self.dispatch_tail_triggers_full(owner, &rest, tx, ty, dx, dy, false, hd, sm, power_bonus * 0.75);
                     prev = (tx, ty);
                 }
             }
@@ -1128,8 +1627,8 @@ x: ox + dx * 32.0,
         dy: f32,
         direct_target: Option<usize>,
         power_bonus: f32,
-    ) {
-        self.apply_segment_effects_inner(owner, seg, x, y, dx, dy, direct_target, power_bonus, true);
+    ) -> bool {
+        self.apply_segment_effects_inner(owner, seg, x, y, dx, dy, direct_target, power_bonus, true)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1144,14 +1643,41 @@ x: ox + dx * 32.0,
         direct_target: Option<usize>,
         power_bonus: f32,
         allow_leyline_spawn: bool,
-    ) {
+    ) -> bool {
         let pwr = seg.power_mult() * power_bonus;
-        let dmg_pwr = pwr * seg.segment_damage_mult();
+        let phase_dmg = if seg.phase { 0.75 } else { 1.0 };
+        let dmg_pwr = pwr * seg.segment_damage_mult() * phase_dmg;
         let rad = 56.0 * seg.aoe_mult() * if seg.heavy_arc { 1.30 } else { 1.0 };
         let dur = seg.duration_mult();
         let is_blue = seg.is_blue_fire();
         let has_siphon = seg.effects.contains(&Rune::Siphon);
         let mut total_elem_dmg = 0.0_f32;
+        let mut hit_defense = false;
+        // Check if any direct/AOE enemy target has active Shield / Reflect before damage reduces it!
+        {
+            let pre_targets = self.targets_in_radius(x, y, rad, owner, direct_target);
+            for tid in pre_targets {
+                if let Some(m) = self.mages.get(tid) {
+                    if m.statuses.shield_hp > 0.0 || m.statuses.reflect_timer > 0.0 {
+                        hit_defense = true;
+                        break;
+                    }
+                }
+            }
+        }
+        // Destroy any enemy DecoyIllusion caught in the effect blast!
+        if !self.decoys.is_empty() {
+            let dr2 = (rad + MAGE_RADIUS).powi(2);
+            let mut di = 0;
+            while di < self.decoys.len() {
+                let d = &self.decoys[di];
+                if d.owner != owner && ((d.x - x).powi(2) + (d.y - y).powi(2)) <= dr2 {
+                    self.shatter_decoy(di);
+                } else {
+                    di += 1;
+                }
+            }
+        }
         let mut debris = Vec::new();
 
         for &ef in &seg.effects {
@@ -1974,6 +2500,516 @@ x,
                         }
                     }
                 }
+                Rune::Oil => {
+                    for k in 0..38 {
+                        let a = (k as f32) * std::f32::consts::TAU / 38.0;
+                        let spd = 60.0 + (k % 5) as f32 * 28.0;
+                        self.fields.spawn_particle(
+                            x,
+                            y,
+                            a.cos() * spd + dx * 80.0,
+                            a.sin() * spd + dy * 65.0,
+                            14.0 * dur,
+                            ParticleKind::Oil,
+                            owner as i8,
+                        );
+                    }
+                    for tid in self.targets_in_radius(x, y, rad, owner, direct_target) {
+                        if let Some(m) = self.mages.get_mut(tid) {
+                            if m.statuses.cleanse_immunity <= 0.0 && m.statuses.shield_hp <= 0.0 {
+                                m.statuses.oiled = m.statuses.oiled.max(4.5 * dur);
+                            }
+                        }
+                    }
+                }
+                Rune::Smoke => {
+                    for k in 0..36 {
+                        let a = (k as f32) * std::f32::consts::TAU / 36.0;
+                        let spd = 45.0 + (k % 4) as f32 * 26.0;
+                        self.fields.spawn_particle(
+                            x + a.cos() * 14.0,
+                            y + a.sin() * 14.0,
+                            a.cos() * spd + dx * 40.0,
+                            a.sin() * spd * 0.65 - 24.0,
+                            5.5 * dur,
+                            ParticleKind::Smoke,
+                            owner as i8,
+                        );
+                    }
+                }
+                Rune::Magnet => {
+                    let targets = self.targets_in_radius(x, y, rad * 1.15, owner, direct_target);
+                    let life = 3.5 * dur;
+                    if let Some(&tid) = targets.first() {
+                        let (mx, my) = if let Some(t) = self.mages.get_mut(tid) {
+                            t.statuses.magnetized_timer = t.statuses.magnetized_timer.max(life);
+                            (t.x, t.y)
+                        } else {
+                            (x, y)
+                        };
+                        self.magnets.push(MagnetPoint {
+                            owner,
+                            x: mx,
+                            y: my,
+                            life,
+                            max_life: life,
+                        });
+                        total_elem_dmg += self.apply_damage(tid, Some(owner), 10.0 * dmg_pwr);
+                        self.push_popup(mx, my - 42.0, "MAGNETIZED!", [0.52, 0.78, 1.0], 1.12);
+                    } else {
+                        self.magnets.push(MagnetPoint {
+                            owner,
+                            x,
+                            y,
+                            life,
+                            max_life: life,
+                        });
+                    }
+                    // Immediately yank nearby metal chunks within 260 px!
+                    let (mx, my) = (x, y);
+                    for b in &mut self.boulders {
+                        if b.material == Material::Metal {
+                            let mdx = mx - b.x;
+                            let mdy = my - b.y;
+                            let d2 = mdx * mdx + mdy * mdy;
+                            if d2 > 4.0 && d2 <= 260.0 * 260.0 {
+                                let d = d2.sqrt();
+                                b.vx += (mdx / d) * 320.0;
+                                b.vy += (mdy / d) * 320.0 - 40.0;
+                                b.on_ground_time = 0.0;
+                                b.owner = owner;
+                            }
+                        }
+                    }
+                }
+                Rune::Quake => {
+                    let surf_y = self.find_surface_y_near(x, y).unwrap_or(y.clamp(40.0, WORLD_H - 40.0));
+                    let max_travel = (340.0 * seg.aoe_mult().min(1.4)).clamp(300.0, 480.0);
+                    for dir_s in [-1.0_f32, 1.0_f32] {
+                        self.quake_waves.push(QuakeWave {
+                            owner,
+                            x,
+                            y: surf_y,
+                            dir: dir_s,
+                            remaining: max_travel,
+                            step_acc: 0.0,
+                            hit_mask: 0,
+                            power: dmg_pwr,
+                            segment: seg.clone(),
+                            cast_seq: self.active_cast_seq,
+                        });
+                    }
+                    self.push_vfx(crate::sim::VisualEvent::ManipVfx {
+                        kind: 5, x0: x, y0: surf_y, x1: x, y1: surf_y, radius: max_travel,
+                        color: [0.85, 0.62, 0.34], life: 0.35, max_life: 0.35,
+                    });
+                    self.add_shake(7.5);
+                }
+                Rune::FrostSpike => {
+                    let mat = if seg.effects.contains(&Rune::Earth) {
+                        Material::Stone
+                    } else {
+                        Material::Ice
+                    };
+                    let surf_y = self.find_surface_y_near(x, y).unwrap_or(y.clamp(80.0, WORLD_H - 24.0));
+                    let spike_cnt = if seg.aoe_count > 0 || seg.split_count > 0 { 4 } else { 3 };
+                    for k in 0..spike_cnt {
+                        let off = ((k as f32) - (spike_cnt as f32 - 1.0) * 0.5) * 26.0;
+                        let sx = (x + off).clamp(24.0, WORLD_W - 24.0);
+                        // Build physical tapered crystal/rock spire rising ~44 px above surf_y!
+                        for step_h in 0..11 {
+                            let sy_w = surf_y - (step_h as f32) * CELL_SIZE;
+                            if sy_w < 24.0 {
+                                break;
+                            }
+                            let half_cells = if step_h < 3 { 2isize } else if step_h < 7 { 1isize } else { 0isize };
+                            let cgx = (sx / CELL_SIZE) as isize;
+                            let cgy = (sy_w / CELL_SIZE) as usize;
+                            for dx_c in -half_cells..=half_cells {
+                                let gx = (cgx + dx_c).clamp(0, crate::sim::GRID_W as isize - 1) as usize;
+                                if cgy < crate::sim::GRID_H && self.terrain.get(gx, cgy) == Material::Empty {
+                                    self.terrain.set(gx, cgy, mat);
+                                }
+                            }
+                        }
+                        if mat == Material::Ice {
+                            self.fields.spawn_particle(
+                                sx, surf_y - 24.0, off * 1.8, -140.0, 1.4, ParticleKind::IceShard, owner as i8,
+                            );
+                        }
+                    }
+                    self.push_vfx(crate::sim::VisualEvent::ManipVfx {
+                        kind: 6, x0: x, y0: surf_y, x1: x, y1: surf_y - 44.0, radius: spike_cnt as f32 * 16.0,
+                        color: if mat == Material::Ice { [0.58, 0.94, 1.0] } else { [0.76, 0.62, 0.44] },
+                        life: 0.36, max_life: 0.36,
+                    });
+                    // Direct emergence hit against nearby enemies
+                    let mut spike_hits = Vec::new();
+                    for m in &self.mages {
+                        if !m.alive || m.id == owner {
+                            continue;
+                        }
+                        if (m.x - x).abs() <= 54.0 + MAGE_RADIUS && m.y >= surf_y - 68.0 && m.y <= surf_y + 24.0 {
+                            spike_hits.push(m.id);
+                        }
+                    }
+                    for tid in spike_hits {
+                        total_elem_dmg += self.apply_damage(tid, Some(owner), 26.0 * dmg_pwr);
+                        if let Some(m) = self.mages.get_mut(tid) {
+                            let kb = if m.statuses.shield_hp > 0.0 { 0.35 } else { 1.0 };
+                            m.vy = -260.0 * kb;
+                            m.last_knockback_time = self.time;
+                            if mat == Material::Ice && m.statuses.cleanse_immunity <= 0.0 && m.statuses.shield_hp <= 0.0 {
+                                m.statuses.chilled = m.statuses.chilled.max(2.5 * dur);
+                            }
+                        }
+                    }
+                }
+                Rune::Dispel => {
+                    let dr = 120.0 * seg.aoe_mult();
+                    let dr2 = dr * dr;
+                    self.zones.retain(|z| z.owner == owner || (z.x - x).powi(2) + (z.y - y).powi(2) > dr2);
+                    self.gravity_wells.retain(|g| g.owner == owner || (g.x - x).powi(2) + (g.y - y).powi(2) > dr2);
+                    self.stasis_fields.retain(|s| s.owner == owner || (s.x - x).powi(2) + (s.y - y).powi(2) > dr2);
+                    self.prisms.retain(|p| p.owner == owner || (p.x - x).powi(2) + (p.y - y).powi(2) > dr2);
+                    self.decoys.retain(|d| d.owner == owner || (d.x - x).powi(2) + (d.y - y).powi(2) > dr2);
+                    self.levitators.retain(|l| l.owner == owner || (l.x - x).powi(2) + (l.y - y).powi(2) > dr2);
+                    self.projectiles.retain(|p| {
+                        p.owner == owner
+                            || !matches!(p.kind, ProjectileKind::RuneTrap | ProjectileKind::Orbit | ProjectileKind::Tether)
+                            || (p.x - x).powi(2) + (p.y - y).powi(2) > dr2
+                    });
+                    self.tethers.retain(|t| {
+                        if t.owner == owner {
+                            return true;
+                        }
+                        let ax = self.mages.get(t.owner).map(|m| m.x).unwrap_or(t.wall_x);
+                        let ay = self.mages.get(t.owner).map(|m| m.y).unwrap_or(t.wall_y);
+                        (ax - x).powi(2) + (ay - y).powi(2) > dr2
+                    });
+                    for tid in self.targets_in_radius(x, y, dr, owner, direct_target) {
+                        if let Some(m) = self.mages.get_mut(tid) {
+                            if m.statuses.shield_hp > 0.0 {
+                                hit_defense = true;
+                            }
+                            m.statuses.shield_hp = (m.statuses.shield_hp - 70.0 * pwr).max(0.0);
+                            if m.statuses.shield_hp <= 0.0 {
+                                m.statuses.shield_timer = 0.0;
+                            }
+                            m.statuses.overcharge_timer = 0.0;
+                            m.statuses.overcharge_max_bonus = 0.0;
+                        }
+                    }
+                    if let Some(m) = self.mages.get_mut(owner) {
+                        m.statuses.dispel_cd = m.statuses.dispel_cd.max(4.5);
+                    }
+                    self.push_vfx(crate::sim::VisualEvent::ManipVfx {
+                        kind: 7, x0: x, y0: y, x1: x, y1: y, radius: dr,
+                        color: [0.98, 0.92, 0.55], life: 0.30, max_life: 0.30,
+                    });
+                    self.push_popup(x, y - 34.0, "DISPEL!", [0.98, 0.92, 0.55], 1.12);
+                }
+                Rune::Stasis => {
+                    let life = 3.0 * dur;
+                    self.stasis_fields.push(StasisField {
+                        owner,
+                        x: x.clamp(40.0, WORLD_W - 40.0),
+                        y: y.clamp(40.0, WORLD_H - 40.0),
+                        radius: 120.0 * seg.aoe_mult(),
+                        life,
+                        max_life: life,
+                    });
+                    if let Some(m) = self.mages.get_mut(owner) {
+                        m.statuses.stasis_cd = m.statuses.stasis_cd.max(6.0);
+                    }
+                }
+                Rune::Jinx => {
+                    for tid in self.targets_in_radius(x, y, rad, owner, direct_target) {
+                        total_elem_dmg += self.apply_damage(tid, Some(owner), 6.0 * dmg_pwr);
+                        if let Some(m) = self.mages.get_mut(tid) {
+                            m.rune_buf.clear();
+                            if m.statuses.cleanse_immunity <= 0.0 && m.statuses.shield_hp <= 0.0 {
+                                m.statuses.jinx_timer = m.statuses.jinx_timer.max(0.70 * dur);
+                            }
+                        }
+                        self.push_popup(x, y - 40.0, "JINX!", [0.88, 0.30, 0.92], 1.12);
+                    }
+                    if let Some(m) = self.mages.get_mut(owner) {
+                        m.statuses.jinx_cd = m.statuses.jinx_cd.max(4.0);
+                    }
+                }
+                Rune::Decoy => {
+                    self.decoys.retain(|d| d.owner != owner);
+                    if let Some(m) = self.mages.get(owner) {
+                        let away = if m.vx.abs() > 20.0 {
+                            -m.vx.signum()
+                        } else {
+                            let adx = m.aim_x - m.x;
+                            if adx >= 0.0 { -1.0 } else { 1.0 }
+                        };
+                        let life = 3.0 * dur;
+                        self.decoys.push(DecoyIllusion {
+                            owner,
+                            team: m.team,
+                            x: m.x,
+                            y: m.y,
+                            vx: away * 260.0,
+                            vy: -90.0,
+                            facing: away,
+                            hp: 1.0,
+                            life,
+                            max_life: life,
+                            max_mana: m.max_mana(),
+                            grounded: m.grounded,
+                            color: m.color,
+                        });
+                    }
+                    if let Some(m) = self.mages.get_mut(owner) {
+                        m.statuses.decoy_cd = m.statuses.decoy_cd.max(6.5);
+                    }
+                }
+                Rune::Anchor => {
+                    if let Some(pos) = self.anchors.iter().position(|a| a.owner == owner) {
+                        let mark = self.anchors.swap_remove(pos);
+                        if let Some(m) = self.mages.get_mut(owner) {
+                            let ox = m.x;
+                            let oy = m.y;
+                            let facing = if m.aim_angle.cos() >= 0.0 { 1.0 } else { -1.0 };
+                            let col = m.color;
+                            m.x = mark.x;
+                            m.y = mark.y;
+                            m.vx = 0.0;
+                            m.vy = m.vy.min(0.0);
+                            m.statuses.dodge_timer = m.statuses.dodge_timer.max(0.15);
+                            m.statuses.anchor_cd = m.statuses.anchor_cd.max(6.0);
+                            self.push_vfx(crate::sim::VisualEvent::WarpAfterimage {
+                                x: ox, y: oy, facing, color: col, life: 0.25, max_life: 0.25,
+                            });
+                            self.push_vfx(crate::sim::VisualEvent::PortalFlash {
+                                x: mark.x, y: mark.y, radius: 48.0, color: [0.38, 0.96, 0.82], life: 0.34, max_life: 0.34,
+                            });
+                            self.push_popup(mark.x, mark.y - 42.0, "ANCHOR!", [0.38, 0.96, 0.82], 1.15);
+                        }
+                    } else if let Some(m) = self.mages.get(owner) {
+                        let life = 6.5 * dur;
+                        self.anchors.push(AnchorMark {
+                            owner,
+                            x: m.x,
+                            y: m.y,
+                            life,
+                            max_life: life,
+                        });
+                        self.push_vfx(crate::sim::VisualEvent::PortalFlash {
+                            x: m.x, y: m.y, radius: 34.0, color: [0.38, 0.96, 0.82], life: 0.28, max_life: 0.28,
+                        });
+                    }
+                }
+                Rune::Levitator => {
+                    let (cx, cy) = self
+                        .mages
+                        .get(owner)
+                        .map(|m| {
+                            if seg.delivery == Some(Rune::SelfCast) && !seg.warp_origin {
+                                (m.aim_x, m.aim_y)
+                            } else {
+                                (x, y)
+                            }
+                        })
+                        .unwrap_or((x, y));
+                    let life = 2.6 * dur;
+                    self.levitators.push(LevitatorZone {
+                        owner,
+                        x: cx.clamp(40.0, WORLD_W - 40.0),
+                        y: cy.clamp(40.0, WORLD_H - 40.0),
+                        radius: 170.0 * seg.aoe_mult(),
+                        life,
+                        max_life: life,
+                    });
+                    if let Some(m) = self.mages.get_mut(owner) {
+                        m.statuses.levitator_cd = m.statuses.levitator_cd.max(3.5);
+                    }
+                }
+                Rune::Pulverize => {
+                    let p_rad = 160.0 * seg.aoe_mult();
+                    let p_rad2 = p_rad * p_rad;
+                    let (cx, cy, aim_x, aim_y) = self
+                        .mages
+                        .get(owner)
+                        .map(|m| {
+                            let base = if seg.delivery == Some(Rune::SelfCast) && !seg.warp_origin {
+                                (m.x, m.y)
+                            } else {
+                                (x, y)
+                            };
+                            (base.0, base.1, m.aim_x, m.aim_y)
+                        })
+                        .unwrap_or((x, y, x + dx * 200.0, y + dy * 200.0));
+                    // 1) Try shattering nearest TerrainChunk within 160 px into 18 high-speed Debris toward cursor!
+                    let mut best_bi = None;
+                    let mut best_d2 = p_rad2;
+                    for (bi, b) in self.boulders.iter().enumerate() {
+                        let d2 = (b.x - cx).powi(2) + (b.y - cy).powi(2);
+                        if d2 <= best_d2 {
+                            best_d2 = d2;
+                            best_bi = Some(bi);
+                        }
+                    }
+                    if let Some(bi) = best_bi {
+                        let bx = self.boulders[bi].x;
+                        let by = self.boulders[bi].y;
+                        self.remove_boulder_swap(bi);
+                        let tdx = aim_x - bx;
+                        let tdy = aim_y - by;
+                        let base_ang = tdy.atan2(tdx);
+                        for k in 0..18 {
+                            let off = ((k as f32) - 8.5) * 0.042;
+                            let ang = base_ang + off;
+                            let spd = 640.0 + (k % 3) as f32 * 85.0;
+                            self.fields.spawn_particle(
+                                bx,
+                                by,
+                                ang.cos() * spd,
+                                ang.sin() * spd,
+                                2.4,
+                                ParticleKind::Debris,
+                                owner as i8,
+                            );
+                        }
+                        self.push_vfx(crate::sim::VisualEvent::ManipVfx {
+                            kind: 8, x0: bx, y0: by, x1: aim_x, y1: aim_y, radius: 75.0,
+                            color: [0.94, 0.66, 0.42], life: 0.28, max_life: 0.28,
+                        });
+                    } else if self.boulders.len() < crate::sim::MAX_CHUNKS {
+                        // 2) Compress >= 15 fluid/debris particles into a solid thrown TerrainChunk!
+                        let mut matches = Vec::new();
+                        let mut counts = [0u32; 5]; // [Water, IceShard, Acid, Lava, Debris/Oil]
+                        let mut sum_x = 0.0_f32;
+                        let mut sum_y = 0.0_f32;
+                        for pi in 0..self.fields.px.len() {
+                            let k = self.fields.pkind[pi];
+                            let slot = match k {
+                                ParticleKind::Water => 0,
+                                ParticleKind::IceShard => 1,
+                                ParticleKind::Acid => 2,
+                                ParticleKind::Lava => 3,
+                                ParticleKind::Debris | ParticleKind::Oil => 4,
+                                _ => continue,
+                            };
+                            let px = self.fields.px[pi];
+                            let py = self.fields.py[pi];
+                            if (px - cx).powi(2) + (py - cy).powi(2) <= p_rad2 {
+                                counts[slot] += 1;
+                                sum_x += px;
+                                sum_y += py;
+                                if matches.len() < 36 {
+                                    matches.push(pi);
+                                }
+                            }
+                        }
+                        let total_m: u32 = counts.iter().sum();
+                        if total_m >= 15 {
+                            let cx_m = sum_x / (total_m as f32);
+                            let cy_m = sum_y / (total_m as f32);
+                            for &ri in matches.iter().rev() {
+                                self.fields.swap_remove_particle_pub(ri);
+                            }
+                            let dom = counts.iter().enumerate().max_by_key(|&(_, c)| c).map(|(i, _)| i).unwrap_or(4);
+                            let (mat, is_magma, is_ice) = match dom {
+                                0 | 1 => (Material::Ice, false, true),
+                                2 => (Material::CorrodedStone, false, false),
+                                3 => (Material::Stone, true, false),
+                                _ => (Material::Stone, false, false),
+                            };
+                            let tdx = aim_x - cx_m;
+                            let tdy = aim_y - cy_m;
+                            let td = (tdx * tdx + tdy * tdy).sqrt().max(1.0);
+                            let spd = 620.0 * seg.speed_mult();
+                            self.boulders.push(TerrainChunk {
+                                x: cx_m,
+                                y: cy_m,
+                                vx: (tdx / td) * spd,
+                                vy: (tdy / td) * spd - 60.0,
+                                half_w: 19.0,
+                                half_h: 15.0,
+                                radius: 19.0,
+                                mass: 2.2 * pwr,
+                                material: mat,
+                                angle: 0.0,
+                                ang_vel: 4.5,
+                                hp: 90.0 * pwr,
+                                max_hp: 90.0 * pwr,
+                                life: 6.0,
+                                on_ground_time: 0.0,
+                                owner,
+                                is_magma,
+                                is_ice,
+                                is_hurled: true,
+                            });
+                            self.push_vfx(crate::sim::VisualEvent::ManipVfx {
+                                kind: 8, x0: cx_m, y0: cy_m, x1: aim_x, y1: aim_y, radius: 64.0,
+                                color: [0.65, 0.90, 1.0], life: 0.28, max_life: 0.28,
+                            });
+                        }
+                    }
+                }
+                Rune::Multiply => {
+                    let m_rad2 = (150.0 * seg.aoe_mult()).powi(2);
+                    let (cx, cy) = self
+                        .mages
+                        .get(owner)
+                        .map(|m| {
+                            if seg.delivery == Some(Rune::SelfCast) && !seg.warp_origin {
+                                (m.x, m.y)
+                            } else {
+                                (x, y)
+                            }
+                        })
+                        .unwrap_or((x, y));
+                    let orig_len = self.fields.px.len();
+                    let mut spawned = 0usize;
+                    for pi in 0..orig_len {
+                        if spawned >= 80 {
+                            break;
+                        }
+                        let kind = self.fields.pkind[pi];
+                        if !matches!(
+                            kind,
+                            ParticleKind::Water
+                                | ParticleKind::Acid
+                                | ParticleKind::Lava
+                                | ParticleKind::Oil
+                                | ParticleKind::Fire
+                                | ParticleKind::BlueFire
+                                | ParticleKind::Smoke
+                        ) {
+                            continue;
+                        }
+                        let px = self.fields.px[pi];
+                        let py = self.fields.py[pi];
+                        if (px - cx).powi(2) + (py - cy).powi(2) <= m_rad2 {
+                            let ang = (spawned as f32) * 2.399_963_2; // golden angle
+                            let jx = ang.cos() * 7.0;
+                            let jy = ang.sin() * 7.0;
+                            self.fields.spawn_particle(
+                                (px + jx).clamp(4.0, WORLD_W - 4.0),
+                                (py + jy).clamp(4.0, WORLD_H - 4.0),
+                                self.fields.pvx[pi] + ang.cos() * 38.0,
+                                self.fields.pvy[pi] + ang.sin() * 38.0 - 15.0,
+                                self.fields.plife[pi].max(1.5),
+                                kind,
+                                owner as i8,
+                            );
+                            spawned += 1;
+                        }
+                    }
+                    if let Some(m) = self.mages.get_mut(owner) {
+                        m.statuses.multiply_cd = m.statuses.multiply_cd.max(4.5);
+                    }
+                    self.push_vfx(crate::sim::VisualEvent::ManipVfx {
+                        kind: 9, x0: cx, y0: cy, x1: cx, y1: cy, radius: 150.0,
+                        color: [0.42, 0.98, 0.72], life: 0.30, max_life: 0.30,
+                    });
+                }
                 _ => {}
             }
         }
@@ -1982,6 +3018,7 @@ x,
         if has_siphon && total_elem_dmg > 0.0 {
             self.apply_heal(owner, total_elem_dmg * 0.45);
         }
+        hit_defense
     }
 
     /// Ray-steps from (ox, oy) to (tx, ty) and returns the last clear air position before any solid wall.
@@ -2059,11 +3096,24 @@ x,
             });
         }
 
-        // 2. Step delayed & pulse triggers
+        // 2. Step delayed & pulse triggers (including Sticky attachment tracking!)
         if !self.delayed.is_empty() {
             let mut ready_delayed = Vec::new();
             let mut i = 0;
             while i < self.delayed.len() {
+                if let Some(mid) = self.delayed[i].attached_mage {
+                    if let Some(m) = self.mages.get(mid) {
+                        if m.alive {
+                            self.delayed[i].x = m.x + self.delayed[i].off_x;
+                            self.delayed[i].y = m.y + self.delayed[i].off_y;
+                        }
+                    }
+                } else if let Some(bi) = self.delayed[i].attached_chunk_idx {
+                    if let Some(b) = self.boulders.get(bi) {
+                        self.delayed[i].x = b.x + self.delayed[i].off_x;
+                        self.delayed[i].y = b.y + self.delayed[i].off_y;
+                    }
+                }
                 self.delayed[i].delay -= FIXED_DT;
                 if self.delayed[i].delay <= 0.0 {
                     let d = self.delayed[i].clone();
@@ -2149,19 +3199,51 @@ x,
         // 4. Mid-Air Projectile-vs-Projectile Clashing!
         self.resolve_mid_air_clashes();
 
-        // 5. Step projectiles (with GravityWell capture, Wind drift, Homing, Bounce, Pierce, Reflect)
+        // 5. Step projectiles (with Stasis 0.25x time scale, Boomerang arc, Tether harpoon, Sticky attach, Proximity fuse, Phase wall pierce, Cluster sub-munitions, Decoy lure)
         if self.projectiles.is_empty() {
             return;
         }
-        let mut impacts: Vec<(Projectile, Option<usize>, bool)> = Vec::new();
+        let mut impacts: Vec<(Projectile, Option<usize>, bool, bool)> = Vec::new();
         let mut pi = 0;
         while pi < self.projectiles.len() {
             let mut p = self.projectiles[pi].clone();
-            p.life -= FIXED_DT;
-            if p.life <= 0.0 || p.x < -40.0 || p.x > WORLD_W + 40.0 || p.y < -40.0 || p.y > WORLD_H + 40.0 {
+            let dt_p = FIXED_DT * self.stasis_scale(p.x, p.y);
+            p.life -= dt_p;
+            if p.life <= 0.0 || p.x < -40.0 || p.x > WORLD_W + 40.0 || p.y < -40.0 || p.y > WORLD_H + 60.0 {
+                let was_stuck_mage = p.stuck_mage;
+                let was_stuck = p.stuck_mage.is_some() || p.stuck_chunk_idx.is_some();
                 let expired = self.projectiles.swap_remove(pi);
-                impacts.push((expired, None, true));
+                impacts.push((expired, was_stuck_mage, !was_stuck, false));
                 continue;
+            }
+
+            // Sticky attached projectile riding an enemy mage or TerrainChunk until detonation
+            if let Some(tid) = p.stuck_mage {
+                if let Some(m) = self.mages.get(tid) {
+                    if m.alive {
+                        p.x = m.x + p.stuck_off_x;
+                        p.y = m.y + p.stuck_off_y;
+                        p.vx = 0.0;
+                        p.vy = 0.0;
+                        self.projectiles[pi] = p;
+                        pi += 1;
+                        continue;
+                    }
+                }
+                let expired = self.projectiles.swap_remove(pi);
+                impacts.push((expired, Some(tid), false, false));
+                continue;
+            } else if let Some(bi) = p.stuck_chunk_idx {
+                if let Some(b) = self.boulders.get(bi) {
+                    p.x = b.x + p.stuck_off_x;
+                    p.y = b.y + p.stuck_off_y;
+                    p.vx = 0.0;
+                    p.vy = 0.0;
+                    self.projectiles[pi] = p;
+                    pi += 1;
+                    continue;
+                }
+                p.stuck_chunk_idx = None;
             }
 
             // Orbit satellites circle owner
@@ -2171,15 +3253,103 @@ x,
                         self.projectiles.swap_remove(pi);
                         continue;
                     }
-                    p.orbit_angle += 4.4 * FIXED_DT;
+                    p.orbit_angle += 4.4 * dt_p;
                     p.x = m.x + p.orbit_angle.cos() * 72.0;
                     p.y = m.y + p.orbit_angle.sin() * 72.0;
+                }
+            } else if p.kind == ProjectileKind::Boomerang {
+                let speed = 680.0 * p.segment.speed_mult() * if p.segment.phase { 0.78 } else { 1.0 };
+                match p.phase_state {
+                    0 => {
+                        let tdx = p.target_x - p.x;
+                        let tdy = p.target_y - p.y;
+                        let dist2 = tdx * tdx + tdy * tdy;
+                        if dist2 <= 32.0 * 32.0 || p.life <= p.max_life * 0.58 {
+                            p.phase_state = 1;
+                            p.state_timer = 0.18;
+                            p.vx = 0.0;
+                            p.vy = 0.0;
+                        } else {
+                            let d = dist2.sqrt().max(1.0);
+                            p.vx = (tdx / d) * speed;
+                            p.vy = (tdy / d) * speed;
+                        }
+                    }
+                    1 => {
+                        p.state_timer -= dt_p;
+                        p.vx = 0.0;
+                        p.vy = 0.0;
+                        if p.state_timer <= 0.0 {
+                            p.phase_state = 2;
+                            p.boomerang_hit_mask = 0; // reset so return swing hits enemies again (front + back)!
+                        }
+                    }
+                    _ => {
+                        let (cx, cy, alive) = self
+                            .mages
+                            .get(p.owner)
+                            .map(|m| (m.x, m.y, m.alive))
+                            .unwrap_or((p.x, p.y, false));
+                        if !alive {
+                            self.projectiles.swap_remove(pi);
+                            continue;
+                        }
+                        let rdx = cx - p.x;
+                        let rdy = cy - p.y;
+                        let rdist = (rdx * rdx + rdy * rdy).sqrt();
+                        if rdist <= 30.0 {
+                            let _ = self.projectiles.swap_remove(pi);
+                            continue;
+                        }
+                        let dir_x = rdx / rdist;
+                        let dir_y = rdy / rdist;
+                        // Smooth symmetric curved arc: perpendicular sweep decays to 0 as rdist -> 0
+                        let curve = (rdist / 260.0).clamp(0.0, 0.55);
+                        let arc_sign = if cx <= p.target_x { 1.0 } else { -1.0 };
+                        let vx_dir = dir_x - dir_y * curve * arc_sign;
+                        let vy_dir = dir_y + dir_x * curve * arc_sign;
+                        let vn = (vx_dir * vx_dir + vy_dir * vy_dir).sqrt().max(1e-4);
+                        p.vx = (vx_dir / vn) * speed;
+                        p.vy = (vy_dir / vn) * speed;
+
+                        // Gather synergy on return arc: sweep particles back along with the boomerang!
+                        if p.segment.effects.contains(&Rune::Gather) {
+                            let gr2 = 110.0 * 110.0;
+                            for fpi in 0..self.fields.px.len() {
+                                let pdx = p.x - self.fields.px[fpi];
+                                let pdy = p.y - self.fields.py[fpi];
+                                let pd2 = pdx * pdx + pdy * pdy;
+                                if pd2 <= gr2 && pd2 > 1.0 {
+                                    let pd = pd2.sqrt();
+                                    self.fields.pvx[fpi] = p.vx * 0.7 + (pdx / pd) * 180.0;
+                                    self.fields.pvy[fpi] = p.vy * 0.7 + (pdy / pd) * 180.0;
+                                    self.fields.powner[fpi] = p.owner as i8;
+                                }
+                            }
+                        }
+                    }
+                }
+                let nx = p.x + p.vx * dt_p;
+                let ny = p.y + p.vy * dt_p;
+                if !p.segment.phase && self.terrain.is_solid_world(nx, ny) {
+                    if p.phase_state == 0 {
+                        p.phase_state = 1;
+                        p.state_timer = 0.18;
+                        p.vx = 0.0;
+                        p.vy = 0.0;
+                    } else {
+                        p.x = nx.clamp(8.0, WORLD_W - 8.0);
+                        p.y = ny.clamp(8.0, WORLD_H - 8.0);
+                    }
+                } else {
+                    p.x = nx;
+                    p.y = ny;
                 }
             } else {
                 // Stronger wind field deflection (curves projectile arcs!)
                 let (wx, wy) = self.fields.sample_wind(p.x, p.y);
-                p.vx += (wx * 1.15 / p.mass.max(0.5)) * FIXED_DT;
-                p.vy += (wy * 1.15 / p.mass.max(0.5)) * FIXED_DT;
+                p.vx += (wx * 1.15 / p.mass.max(0.5)) * dt_p;
+                p.vy += (wy * 1.15 / p.mass.max(0.5)) * dt_p;
 
                 // Gravity wells capture enemy projectiles into spiral orbit!
                 for gw in &self.gravity_wells {
@@ -2189,13 +3359,17 @@ x,
                     if d2 < gw.radius * gw.radius {
                         let d = d2.sqrt().max(1.0);
                         let f = (gw.strength * 3400.0) / (d2 + 400.0);
-                        p.vx += ((dx / d) * f - (dy / d) * f * 0.45) * FIXED_DT;
-                        p.vy += ((dy / d) * f + (dx / d) * f * 0.45) * FIXED_DT;
+                        p.vx += ((dx / d) * f - (dy / d) * f * 0.45) * dt_p;
+                        p.vy += ((dy / d) * f + (dx / d) * f * 0.45) * dt_p;
                     }
                 }
 
-                // Gravity (HeavyArc artillery vs normal)
-                let grav = if p.heavy_arc {
+                // Gravity (HeavyArc artillery vs Meteor vs Tether vs Orb vs normal)
+                let grav = if p.kind == ProjectileKind::Meteor {
+                    260.0
+                } else if p.kind == ProjectileKind::Tether {
+                    90.0
+                } else if p.heavy_arc {
                     820.0
                 } else if p.kind == ProjectileKind::Orb {
                     30.0
@@ -2203,10 +3377,10 @@ x,
                     180.0 / p.segment.speed_mult()
                 };
                 if p.kind != ProjectileKind::RuneTrap || !p.armed {
-                    p.vy += grav * FIXED_DT;
+                    p.vy += grav * dt_p;
                 }
 
-                // Homing steering
+                // Homing steering (also lured by enemy DecoyIllusion!)
                 if p.homing {
                     let mut best_d2 = 520.0 * 520.0;
                     let mut target = None;
@@ -2220,27 +3394,46 @@ x,
                             target = Some((m.x, m.y));
                         }
                     }
+                    for dc in &self.decoys {
+                        if dc.owner == p.owner || dc.hp <= 0.0 {
+                            continue;
+                        }
+                        let d2 = (dc.x - p.x).powi(2) + (dc.y - p.y).powi(2);
+                        if d2 < best_d2 {
+                            best_d2 = d2;
+                            target = Some((dc.x, dc.y));
+                        }
+                    }
                     if let Some((tx, ty)) = target {
                         let speed = (p.vx * p.vx + p.vy * p.vy).sqrt().max(120.0);
                         let dx = tx - p.x;
                         let dy = ty - p.y;
                         let d = (dx * dx + dy * dy).sqrt().max(1.0);
-                        p.vx += ((dx / d) * speed - p.vx) * 4.5 * FIXED_DT;
-                        p.vy += ((dy / d) * speed - p.vy) * 4.5 * FIXED_DT;
+                        p.vx += ((dx / d) * speed - p.vx) * 4.5 * dt_p;
+                        p.vy += ((dy / d) * speed - p.vy) * 4.5 * dt_p;
                     }
                 }
 
-                let nx = p.x + p.vx * FIXED_DT;
-                let ny = p.y + p.vy * FIXED_DT;
+                let nx = p.x + p.vx * dt_p;
+                let ny = p.y + p.vy * dt_p;
 
                 if p.kind == ProjectileKind::RuneTrap && !p.armed && p.vx == 0.0 && p.vy == 0.0 {
-                    p.pulse_timer -= FIXED_DT;
+                    p.pulse_timer -= dt_p;
                     if p.pulse_timer <= 0.0 {
                         p.armed = true;
                     }
                 }
-                if self.terrain.is_solid_world(nx, ny) {
-                    if p.kind == ProjectileKind::RuneTrap && !p.armed {
+                let meteor_sky_pass = p.kind == ProjectileKind::Meteor && ny < p.meteor_drop_y;
+                if !p.segment.phase && !meteor_sky_pass && self.terrain.is_solid_world(nx, ny) {
+                    if p.kind == ProjectileKind::Tether {
+                        let has_warp = p.segment.warp_origin || p.segment.effects.contains(&Rune::Warp);
+                        let hit_p = self.projectiles.swap_remove(pi);
+                        if has_warp {
+                            self.attach_tether(&hit_p, None, None, Some((nx, ny)));
+                        }
+                        impacts.push((hit_p, None, false, false));
+                        continue;
+                    } else if p.kind == ProjectileKind::RuneTrap && !p.armed {
                         p.vx = 0.0;
                         p.vy = 0.0;
                         p.pulse_timer = 0.35; // 0.35s arm delay after sticking
@@ -2273,7 +3466,7 @@ x,
                         p.vy = p.vy.clamp(-480.0, 480.0);
                     } else {
                         let hit_p = self.projectiles.swap_remove(pi);
-                        impacts.push((hit_p, None, false));
+                        impacts.push((hit_p, None, false, false));
                         continue;
                     }
                 } else {
@@ -2284,12 +3477,30 @@ x,
 
             // Orb periodic pulse
             if p.kind == ProjectileKind::Orb {
-                p.pulse_timer -= FIXED_DT;
+                p.pulse_timer -= dt_p;
                 if p.pulse_timer <= 0.0 {
                     p.pulse_timer = 0.45;
                     self.active_cast_seq = p.cast_seq;
                     self.apply_segment_effects_inner(p.owner, &p.segment, p.x, p.y, 0.0, 0.0, None, p.power_bonus * 0.4, false);
                     self.active_cast_seq = 0;
+                }
+            }
+
+            // Check Tether harpoon vs TerrainChunk!
+            if p.kind == ProjectileKind::Tether {
+                let mut attached_bi = None;
+                for (bi, b) in self.boulders.iter().enumerate() {
+                    let r = p.radius + b.radius + 4.0;
+                    if (p.x - b.x).powi(2) + (p.y - b.y).powi(2) <= r * r {
+                        attached_bi = Some(bi);
+                        break;
+                    }
+                }
+                if let Some(bi) = attached_bi {
+                    let hit_p = self.projectiles.swap_remove(pi);
+                    self.attach_tether(&hit_p, None, Some(bi), None);
+                    impacts.push((hit_p, None, false, false));
+                    continue;
                 }
             }
 
@@ -2331,8 +3542,57 @@ x,
                         life: 0.22,
                     });
                 }
-                self.projectiles.swap_remove(pi);
+                let hit_p = self.projectiles.swap_remove(pi);
+                impacts.push((hit_p, None, false, true));
                 continue;
+            }
+
+            // Proximity Fuse modifier: auto-detonate within <= 55 px of an enemy mage!
+            if p.segment.proximity
+                && p.armed
+                && !matches!(p.kind, ProjectileKind::Boomerang | ProjectileKind::Tether)
+            {
+                let mut prox_hit = None;
+                let prox_r2 = 55.0_f32 * 55.0_f32;
+                for m in &self.mages {
+                    if !m.alive || m.id == p.owner {
+                        continue;
+                    }
+                    let d2 = (m.x - p.x).powi(2) + (m.y - p.y).powi(2);
+                    if d2 <= prox_r2 {
+                        prox_hit = Some(m.id);
+                        break;
+                    }
+                }
+                if let Some(tid) = prox_hit {
+                    let hit_p = self.projectiles.swap_remove(pi);
+                    impacts.push((hit_p, Some(tid), false, false));
+                    continue;
+                }
+            }
+
+            // Check hitting enemy DecoyIllusion (lures RuneTraps & breaks decoys!)
+            if !self.decoys.is_empty() && p.armed {
+                let trig_r = if p.kind == ProjectileKind::RuneTrap { 68.0 } else { p.radius + MAGE_RADIUS };
+                let trig_r2 = trig_r * trig_r;
+                let mut decoy_hit = None;
+                for (di, dc) in self.decoys.iter().enumerate() {
+                    if dc.owner == p.owner || dc.hp <= 0.0 {
+                        continue;
+                    }
+                    if (dc.x - p.x).powi(2) + (dc.y - p.y).powi(2) <= trig_r2 {
+                        decoy_hit = Some(di);
+                        break;
+                    }
+                }
+                if let Some(di) = decoy_hit {
+                    self.shatter_decoy(di);
+                    if p.kind != ProjectileKind::Boomerang && p.pierce_left == 0 {
+                        let hit_p = self.projectiles.swap_remove(pi);
+                        impacts.push((hit_p, None, false, false));
+                        continue;
+                    }
+                }
             }
 
             // Mage hit / Reflect check
@@ -2347,6 +3607,9 @@ x,
                 if !m.alive || m.id == p.owner {
                     continue;
                 }
+                if p.kind == ProjectileKind::Boomerang && (p.boomerang_hit_mask & (1u8 << (m.id.min(7) as u8))) != 0 {
+                    continue;
+                }
                 let d2 = (m.x - p.x).powi(2) + (m.y - p.y).powi(2);
                 if d2 <= trigger_rad * trigger_rad {
                     if m.statuses.reflect_timer > 0.0 {
@@ -2359,6 +3622,26 @@ x,
             }
 
             if let Some(ref_id) = reflected_by {
+                // Fire OnShieldBreak trigger before reflecting projectile!
+                if !p.tail_segments.is_empty()
+                    && p.tail_segments[0].trigger == Some(Rune::OnShieldBreak)
+                {
+                    let spd = (p.vx * p.vx + p.vy * p.vy).sqrt().max(1.0);
+                    self.active_cast_seq = p.cast_seq;
+                    self.dispatch_tail_triggers_full(
+                        p.owner,
+                        &p.tail_segments,
+                        p.x,
+                        p.y,
+                        p.vx / spd,
+                        p.vy / spd,
+                        false,
+                        true,
+                        None,
+                        p.power_bonus,
+                    );
+                    self.active_cast_seq = 0;
+                }
                 // Exact mirror reflection with owner flip!
                 p.owner = ref_id;
                 p.cast_seq = 0;
@@ -2389,14 +3672,51 @@ x,
             }
 
             if let Some(tid) = hit_mage {
+                if p.kind == ProjectileKind::Tether {
+                    let hit_p = self.projectiles.swap_remove(pi);
+                    self.attach_tether(&hit_p, Some(tid), None, None);
+                    impacts.push((hit_p, Some(tid), false, false));
+                    continue;
+                }
+                if p.kind == ProjectileKind::Boomerang {
+                    p.boomerang_hit_mask |= 1u8 << (tid.min(7) as u8);
+                    self.projectiles[pi] = p.clone();
+                    impacts.push((p, Some(tid), false, false));
+                    pi += 1;
+                    continue;
+                }
+                if p.segment.sticky && p.stuck_mage.is_none() {
+                    if let Some(tm) = self.mages.get(tid) {
+                        p.stuck_mage = Some(tid);
+                        p.stuck_off_x = (p.x - tm.x).clamp(-14.0, 14.0);
+                        p.stuck_off_y = (p.y - tm.y).clamp(-14.0, 14.0);
+                    }
+                    if !p.tail_segments.is_empty()
+                        && matches!(
+                            p.tail_segments[0].trigger,
+                            Some(Rune::Delay | Rune::OnExpire | Rune::Pulse)
+                        )
+                    {
+                        let hit_p = self.projectiles.swap_remove(pi);
+                        impacts.push((hit_p, Some(tid), false, false));
+                        continue;
+                    } else {
+                        // Stick projectile onto mage for 0.55s walking bomb before detonate!
+                        p.life = p.life.min(0.55);
+                        p.segment.sticky = false;
+                        self.projectiles[pi] = p;
+                        pi += 1;
+                        continue;
+                    }
+                }
                 if p.pierce_left > 0 {
                     p.pierce_left -= 1;
                     self.projectiles[pi] = p.clone();
-                    impacts.push((p, Some(tid), false));
+                    impacts.push((p, Some(tid), false, false));
                     pi += 1;
                 } else {
                     let hit_p = self.projectiles.swap_remove(pi);
-                    impacts.push((hit_p, Some(tid), false));
+                    impacts.push((hit_p, Some(tid), false, false));
                 }
                 continue;
             }
@@ -2405,7 +3725,7 @@ x,
             pi += 1;
         }
 
-        for (p, target, expired) in impacts {
+        for (p, target, expired, barrier_hit) in impacts {
             let speed = (p.vx * p.vx + p.vy * p.vy).sqrt().max(1.0);
             let dx = p.vx / speed;
             let dy = p.vy / speed;
@@ -2417,12 +3737,28 @@ x,
             if p.kind == ProjectileKind::RuneTrap && p.armed {
                 bonus *= 1.25; // +25% ambush bonus
             }
-            if !expired {
+            if p.segment.cluster && !p.is_cluster_child {
+                self.spawn_cluster_submunitions(&p);
+            }
+            let mut hit_def = barrier_hit;
+            if !expired && !barrier_hit {
                 self.active_cast_seq = p.cast_seq;
-                self.apply_segment_effects(p.owner, &p.segment, p.x, p.y, dx, dy, target, bonus);
+                hit_def |= self.apply_segment_effects(p.owner, &p.segment, p.x, p.y, dx, dy, target, bonus);
             }
             self.active_cast_seq = p.cast_seq;
-            self.dispatch_tail_triggers(p.owner, &p.tail_segments, p.x, p.y, dx, dy, expired, bonus);
+            let sticky_m = if p.segment.sticky { target } else { None };
+            self.dispatch_tail_triggers_full(
+                p.owner,
+                &p.tail_segments,
+                p.x,
+                p.y,
+                dx,
+                dy,
+                expired,
+                hit_def,
+                sticky_m,
+                bonus,
+            );
             self.active_cast_seq = 0;
         }
     }
@@ -2535,12 +3871,27 @@ x,
                 if to_remove[pi] || self.projectiles[pi].owner == self.boulders[bi].owner {
                     continue;
                 }
+                if self.projectiles[pi].kind == ProjectileKind::Tether
+                    || self.projectiles[pi].stuck_chunk_idx.is_some()
+                    || self.projectiles[pi].stuck_mage.is_some()
+                {
+                    continue;
+                }
                 let p = &self.projectiles[pi];
                 let b = &self.boulders[bi];
                 let r = p.radius + b.radius + 4.0;
                 let dx = p.x - b.x;
                 let dy = p.y - b.y;
                 if dx * dx + dy * dy <= r * r {
+                    if p.segment.sticky && p.stuck_chunk_idx.is_none() && p.stuck_mage.is_none() {
+                        let off_x = (p.x - b.x).clamp(-16.0, 16.0);
+                        let off_y = (p.y - b.y).clamp(-16.0, 16.0);
+                        self.projectiles[pi].stuck_chunk_idx = Some(bi);
+                        self.projectiles[pi].stuck_off_x = off_x;
+                        self.projectiles[pi].stuck_off_y = off_y;
+                        self.projectiles[pi].life = self.projectiles[pi].life.min(0.60);
+                        continue;
+                    }
                     to_remove[pi] = true;
                     self.spell_clashes += 1;
                     let is_heavy_break = p.segment.effects.contains(&Rune::Shatter)
@@ -2572,7 +3923,7 @@ x,
                 }
             }
             if destroyed_b {
-                self.boulders.swap_remove(bi);
+                self.remove_boulder_swap(bi);
             } else {
                 bi += 1;
             }
@@ -2597,6 +3948,598 @@ x,
             text,
             color,
         });
+    }
+
+    pub fn find_surface_y_near(&self, x: f32, y: f32) -> Option<f32> {
+        let px = x.clamp(8.0, WORLD_W - 8.0);
+        let sy0 = y.clamp(24.0, WORLD_H - 24.0);
+        // If inside solid terrain, step upward to find top surface
+        if self.terrain.is_solid_world(px, sy0) {
+            for step in 1..16 {
+                let test_y = sy0 - (step as f32) * 8.0;
+                if test_y < 16.0 {
+                    break;
+                }
+                if !self.terrain.is_solid_world(px, test_y) {
+                    return Some(test_y + 4.0);
+                }
+            }
+        }
+        // Scan downward to find top of nearest platform/floor
+        for step in 0..24 {
+            let test_y = sy0 + (step as f32) * 8.0;
+            if test_y >= WORLD_H - 8.0 {
+                break;
+            }
+            if self.terrain.is_solid_world(px, test_y) {
+                return Some((test_y - 4.0).max(20.0));
+            }
+        }
+        None
+    }
+
+    pub fn shatter_decoy(&mut self, idx: usize) {
+        if idx >= self.decoys.len() {
+            return;
+        }
+        let d = self.decoys.swap_remove(idx);
+        for k in 0..10 {
+            let a = (k as f32) * std::f32::consts::TAU / 10.0;
+            self.fields.spawn_particle(
+                d.x, d.y, a.cos() * 120.0, a.sin() * 110.0 - 20.0, 2.2, ParticleKind::Smoke, d.owner as i8,
+            );
+            self.fields.spawn_particle(
+                d.x, d.y, a.cos() * 180.0, a.sin() * 180.0, 0.42, ParticleKind::Spark, d.owner as i8,
+            );
+        }
+        if self.record_visual_events {
+            self.clash_flashes.push(ClashFlash {
+                x: d.x,
+                y: d.y,
+                radius: 34.0,
+                color: [0.58, 0.80, 1.0],
+                life: 0.25,
+            });
+            self.push_popup(d.x, d.y - 34.0, "ILLUSION!", [0.58, 0.82, 1.0], 1.05);
+        }
+    }
+
+    #[inline]
+    pub fn tether_end_a(&self, t: &TetherLink) -> (f32, f32) {
+        if let Some(m) = self.mages.get(t.owner) {
+            if t.has_wall && (t.target_mage.is_some() || t.target_chunk_idx.is_some()) {
+                return (t.wall_x, t.wall_y);
+            }
+            (m.x, m.y)
+        } else {
+            (t.wall_x, t.wall_y)
+        }
+    }
+
+    #[inline]
+    pub fn tether_end_b(&self, t: &TetherLink) -> (f32, f32) {
+        if let Some(tid) = t.target_mage {
+            if let Some(m) = self.mages.get(tid) {
+                return (m.x, m.y);
+            }
+        }
+        if let Some(bi) = t.target_chunk_idx {
+            if let Some(b) = self.boulders.get(bi) {
+                return (b.x, b.y);
+            }
+        }
+        (t.wall_x, t.wall_y)
+    }
+
+    fn attach_tether(
+        &mut self,
+        p: &Projectile,
+        target_mage: Option<usize>,
+        target_chunk_idx: Option<usize>,
+        wall_hit: Option<(f32, f32)>,
+    ) {
+        // Max 1 active Tether per caster
+        self.tethers.retain(|t| t.owner != p.owner);
+        let dur = p.segment.duration_mult();
+        let life = 3.5 * dur;
+        let has_fire = p.segment.effects.contains(&Rune::Fire);
+        let has_light = p.segment.effects.contains(&Rune::Lightning);
+        let has_warp = p.segment.warp_origin || p.segment.effects.contains(&Rune::Warp);
+
+        let (wx, wy, use_wall, tm, tc) = if let Some((hx, hy)) = wall_hit {
+            // Check if an enemy mage is very near the wall point when Warp-pinning
+            let near_enemy = self
+                .mages
+                .iter()
+                .filter(|m| m.alive && m.id != p.owner)
+                .map(|m| ((m.x - hx).powi(2) + (m.y - hy).powi(2), m.id))
+                .filter(|(d2, _)| *d2 <= 105.0 * 105.0)
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .map(|(_, id)| id);
+            (hx, hy, true, near_enemy, None)
+        } else if has_warp {
+            (p.x, p.y, true, target_mage, target_chunk_idx)
+        } else {
+            (p.x, p.y, false, target_mage, target_chunk_idx)
+        };
+
+        self.tethers.push(TetherLink {
+            owner: p.owner,
+            target_mage: tm,
+            target_chunk_idx: tc,
+            wall_x: wx,
+            wall_y: wy,
+            has_wall: use_wall,
+            max_dist: if wall_hit.is_some() && tm.is_none() { 130.0 } else { 170.0 },
+            life,
+            max_life: life,
+            color: p.color,
+            fire_conduct: if has_fire { life } else { 0.0 },
+            lightning_conduct: if has_light { life } else { 0.0 },
+            tick_cd: 0.0,
+        });
+    }
+
+    fn spawn_cluster_submunitions(&mut self, p: &Projectile) {
+        let mut child_seg = p.segment.clone();
+        child_seg.cluster = false;
+        child_seg.split_count = 0;
+        let vx_fan = [-175.0_f32, -62.0, 62.0, 175.0];
+        let vy_fan = [-215.0_f32, -285.0, -285.0, -215.0];
+        for k in 0..4 {
+            self.projectiles.push(Projectile {
+                kind: ProjectileKind::Bolt,
+                owner: p.owner,
+                x: (p.x + vx_fan[k] * 0.04).clamp(12.0, WORLD_W - 12.0),
+                y: (p.y - 8.0).clamp(12.0, WORLD_H - 12.0),
+                vx: vx_fan[k],
+                vy: vy_fan[k],
+                radius: 5.5,
+                mass: 0.7,
+                life: 1.4,
+                max_life: 1.4,
+                pulse_timer: 0.3,
+                orbit_angle: 0.0,
+                armed: true,
+                bounces_left: 0,
+                pierce_left: 0,
+                homing: false,
+                heavy_arc: true,
+                segment: child_seg.clone(),
+                tail_segments: Vec::new(),
+                color: p.color,
+                power_bonus: p.power_bonus * 0.38,
+                cast_seq: p.cast_seq,
+                target_x: p.target_x,
+                target_y: p.target_y,
+                phase_state: 0,
+                state_timer: 0.0,
+                stuck_mage: None,
+                stuck_off_x: 0.0,
+                stuck_off_y: 0.0,
+                is_cluster_child: true,
+                boomerang_hit_mask: 0,
+                meteor_drop_y: 0.0,
+                stuck_chunk_idx: None,
+            });
+        }
+    }
+
+    pub fn step_v35_entities(&mut self) {
+        // 1. Decay timers on Stasis, Levitator, Anchor, Magnet, Prism
+        if !self.stasis_fields.is_empty() {
+            self.stasis_fields.retain_mut(|s| {
+                s.life -= FIXED_DT;
+                s.life > 0.0
+            });
+        }
+        if !self.levitators.is_empty() {
+            self.levitators.retain_mut(|l| {
+                l.life -= FIXED_DT;
+                l.life > 0.0
+            });
+        }
+        if !self.anchors.is_empty() {
+            self.anchors.retain_mut(|a| {
+                a.life -= FIXED_DT;
+                a.life > 0.0
+            });
+        }
+        if !self.magnets.is_empty() {
+            // Sync MagnetPoint on magnetized mages
+            for m in &self.mages {
+                if m.alive && m.statuses.magnetized_timer > 0.0 {
+                    // nearest magnet belonging to anyone keeps updating position if close?
+                }
+            }
+            self.magnets.retain_mut(|mp| {
+                mp.life -= FIXED_DT;
+                mp.life > 0.0
+            });
+        }
+        if !self.prisms.is_empty() {
+            self.prisms.retain_mut(|pr| {
+                pr.life -= FIXED_DT;
+                pr.refract_cd = (pr.refract_cd - FIXED_DT).max(0.0);
+                pr.life > 0.0 && pr.hp > 0.0
+            });
+        }
+
+        // 2. Step expanding Nova shockwave rings
+        if !self.nova_waves.is_empty() {
+            let mut n_idx = 0;
+            while n_idx < self.nova_waves.len() {
+                let mut nw = self.nova_waves[n_idx].clone();
+                let dt_n = FIXED_DT * self.stasis_scale(nw.x, nw.y);
+                nw.life -= dt_n;
+                let t = (1.0 - (nw.life / nw.max_life.max(1e-4))).clamp(0.0, 1.0);
+                nw.cur_r = 30.0 + (nw.max_r - 30.0) * t;
+                let r2 = (nw.cur_r + MAGE_RADIUS).powi(2);
+
+                if !nw.chunk_hit_done {
+                    nw.chunk_hit_done = true;
+                    for b in &mut self.boulders {
+                        let dx = b.x - nw.x;
+                        let dy = b.y - nw.y;
+                        let d2 = dx * dx + dy * dy;
+                        if d2 <= nw.max_r * nw.max_r {
+                            let d = d2.sqrt().max(1.0);
+                            b.vx += (dx / d) * 480.0;
+                            b.vy += (dy / d) * 320.0 - 150.0;
+                            b.owner = nw.owner;
+                            b.is_hurled = true;
+                            b.on_ground_time = 0.0;
+                        }
+                    }
+                    // Radial blast blows puddles & wind outward
+                    self.fields.add_wind_impulse(nw.x, nw.y, nw.max_r, 0.0, -90.0, 460.0);
+                    let nr2 = nw.max_r * nw.max_r;
+                    for fpi in 0..self.fields.px.len() {
+                        let dx = self.fields.px[fpi] - nw.x;
+                        let dy = self.fields.py[fpi] - nw.y;
+                        let d2 = dx * dx + dy * dy;
+                        if d2 <= nr2 && d2 > 1.0 {
+                            let d = d2.sqrt();
+                            self.fields.pvx[fpi] += (dx / d) * 360.0;
+                            self.fields.pvy[fpi] += (dy / d) * 260.0 - 110.0;
+                            self.fields.powner[fpi] = nw.owner as i8;
+                        }
+                    }
+                }
+
+                let mut hit_targets = Vec::new();
+                for m in &self.mages {
+                    if !m.alive || m.id == nw.owner {
+                        continue;
+                    }
+                    let bit = 1u8 << (m.id.min(7) as u8);
+                    if (nw.hit_mask & bit) != 0 {
+                        continue;
+                    }
+                    let dx = m.x - nw.x;
+                    let dy = m.y - nw.y;
+                    if dx * dx + dy * dy <= r2 {
+                        nw.hit_mask |= bit;
+                        hit_targets.push((m.id, dx, dy));
+                    }
+                }
+
+                for (tid, dx, dy) in hit_targets {
+                    let d = (dx * dx + dy * dy).sqrt().max(1.0);
+                    let ndx = dx / d;
+                    let ndy = dy / d;
+                    if let Some(m) = self.mages.get_mut(tid) {
+                        let kb = if m.statuses.shield_hp > 0.0 { 0.35 } else { 1.0 };
+                        m.vx += ndx * 460.0 * kb;
+                        m.vy += ndy * 280.0 * kb - 160.0 * kb;
+                        m.last_knockback_time = self.time;
+                        m.last_hit_by = Some(nw.owner);
+                    }
+                    self.active_cast_seq = nw.cast_seq;
+                    let hit_def = self.apply_segment_effects(
+                        nw.owner,
+                        &nw.segment,
+                        self.mages[tid].x,
+                        self.mages[tid].y,
+                        ndx,
+                        ndy,
+                        Some(tid),
+                        nw.power_bonus,
+                    );
+                    let tail = nw.tail_segments.clone();
+                    let sm = if nw.segment.sticky { Some(tid) } else { None };
+                    self.dispatch_tail_triggers_full(
+                        nw.owner,
+                        &tail,
+                        self.mages[tid].x,
+                        self.mages[tid].y,
+                        ndx,
+                        ndy,
+                        false,
+                        hit_def,
+                        sm,
+                        nw.power_bonus,
+                    );
+                    self.active_cast_seq = 0;
+                }
+
+                if nw.life <= 0.0 {
+                    let finished = self.nova_waves.swap_remove(n_idx);
+                    self.active_cast_seq = finished.cast_seq;
+                    // Apply area effect at rim (e.g. Oil/Smoke/Fire/FrostSpike) even if no mage was inside
+                    self.apply_segment_effects(
+                        finished.owner,
+                        &finished.segment,
+                        finished.x,
+                        finished.y,
+                        1.0,
+                        0.0,
+                        None,
+                        finished.power_bonus * 0.55,
+                    );
+                    self.dispatch_tail_triggers_full(
+                        finished.owner,
+                        &finished.tail_segments,
+                        finished.x,
+                        finished.y,
+                        1.0,
+                        0.0,
+                        true,
+                        false,
+                        None,
+                        finished.power_bonus,
+                    );
+                    self.active_cast_seq = 0;
+                } else {
+                    self.nova_waves[n_idx] = nw;
+                    n_idx += 1;
+                }
+            }
+        }
+
+        // 3. Step Quake ground-crawling shockwaves
+        if !self.quake_waves.is_empty() {
+            let mut q_idx = 0;
+            let mut q_debris = Vec::new();
+            while q_idx < self.quake_waves.len() {
+                let mut q = self.quake_waves[q_idx].clone();
+                let adv = 1200.0 * FIXED_DT;
+                let step = adv.min(q.remaining);
+                q.remaining -= step;
+                let nx = q.x + q.dir * step;
+                if nx < 12.0 || nx >= WORLD_W - 12.0 {
+                    self.quake_waves.swap_remove(q_idx);
+                    continue;
+                }
+                // Surface-following height scan (+/- 28 px vertically)
+                let mut found_y = None;
+                for off in [-24.0_f32, -16.0, -8.0, 0.0, 8.0, 16.0, 24.0] {
+                    let cy = q.y + off;
+                    if cy > 20.0
+                        && cy < WORLD_H - 16.0
+                        && !self.terrain.is_solid_world(nx, cy - 8.0)
+                        && self.terrain.is_solid_world(nx, cy + 8.0)
+                    {
+                        found_y = Some(cy);
+                        break;
+                    }
+                }
+                let Some(ny) = found_y else {
+                    self.quake_waves.swap_remove(q_idx);
+                    continue;
+                };
+                q.x = nx;
+                q.y = ny;
+                q.step_acc += step;
+                if q.step_acc >= 22.0 {
+                    q.step_acc = 0.0;
+                    let mat_under = self.terrain.get_world(q.x, q.y + 10.0);
+                    if matches!(mat_under, Material::Stone | Material::Soil | Material::Wood | Material::CorrodedStone) {
+                        self.terrain.carve_crater(q.x, q.y + 12.0, 18.0, 62, &mut q_debris);
+                    }
+                    self.fields.spawn_particle(
+                        q.x,
+                        q.y - 4.0,
+                        q.dir * 80.0,
+                        -195.0,
+                        1.1,
+                        ParticleKind::Debris,
+                        q.owner as i8,
+                    );
+                }
+
+                // Launch grounded mages upward (`vy -= 340`) & deal quake hit to enemies
+                let mut q_hits = Vec::new();
+                for m in &mut self.mages {
+                    if !m.alive || !m.grounded {
+                        continue;
+                    }
+                    if (m.x - q.x).abs() <= MAGE_RADIUS + 20.0 && (m.y + MAGE_RADIUS - q.y).abs() <= 34.0 {
+                        let bit = 1u8 << (m.id.min(7) as u8);
+                        if (q.hit_mask & bit) == 0 {
+                            q.hit_mask |= bit;
+                            m.vy -= 340.0;
+                            m.grounded = false;
+                            if m.id != q.owner {
+                                m.last_hit_by = Some(q.owner);
+                                m.last_knockback_time = self.time;
+                                q_hits.push(m.id);
+                            }
+                        }
+                    }
+                }
+                for tid in q_hits {
+                    self.active_cast_seq = q.cast_seq;
+                    self.apply_damage(tid, Some(q.owner), 18.0 * q.power);
+                    self.active_cast_seq = 0;
+                }
+
+                if q.remaining <= 0.5 {
+                    self.quake_waves.swap_remove(q_idx);
+                } else {
+                    self.quake_waves[q_idx] = q;
+                    q_idx += 1;
+                }
+            }
+        }
+
+        // 4. Step DecoyIllusion clones
+        if !self.decoys.is_empty() {
+            let mut di = 0;
+            while di < self.decoys.len() {
+                let mut dc = self.decoys[di].clone();
+                dc.life -= FIXED_DT;
+                if dc.life <= 0.0 || dc.hp <= 0.0 || dc.y > WORLD_H + 50.0 {
+                    self.shatter_decoy(di);
+                    continue;
+                }
+                dc.vy += 880.0 * FIXED_DT;
+                let nx = (dc.x + dc.vx * FIXED_DT).clamp(MAGE_RADIUS, WORLD_W - MAGE_RADIUS);
+                if self.terrain.is_solid_world(nx + dc.facing * MAGE_RADIUS, dc.y) {
+                    if dc.grounded && !self.terrain.is_solid_world(nx + dc.facing * MAGE_RADIUS, dc.y - 26.0) {
+                        dc.vy = -340.0;
+                        dc.grounded = false;
+                    } else {
+                        dc.vx = -dc.vx;
+                        dc.facing = -dc.facing;
+                    }
+                } else {
+                    dc.x = nx;
+                }
+                let ny = dc.y + dc.vy * FIXED_DT;
+                if dc.vy >= 0.0 && self.terrain.is_solid_world(dc.x, ny + MAGE_RADIUS) {
+                    let gy = ((ny + MAGE_RADIUS) / CELL_SIZE).floor();
+                    dc.y = gy * CELL_SIZE - MAGE_RADIUS - 0.1;
+                    dc.vy = 0.0;
+                    dc.grounded = true;
+                } else if dc.vy < 0.0 && self.terrain.is_solid_world(dc.x, ny - MAGE_RADIUS) {
+                    dc.vy = 0.0;
+                } else {
+                    dc.y = ny;
+                    dc.grounded = false;
+                }
+                self.decoys[di] = dc;
+                di += 1;
+            }
+        }
+
+        // 5. Step TetherLinks (elastic pull + Fire & Lightning conduction along wire!)
+        if !self.tethers.is_empty() {
+            let mut ti = 0;
+            while ti < self.tethers.len() {
+                let mut t = self.tethers[ti].clone();
+                t.life -= FIXED_DT;
+                t.fire_conduct = (t.fire_conduct - FIXED_DT).max(0.0);
+                t.lightning_conduct = (t.lightning_conduct - FIXED_DT).max(0.0);
+                t.tick_cd -= FIXED_DT;
+
+                let owner_alive = self.mages.get(t.owner).map(|m| m.alive).unwrap_or(false);
+                let target_alive = if let Some(tid) = t.target_mage {
+                    self.mages.get(tid).map(|m| m.alive).unwrap_or(false)
+                } else if let Some(bi) = t.target_chunk_idx {
+                    bi < self.boulders.len()
+                } else {
+                    t.has_wall
+                };
+
+                if t.life <= 0.0 || !owner_alive || !target_alive {
+                    self.tethers.swap_remove(ti);
+                    continue;
+                }
+
+                let (ax, ay) = self.tether_end_a(&t);
+                let (bx, by) = self.tether_end_b(&t);
+                let dx = bx - ax;
+                let dy = by - ay;
+                let dist = (dx * dx + dy * dy).sqrt().max(1.0);
+                if dist > t.max_dist {
+                    let ux = dx / dist;
+                    let uy = dy / dist;
+                    let excess = (dist - t.max_dist).min(240.0);
+                    let pull = 28.0 * excess * FIXED_DT;
+                    if let Some(tid) = t.target_mage {
+                        if t.has_wall {
+                            if let Some(m) = self.mages.get_mut(tid) {
+                                m.vx -= ux * pull * 1.35;
+                                m.vy -= uy * pull * 1.35;
+                                m.last_hit_by = Some(t.owner);
+                                m.last_knockback_time = self.time;
+                            }
+                        } else {
+                            if let Some(m) = self.mages.get_mut(tid) {
+                                m.vx -= ux * pull;
+                                m.vy -= uy * pull;
+                                m.last_hit_by = Some(t.owner);
+                                m.last_knockback_time = self.time;
+                            }
+                            if let Some(om) = self.mages.get_mut(t.owner) {
+                                om.vx += ux * pull * 0.45;
+                                om.vy += uy * pull * 0.45;
+                            }
+                        }
+                    } else if let Some(bi) = t.target_chunk_idx {
+                        if let Some(b) = self.boulders.get_mut(bi) {
+                            b.vx -= ux * pull * 1.45;
+                            b.vy -= uy * pull * 1.45 - 6.0;
+                            b.owner = t.owner;
+                            b.on_ground_time = 0.0;
+                            b.is_hurled = true;
+                        }
+                    } else if t.has_wall {
+                        if let Some(om) = self.mages.get_mut(t.owner) {
+                            om.vx += ux * pull * 1.3;
+                            om.vy += uy * pull * 1.3 - 8.0;
+                        }
+                    }
+                }
+
+                // Detect Fire/Lightning near either endpoint -> conduct down the entire wire!
+                let (fa_x, fa_y) = ElementalFields::field_coords(ax, ay);
+                let (fb_x, fb_y) = ElementalFields::field_coords(bx, by);
+                let fa = fa_y * FIELD_W + fa_x;
+                let fb = fb_y * FIELD_W + fb_x;
+                if self.fields.fire_density[fa] > 0
+                    || self.fields.blue_fire_density[fa] > 0
+                    || self.fields.lava_density[fa] > 0
+                    || self.fields.fire_density[fb] > 0
+                    || self.fields.blue_fire_density[fb] > 0
+                    || self.fields.lava_density[fb] > 0
+                {
+                    t.fire_conduct = t.fire_conduct.max(0.60);
+                }
+
+                if t.tick_cd <= 0.0 && (t.fire_conduct > 0.0 || t.lightning_conduct > 0.0) {
+                    t.tick_cd = 0.20;
+                    if t.lightning_conduct > 0.0 {
+                        self.fields.lightning_arcs.push(crate::sim::LightningArc {
+                            x0: ax, y0: ay, x1: bx, y1: by, life: 0.18, intensity: 0.95,
+                        });
+                        if let Some(tid) = t.target_mage {
+                            self.apply_damage(tid, Some(t.owner), 4.5);
+                        }
+                    }
+                    if t.fire_conduct > 0.0 {
+                        for k in 1..=3 {
+                            let s = k as f32 / 4.0;
+                            self.fields.spawn_particle(
+                                ax + dx * s, ay + dy * s, 0.0, -55.0, 0.55, ParticleKind::Fire, t.owner as i8,
+                            );
+                        }
+                        if let Some(tid) = t.target_mage {
+                            self.apply_damage(tid, Some(t.owner), 3.0);
+                            if let Some(m) = self.mages.get_mut(tid) {
+                                if m.statuses.cleanse_immunity <= 0.0 && m.statuses.shield_hp <= 0.0 {
+                                    m.statuses.burning = m.statuses.burning.max(2.0);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                self.tethers[ti] = t;
+                ti += 1;
+            }
+        }
     }
 }
 

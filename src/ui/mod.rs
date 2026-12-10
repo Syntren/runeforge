@@ -63,6 +63,7 @@ pub struct UiState {
     pub diversify_clones_req: bool,
     pub status_msg: String,
     pub p1_pending_rune_act: Option<u8>,
+    pub p1_rune_cat_tab: usize,
     // Models & Train (v2.0.1)
     pub loaded_models: Vec<ModelSnapshot>,
     pub checkpoint_metas: Vec<CheckpointMeta>,
@@ -126,6 +127,7 @@ impl Default for UiState {
             diversify_clones_req: false,
             status_msg: String::new(),
             p1_pending_rune_act: None,
+            p1_rune_cat_tab: 0,
             loaded_models: Vec::new(),
             checkpoint_metas: Vec::new(),
             fighter_controllers: [
@@ -135,7 +137,7 @@ impl Default for UiState {
                 FighterController::NeuralNet(3),
             ],
             save_model_name: String::new(),
-            save_model_desc: "Live 45-rune mage".to_string(),
+            save_model_desc: "Live 69-rune mage".to_string(),
             save_agent_idx: 0,
             manual_load_path: String::new(),
             reset_optimizer_on_load: false,
@@ -794,20 +796,20 @@ fn draw_arena_overlay(
         || ui_state.selected_mode == ArenaMode::Sandbox
         || ui_state.fighter_controllers[0] == FighterController::HumanP1;
 
-    // Compact Live 45-Rune Single-Hand Weaving Bar for Play P1 & Sandbox (4 ticks/rune cadence!)
+    // Compact Live 69-Rune Single-Hand Weaving Bar for Play P1 & Sandbox (category tabs + 2-row scroll palette)
     if show_live_bar && !sim.mages.is_empty() {
         let p1 = &sim.mages[0];
         let mask = valid_rune_mask(
             &p1.rune_buf,
             p1.mana,
             p1.max_mana(),
-            p1.statuses.silenced > 0.0,
+            p1.statuses.silenced > 0.0 || p1.statuses.jinx_timer > 0.0,
             sim.max_live_buffer_len,
         );
         egui::TopBottomPanel::bottom("live_weave_bar").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.strong(
-                    egui::RichText::new("Live 45-Rune Weaving (LMB=CAST · RMB/R=CLEAR)")
+                    egui::RichText::new("Live 69-Rune Weaving (LMB=CAST · RMB/R=CLEAR)")
                         .color(egui::Color32::from_rgb(255, 200, 110)),
                 );
                 if ui.small_button("CAST (LMB)").clicked() {
@@ -817,40 +819,64 @@ fn draw_arena_overlay(
                     ui_state.p1_pending_rune_act = Some(2);
                 }
                 ui.separator();
+                let tabs = ["All", "Delivery", "Modifiers", "Triggers", "Elemental", "Arcane", "Manip"];
+                for (ti, &tname) in tabs.iter().enumerate() {
+                    if ui.selectable_label(ui_state.p1_rune_cat_tab == ti, tname).clicked() {
+                        ui_state.p1_rune_cat_tab = ti;
+                    }
+                }
+                ui.separator();
                 ui.small(
                     egui::RichText::new(format!("Buffer: {}", p1.rune_buf.display_live()))
                         .color(egui::Color32::from_rgb(130, 235, 255)),
                 );
             });
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(3.0, 2.0);
-                for (i, &r) in Rune::ALL.iter().enumerate() {
-                    let allowed = mask[3 + i];
-                    let c = r.color();
-                    let col = if allowed {
-                        egui::Color32::from_rgb(
-                            (c[0] * 255.0) as u8,
-                            (c[1] * 255.0) as u8,
-                            (c[2] * 255.0) as u8,
-                        )
-                    } else {
-                        egui::Color32::from_gray(85)
-                    };
-                    let border_col = if allowed {
-                        rune_cat_border(r.category())
-                    } else {
-                        egui::Color32::from_gray(45)
-                    };
-                    let btn = egui::Button::new(egui::RichText::new(r.name()).size(11.0).color(col))
-                        .fill(egui::Color32::from_rgb(20, 23, 35))
-                        .stroke(egui::Stroke::new(1.0_f32, border_col))
-                        .rounding(egui::Rounding::same(4.0))
-                        .min_size(egui::vec2(0.0, 19.0));
-                    if ui.add_enabled(allowed, btn).clicked() {
-                        ui_state.p1_pending_rune_act = Some((i as u8) + 3);
-                    }
-                }
-            });
+            egui::ScrollArea::vertical()
+                .id_salt("p1_rune_palette_scroll")
+                .max_height(46.0)
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(3.0, 2.0);
+                        for (i, &r) in Rune::ALL.iter().enumerate() {
+                            let cat_match = match ui_state.p1_rune_cat_tab {
+                                1 => r.category() == RuneCategory::Delivery,
+                                2 => r.category() == RuneCategory::Modifier,
+                                3 => r.category() == RuneCategory::Trigger,
+                                4 => r.category() == RuneCategory::Elemental,
+                                5 => r.category() == RuneCategory::Arcane,
+                                6 => r.category() == RuneCategory::Manipulation,
+                                _ => true,
+                            };
+                            if !cat_match {
+                                continue;
+                            }
+                            let allowed = mask[3 + i];
+                            let c = r.color();
+                            let col = if allowed {
+                                egui::Color32::from_rgb(
+                                    (c[0] * 255.0) as u8,
+                                    (c[1] * 255.0) as u8,
+                                    (c[2] * 255.0) as u8,
+                                )
+                            } else {
+                                egui::Color32::from_gray(85)
+                            };
+                            let border_col = if allowed {
+                                rune_cat_border(r.category())
+                            } else {
+                                egui::Color32::from_gray(45)
+                            };
+                            let btn = egui::Button::new(egui::RichText::new(r.name()).size(11.0).color(col))
+                                .fill(egui::Color32::from_rgb(20, 23, 35))
+                                .stroke(egui::Stroke::new(1.0_f32, border_col))
+                                .rounding(egui::Rounding::same(4.0))
+                                .min_size(egui::vec2(0.0, 19.0));
+                            if ui.add_enabled(allowed, btn).clicked() {
+                                ui_state.p1_pending_rune_act = Some((i as u8) + 3);
+                            }
+                        }
+                    });
+                });
         });
     }
 

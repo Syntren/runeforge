@@ -244,6 +244,11 @@ impl ElementalFields {
     }
 
     #[inline]
+    pub fn swap_remove_particle_pub(&mut self, i: usize) {
+        self.swap_remove_particle(i);
+    }
+
+    #[inline]
     pub fn spawn_particle(
         &mut self,
         x: f32,
@@ -285,6 +290,15 @@ impl ElementalFields {
             self.pmax_life.push(life);
             self.pkind.push(kind);
             self.powner.push(owner);
+        }
+        if kind == ParticleKind::Smoke {
+            let (fx, fy) = Self::field_coords(x, y);
+            let fidx = fy * FIELD_W + fx;
+            self.smoke_density[fidx] = self.smoke_density[fidx].saturating_add(1);
+            if !self.dense_reset && (self.cell_flags[fidx] & 0x80) == 0 {
+                self.cell_flags[fidx] |= 0x80;
+                self.active_fidxs.push(fidx as u16);
+            }
         }
     }
 
@@ -388,6 +402,7 @@ impl ElementalFields {
     }
 
     /// Zero-alloc particle step with optional physical ShieldDome / BarrierDome deflection (early-outs when `domes` is empty).
+    #[inline]
     pub fn step_particles_with_domes(
         &mut self,
         dt: f32,
@@ -395,7 +410,25 @@ impl ElementalFields {
         domes: &[ShieldDome],
         dome_hits: &mut [u8],
     ) {
+        self.step_particles_with_effects(dt, terrain, domes, dome_hits, &[], &[], &[]);
+    }
+
+    /// Extended zero-alloc particle step supporting Stasis (`0.25x` slowdown), Levitator (anti-gravity), and Magnet pull on Debris.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_particles_with_effects(
+        &mut self,
+        dt: f32,
+        terrain: &mut TerrainGrid,
+        domes: &[ShieldDome],
+        dome_hits: &mut [u8],
+        stasis_circles: &[(f32, f32, f32)],
+        levitator_circles: &[(f32, f32, f32)],
+        magnet_points: &[(f32, f32)],
+    ) {
         let has_domes = !domes.is_empty();
+        let has_stasis = !stasis_circles.is_empty();
+        let has_lev = !levitator_circles.is_empty();
+        let has_mag = !magnet_points.is_empty();
         self.step_seq = self.step_seq.wrapping_add(1);
         const F_FIRE: u8 = 1;
         const F_BLUE: u8 = 2;
@@ -839,12 +872,55 @@ impl ElementalFields {
             }
 
             let ki = kind as usize;
-            let grav = GRAV_LUT[ki];
+            let mut p_dt = dt;
+            if has_stasis {
+                for &(sx, sy, sr) in stasis_circles {
+                    let sdx = x - sx;
+                    let sdy = y - sy;
+                    if sdx * sdx + sdy * sdy <= sr * sr {
+                        p_dt = dt * 0.25;
+                        break;
+                    }
+                }
+            }
+            let mut grav = GRAV_LUT[ki];
+            if has_lev
+                && matches!(
+                    kind,
+                    ParticleKind::Water
+                        | ParticleKind::Acid
+                        | ParticleKind::Lava
+                        | ParticleKind::Oil
+                        | ParticleKind::IceShard
+                        | ParticleKind::Debris
+                )
+            {
+                for &(lx, ly, lr) in levitator_circles {
+                    let ldx = x - lx;
+                    let ldy = y - ly;
+                    if ldx * ldx + ldy * ldy <= lr * lr {
+                        grav = -760.0;
+                        break;
+                    }
+                }
+            }
+            if has_mag && kind == ParticleKind::Debris {
+                for &(mx, my) in magnet_points {
+                    let mdx = mx - x;
+                    let mdy = my - y;
+                    let md2 = mdx * mdx + mdy * mdy;
+                    if md2 > 4.0 && md2 <= 260.0 * 260.0 {
+                        let md = md2.sqrt();
+                        vx += (mdx / md) * 1650.0 * p_dt;
+                        vy += (mdy / md) * 1650.0 * p_dt;
+                    }
+                }
+            }
             let wind_k = WIND_LUT[ki];
             let drag = DRAG_LUT[ki];
 
-            vx = (vx + wx_f * wind_k * dt) * drag;
-            vy = (vy + (grav + wy_f * wind_k) * dt) * drag;
+            vx = (vx + wx_f * wind_k * p_dt) * drag;
+            vy = (vy + (grav + wy_f * wind_k) * p_dt) * drag;
 
             // PIC/FLIP-lite viscosity/cohesion + multi-neighbor pressure + upward incompressibility for ALL 4 liquids
             if ki < 4 {
@@ -942,8 +1018,8 @@ impl ElementalFields {
                 }
             }
 
-            let nx = x + vx * dt;
-            let ny = y + vy * dt;
+            let nx = x + vx * p_dt;
+            let ny = y + vy * p_dt;
 
             if terrain.is_solid_world(nx, ny) {
                 match kind {
@@ -1178,12 +1254,25 @@ impl ElementalFields {
 
     /// Conducts lightning across connected Water cells and Metal terrain cells via stamped BFS.
     /// Returns list of electrified field cells (world coordinates) for mage damage checks.
+    #[inline]
     pub fn conduct_lightning(
         &mut self,
         start_x: f32,
         start_y: f32,
         terrain: &TerrainGrid,
         max_nodes: usize,
+    ) -> Vec<(f32, f32)> {
+        self.conduct_lightning_with_magnets(start_x, start_y, terrain, max_nodes, &[])
+    }
+
+    /// Conducts lightning across connected Water/Metal cells AND curves arcs toward active Magnet points within 260 px.
+    pub fn conduct_lightning_with_magnets(
+        &mut self,
+        start_x: f32,
+        start_y: f32,
+        terrain: &TerrainGrid,
+        max_nodes: usize,
+        magnet_points: &[(f32, f32)],
     ) -> Vec<(f32, f32)> {
         self.current_stamp = self.current_stamp.wrapping_add(1);
         if self.current_stamp == 0 {
@@ -1200,6 +1289,28 @@ impl ElementalFields {
         self.visited_stamp[sidx] = stamp;
         queue.push_back((sx, sy));
         electrified.push((sx as f32 * FIELD_CELL + 10.0, sy as f32 * FIELD_CELL + 10.0));
+
+        // Magnetic lightning attraction within 260 px: bend/arc straight to Magnetized targets!
+        for &(mx, my) in magnet_points {
+            let d2 = (mx - start_x).powi(2) + (my - start_y).powi(2);
+            if d2 <= 260.0 * 260.0 && electrified.len() < max_nodes {
+                let (mfx, mfy) = Self::field_coords(mx, my);
+                let midx = mfy * FIELD_W + mfx;
+                if self.visited_stamp[midx] != stamp {
+                    self.visited_stamp[midx] = stamp;
+                    queue.push_back((mfx, mfy));
+                }
+                electrified.push((mx, my));
+                self.lightning_arcs.push(LightningArc {
+                    x0: start_x,
+                    y0: start_y,
+                    x1: mx,
+                    y1: my,
+                    life: 0.28,
+                    intensity: 1.0,
+                });
+            }
+        }
 
         let dirs: [(isize, isize); 8] = [
             (-1, 0),

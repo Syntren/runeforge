@@ -1,6 +1,6 @@
 use crate::runes::SPELL_EMBED_DIM;
 use crate::sim::{
-    ArenaMode, MageInput, SimState, CURSOR_MAX_RADIUS, MAGE_MAX_HP, MAGE_MAX_MANA,
+    ArenaMode, MageInput, SimState, CURSOR_MAX_RADIUS, MAGE_MAX_MANA,
     SUDDEN_DEATH_START, WORLD_H, WORLD_W,
 };
 use serde::{Deserialize, Serialize};
@@ -113,7 +113,7 @@ pub fn build_observation_into(sim: &SimState, mage_id: usize, out: &mut [f32; OB
     out[4] = me.aim_angle.cos();
     out[5] = me.aim_angle.sin();
     out[6] = (me.aim_dist / 400.0).clamp(0.0, 2.0);
-    out[7] = me.hp / MAGE_MAX_HP;
+    out[7] = me.hp / me.max_hp();
     out[8] = me.mana / MAGE_MAX_MANA;
     out[9] = if me.grounded { 1.0 } else { 0.0 };
     out[10] = if me.on_ice { 1.0 } else { 0.0 };
@@ -146,7 +146,7 @@ pub fn build_observation_into(sim: &SimState, mage_id: usize, out: &mut [f32; OB
         out[base + 1] = ((o.y - me.y) / 800.0).clamp(-2.0, 2.0);
         out[base + 2] = (o.vx / 500.0).clamp(-2.0, 2.0);
         out[base + 3] = (o.vy / 600.0).clamp(-2.0, 2.0);
-        out[base + 4] = o.hp / MAGE_MAX_HP;
+        out[base + 4] = o.hp / o.max_hp();
         out[base + 5] = o.mana / MAGE_MAX_MANA;
         out[base + 6] = if sim.mode == ArenaMode::Team2v2 && o.team == me.team {
             1.0
@@ -310,19 +310,19 @@ pub fn compute_step_reward(
     let d_weaves = curr.weaves.saturating_sub(prev.weaves);
     let d_manip = curr.manip_hits.saturating_sub(prev.manip_hits);
 
-    // Primary combat outcomes (strong anti-turtle offensive gradient: 25 dmg = +3.25, kill = +5.0, win = +5.0)
-    r += d_dealt * 0.130;
-    r -= d_taken * 0.042;
+    // Primary combat outcomes scaled for v3.7.4 1.7x HP (425 HP): ~32.3 full-KO dmg reward, kill = +5.0, win = +5.0
+    r += d_dealt * 0.076;
+    r -= d_taken * 0.025;
     r += (d_kills as f32) * 5.0;
     r += (d_reflects as f32) * 0.35;
     r += (d_weaves as f32) * 0.025;
     r += (d_manip as f32) * 0.05;
     r += (d_crystals as f32) * 0.60;
 
-    // Non-exploitable reward for real HP restoration (0.025 < 0.042 damage penalty -> self-damage farming is net-negative)
+    // Non-exploitable reward for real HP restoration (0.016 < 0.025 damage penalty -> self-damage farming is net-negative)
     if prev.alive && curr.alive {
-        r += d_healed * 0.025;
-        r += d_ally_healed * 0.030;
+        r += d_healed * 0.016;
+        r += d_ally_healed * 0.018;
     }
 
     // Mild engagement & aiming signal so early updates have non-zero gradients before first kill
@@ -392,7 +392,7 @@ pub fn compute_critic_privileged_features(sim: &SimState, mage_id: usize) -> [f3
         }
     }
     if let Some(e) = opp {
-        out[4] = (e.hp / MAGE_MAX_HP).clamp(0.0, 1.5);
+        out[4] = (e.hp / e.max_hp()).clamp(0.0, 1.5);
         out[5] = (e.mana / MAGE_MAX_MANA).clamp(0.0, 2.5);
         out[6] = (e.statuses.shield_hp / 80.0).clamp(0.0, 1.5);
         out[7] = (e.statuses.shield_cd / 8.0).clamp(0.0, 1.5);
@@ -403,7 +403,7 @@ pub fn compute_critic_privileged_features(sim: &SimState, mage_id: usize) -> [f3
         out[12] = ((e.vx - me.vx) / 500.0).clamp(-2.0, 2.0);
         out[13] = ((e.vy - me.vy) / 500.0).clamp(-2.0, 2.0);
     }
-    out[14] = ((ally_hp - opp_hp) / (MAGE_MAX_HP * 2.0)).clamp(-1.5, 1.5);
+    out[14] = ((ally_hp - opp_hp) / (me.max_hp() * 2.0)).clamp(-1.5, 1.5);
     let threats = sim
         .projectiles
         .iter()

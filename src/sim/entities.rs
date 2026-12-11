@@ -2,7 +2,7 @@ use crate::runes::{CompiledSpell, Grimoire, LiveRuneBuffer, Rune, SPELL_EMBED_DI
 use crate::sim::terrain::{Material, WORLD_H, WORLD_W};
 use serde::{Deserialize, Serialize};
 
-pub const MAGE_MAX_HP: f32 = 250.0;
+pub const MAGE_MAX_HP: f32 = 425.0;
 pub const MAGE_MAX_MANA: f32 = 150.0;
 pub const MANA_REGEN_GROUND: f32 = 22.0;
 pub const MANA_REGEN_AIR: f32 = 9.0;

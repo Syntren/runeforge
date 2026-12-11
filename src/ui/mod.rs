@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use crate::runes::{valid_rune_mask, Rune, RuneCategory, WeaveType};
 use crate::sim::{
     ArenaMode, Biome, Material, ParticleKind, SimState, TimeOfDay, VisualEvent, Weather, GRID_H,
-    GRID_W, MAGE_MAX_HP, WORLD_H, WORLD_W,
+    GRID_W, WORLD_H, WORLD_W,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -740,7 +740,7 @@ pub fn draw_ui(
     egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
         // ROW 1: Navigation tabs + always-visible Save/Load buttons + Active Trainer Badge
         ui.horizontal_wrapped(|ui| {
-            ui.strong(egui::RichText::new("RuneForge v3.7.3").color(egui::Color32::from_rgb(235, 224, 255)));
+            ui.strong(egui::RichText::new("RuneForge v3.7.4").color(egui::Color32::from_rgb(235, 224, 255)));
             ui.separator();
 
             for (tab, label) in [
@@ -1417,7 +1417,7 @@ fn draw_arena_overlay(
                             });
 
                             // Compact HP + Mana bars side by side
-                            let hp_frac = (m.hp / MAGE_MAX_HP).clamp(0.0, 1.0);
+                            let hp_frac = (m.hp / m.max_hp()).clamp(0.0, 1.0);
                             let hp_col = if hp_frac > 0.6 {
                                 egui::Color32::from_rgb(52, 195, 88)
                             } else if hp_frac > 0.3 {

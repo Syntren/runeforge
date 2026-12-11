@@ -545,7 +545,7 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
     }
 
     let can_shield = me.statuses.shield_hp <= 10.0 && me.statuses.shield_cd <= 0.0;
-    let can_heal = me.heal_cd <= 0.0 && me.hp < me.max_hp() - 8.0;
+    let can_heal = me.heal_cd <= 0.0 && me.hp < me.max_hp() - 10.0;
     let can_reflect = me.statuses.reflect_timer <= 0.05 && me.statuses.reflect_cd <= 0.0;
     let can_cleanse = me.statuses.cleanse_cd <= 0.0 && me.statuses.has_any_debuff();
     let can_mana_font = me.statuses.mana_font_cd <= 0.0 && me.statuses.overcharge_timer <= 0.0;
@@ -631,7 +631,7 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
         && phase % 4 == 1
     {
         Some(&[Rune::SelfCast, Rune::Architect])
-    } else if can_heal && me.hp < me.max_hp() * 0.55 && !urgent_proj && !urgent_chunk && !in_hazard && me.mana > 20.0 {
+    } else if can_heal && me.hp < me.max_hp() * 0.68 && !urgent_proj && !urgent_chunk && !in_hazard && me.mana > 16.0 {
         if max_len >= 3 && matches!(tier, SenseiTier::T3Master | SenseiTier::T4Grandmaster) && me.mana > 26.0 {
             Some(&[Rune::SelfCast, Rune::Heal, Rune::Duration])
         } else {

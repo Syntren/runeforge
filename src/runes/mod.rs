@@ -492,7 +492,7 @@ impl Rune {
             Rune::Magnet => 11.0,
             Rune::Quake => 13.0,
             Rune::FrostSpike => 11.0,
-            Rune::Heal => 16.0,
+            Rune::Heal => 12.0,
             Rune::Siphon => 14.0,
             Rune::Shield => 14.0,
             Rune::Reflect => 13.0,
@@ -2024,9 +2024,9 @@ impl Rune {
 
             // 5. Arcane, Sustain & Utility (14)
             Rune::Heal => RuneMeta {
-                cooldown: "4.5s",
-                description: "Restores real HP (34 Self / 28 AoE); masked when HP >= Max-8 or on cooldown.",
-                synergy: "In 2v2 Team, Zone/Bolt/Nova -> Heal restores wounded allies (+0.030 reward).",
+                cooldown: "1.5s",
+                description: "Restores real HP (49.3 Self / 40.6 AoE, 12 MP); masked when HP >= Max-10 or on cooldown.",
+                synergy: "In 2v2 Team, Zone/Bolt/Nova -> Heal restores wounded allies (+0.018 reward).",
             },
             Rune::Siphon => RuneMeta {
                 cooldown: "-",
@@ -2034,8 +2034,8 @@ impl Rune {
                 synergy: "Offensive sustain; pairs with Bolt -> Homing or Touch.",
             },
             Rune::Shield => RuneMeta {
-                cooldown: "5.2s",
-                description: "Self grants 55 HP physical barrier (blocks debuffs/oneshots); Zone/Bolt deploys Barrier Dome.",
+                cooldown: "2.5s",
+                description: "Self grants 55 HP physical barrier (blocks debuffs/oneshots; masked while >10 HP); Zone/Bolt deploys Barrier Dome.",
                 synergy: "Countered by Acid (1.4x), Dispel, and OnShieldBreak.",
             },
             Rune::Reflect => RuneMeta {

@@ -396,8 +396,8 @@ impl SimState {
             dmg *= 1.35;
         }
 
-        // Per-Cast / Short-Window Burst Compression (v3.4.1):
-        // 0..90 HP passes 1:1; >90 HP compressed at 0.35x with hard 150 HP cap per cast/0.35s window.
+        // Per-Cast / Short-Window Burst Compression (v3.7.4):
+        // 0..75 HP passes 1:1; >75 HP compressed at 0.35x with hard 125 HP cap per cast/0.35s window.
         if let Some(att) = attacker_id {
             if att != target_id && dmg > 0.0 {
                 let same_burst = (active_seq != 0
@@ -414,11 +414,11 @@ impl SimState {
                 target.burst_window_timer = 0.35;
 
                 let prev = target.burst_window_dmg;
-                let linear_rem = (90.0 - prev).max(0.0);
+                let linear_rem = (75.0 - prev).max(0.0);
                 let linear_part = dmg.min(linear_rem);
                 let excess = (dmg - linear_part).max(0.0);
                 let compressed = linear_part + excess * 0.35;
-                let cap_rem = (150.0 - prev).max(0.0);
+                let cap_rem = (125.0 - prev).max(0.0);
                 dmg = compressed.min(cap_rem);
                 target.burst_window_dmg = prev + dmg;
             }
@@ -2385,7 +2385,7 @@ mod tests {
         sim.mages[1].y = 400.0;
         sim.cast_spell(0, 0);
         assert!(sim.mages[0].hp > 150.0, "Siphon must heal caster on hit");
-        assert!(sim.mages[1].hp < 250.0);
+        assert!(sim.mages[1].hp < MAGE_MAX_HP);
 
         sim.mages[1].statuses.burning = 4.0;
         sim.mages[1].statuses.frozen = 2.0;
@@ -2873,8 +2873,8 @@ x: 1000.0, y: 700.0, vx: 200.0, vy: 0.0, radius: 18.0, mass: 2.0,
         }
         let lost = hp_before - sim.mages[1].hp;
         assert!(
-            sim.mages[1].alive && lost <= 155.0,
-            "Anti-oneshot burst compression must cap single 4-segment nuke well below 250 HP (lost={lost:.1}, hp={:.1})",
+            sim.mages[1].alive && lost <= 125.5,
+            "Anti-oneshot burst compression must cap single 4-segment nuke at <= 125 HP (lost={lost:.1}, hp={:.1})",
             sim.mages[1].hp
         );
         assert!(
@@ -2892,7 +2892,7 @@ x: 1000.0, y: 700.0, vx: 200.0, vy: 0.0, radius: 18.0, mass: 2.0,
         sim.mages[1].x = 1320.0;
         sim.mages[1].y = 900.0;
 
-        // 1. Cast Self -> Shield and verify v3.4.1 parameters (+55 HP, 3.4s, 5.2s cd)
+        // 1. Cast Self -> Shield and verify v3.7.4 parameters (+55 HP, 3.4s, 2.5s cd)
         for &r in &[Rune::SelfCast, Rune::Shield] {
             sim.mages[1].rune_buf.channel_cd = 0;
             assert!(sim.apply_live_rune_action(1, (r as u8) + 3, crate::runes::MAX_SPELL_RUNES));
@@ -2900,7 +2900,7 @@ x: 1000.0, y: 700.0, vx: 200.0, vy: 0.0, radius: 18.0, mass: 2.0,
         assert!(sim.apply_live_rune_action(1, 1, crate::runes::MAX_SPELL_RUNES));
         assert!(sim.mages[1].statuses.shield_hp >= 54.5);
         assert!(sim.mages[1].statuses.shield_timer >= 3.35);
-        assert!(sim.mages[1].statuses.shield_cd >= 5.15);
+        assert!(sim.mages[1].statuses.shield_cd >= 2.45);
 
         // 2. Spawn Water, Lava, and Fire flying into shielded mage -> must be repelled outside r=32 px & block Wet/Burning!
         let (mx, my) = (sim.mages[1].x, sim.mages[1].y);

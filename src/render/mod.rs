@@ -70,7 +70,7 @@ fn rune_glyph_id(r: Rune) -> u32 {
 }
 use crate::sim::{
     ArenaMode, Biome, MageInput, Material, ParticleKind, ProjectileKind, SimState, TerrainGrid,
-    TimeOfDay, VisualEvent, Weather, GRID_H, GRID_W, MAGE_MAX_HP, MAGE_MAX_MANA, WORLD_H, WORLD_W,
+    TimeOfDay, VisualEvent, Weather, GRID_H, GRID_W, MAGE_MAX_MANA, WORLD_H, WORLD_W,
 };
 use crate::ui::{draw_ui, ComboRecord, SimSpeed, UiState, UiTab};
 use bytemuck::{Pod, Zeroable};
@@ -2705,7 +2705,7 @@ impl GpuState {
                 _pad: 0.0,
             });
 
-            let hp_frac = (m.hp / MAGE_MAX_HP).clamp(0.0, 1.0);
+            let hp_frac = (m.hp / m.max_hp()).clamp(0.0, 1.0);
             let max_mp = m.max_mana();
             let mana_frac = (m.mana / max_mp).clamp(0.0, 1.0);
             let mp_overcharged = m.statuses.overcharge_timer > 0.0 || m.statuses.leyline_max_bonus > 0.0;
@@ -4084,7 +4084,7 @@ impl ApplicationHandler for RuneForgeApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gpu.is_none() {
             let attrs = Window::default_attributes()
-                .with_title("RuneForge v3.7.3 — 84-Rune Mythic Expansion, Physical Beam Clash & Multi-Map RL")
+                .with_title("RuneForge v3.7.4 — 84-Rune Mythic Expansion, Survivability Balance & Multi-Map RL")
                 .with_inner_size(LogicalSize::new(1440.0, 860.0));
             let window = Arc::new(
                 event_loop

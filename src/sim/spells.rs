@@ -492,8 +492,8 @@ impl SimState {
                     && self
                         .mages
                         .iter()
-                        .any(|o| o.alive && o.id != mage_id && o.team == m.team && o.hp < o.max_hp() - 8.0);
-                if m.heal_cd > 0.0 || (m.hp >= m.max_hp() - 8.0 && !has_wounded_ally) {
+                        .any(|o| o.alive && o.id != mage_id && o.team == m.team && o.hp < o.max_hp() - 10.0);
+                if m.heal_cd > 0.0 || (m.hp >= m.max_hp() - 10.0 && !has_wounded_ally) {
                     return false;
                 }
             }
@@ -530,8 +530,8 @@ impl SimState {
                     && self
                         .mages
                         .iter()
-                        .any(|o| o.alive && o.id != mage_id && o.team == m.team && o.hp < o.max_hp() - 8.0);
-                if m.heal_cd > 0.0 || (m.hp >= m.max_hp() - 8.0 && !has_wounded_ally) {
+                        .any(|o| o.alive && o.id != mage_id && o.team == m.team && o.hp < o.max_hp() - 10.0);
+                if m.heal_cd > 0.0 || (m.hp >= m.max_hp() - 10.0 && !has_wounded_ally) {
                     return false;
                 }
             }
@@ -720,13 +720,13 @@ impl SimState {
             }
             if has_shield {
                 gcd = gcd.max(2.0);
-                m.statuses.shield_cd = 5.2;
+                m.statuses.shield_cd = 2.5;
             }
             if compiled.runes.contains(&Rune::Cleanse) {
                 m.statuses.cleanse_cd = 4.5;
             }
             if compiled.runes.contains(&Rune::Heal) {
-                m.heal_cd = 4.5;
+                m.heal_cd = 1.5;
             }
             if compiled.runes.contains(&Rune::ManaFont) {
                 m.statuses.mana_font_cd = 8.5;
@@ -1517,7 +1517,7 @@ x: ox + dx * 32.0,
                 });
                 if is_barrier {
                     if let Some(m) = self.mages.get_mut(owner) {
-                        m.statuses.shield_cd = m.statuses.shield_cd.max(5.2);
+                        m.statuses.shield_cd = m.statuses.shield_cd.max(2.5);
                     }
                     self.push_popup(zx, zy - 44.0, "BARRIER DOME!", [0.42, 0.90, 1.0], 1.12);
                 } else {
@@ -2946,7 +2946,7 @@ x,
                 }
                 Rune::Heal => {
                     if direct_target == Some(owner) || seg.delivery == Some(Rune::SelfCast) {
-                        self.apply_heal(owner, 34.0 * pwr);
+                        self.apply_heal(owner, 49.3 * pwr);
                     } else {
                         let owner_team = self.mages.get(owner).map(|m| m.team).unwrap_or(0);
                         let allies: Vec<usize> = self
@@ -2961,7 +2961,7 @@ x,
                             .collect();
                         let mut ally_healed_sum = 0.0_f32;
                         for aid in allies {
-                            let gained = self.apply_heal(aid, 28.0 * pwr);
+                            let gained = self.apply_heal(aid, 40.6 * pwr);
                             if self.mode == ArenaMode::Team2v2 && aid != owner && gained > 0.0 {
                                 ally_healed_sum += gained;
                             }
@@ -2973,7 +2973,7 @@ x,
                         }
                     }
                     if let Some(caster) = self.mages.get_mut(owner) {
-                        caster.heal_cd = caster.heal_cd.max(4.5);
+                        caster.heal_cd = caster.heal_cd.max(1.5);
                     }
                 }
                 Rune::Siphon => {
@@ -2992,7 +2992,7 @@ x,
                             let dur_sec = if seg.duration_count > 0 { 4.4 } else { 3.4 };
                             m.statuses.shield_hp = (m.statuses.shield_hp + gain).min(cap);
                             m.statuses.shield_timer = m.statuses.shield_timer.max(dur_sec);
-                            m.statuses.shield_cd = m.statuses.shield_cd.max(5.2);
+                            m.statuses.shield_cd = m.statuses.shield_cd.max(2.5);
                         }
                     } else if allow_leyline_spawn && seg.delivery != Some(Rune::Zone) {
                         let life = 3.8 * dur.min(1.35);
@@ -3017,7 +3017,7 @@ x,
                             barrier_max_hp: barrier_hp,
                         });
                         if let Some(m) = self.mages.get_mut(owner) {
-                            m.statuses.shield_cd = m.statuses.shield_cd.max(5.2);
+                            m.statuses.shield_cd = m.statuses.shield_cd.max(2.5);
                         }
                         self.push_popup(bx, by - 44.0, "BARRIER DOME!", [0.42, 0.90, 1.0], 1.12);
                     }

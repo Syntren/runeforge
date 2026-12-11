@@ -2,7 +2,7 @@ use crate::rl::obs::SingleHandAction;
 use crate::runes::{valid_rune_mask, RUNE_ACTION_COUNT};
 use crate::sim::{
     ArenaMode, ElementalFields, Material, ParticleKind, SimState, CURSOR_MAX_RADIUS, FIELD_CELL,
-    FIELD_H, FIELD_W, GRID_H, GRID_W, MAGE_MAX_HP, MAGE_MAX_MANA, SUDDEN_DEATH_START, WORLD_H,
+    FIELD_H, FIELD_W, GRID_H, GRID_W, MAGE_MAX_MANA, SUDDEN_DEATH_START, WORLD_H,
     WORLD_W,
 };
 
@@ -112,7 +112,7 @@ pub fn compute_live_action_mask(sim: &SimState, mage_id: usize) -> LiveActionMas
     if m.statuses.shield_cd > 0.0 || m.statuses.shield_hp > 10.0 {
         block_rune(Rune::Shield);
     }
-    if m.heal_cd > 0.0 || m.hp >= m.max_hp() - 8.0 {
+    if m.heal_cd > 0.0 || m.hp >= m.max_hp() - 10.0 {
         block_rune(Rune::Heal);
     }
     if m.statuses.cleanse_cd > 0.0 || !m.statuses.has_any_debuff() {
@@ -676,7 +676,7 @@ fn build_spatial_observation_inner(
     s[4] = me.aim_angle.cos();
     s[5] = me.aim_angle.sin();
     s[6] = (me.aim_dist / 640.0).clamp(0.0, 1.5);
-    s[7] = me.hp / MAGE_MAX_HP;
+    s[7] = me.hp / me.max_hp();
     s[8] = me.mana / MAGE_MAX_MANA;
     s[9] = if me.grounded { 1.0 } else { 0.0 };
     s[10] = if me.on_ice { 1.0 } else { 0.0 };
@@ -782,7 +782,7 @@ fn build_spatial_observation_inner(
     let rs = me.rewind_sample_ago(149);
     let rw_dx = ((rs.x - me.x) / 800.0).clamp(-2.0, 2.0);
     let rw_dy = ((rs.y - me.y) / 800.0).clamp(-2.0, 2.0);
-    let rw_hp_gain = ((rs.hp - me.hp).max(0.0) * 0.65 / MAGE_MAX_HP).clamp(0.0, 1.0);
+    let rw_hp_gain = ((rs.hp - me.hp).max(0.0) * 0.65 / me.max_hp()).clamp(0.0, 1.0);
     let in_domain_code = if let Some((dom_owner, _dom_team, dom_elem)) = sim.domain_at(me.x, me.y) {
         let dom_ally = dom_owner == mage_id
             || (sim.mode == ArenaMode::Team2v2
@@ -1267,7 +1267,7 @@ fn build_spatial_observation_inner(
                 let occluded = !is_ally && !sim.has_arcane_domain_reveal(me.team, o.x, o.y) && is_smoke_occluded(&sim.fields, me.x, me.y, o.x, o.y);
                 let has_los = !occluded && sim.terrain.has_line_of_sight(me.x, me.y, o.x, o.y);
 
-                s[base + 6] = o.hp / MAGE_MAX_HP;
+                s[base + 6] = o.hp / o.max_hp();
                 s[base + 7] = o.mana / MAGE_MAX_MANA;
                 s[base + 8] = if o.grounded { 1.0 } else { 0.0 };
                 s[base + 9] = if is_ally { 1.0 } else { -1.0 };
@@ -1312,7 +1312,7 @@ fn build_spatial_observation_inner(
                 let dc = &sim.decoys[di];
                 let occluded = is_smoke_occluded(&sim.fields, me.x, me.y, dc.x, dc.y);
                 let has_los = !occluded && sim.terrain.has_line_of_sight(me.x, me.y, dc.x, dc.y);
-                let owner_hp = sim.mages.get(dc.owner).map(|m| m.hp / MAGE_MAX_HP).unwrap_or(0.6);
+                let owner_hp = sim.mages.get(dc.owner).map(|m| m.hp / m.max_hp()).unwrap_or(0.6);
                 let owner_mana = sim.mages.get(dc.owner).map(|m| m.mana / MAGE_MAX_MANA).unwrap_or(0.6);
 
                 s[base + 6] = owner_hp;

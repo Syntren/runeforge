@@ -1,10 +1,15 @@
-# RuneForge (v3.7.1)
+# RuneForge (v3.7.4)
 
 **RuneForge** is a high-performance 2D Deep RL elemental mage combat arena built from scratch in **100% stable Rust**. Mages weave custom **2–16 rune** spells **live during combat from all 84 physical runes** in a single focused weaving buffer, aim with **direct bounded 2D cursor control**, cancel spells instantaneously with tactical `CLEAR`, pour continuous PIC/FLIP-lite fluids rendered via **Screen-Space Metaball Iso-Surfaces**, hide behind stealth `Smoke` screens, shatter platforms into **real material `TerrainChunk`s**, fight across a **4-Tier Sensei Ladder (`T1 Novice` → `T4 Grandmaster`)**, and render inside a **Dark Arcane** custom `wgpu` WGSL pipeline with ornate SDF crystal staves and 54 procedural rune glyphs.
 
 ---
 
-## Highlights (v2.0.0 – v3.7.1)
+## Highlights (v2.0.0 – v3.7.4)
+
+- **v3.7.4 Survivability Balance & Longer Tactical Duels (`1.7× HP`, Faster Buffed `Heal 1.5s` & Tactical `Shield 2.5s`, `100% v46` Compatible, `89/89` Tests, `0` Warnings, `0` `unsafe`)**:
+  - **Higher Mage Survivability & Softer Burst Cap (`src/sim/entities.rs`, `src/sim/mod.rs`, `src/rl/obs.rs`)**: Base mage health raised `1.7×` (`250 → 425 HP`) with strict `m.max_hp()` normalization across `SpatialObservation`, Asymmetric Critic features, and GUI HP bars for seamless `v46` checkpoint compatibility. Per-cast burst compression tightened to **`0..75` 1:1, `>75` at `0.35×`, hard cap `125 HP`**; step rewards scaled proportionally (`+0.076` dealt, `-0.025` taken, `+0.016` self-heal, `+0.018` ally-heal) while preserving the strict anti-exploit inequality (`heal_reward < damage_penalty`).
+  - **Faster Buffed `Rune::Heal` (`1.5s` CD, `12 MP`, `+45%` Power) & `Sensei T2–T4` Sustain**: `heal_cd` cut from `4.5s → 1.5s`, heal output boosted `+45%` (`49.3` Self / `40.6` AoE), base mana reduced `-25%` (`16 → 12 MP`), anti-spam masking retained at `hp >= max_hp - 10.0`, and `Sensei T2–T4` heal threshold raised `< 55% → < 68%` HP.
+  - **Faster Tactical `Rune::Shield` (`2.5s` CD, Anti-Turtle Preserved)**: `shield_cd` reduced to `2.5s` while keeping `shield_hp > 10.0` anti-turtle masking, `1.35×` Duration cap, physical Shield-Gating, `BarrierDome`, `Dispel`, and `OnShieldBreak` counters, with `Grimoire` metadata synced.
 
 - **v3.7.1 Isolated `--save`, Physical `Beam Clash` & 16-Rune Mana Audit (`100% v46` Compatible, `86/86` Tests, `0` Warnings, `0` `unsafe`)**:
   - **Strict `--save <custom_path>` Isolation (`src/rl/cli_train.rs`)**: Passing `--save <custom_path>` saves both periodic autosaves and final checkpoints strictly to `<custom_path>` without ever calling `autosave_default()` over `models/autosave_latest.rfv2`; default `./train.sh` / `--train` without `--save` preserves standard `models/autosave_latest.rfv2` autosaving.

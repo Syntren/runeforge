@@ -40,7 +40,7 @@ fn bench_arena_chaos_4m(seed: u64, ticks: usize) -> f64 {
         for i in 0..4 {
             if !sim.mages[i].alive {
                 sim.mages[i].alive = true;
-                sim.mages[i].hp = 250.0;
+                sim.mages[i].hp = sim.mages[i].max_hp();
                 let (sx, sy) = sim
                     .terrain
                     .find_safe_spawn(700.0 + (i as f32) * 550.0, 950.0, 18.0);

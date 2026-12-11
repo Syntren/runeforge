@@ -136,3 +136,14 @@ Measured on `main` (`86/86` release unit/golden/WGSL tests passing, `0` warnings
 - **`Beam` Telegraph & Physical `Beam Clash`**: `Rune::Beam` (`18 MP`) spawns `ActiveBeam` (`0.12s` / 7-tick telegraph visible in `LocalGrid Ch4` & `effects.wgsl` + `0.22s` / 13-tick active window, max 1 hit per mage via `hit_mages_mask`). Crossing or head-on enemy beams trigger mutual annihilation (`<=20%` diff, both cut off at `(cx, cy)` with `0.5×` payload detonation) or overpower (`>20%` diff, residual `(p_strong - p_weak) * 0.65`), plus `SfxKind::BeamClash` (`COUNT = 22`).
 - **16-Rune Mana Scaling**: `segment_mana_mult` (`seg 0–1: 1.00×`, `seg 2: 0.78×`, `seg 3: 0.65×`, `seg 4+: 0.55×`) guarantees 16-rune light/Sacrifice combos fit `100 MP` (`<= 95 MP`) and heavy 16-rune Mythic + `Beam` combos fit `ManaFont` Overcharge (`160–185 MP`).
 - **`--bench --runs 5`**: `Arena_Chaos_4M = 116.64 ms` (`34,294 steps/s`, p95 `118.41 ms`), `Elemental_Stress = 155.27 ms` (`19,321 steps/s`, p95 `162.53 ms`), `Parallel_Rollout_Bo3 = 72.52 ms` (`27,580 steps/s`, p95 `76.27 ms`), `PPO_Update_v2 = 282.66 ms` (p95 `292.96 ms`).
+
+---
+
+## 9. v3.7.4 Survivability Balance & Longer Tactical Duels (`100% v46` Compatible)
+
+Measured on `main` (`89/89` release unit/golden/WGSL tests passing, `0` warnings, `0` `unsafe`, `CHECKPOINT_VERSION_V2 = 46`, `RUNE_COUNT = 84`, `MAX_SPELL_RUNES = 16`):
+
+- **1.7× Base Mage HP (`250 → 425 HP`) & Softer Burst Compression**: `MAGE_MAX_HP = 425.0`; all HP normalizations in `SpatialObservation`, `compute_critic_privileged_features`, and GUI HP bars divide strictly by `m.max_hp()` for 100% `v46` compatibility. Per-cast/0.35s burst compression in `apply_damage` tightened from `0..90` (cap `150`) to **`0..75` 1:1, `>75` at `0.35×`, hard cap `125 HP`**.
+- **Proportional Reward Scaling (`src/rl/obs.rs`)**: `d_dealt * 0.076`, `d_taken * 0.025`, `d_healed * 0.016`, `d_ally_healed * 0.018` — preserving `v46` Critic return scale and the strict anti-exploit inequality (`0.016 < 0.025`).
+- **Faster Buffed `Rune::Heal` (`1.5s` CD, `12 MP`, `+45%` Heal) & Tactical `Rune::Shield` (`2.5s` CD)**: `Heal` restores `49.3` Self / `40.6` AoE HP at `12 MP` (`-25%`), masked when `heal_cd > 0` or `hp >= max_hp - 10.0`; `Sensei T2–T4` heals below `68%` HP. `Shield` CD reduced `5.2s → 2.5s` while retaining `shield_hp > 10.0` anti-turtle masking, `1.35×` Duration cap, Shield-Gating, and `Dispel`/`OnShieldBreak` counters.
+- **Verified `v46` Checkpoint Compatibility (`models/autosave_latest.rfv2`, SHA-256 unchanged)**: `--eval` (`0.63s`, `SenseiWR_40 = 67.5%`, `308.1 / 106.6` dmg) and 2-min `--train --resume --save /tmp/v374_verify.rfv2` (`241` updates, **`36,932 agent_steps/s`** active / `34,573` e2e, `966` rounds, avg round `~23.9 s`, `Heal` entering Sim Top-10 at `2.9%`, `AgentActiveRunes 19 → 27/84`).

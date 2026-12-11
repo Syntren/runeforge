@@ -776,12 +776,12 @@ mod tests {
         sim.mages[1].x = 1020.0;
         sim.mages[1].y = 600.0;
 
-        // 1. Cast Self -> Shield -> shield_cd must be >= 5.0 and Shield must be masked OUT!
+        // 1. Cast Self -> Shield -> shield_cd must be 2.5s and Shield must be masked OUT!
         sim.mages[0].rune_buf.push_rune(crate::runes::Rune::SelfCast, 8);
         sim.mages[0].rune_buf.channel_cd = 0;
         sim.mages[0].rune_buf.push_rune(crate::runes::Rune::Shield, 8);
         assert!(sim.apply_live_rune_action(0, 1, 8));
-        assert!(sim.mages[0].statuses.shield_cd >= 5.0, "Shield must trigger >= 5s cooldown");
+        assert!(sim.mages[0].statuses.shield_cd >= 2.45, "Shield must trigger 2.5s cooldown");
         sim.mages[0].rune_buf.push_rune(crate::runes::Rune::SelfCast, 8);
         sim.mages[0].rune_buf.channel_cd = 0;
         let mask = compute_live_action_mask(&sim, 0);
@@ -2280,20 +2280,20 @@ mod tests {
         let mut sim = SimState::new(77, ArenaMode::Duel1v1, Biome::GrandMageSpire);
         let heal_idx = 3 + Rune::Heal as usize;
 
-        // 1. At full HP (and hp >= max_hp - 8.0), Rune::Heal and CAST with Heal in buffer must be masked
+        // 1. At full HP (and hp >= max_hp - 10.0), Rune::Heal and CAST with Heal in buffer must be masked
         sim.mages[0].hp = MAGE_MAX_HP;
         sim.mages[0].mana = 120.0;
         sim.mages[0].rune_buf.runes = vec![Rune::SelfCast];
         let mask_full = compute_live_action_mask(&sim, 0);
         assert!(!mask_full.rune[heal_idx], "Heal must be masked at full HP");
 
-        sim.mages[0].hp = MAGE_MAX_HP - 7.5;
+        sim.mages[0].hp = MAGE_MAX_HP - 9.5;
         sim.mages[0].rune_buf.runes = vec![Rune::SelfCast, Rune::Heal];
         let mask_near_full = compute_live_action_mask(&sim, 0);
-        assert!(!mask_near_full.rune[heal_idx], "Heal must be masked at hp >= max_hp - 8.0");
+        assert!(!mask_near_full.rune[heal_idx], "Heal must be masked at hp >= max_hp - 10.0");
         assert!(!mask_near_full.rune[1], "CAST must be masked when Heal is in buffer at near-full HP");
 
-        // 2. When wounded (hp < max_hp - 8.0) and heal_cd == 0, Heal is unmasked and casts cleanly
+        // 2. When wounded (hp < max_hp - 10.0) and heal_cd == 0, Heal is unmasked and casts cleanly
         sim.mages[0].hp = 140.0;
         sim.mages[0].heal_cd = 0.0;
         sim.mages[0].rune_buf.runes = vec![Rune::SelfCast];
@@ -2305,7 +2305,7 @@ mod tests {
         assert!(sim.apply_live_rune_action(0, 1, 16), "Self -> Heal cast should succeed when wounded");
         assert!(sim.mages[0].hp > 140.0, "Self -> Heal must restore HP");
         assert!(sim.mages[0].healed_hp_total > 0.0, "healed_hp_total must track real HP gained");
-        assert!(sim.mages[0].heal_cd >= 4.4, "Casting Heal must trigger 4.5s heal_cd");
+        assert!(sim.mages[0].heal_cd >= 1.45, "Casting Heal must trigger 1.5s heal_cd");
 
         // 3. While heal_cd > 0, Heal and CAST with Heal in buffer must be masked even at low HP
         sim.mages[0].hp = 120.0;
@@ -2314,7 +2314,7 @@ mod tests {
         assert!(!mask_cd.rune[heal_idx], "Heal must be masked while heal_cd > 0");
         assert!(!mask_cd.rune[1], "CAST must be masked when Heal is in buffer during heal_cd");
 
-        // 4. Non-exploitable reward check: +d_healed * 0.025 < d_taken * 0.042
+        // 4. Non-exploitable reward check: +d_healed * 0.016 < d_taken * 0.025
         let snap_after = RewardSnapshot::from_sim(&sim, 0);
         let d_healed = snap_after.healed_hp_total - snap_before.healed_hp_total;
         assert!(d_healed > 20.0, "Expected real healing > 20 HP, got {d_healed}");
@@ -2331,10 +2331,10 @@ mod tests {
         let r_exploit = compute_step_reward(&s0, &s1, false, false, false);
         assert!(
             r_exploit < 0.0,
-            "Self-damage + heal exploit must be strictly negative (0.025 < 0.042), got {r_exploit}"
+            "Self-damage + heal exploit must be strictly negative (0.016 < 0.025), got {r_exploit}"
         );
 
-        // 5. 2v2 Team ally healing bonus (+d_ally_healed * 0.030)
+        // 5. 2v2 Team ally healing bonus (+d_ally_healed * 0.018)
         let mut sim2 = SimState::new(88, ArenaMode::Team2v2, Biome::GrandMageSpire);
         let team0 = sim2.mages[0].team;
         let ally_id = sim2
@@ -2371,7 +2371,91 @@ mod tests {
         let r_ally = compute_step_reward(&snap2_before, &snap2_after, false, false, false);
         assert!(
             r_ally > 0.0,
-            "Healing wounded ally in 2v2 must reward caster (+d_ally_healed * 0.030), got {r_ally}"
+            "Healing wounded ally in 2v2 must reward caster (+d_ally_healed * 0.018), got {r_ally}"
+        );
+    }
+
+
+    #[test]
+    fn test_v374_survivability_faster_heal_shield_and_anti_turtle() {
+        use crate::runes::Rune;
+        use crate::sim::MAGE_MAX_HP;
+
+        // 1. 1.7x base HP (250 -> 425)
+        assert!((MAGE_MAX_HP - 425.0).abs() < 1e-4, "MAGE_MAX_HP must be 425.0 (1.7x 250)");
+        let mut sim = SimState::new(3740, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+        assert!((sim.mages[0].max_hp() - 425.0).abs() < 1e-4);
+        assert!((sim.mages[0].hp - 425.0).abs() < 1e-4);
+
+        // 2. Softer burst compression cap (0..75 1:1, >75 at 0.35x, hard cap 125 HP)
+        let dealt = sim.apply_damage(1, Some(0), 500.0);
+        assert!(
+            dealt <= 125.0 + 1e-3 && dealt >= 124.5,
+            "Single-cast burst must cap at 125 HP, got {dealt}"
+        );
+        assert!(sim.mages[1].alive && sim.mages[1].hp >= 299.5);
+
+        // 3. Faster buffed Heal (1.5s CD, 12 MP, +45% power -> ~49.3 HP) & full-HP mask (max_hp - 10)
+        assert!((Rune::Heal.base_mana() - 12.0).abs() < 1e-4, "Heal mana cost must be 12.0 MP (-25%)");
+        sim.mages[0].hp = 220.0;
+        sim.mages[0].mana = 120.0;
+        sim.mages[0].heal_cd = 0.0;
+        let heal_idx = 3 + Rune::Heal as usize;
+        let self_idx = 3 + Rune::SelfCast as usize;
+        assert!(sim.apply_live_rune_action(0, self_idx as u8, 16));
+        sim.mages[0].rune_buf.channel_cd = 0;
+        assert!(sim.apply_live_rune_action(0, heal_idx as u8, 16));
+        sim.mages[0].rune_buf.channel_cd = 0;
+        assert!(sim.apply_live_rune_action(0, 1, 16), "Self -> Heal must cast cleanly");
+        assert!(
+            sim.mages[0].hp >= 269.0,
+            "Buffed Self -> Heal must restore ~49.3 HP, got hp={}",
+            sim.mages[0].hp
+        );
+        assert!(
+            sim.mages[0].heal_cd <= 1.51 && sim.mages[0].heal_cd >= 1.45,
+            "Heal CD must be 1.5s, got {}",
+            sim.mages[0].heal_cd
+        );
+
+        // 4. Faster tactical Shield (2.5s CD) + anti-turtle masking while shield_hp > 10.0
+        sim.mages[0].rune_buf.clear();
+        sim.mages[0].rune_buf.global_cd = 0.0;
+        sim.mages[0].rune_buf.channel_cd = 0;
+        sim.mages[0].mana = 120.0;
+        let shield_idx = 3 + Rune::Shield as usize;
+        assert!(sim.apply_live_rune_action(0, self_idx as u8, 16));
+        sim.mages[0].rune_buf.channel_cd = 0;
+        assert!(sim.apply_live_rune_action(0, shield_idx as u8, 16));
+        sim.mages[0].rune_buf.channel_cd = 0;
+        assert!(sim.apply_live_rune_action(0, 1, 16), "Self -> Shield must cast cleanly");
+        assert!(
+            sim.mages[0].statuses.shield_cd <= 2.51 && sim.mages[0].statuses.shield_cd >= 2.45,
+            "Shield CD must be 2.5s, got {}",
+            sim.mages[0].statuses.shield_cd
+        );
+        assert!(sim.mages[0].statuses.shield_hp > 50.0);
+        // Even if shield_cd reaches 0 while shield_hp > 10.0, Shield MUST remain masked!
+        sim.mages[0].statuses.shield_cd = 0.0;
+        sim.mages[0].rune_buf.global_cd = 0.0;
+        sim.mages[0].rune_buf.runes = vec![Rune::SelfCast];
+        let mask_active_shield = compute_live_action_mask(&sim, 0);
+        assert!(
+            !mask_active_shield.rune[shield_idx],
+            "Anti-turtle invariant: Shield must stay masked while shield_hp > 10.0"
+        );
+
+        // 5. Anti-exploit reward inequality: heal_reward < damage_penalty
+        let mut s0 = RewardSnapshot::default();
+        s0.alive = true;
+        s0.hp = 300.0;
+        let mut s1 = s0;
+        s1.damage_taken = 50.0;
+        s1.healed_hp_total = 50.0;
+        let r_self_dmg_heal = compute_step_reward(&s0, &s1, false, false, false);
+        assert!(
+            r_self_dmg_heal < 0.0,
+            "heal_reward must remain strictly less than damage_penalty, got {r_self_dmg_heal}"
         );
     }
 

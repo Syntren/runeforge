@@ -14,7 +14,7 @@ use std::path::PathBuf;
 #[command(
     name = "runeforge",
     version,
-    about = "RuneForge v3.8.0: POP/Unweave, 16-Rune Deadlock Fix, +4 Perception Channels, 7 Biomes & GUI Readability (v47)"
+    about = "RuneForge v3.8.1: 10-Tier Sensei (T1–T10), Advanced Movement, T10 Counter-Spell Matrix & Ceremonial Sensei Skin (v47)"
 )]
 struct Cli {
     /// Migrate a v46 checkpoint to v47 (POP/Unweave + 4 perception channels) preserving all weights, AdamW & SimTime
@@ -37,7 +37,7 @@ struct Cli {
     #[arg(long, default_value_t = 5)]
     runs: usize,
 
-    /// Run 30-Match Eval Suite. Optional model name (e.g. `--eval pro1` or bare `--eval` for latest/best)
+    /// Run 50-Match Gauntlet Eval Suite (T1–T10). Optional model name (e.g. `--eval pro1` or bare `--eval` for latest/best)
     #[arg(long, alias = "eval-model", num_args = 0..=1, default_missing_value = "")]
     eval: Option<String>,
 
@@ -77,7 +77,7 @@ struct Cli {
     #[arg(long)]
     reset_optimizer: bool,
 
-    /// Supervised Behavioral Cloning (BC) samples from Sighted Sensei v3 before PPO
+    /// Supervised Behavioral Cloning (BC) samples from 10-Tier Sensei (T4–T10) before PPO
     #[arg(long, alias = "sensei-warmup")]
     bc_steps: Option<usize>,
 
@@ -97,7 +97,7 @@ struct Cli {
     #[arg(long, default_value_t = 100)]
     autosave_every: usize,
 
-    /// Sensei difficulty ladder: auto (default 1->2->3->4), 1 (Novice), 2 (Adept), 3 (Master), 4 (Grandmaster)
+    /// Sensei difficulty ladder: auto (default T1->T10), or 1..=10 (Novice..Sovereign)
     #[arg(long, alias = "sensei-tier", default_value = "auto")]
     sensei: String,
 
@@ -193,9 +193,15 @@ fn main() {
 
         let sensei_setting = match cli.sensei.to_lowercase().as_str() {
             "1" | "t1" | "novice" => SenseiSetting::Fixed(SenseiTier::T1Novice),
-            "2" | "t2" | "adept" => SenseiSetting::Fixed(SenseiTier::T2Adept),
-            "3" | "t3" | "master" => SenseiSetting::Fixed(SenseiTier::T3Master),
-            "4" | "t4" | "grandmaster" => SenseiSetting::Fixed(SenseiTier::T4Grandmaster),
+            "2" | "t2" | "apprentice" => SenseiSetting::Fixed(SenseiTier::T2Apprentice),
+            "3" | "t3" | "adept" => SenseiSetting::Fixed(SenseiTier::T3Adept),
+            "4" | "t4" | "battlemage" => SenseiSetting::Fixed(SenseiTier::T4Battlemage),
+            "5" | "t5" | "elementalist" => SenseiSetting::Fixed(SenseiTier::T5Elementalist),
+            "6" | "t6" | "tactician" => SenseiSetting::Fixed(SenseiTier::T6Tactician),
+            "7" | "t7" | "archmage" => SenseiSetting::Fixed(SenseiTier::T7Archmage),
+            "8" | "t8" | "mythic" | "mythic-weaver" => SenseiSetting::Fixed(SenseiTier::T8MythicWeaver),
+            "9" | "t9" | "grandmaster" => SenseiSetting::Fixed(SenseiTier::T9Grandmaster),
+            "10" | "t10" | "sovereign" => SenseiSetting::Fixed(SenseiTier::T10Sovereign),
             _ => SenseiSetting::Auto,
         };
         let cfg = CliTrainConfig {

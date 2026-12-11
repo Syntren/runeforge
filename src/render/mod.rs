@@ -2491,6 +2491,18 @@ impl GpuState {
             if !m.alive {
                 continue;
             }
+            let (cape_col_a, cape_col_b) = if m.is_sensei {
+                if m.sensei_tier >= 10 {
+                    ([0.96, 0.94, 0.86, 0.98], [1.0, 0.90, 0.48, 1.0])
+                } else {
+                    ([0.89, 0.86, 0.77, 0.96], [1.0, 0.85, 0.36, 1.0])
+                }
+            } else {
+                (
+                    [m.color[0] * 0.65, m.color[1] * 0.65, m.color[2] * 0.65, 0.96],
+                    [m.color[0] * 1.05, m.color[1] * 1.05, m.color[2] * 1.05, 1.0],
+                )
+            };
             for k in 1..m.cape.len() {
                 let p0 = m.cape[k - 1];
                 let p1 = m.cape[k];
@@ -2500,8 +2512,8 @@ impl GpuState {
                 self.instances.push(InstanceGpu {
                     pos: [(p0[0] + p1[0]) * 0.5, (p0[1] + p1[1]) * 0.5],
                     size: [len + 6.0, 19.0 - (k as f32) * 1.7],
-                    color_a: [m.color[0] * 0.65, m.color[1] * 0.65, m.color[2] * 0.65, 0.96],
-                    color_b: [m.color[0] * 1.05, m.color[1] * 1.05, m.color[2] * 1.05, 1.0],
+                    color_a: cape_col_a,
+                    color_b: cape_col_b,
                     rot: dy.atan2(dx),
                     kind: 3,
                     aux: 0.0,
@@ -2523,16 +2535,101 @@ impl GpuState {
                 (sim.time * 2.8 + m.id as f32).sin() * 1.0
             };
 
+            let (body_col_a, body_col_b, body_aux) = if m.is_sensei {
+                let st = m.sensei_tier.clamp(1, 10);
+                let robe = if st >= 10 {
+                    [1.0, 0.98, 0.92, 1.0]
+                } else {
+                    [0.96, 0.93, 0.85, 1.0]
+                };
+                let eyes = if st >= 10 {
+                    [1.0, 0.98, 0.82, m.aim_angle.sin()]
+                } else {
+                    [1.0, 0.86, 0.30, m.aim_angle.sin()]
+                };
+                (robe, eyes, facing * (1.0 + st as f32))
+            } else {
+                (
+                    [m.color[0], m.color[1], m.color[2], 1.0],
+                    [1.0, 0.96, 0.65, m.aim_angle.sin()],
+                    facing,
+                )
+            };
+
             self.instances.push(InstanceGpu {
                 pos: [m.x, m.y - 4.0 + run_bob],
                 size: [50.0 * stretch_x, 60.0 * stretch_y],
-                color_a: [m.color[0], m.color[1], m.color[2], 1.0],
-                color_b: [1.0, 0.96, 0.65, m.aim_angle.sin()],
+                color_a: body_col_a,
+                color_b: body_col_b,
                 rot: tilt,
                 kind: 6,
-                aux: facing,
+                aux: body_aux,
                 _pad: 0.0,
             });
+
+            // Ceremonial Sensei Golden Runic Halo / Crown (scales T1 -> T10 Sovereign)
+            if m.is_sensei {
+                let st = m.sensei_tier.clamp(1, 10);
+                let tf = (st as f32 - 1.0) / 9.0; // 0.0 at T1 .. 1.0 at T10
+                let halo_x = m.x;
+                let halo_y = m.y - 36.0 + run_bob;
+                let ring_sz = 26.0 + tf * 14.0;
+                let ring_alpha = 0.55 + tf * 0.40;
+                let gold_core = if st >= 10 {
+                    [1.0, 0.97, 0.76, ring_alpha]
+                } else {
+                    [1.0, 0.86, 0.34, ring_alpha]
+                };
+                self.instances.push(InstanceGpu {
+                    pos: [halo_x, halo_y],
+                    size: [ring_sz, ring_sz * 0.42],
+                    color_a: gold_core,
+                    color_b: [1.0, 0.96, 0.72, 0.95],
+                    rot: sim.time * (1.2 + tf * 1.4),
+                    kind: 4,
+                    aux: 0.12 + tf * 0.06,
+                    _pad: 0.0,
+                });
+
+                // Runic crown rays (3 at T1 -> 12 at T10)
+                let rays = (2 + st as usize).min(12);
+                let ray_r = 14.0 + tf * 8.0;
+                for ri in 0..rays {
+                    let frac = (ri as f32 + 0.5) / (rays as f32);
+                    let ang = -std::f32::consts::PI * (0.12 + 0.76 * frac) + (sim.time * 1.8 + ri as f32).sin() * 0.05;
+                    let rx = halo_x + ang.cos() * ray_r;
+                    let ry = halo_y + ang.sin() * (ray_r * 0.72) - 2.0;
+                    let r_len = 6.5 + tf * 5.5 + if ri == rays / 2 { 3.5 } else { 0.0 };
+                    self.instances.push(InstanceGpu {
+                        pos: [rx, ry],
+                        size: [r_len, 2.8 + tf * 1.2],
+                        color_a: if st >= 10 { [1.0, 0.98, 0.85, 0.96] } else { [1.0, 0.84, 0.30, 0.86] },
+                        color_b: [1.0, 0.98, 0.90, 1.0],
+                        rot: ang,
+                        kind: 3,
+                        aux: 0.0,
+                        _pad: 0.0,
+                    });
+                }
+
+                // T10 Sovereign: Radiant white-gold celestial aura & soft halo light
+                if st >= 10 {
+                    let pulse = 1.0 + 0.06 * (sim.time * 4.5).sin();
+                    self.instances.push(InstanceGpu {
+                        pos: [m.x, m.y - 6.0 + run_bob],
+                        size: [84.0 * pulse, 84.0 * pulse],
+                        color_a: [1.0, 0.96, 0.72, 0.52],
+                        color_b: [1.0, 0.99, 0.92, 0.85],
+                        rot: -sim.time * 1.6,
+                        kind: 4,
+                        aux: 0.06,
+                        _pad: 0.0,
+                    });
+                    push_light(m.x, m.y - 10.0, 210.0, 1.10, [1.0, 0.93, 0.68]);
+                } else if st >= 7 {
+                    push_light(m.x, m.y - 10.0, 145.0, 0.55 + tf * 0.30, [1.0, 0.86, 0.42]);
+                }
+            }
 
             // Ornate Carved Arcane Staff with Gold Crown Clasp, Faceted Levitating Crystal & Runic Notches
             let ca = m.aim_angle.cos();
@@ -3151,6 +3248,8 @@ impl RuneForgeApp {
             self.sim.mages[i].controller_label = badge;
             match ctrl {
                 FighterController::NeuralNet(aid) => {
+                    self.sim.mages[i].is_sensei = false;
+                    self.sim.mages[i].sensei_tier = 0;
                     if let Some(a) = self.league.agents.get(aid) {
                         self.sim.mages[i].name = a.name.clone();
                         self.sim.mages[i].color = a.color;
@@ -3158,15 +3257,35 @@ impl RuneForgeApp {
                     }
                 }
                 FighterController::LoadedModel(mid) => {
+                    self.sim.mages[i].is_sensei = false;
+                    self.sim.mages[i].sensei_tier = 0;
                     if let Some(md) = self.ui_state.loaded_models.get(mid) {
                         self.sim.mages[i].name = md.name.clone();
                         self.sim.mages[i].set_grimoire(md.grimoire.clone());
                     }
                 }
                 FighterController::HumanP1 => {
+                    self.sim.mages[i].is_sensei = false;
+                    self.sim.mages[i].sensei_tier = 0;
                     self.sim.mages[i].name = "Player 1".to_string();
                 }
-                FighterController::SenseiScript | FighterController::SenseiTier(_) => {}
+                FighterController::SenseiScript => {
+                    let st = crate::rl::SenseiTier::T5Elementalist;
+                    self.sim.mages[i].is_sensei = true;
+                    self.sim.mages[i].sensei_tier = st.as_u8();
+                    self.sim.mages[i].name = format!("Sensei {}", st.short_label());
+                    self.sim.mages[i].color = [0.97, 0.94, 0.85];
+                }
+                FighterController::SenseiTier(tier) => {
+                    self.sim.mages[i].is_sensei = true;
+                    self.sim.mages[i].sensei_tier = tier.as_u8();
+                    self.sim.mages[i].name = format!("Sensei {}", tier.short_label());
+                    self.sim.mages[i].color = if tier.as_u8() >= 10 {
+                        [1.0, 0.98, 0.91]
+                    } else {
+                        [0.97, 0.94, 0.85]
+                    };
+                }
             }
         }
     }
@@ -3402,9 +3521,9 @@ impl RuneForgeApp {
                 Ok(meta) => {
                     let rep = tmp_league.evaluate_top_30_matches();
                     let summary = format!(
-                        "Eval40 [{}]: SenseiWR {:.1}% (L {:.1}% / R {:.1}%) | AvgSpell {:.2} | ActiveRunes {}/{} | Dmg {:.1}/{:.1}",
+                        "Eval50 [{}]: SenseiWR {:.1}% (L {:.1}% / R {:.1}%) | AvgSpell {:.2} | ActiveRunes {}/{} | Dmg {:.1}/{:.1}",
                         meta.name,
-                        rep.sensei_wr_30 * 100.0,
+                        rep.sensei_wr_50 * 100.0,
                         rep.left_wr * 100.0,
                         rep.right_wr * 100.0,
                         rep.avg_spell_len,
@@ -4361,7 +4480,7 @@ impl ApplicationHandler for RuneForgeApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gpu.is_none() {
             let attrs = Window::default_attributes()
-                .with_title("RuneForge v3.8.0 — 84-Rune Mythic Expansion, Universal Void KO & Multi-Map RL")
+                .with_title("RuneForge v3.8.1 — 10-Tier Sensei (T1–T10), 84-Rune Mythic Combat & Multi-Map RL")
                 .with_inner_size(LogicalSize::new(1440.0, 860.0));
             let window = Arc::new(
                 event_loop

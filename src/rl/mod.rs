@@ -14,7 +14,7 @@ pub use checkpoint::{
 };
 pub use cli_train::{run_cli_eval, run_cli_migrate_v44, run_cli_migrate_v45, run_cli_migrate_v46, run_cli_training, CliTrainConfig};
 pub use league::{
-    scan_models_dir, sensei_action, sensei_action_tier, CurriculumOverride, EvalReport, FighterController, HallOfFameEntry, SenseiSetting, SenseiTier, LEAGUE_SIZE, TrainStepProfile,
+    scan_models_dir, sensei_action, sensei_action_tier, CurriculumOverride, EvalReport, FighterController, HallOfFameEntry, SenseiSetting, SenseiTier, LEAGUE_SIZE, SENSEI_MAX_TIER, TrainStepProfile,
     LeagueAgent, LeagueManager, LiveTournament, ModelSnapshot, TournamentMatch, TrainMetricPoint,
     TrainMode,
 };
@@ -822,15 +822,15 @@ mod tests {
                 if sim.round_over { break; }
             }
         }
-        // 2. T4 Grandmaster beats T1 Novice across test matches
+        // 2. T10 Sovereign beats T1 Novice across test matches
         let mut t4_wins = 0usize;
         for m in 0..6 {
             let mut sim = SimState::new(900 + m as u64, ArenaMode::Duel1v1, Biome::ALL[m % Biome::ALL.len()]);
-            sim.max_live_buffer_len = 6;
+            sim.max_live_buffer_len = 16;
             for tick in 0..1400 {
                 if sim.round_over { break; }
                 let i0 = if tick % 4 == 0 {
-                    sensei_action_tier(&sim, 0, SenseiTier::T4Grandmaster).to_mage_input(sim.mages[0].x, sim.mages[0].y)
+                    sensei_action_tier(&sim, 0, SenseiTier::T10Sovereign).to_mage_input(sim.mages[0].x, sim.mages[0].y)
                 } else {
                     crate::sim::MageInput { aim_target_x: sim.mages[0].aim_x, aim_target_y: sim.mages[0].aim_y, ..Default::default() }
                 };
@@ -845,16 +845,16 @@ mod tests {
                 t4_wins += 1;
             }
         }
-        assert!(t4_wins >= 4, "T4 Grandmaster must outperform T1 Novice (won {t4_wins}/6)");
+        assert!(t4_wins >= 4, "T10 Sovereign must outperform T1 Novice (won {t4_wins}/6)");
 
-        // 3. sensei_tier persists across .rfv2 save/load
+        // 3. sensei_tier (up to T10) persists across .rfv2 save/load
         let mut league = LeagueManager::new(LEAGUE_SIZE, 323);
-        league.sensei_tier = 3;
+        league.sensei_tier = 9;
         let tmp = std::env::temp_dir().join("runeforge_test_tier_persist.rfv2");
         league.save_full_league_rfv2("tier_test", "desc", &tmp).unwrap();
         let mut loaded = LeagueManager::new(LEAGUE_SIZE, 999);
         loaded.load_and_resume_from_path(&tmp, false).unwrap();
-        assert_eq!(loaded.sensei_tier, 3, "sensei_tier must persist in .rfv2 checkpoint");
+        assert_eq!(loaded.sensei_tier, 9, "sensei_tier must persist in .rfv2 checkpoint");
         let _ = std::fs::remove_file(&tmp);
     }
 
@@ -1370,10 +1370,12 @@ mod tests {
         let mut league = LeagueManager::new(LEAGUE_SIZE, 909);
         assert_eq!(league.curriculum_max_runes(), 4);
         league.sensei_tier = 2;
-        assert_eq!(league.curriculum_max_runes(), 8);
+        assert_eq!(league.curriculum_max_runes(), 6);
         league.sensei_tier = 3;
+        assert_eq!(league.curriculum_max_runes(), 8);
+        league.sensei_tier = 5;
         assert_eq!(league.curriculum_max_runes(), 12);
-        league.sensei_tier = 4;
+        league.sensei_tier = 7;
         assert_eq!(league.curriculum_max_runes(), 16);
         league.sensei_tier = 1;
         league.ppo_updates = 90;
@@ -1402,8 +1404,8 @@ mod tests {
                 &mut rng,
             );
             match opp {
-                OppPool::Sensei(SenseiTier::T3Master) => cur_cnt += 1,
-                OppPool::Sensei(SenseiTier::T1Novice | SenseiTier::T2Adept) => past_cnt += 1,
+                OppPool::Sensei(SenseiTier::T3Adept) => cur_cnt += 1,
+                OppPool::Sensei(SenseiTier::T1Novice | SenseiTier::T2Apprentice) => past_cnt += 1,
                 _ => panic!("Expected Sensei pool in VsSensei mode"),
             }
         }
@@ -1448,7 +1450,7 @@ mod tests {
         use crate::rl::ppo_v2::FUSED_IN_DIM;
         use crate::runes::{
             compile_spell, estimate_partial_mana, valid_rune_mask, LiveRuneBuffer, Rune,
-            MAX_SPELL_RUNES, RUNE_ACTION_COUNT,
+            MAX_SPELL_RUNES,
         };
 
         assert_eq!(MAX_SPELL_RUNES, 16);
@@ -3013,6 +3015,204 @@ mod tests {
         assert!(
             (out_a.0.logits_rune[RUNE_ACTION_POP as usize] - (-1.8)).abs() < 1e-6,
             "POP logit at t=0 must equal -1.8"
+        );
+    }
+
+
+    #[test]
+    fn test_v381_sensei_10_tiers_movement_counters_and_hierarchy() {
+        assert_eq!(SENSEI_MAX_TIER, 10);
+        assert_eq!(SenseiTier::ALL.len(), 10);
+
+        // 1. All 10 Sensei tiers across all 7 biomes produce 100% mask-legal actions
+        for &tier in &SenseiTier::ALL {
+            for (bi, &biome) in Biome::ALL.iter().enumerate() {
+                let mut sim = SimState::new(3810 + (tier.as_u8() as u64) * 31 + bi as u64, ArenaMode::Duel1v1, biome);
+                sim.max_live_buffer_len = tier.max_runes();
+                for _ in 0..24 {
+                    let mask0 = compute_live_action_mask(&sim, 0);
+                    let act0 = sensei_action_tier(&sim, 0, tier);
+                    assert!(
+                        mask0.rune[act0.rune_act as usize],
+                        "Tier {:?} on {:?} emitted illegal rune action {}",
+                        tier, biome, act0.rune_act
+                    );
+                    let mask1 = compute_live_action_mask(&sim, 1);
+                    let act1 = sensei_action_tier(&sim, 1, tier);
+                    assert!(
+                        mask1.rune[act1.rune_act as usize],
+                        "Tier {:?} (slot 1) on {:?} emitted illegal rune action {}",
+                        tier, biome, act1.rune_act
+                    );
+                    let i0 = act0.to_mage_input(sim.mages[0].x, sim.mages[0].y);
+                    let i1 = act1.to_mage_input(sim.mages[1].x, sim.mages[1].y);
+                    sim.step_with_inputs(&[i0, i1]);
+                    if sim.round_over {
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 2a. Abyss avoidance: T3+ standing on ledge with open abyss to the right and enemy across abyss does NOT step off blindly
+        {
+            let mut sim = SimState::new(3811, ArenaMode::Duel1v1, Biome::ShatteredSkyIslands);
+            sim.terrain.cells.fill(crate::sim::Material::Empty);
+            // Solid island on left [x: 400..820, y: 720..820]; open abyss to the right (x > 820)
+            sim.terrain.fill_rect(100, 180, 205, 205, crate::sim::Material::Stone);
+            sim.mages[0].x = 795.0;
+            sim.mages[0].y = 695.0;
+            sim.mages[0].grounded = true;
+            sim.mages[1].x = 1280.0;
+            sim.mages[1].y = 695.0;
+            let act = sensei_action_tier(&sim, 0, SenseiTier::T3Adept);
+            assert_ne!(act.move_dir, 2, "T3+ Sensei must not walk off ledge into open abyss");
+        }
+
+        // 2b. Stuck recovery: T3+ trapped in a stone pit with stuck_timer >= 1.2s weaves SelfCast -> Warp to escape
+        {
+            let mut sim = SimState::new(3812, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+            sim.terrain.cells.fill(crate::sim::Material::Empty);
+            // Floor + left & right walls trapping mage 0
+            sim.terrain.fill_rect(160, 190, 240, 210, crate::sim::Material::Stone);
+            sim.terrain.fill_rect(185, 140, 192, 195, crate::sim::Material::Stone);
+            sim.terrain.fill_rect(208, 140, 215, 195, crate::sim::Material::Stone);
+            sim.mages[0].x = 800.0;
+            sim.mages[0].y = 740.0;
+            sim.mages[0].grounded = true;
+            sim.mages[0].stuck_timer = 1.25;
+            sim.mages[0].mana = 100.0;
+            sim.mages[0].rune_buf.clear();
+            sim.mages[0].rune_buf.push_rune(crate::runes::Rune::SelfCast, 16);
+            sim.mages[0].rune_buf.channel_cd = 0;
+            let act = sensei_action_tier(&sim, 0, SenseiTier::T3Adept);
+            assert_eq!(
+                act.rune_act,
+                (crate::runes::Rune::Warp as u8) + 3,
+                "Stuck T3+ Sensei must weave Warp to escape trap"
+            );
+        }
+
+        // 3. T10 Sovereign counter-spell matrix verification
+        {
+            let mut sim = SimState::new(3813, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+            sim.terrain.cells.fill(crate::sim::Material::Empty);
+            sim.terrain.fill_rect(80, 190, 520, 215, crate::sim::Material::Stone);
+            sim.max_live_buffer_len = 16;
+            sim.mages[0].x = 800.0;
+            sim.mages[0].y = 740.0;
+            sim.mages[0].grounded = true;
+            sim.mages[1].x = 1080.0;
+            sim.mages[1].y = 740.0;
+            sim.mages[1].grounded = true;
+
+            // 3a. Dispel vs enemy active shield
+            sim.mages[1].statuses.shield_hp = 90.0;
+            sim.mages[1].statuses.shield_timer = 4.0;
+            sim.mages[0].mana = 120.0;
+            sim.mages[0].rune_buf.clear();
+            sim.mages[0].rune_buf.push_rune(crate::runes::Rune::Bolt, 16);
+            sim.mages[0].rune_buf.channel_cd = 0;
+            sim.mages[0].rune_buf.push_rune(crate::runes::Rune::Aoe, 16);
+            sim.mages[0].rune_buf.channel_cd = 0;
+            let act_dispel = sensei_action_tier(&sim, 0, SenseiTier::T10Sovereign);
+            assert_eq!(
+                act_dispel.rune_act,
+                (crate::runes::Rune::Dispel as u8) + 3,
+                "T10 Sovereign must weave Dispel against enemy Shield"
+            );
+
+            // 3b. Cleanse vs debuff on Sensei
+            sim.mages[1].statuses.shield_hp = 0.0;
+            sim.mages[0].statuses.oiled = 4.0;
+            sim.mages[0].rune_buf.clear();
+            sim.mages[0].rune_buf.push_rune(crate::runes::Rune::SelfCast, 16);
+            sim.mages[0].rune_buf.channel_cd = 0;
+            let act_cleanse = sensei_action_tier(&sim, 0, SenseiTier::T10Sovereign);
+            assert_eq!(
+                act_cleanse.rune_act,
+                (crate::runes::Rune::Cleanse as u8) + 3,
+                "T10 Sovereign must weave Cleanse when debuffed"
+            );
+
+            // 3c. Instant POP (action 87) on mana deadlock after Overcharge fades
+            sim.mages[0].statuses.oiled = 0.0;
+            sim.mages[0].statuses.overcharge_timer = 0.0;
+            sim.mages[0].statuses.overcharge_max_bonus = 0.0;
+            sim.mages[0].pop_cd = 0.0;
+            sim.mages[0].rune_buf.clear();
+            for &r in &[
+                crate::runes::Rune::Bolt,
+                crate::runes::Rune::Amplify,
+                crate::runes::Rune::Amplify,
+                crate::runes::Rune::Fire,
+                crate::runes::Rune::OnHit,
+                crate::runes::Rune::Aoe,
+                crate::runes::Rune::Lightning,
+                crate::runes::Rune::OnExpire,
+                crate::runes::Rune::Zone,
+                crate::runes::Rune::BlackHole,
+                crate::runes::Rune::Maelstrom,
+            ] {
+                sim.mages[0].rune_buf.channel_cd = 0;
+                sim.mages[0].rune_buf.push_rune(r, 16);
+            }
+            sim.mages[0].rune_buf.channel_cd = 0;
+            assert!(
+                sim.mages[0].rune_buf.estimated_mana() > sim.mages[0].max_mana(),
+                "Test setup must exceed max_mana to trigger deadlock"
+            );
+            let act_pop = sensei_action_tier(&sim, 0, SenseiTier::T10Sovereign);
+            assert_eq!(
+                act_pop.rune_act,
+                crate::runes::RUNE_ACTION_POP,
+                "T10 Sovereign must immediately emit POP (87) on mana deadlock"
+            );
+
+            // 3d. Heal on critically low HP (<35%)
+            sim.mages[0].rune_buf.clear();
+            sim.mages[0].rune_buf.push_rune(crate::runes::Rune::SelfCast, 16);
+            sim.mages[0].rune_buf.channel_cd = 0;
+            sim.mages[0].hp = sim.mages[0].max_hp() * 0.25;
+            sim.mages[0].statuses.rewind_cd = 10.0; // force Heal branch
+            sim.mages[0].heal_cd = 0.0;
+            let act_heal = sensei_action_tier(&sim, 0, SenseiTier::T10Sovereign);
+            assert_eq!(
+                act_heal.rune_act,
+                (crate::runes::Rune::Heal as u8) + 3,
+                "T10 Sovereign must weave Heal when critically low HP"
+            );
+        }
+
+        // 4. Power hierarchy: T10 Sovereign convincingly defeats T1 Novice across a sparring series
+        let mut t10_wins = 0usize;
+        let series = 8usize;
+        for m in 0..series {
+            let mut sim = SimState::new(38100 + m as u64, ArenaMode::Duel1v1, Biome::ALL[m % Biome::ALL.len()]);
+            sim.max_live_buffer_len = 16;
+            for tick in 0..1600 {
+                if sim.round_over {
+                    break;
+                }
+                let i0 = if tick % 4 == 0 {
+                    sensei_action_tier(&sim, 0, SenseiTier::T10Sovereign).to_mage_input(sim.mages[0].x, sim.mages[0].y)
+                } else {
+                    crate::sim::MageInput { aim_target_x: sim.mages[0].aim_x, aim_target_y: sim.mages[0].aim_y, ..Default::default() }
+                };
+                let i1 = if tick % 4 == 0 {
+                    sensei_action_tier(&sim, 1, SenseiTier::T1Novice).to_mage_input(sim.mages[1].x, sim.mages[1].y)
+                } else {
+                    crate::sim::MageInput { aim_target_x: sim.mages[1].aim_x, aim_target_y: sim.mages[1].aim_y, ..Default::default() }
+                };
+                sim.step_with_inputs(&[i0, i1]);
+            }
+            if sim.winner_team == Some(0) || sim.mages[0].hp > sim.mages[1].hp {
+                t10_wins += 1;
+            }
+        }
+        assert!(
+            t10_wins >= 6,
+            "T10 Sovereign must convincingly defeat T1 Novice (won {t10_wins}/{series})"
         );
     }
 

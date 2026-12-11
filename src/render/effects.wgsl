@@ -170,11 +170,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     // kind 6: Detailed Animated Hooded Mage Silhouette + Robe Trim + Directional Eyes
-    // in.aux = facing (+1 right, -1 left), in.color_b.a = eye look_y (-1..1), in.color_a.a = opacity (for Warp afterimage!)
+    // in.aux = facing * (1 + sensei_tier): abs(aux) <= 1.5 normal mage, > 1.5 Sensei (tier = abs(aux) - 1.0)
+    // in.color_b.a = eye look_y (-1..1), in.color_a.a = opacity (for Warp afterimage!)
     if (in.kind == 6u) {
         let x = in.uv.x;
         let y = in.uv.y;
         let facing = select(-1.0, 1.0, in.aux >= 0.0);
+        let sensei_tier_f = max(abs(in.aux) - 1.0, 0.0);
+        let is_sensei = sensei_tier_f > 0.5;
         let look_y = clamp(in.color_b.a, -0.6, 0.6);
 
         // Pointed arcane hood + draped shoulders + flowing lower robe
@@ -191,6 +194,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let out_robe = y > -0.30 && y < hem_wave + 0.07 && abs(x) < shoulder_w + 0.10;
             let out_hood = head_d < 0.52 || (hood_back < 0.38 && y < -0.26);
             if (out_robe || out_hood) {
+                if (is_sensei) {
+                    let gold_rim = mix(vec3<f32>(0.68, 0.54, 0.22), vec3<f32>(1.0, 0.92, 0.62), clamp((sensei_tier_f - 1.0) / 9.0, 0.0, 1.0));
+                    return vec4<f32>(gold_rim, 0.96 * in.color_a.a);
+                }
                 return vec4<f32>(0.04, 0.05, 0.09, 0.94 * in.color_a.a);
             }
             discard;
@@ -206,8 +213,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let on_hem = abs(y - (hem_wave - 0.09)) < 0.055 && abs(x) < shoulder_w - 0.06;
         let on_sash = abs(y - 0.16) < 0.06 && abs(x) < shoulder_w - 0.05;
         let on_stole = y > -0.10 && y < hem_wave - 0.06 && abs(x - facing * 0.05) < 0.075;
-        if (on_hem || on_sash || on_stole) {
-            col = mix(col, vec3<f32>(0.98, 0.84, 0.42), 0.72);
+        let on_collar = is_sensei && y > -0.26 && y < -0.14 && abs(x) < 0.36;
+        if (on_hem || on_sash || on_stole || on_collar) {
+            let trim_gold = select(vec3<f32>(0.98, 0.84, 0.42), vec3<f32>(1.0, 0.87, 0.36) * (1.05 + 0.025 * sensei_tier_f), is_sensei);
+            col = mix(col, trim_gold, select(0.72, 0.92, is_sensei));
         }
 
         // Shadowed face recess inside hood + directional glowing eyes

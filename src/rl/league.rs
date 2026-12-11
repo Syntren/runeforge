@@ -17,7 +17,7 @@ use crate::rl::spatial::{
     fill_arena_global_grid, LiveActionMask, SpatialObservation, GLOBAL_FLAT,
 };
 use crate::runes::{unique_mage_color, Grimoire, Rune, UniqueNameGen};
-use crate::sim::{ArenaMode, Biome, MageInput, SimState, TimeOfDay, Weather, MAGE_MAX_HP, WORLD_W};
+use crate::sim::{ArenaMode, Biome, MageInput, SimState, TimeOfDay, Weather, WORLD_W};
 use rand::{Rng, SeedableRng};
 use rand_xoshiro::Xoshiro256PlusPlus;
 use rayon::prelude::*;
@@ -83,56 +83,144 @@ impl TrainStepProfile {
 }
 
 
+pub const SENSEI_MAX_TIER: u8 = 10;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum SenseiTier {
     T1Novice = 1,
-    T2Adept = 2,
-    T3Master = 3,
-    T4Grandmaster = 4,
+    T2Apprentice = 2,
+    T3Adept = 3,
+    T4Battlemage = 4,
+    T5Elementalist = 5,
+    T6Tactician = 6,
+    T7Archmage = 7,
+    T8MythicWeaver = 8,
+    T9Grandmaster = 9,
+    T10Sovereign = 10,
 }
 
 impl SenseiTier {
-    pub const ALL: [SenseiTier; 4] = [
+    pub const ALL: [SenseiTier; 10] = [
         SenseiTier::T1Novice,
-        SenseiTier::T2Adept,
-        SenseiTier::T3Master,
-        SenseiTier::T4Grandmaster,
+        SenseiTier::T2Apprentice,
+        SenseiTier::T3Adept,
+        SenseiTier::T4Battlemage,
+        SenseiTier::T5Elementalist,
+        SenseiTier::T6Tactician,
+        SenseiTier::T7Archmage,
+        SenseiTier::T8MythicWeaver,
+        SenseiTier::T9Grandmaster,
+        SenseiTier::T10Sovereign,
     ];
+
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
 
     pub fn from_u8(v: u8) -> Self {
         match v {
             1 => SenseiTier::T1Novice,
-            2 => SenseiTier::T2Adept,
-            3 => SenseiTier::T3Master,
-            _ => SenseiTier::T4Grandmaster,
+            2 => SenseiTier::T2Apprentice,
+            3 => SenseiTier::T3Adept,
+            4 => SenseiTier::T4Battlemage,
+            5 => SenseiTier::T5Elementalist,
+            6 => SenseiTier::T6Tactician,
+            7 => SenseiTier::T7Archmage,
+            8 => SenseiTier::T8MythicWeaver,
+            9 => SenseiTier::T9Grandmaster,
+            _ => SenseiTier::T10Sovereign,
+        }
+    }
+
+    pub const fn title(self) -> &'static str {
+        match self {
+            SenseiTier::T1Novice => "Novice",
+            SenseiTier::T2Apprentice => "Apprentice",
+            SenseiTier::T3Adept => "Adept",
+            SenseiTier::T4Battlemage => "Battlemage",
+            SenseiTier::T5Elementalist => "Elementalist",
+            SenseiTier::T6Tactician => "Tactician",
+            SenseiTier::T7Archmage => "Archmage",
+            SenseiTier::T8MythicWeaver => "Mythic Weaver",
+            SenseiTier::T9Grandmaster => "Grandmaster",
+            SenseiTier::T10Sovereign => "Sovereign",
         }
     }
 
     pub const fn name(self) -> &'static str {
         match self {
             SenseiTier::T1Novice => "Sensei T1 (Novice)",
-            SenseiTier::T2Adept => "Sensei T2 (Adept)",
-            SenseiTier::T3Master => "Sensei T3 (Master)",
-            SenseiTier::T4Grandmaster => "Sensei T4 (Grandmaster)",
+            SenseiTier::T2Apprentice => "Sensei T2 (Apprentice)",
+            SenseiTier::T3Adept => "Sensei T3 (Adept)",
+            SenseiTier::T4Battlemage => "Sensei T4 (Battlemage)",
+            SenseiTier::T5Elementalist => "Sensei T5 (Elementalist)",
+            SenseiTier::T6Tactician => "Sensei T6 (Tactician)",
+            SenseiTier::T7Archmage => "Sensei T7 (Archmage)",
+            SenseiTier::T8MythicWeaver => "Sensei T8 (Mythic Weaver)",
+            SenseiTier::T9Grandmaster => "Sensei T9 (Grandmaster)",
+            SenseiTier::T10Sovereign => "Sensei T10 (Sovereign)",
+        }
+    }
+
+    pub const fn badge_label(self) -> &'static str {
+        match self {
+            SenseiTier::T1Novice => "[SENSEI T1 — Novice]",
+            SenseiTier::T2Apprentice => "[SENSEI T2 — Apprentice]",
+            SenseiTier::T3Adept => "[SENSEI T3 — Adept]",
+            SenseiTier::T4Battlemage => "[SENSEI T4 — Battlemage]",
+            SenseiTier::T5Elementalist => "[SENSEI T5 — Elementalist]",
+            SenseiTier::T6Tactician => "[SENSEI T6 — Tactician]",
+            SenseiTier::T7Archmage => "[SENSEI T7 — Archmage]",
+            SenseiTier::T8MythicWeaver => "[SENSEI T8 — Mythic Weaver]",
+            SenseiTier::T9Grandmaster => "[SENSEI T9 — Grandmaster]",
+            SenseiTier::T10Sovereign => "[SENSEI T10 — Sovereign]",
         }
     }
 
     pub const fn short_label(self) -> &'static str {
         match self {
             SenseiTier::T1Novice => "T1",
-            SenseiTier::T2Adept => "T2",
-            SenseiTier::T3Master => "T3",
-            SenseiTier::T4Grandmaster => "T4",
+            SenseiTier::T2Apprentice => "T2",
+            SenseiTier::T3Adept => "T3",
+            SenseiTier::T4Battlemage => "T4",
+            SenseiTier::T5Elementalist => "T5",
+            SenseiTier::T6Tactician => "T6",
+            SenseiTier::T7Archmage => "T7",
+            SenseiTier::T8MythicWeaver => "T8",
+            SenseiTier::T9Grandmaster => "T9",
+            SenseiTier::T10Sovereign => "T10",
+        }
+    }
+
+    pub const fn max_runes(self) -> usize {
+        match self {
+            SenseiTier::T1Novice => 4,
+            SenseiTier::T2Apprentice => 6,
+            SenseiTier::T3Adept => 8,
+            SenseiTier::T4Battlemage => 10,
+            SenseiTier::T5Elementalist => 12,
+            SenseiTier::T6Tactician => 14,
+            SenseiTier::T7Archmage
+            | SenseiTier::T8MythicWeaver
+            | SenseiTier::T9Grandmaster
+            | SenseiTier::T10Sovereign => 16,
         }
     }
 
     pub const fn ref_elo(self) -> f32 {
         match self {
-            SenseiTier::T1Novice => 950.0,
-            SenseiTier::T2Adept => 1080.0,
-            SenseiTier::T3Master => 1220.0,
-            SenseiTier::T4Grandmaster => 1380.0,
+            SenseiTier::T1Novice => 900.0,
+            SenseiTier::T2Apprentice => 980.0,
+            SenseiTier::T3Adept => 1060.0,
+            SenseiTier::T4Battlemage => 1140.0,
+            SenseiTier::T5Elementalist => 1220.0,
+            SenseiTier::T6Tactician => 1300.0,
+            SenseiTier::T7Archmage => 1380.0,
+            SenseiTier::T8MythicWeaver => 1460.0,
+            SenseiTier::T9Grandmaster => 1540.0,
+            SenseiTier::T10Sovereign => 1650.0,
         }
     }
 }
@@ -163,8 +251,8 @@ pub struct TierTelemetry {
 #[derive(Debug, Clone)]
 pub struct EvalReport {
     pub matches: usize,
-    pub sensei_wr_30: f32,
-    pub tier_wrs: [f32; 4],
+    pub sensei_wr_50: f32,
+    pub tier_wrs: [f32; 10],
     pub left_wr: f32,
     pub right_wr: f32,
     pub avg_spell_len: f32,
@@ -193,19 +281,25 @@ impl EvalReport {
             .iter()
             .map(|(r, c, pct)| format!("{}({}:{:.1}%)", r.name(), c, pct * 100.0))
             .collect();
-        println!("\n=== RuneForge 40-Match Gauntlet Eval Suite (T1–T4) ({label}) ===");
+        println!("\n=== RuneForge 50-Match Gauntlet Eval Suite (T1–T10) ({label}) ===");
         println!(
-            "  SenseiWR_40      : {:.1}%  (Left: {:.1}% | Right: {:.1}%)",
-            self.sensei_wr_30 * 100.0,
-            self.left_wr * 100.0,
-            self.right_wr * 100.0
-        );
-        println!(
-            "  Gauntlet Tiers   : T1 {:.1}% | T2 {:.1}% | T3 {:.1}% | T4 {:.1}%",
+            "  SenseiWR_50      : {:.1}% (T1 {:.0}% T2 {:.0}% T3 {:.0}% T4 {:.0}% T5 {:.0}% | T6 {:.0}% T7 {:.0}% T8 {:.0}% T9 {:.0}% T10 {:.0}%)",
+            self.sensei_wr_50 * 100.0,
             self.tier_wrs[0] * 100.0,
             self.tier_wrs[1] * 100.0,
             self.tier_wrs[2] * 100.0,
-            self.tier_wrs[3] * 100.0
+            self.tier_wrs[3] * 100.0,
+            self.tier_wrs[4] * 100.0,
+            self.tier_wrs[5] * 100.0,
+            self.tier_wrs[6] * 100.0,
+            self.tier_wrs[7] * 100.0,
+            self.tier_wrs[8] * 100.0,
+            self.tier_wrs[9] * 100.0,
+        );
+        println!(
+            "  Left / Right WR  : Left {:.1}% | Right {:.1}%",
+            self.left_wr * 100.0,
+            self.right_wr * 100.0
         );
         println!("  Elo              : {:.1}", self.elo);
         println!(
@@ -229,7 +323,7 @@ impl EvalReport {
             if top_str.is_empty() { "none".to_string() } else { top_str.join(", ") }
         );
         println!(
-            "  T1 Telemetry(10m): aim_err={:.1}° | hit_rate={:.1}% | Wait={:.1}/m | CLEAR={:.2}/m | CAST_Off={:.1}/m | Warp={} | Manip={}",
+            "  T1 Telemetry (5m): aim_err={:.1}° | hit_rate={:.1}% | Wait={:.1}/m | CLEAR={:.2}/m | CAST_Off={:.1}/m | Warp={} | Manip={}",
             self.t1_tel.mean_ang_err_deg,
             self.t1_tel.hit_rate * 100.0,
             self.t1_tel.wait_per_match,
@@ -239,7 +333,7 @@ impl EvalReport {
             self.t1_tel.manip_casts,
         );
         println!(
-            "  T2 Telemetry(10m): aim_err={:.1}° | hit_rate={:.1}% | Wait={:.1}/m | CLEAR={:.2}/m | CAST_Off={:.1}/m | Warp={} | Manip={}",
+            "  T2 Telemetry (5m): aim_err={:.1}° | hit_rate={:.1}% | Wait={:.1}/m | CLEAR={:.2}/m | CAST_Off={:.1}/m | Warp={} | Manip={}",
             self.t2_tel.mean_ang_err_deg,
             self.t2_tel.hit_rate * 100.0,
             self.t2_tel.wait_per_match,
@@ -249,7 +343,7 @@ impl EvalReport {
             self.t2_tel.manip_casts,
         );
         println!(
-            "  Specials (40m)   : Warp_Casts={} | Manip_Casts={}",
+            "  Specials (50m)   : Warp_Casts={} | Manip_Casts={}",
             self.total_warp_casts, self.total_manip_casts
         );
     }
@@ -270,40 +364,33 @@ impl FighterController {
         match self {
             FighterController::NeuralNet(idx) => {
                 if let Some(a) = league.agents.get(*idx) {
-                    if league.generation == 0 && !league.sensei_pretrained {
-                        "[NN · Untrained]".to_string()
-                    } else {
-                        format!("[NN · Gen {}]", a.generation.max(league.generation))
-                    }
+                    format!("[NN Gen {}]", a.generation.max(league.generation))
                 } else {
-                    "[NN]".to_string()
+                    "[NN Gen 0]".to_string()
                 }
             }
             FighterController::LoadedModel(idx) => {
                 if let Some(m) = loaded.get(*idx) {
-                    format!("[NN · {} Gen {}]", m.name, m.generation)
+                    format!("[NN Gen {} · {}]", m.generation, m.name)
                 } else {
-                    "[NN · Model]".to_string()
+                    "[NN Gen 0]".to_string()
                 }
             }
-            FighterController::SenseiScript => "[Sensei T3 (Master)]".to_string(),
-            FighterController::SenseiTier(t) => format!("[{}]", t.name()),
+            FighterController::SenseiScript => SenseiTier::T5Elementalist.badge_label().to_string(),
+            FighterController::SenseiTier(t) => t.badge_label().to_string(),
             FighterController::HumanP1 => "[Human P1]".to_string(),
         }
     }
 }
 
-/// Helper: steps a live rune buffer along a target rune recipe using the full live action mask (`0..72`).
-fn step_live_recipe(
+/// Mask-aware recipe stepper checking `compute_live_action_mask` (cooldowns, Sacrifice HP cap, Jinx, POP).
+#[inline]
+fn step_live_recipe_masked(
     buf: &crate::runes::LiveRuneBuffer,
+    mask: &[bool; crate::runes::RUNE_ACTION_COUNT],
     recipe: &[Rune],
-    mana: f32,
-    max_mana: f32,
-    silenced: bool,
-    max_len: usize,
+    urgent_switch: bool,
 ) -> u8 {
-    let mask = crate::runes::valid_rune_mask(buf, mana, max_mana, silenced, max_len);
-    // If current buffer matches a prefix of recipe, append next rune or CAST when complete!
     let cur = &buf.runes;
     if cur.len() <= recipe.len() && cur.iter().zip(recipe.iter()).all(|(a, b)| a == b) {
         if cur.len() == recipe.len() {
@@ -312,8 +399,9 @@ fn step_live_recipe(
         let act = (recipe[cur.len()] as usize) + 3;
         return if mask[act] { act as u8 } else { 0 };
     }
-    // Buffer holds a different recipe: CAST if already valid, else CLEAR to switch counter-spell!
-    if mask[1] {
+    if urgent_switch && mask[2] {
+        2
+    } else if mask[1] {
         1
     } else if mask[2] {
         2
@@ -322,28 +410,27 @@ fn step_live_recipe(
     }
 }
 
-/// Mask-aware variant checking `compute_live_action_mask` (cooldowns, Sacrifice HP cap, Jinx).
-fn step_live_recipe_sim(sim: &SimState, mage_id: usize, recipe: &[Rune]) -> u8 {
-    let mask = crate::rl::spatial::compute_live_action_mask(sim, mage_id).rune;
-    let buf = &sim.mages[mage_id].rune_buf;
-    let cur = &buf.runes;
-    if cur.len() <= recipe.len() && cur.iter().zip(recipe.iter()).all(|(a, b)| a == b) {
-        if cur.len() == recipe.len() {
-            return if mask[1] { 1 } else { 0 };
-        }
-        let act = (recipe[cur.len()] as usize) + 3;
-        return if mask[act] { act as u8 } else { 0 };
+/// Point-to-segment squared distance helper for ActiveBeam telegraph & ray dodge.
+#[inline]
+fn dist_sq_point_to_seg(px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32) -> (f32, f32, f32) {
+    let sx = x1 - x0;
+    let sy = y1 - y0;
+    let l2 = sx * sx + sy * sy;
+    if l2 <= 1.0 {
+        let dx = px - x0;
+        let dy = py - y0;
+        return (dx * dx + dy * dy, dx, dy);
     }
-    if mask[1] {
-        1
-    } else if mask[2] {
-        2
-    } else {
-        0
-    }
+    let t = (((px - x0) * sx + (py - y0) * sy) / l2).clamp(0.0, 1.0);
+    let cx = x0 + t * sx;
+    let cy = y0 + t * sy;
+    let dx = px - cx;
+    let dy = py - cy;
+    (dx * dx + dy * dy, dx, dy)
 }
 
-/// 4-Tier Sighted Dynamic Sensei (T1 Novice -> T4 Grandmaster, zero hidden cheats, full 69-rune grammar & mana rules):
+/// 10-Tier Sighted Dynamic Sensei (`T1 Novice` -> `T10 Sovereign`):
+/// 100% honest (only standard move/jump/aim + 88 live rune actions, strictly validated against `compute_live_action_mask`).
 pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> SingleHandAction {
     let Some(me) = sim.mages.get(mage_id) else {
         return SingleHandAction::default();
@@ -352,6 +439,11 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
         return SingleHandAction::default();
     }
 
+    let t = tier.as_u8();
+    let live_mask = crate::rl::spatial::compute_live_action_mask(sim, mage_id);
+    let mask = &live_mask.rune;
+
+    // 1. Target acquisition (nearest living enemy)
     let mut best_d2 = f32::MAX;
     let mut target_id = None;
     for m in &sim.mages {
@@ -366,18 +458,24 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
     }
 
     let (
-        mut tx,
-        mut ty,
+        raw_tx,
+        raw_ty,
         tvx,
         tvy,
         enemy_wet,
         enemy_oiled,
+        enemy_frozen,
+        enemy_on_ice,
         enemy_telegraph_beam,
         enemy_shield_active,
         enemy_buf_len,
+        enemy_force_threat,
     ) = if let Some(tid) = target_id {
         let e = &sim.mages[tid];
         let beam_tel = e.rune_buf.runes.contains(&Rune::Beam);
+        let force_tel = e.rune_buf.runes.contains(&Rune::ForcePush)
+            || e.rune_buf.runes.contains(&Rune::Wind)
+            || e.rune_buf.runes.contains(&Rune::Maelstrom);
         (
             e.x,
             e.y,
@@ -385,166 +483,387 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
             e.vy,
             e.statuses.wet > 0.0,
             e.statuses.oiled > 0.0,
+            e.statuses.frozen > 0.0 || e.statuses.chilled > 0.0,
+            e.on_ice,
             beam_tel,
-            e.statuses.shield_hp > 20.0,
+            e.statuses.shield_hp > 18.0,
             e.rune_buf.runes.len(),
+            force_tel,
         )
     } else {
-        (WORLD_W * 0.5, 800.0, 0.0, 0.0, false, false, false, false, 0)
+        (WORLD_W * 0.5, 800.0, 0.0, 0.0, false, false, false, false, false, false, 0, false)
     };
 
-    // Tier-specific aim: T1 has ±45px inaccuracy; T4 leads target velocity!
-    if tier == SenseiTier::T1Novice {
-        let wob = ((sim.tick as f32) * 0.17 + (mage_id as f32) * 1.9).sin() * 45.0;
-        let wob_y = ((sim.tick as f32) * 0.13 + (mage_id as f32) * 2.7).cos() * 35.0;
+    // Tier-scaled aim precision & velocity lead prediction
+    let (mut tx, mut ty) = (raw_tx, raw_ty);
+    if t == 1 {
+        let wob = ((sim.tick as f32) * 0.17 + (mage_id as f32) * 1.9).sin() * 54.0;
+        let wob_y = ((sim.tick as f32) * 0.13 + (mage_id as f32) * 2.7).cos() * 42.0;
         tx += wob;
         ty += wob_y;
-    } else if tier == SenseiTier::T4Grandmaster {
+    } else if t == 2 {
+        let wob = ((sim.tick as f32) * 0.19 + (mage_id as f32) * 1.3).sin() * 20.0;
+        let wob_y = ((sim.tick as f32) * 0.15 + (mage_id as f32) * 2.1).cos() * 14.0;
+        tx += wob;
+        ty += wob_y;
+    } else if t == 3 {
+        let wob = ((sim.tick as f32) * 0.21 + (mage_id as f32) * 1.1).sin() * 9.0;
+        tx += wob;
+    } else if t >= 4 {
         let dist_raw = ((tx - me.x).powi(2) + (ty - me.y).powi(2)).sqrt();
-        let lead_t = (dist_raw / 760.0).clamp(0.05, 0.45);
+        let lead_scale = match t {
+            4 => 0.35,
+            5..=6 => 0.58,
+            7..=8 => 0.80,
+            _ => 1.0, // T9 & T10 exact velocity lead prediction
+        };
+        let lead_t = ((dist_raw / 760.0) * lead_scale).clamp(0.03, 0.46);
         tx = (tx + tvx * lead_t).clamp(40.0, WORLD_W - 40.0);
-        ty = (ty + tvy * lead_t * 0.65).clamp(40.0, crate::sim::WORLD_H - 110.0);
+        ty = (ty + tvy * lead_t * 0.68).clamp(40.0, crate::sim::WORLD_H - 110.0);
     }
 
     let dx = tx - me.x;
     let dy = ty - me.y;
     let dist = (dx * dx + dy * dy).sqrt().max(1.0);
-    let has_los = sim.terrain.has_line_of_sight(me.x, me.y, tx, ty)
-        && !crate::rl::spatial::is_smoke_occluded(&sim.fields, me.x, me.y, tx, ty);
+    let has_los = sim.terrain.has_line_of_sight(me.x, me.y, raw_tx, raw_ty)
+        && !crate::rl::spatial::is_smoke_occluded(&sim.fields, me.x, me.y, raw_tx, raw_ty);
 
-    // Movement & hazard avoidance
-    let mut move_dir = 1u8;
-    if me.x < 360.0 {
-        move_dir = 2;
-    } else if me.x > WORLD_W - 360.0 {
-        move_dir = 0;
-    } else if !has_los {
-        if me.stuck_timer > 0.40 {
-            move_dir = if dx > 0.0 { 0 } else { 2 };
-        } else {
-            move_dir = if dx > 0.0 { 2 } else { 0 };
-        }
-    } else if dist > 460.0 {
-        move_dir = if dx > 0.0 { 2 } else { 0 };
-    } else if dist < 170.0 {
-        move_dir = if dx > 0.0 { 0 } else { 2 };
-    }
+    // 2. Terrain, Abyss & Biome Sensors (identical to v47 abyss_left / abyss_right)
+    let abyss_here = sim.terrain.has_abyss_below(me.x, me.y);
+    let abyss_left = sim.terrain.has_abyss_below(me.x - 42.0, me.y);
+    let abyss_right = sim.terrain.has_abyss_below(me.x + 42.0, me.y);
+    let abyss_far_left = sim.terrain.has_abyss_below(me.x - 108.0, me.y);
+    let abyss_far_right = sim.terrain.has_abyss_below(me.x + 108.0, me.y);
 
-    let dir_sign = (move_dir as f32) - 1.0;
+    let enemy_abyss_left = sim.terrain.has_abyss_below(raw_tx - 52.0, raw_ty);
+    let enemy_abyss_right = sim.terrain.has_abyss_below(raw_tx + 52.0, raw_ty);
+    let enemy_near_abyss = enemy_abyss_left || enemy_abyss_right || sim.terrain.has_abyss_below(raw_tx, raw_ty);
+
+    // 3. Threat Scanning: Projectiles, ActiveBeams, BlackHoles, Maelstroms, Zones, Fields
     let (fx, fy) = crate::sim::ElementalFields::field_coords(me.x, me.y);
     let fidx = fy * crate::sim::FIELD_W + fx;
-    let in_hazard = tier != SenseiTier::T1Novice
-        && (sim.fields.acid_density[fidx] > 0 || sim.fields.lava_density[fidx] > 0);
-    let wall_ahead = dir_sign != 0.0 && sim.terrain.is_solid_world(me.x + dir_sign * 34.0, me.y);
-    let floor_ahead = sim.terrain.is_solid_world(me.x + dir_sign * 52.0, me.y + 42.0);
-    let jump = u8::from(
-        (in_hazard || me.stuck_timer > 0.35 || wall_ahead || !floor_ahead || (!has_los && dy < -40.0) || dy < -160.0)
-            && me.jumps_left > 0,
-    );
-
-    let incoming_proj = sim.projectiles.iter().any(|p| {
-        p.owner != mage_id && (p.x - me.x).powi(2) + (p.y - me.y).powi(2) < 260.0 * 260.0
-    });
-    let incoming_chunk = sim.boulders.iter().any(|b| {
-        (b.owner != mage_id || b.vy > 110.0)
-            && (b.x - me.x).powi(2) + (b.y - me.y).powi(2) < 220.0 * 220.0
-            && (b.vx * b.vx + b.vy * b.vy) > 130.0 * 130.0
-    });
-    let threatened = incoming_proj || incoming_chunk || enemy_telegraph_beam;
-
-    let silenced = me.statuses.silenced > 0.0 || me.statuses.jinx_timer > 0.0;
-    let max_len = sim.max_live_buffer_len;
-    let mut aim_dx = (dx / crate::sim::CURSOR_MAX_RADIUS).clamp(-1.0, 1.0);
-    let mut aim_dy = (dy / crate::sim::CURSOR_MAX_RADIUS).clamp(-1.0, 1.0);
-
-    // Count nearby loose particles & TerrainChunks for manipulators
-    let mut near_water = 0usize;
-    let mut near_matter = 0usize;
-    for i in 0..sim.fields.particle_count() {
-        let d2 = (sim.fields.px[i] - me.x).powi(2) + (sim.fields.py[i] - me.y).powi(2);
-        if d2 < 210.0 * 210.0 {
-            near_matter += 1;
-            if sim.fields.pkind[i] == crate::sim::ParticleKind::Water {
-                near_water += 1;
-            }
+    let in_lava_acid = sim.fields.acid_density[fidx] > 0 || sim.fields.lava_density[fidx] > 0;
+    let mut in_enemy_zone = false;
+    let mut zone_escape_dx = 0.0_f32;
+    let mut enemy_barrier_or_domain = false;
+    for z in &sim.zones {
+        if z.owner == mage_id {
+            continue;
+        }
+        let zx = me.x - z.x;
+        let zy = me.y - z.y;
+        let zd2 = zx * zx + zy * zy;
+        if (z.is_barrier || z.is_leyline) && zd2 < 460.0 * 460.0 {
+            enemy_barrier_or_domain = true;
+        } else if !z.is_barrier && !z.is_leyline && zd2 < (z.radius + 28.0).powi(2) {
+            in_enemy_zone = true;
+            zone_escape_dx += if zx.abs() > 1.0 { zx.signum() } else { (WORLD_W * 0.5 - me.x).signum() };
         }
     }
-    let near_chunks = sim.boulders.iter().filter(|b| {
-        (b.x - me.x).powi(2) + (b.y - me.y).powi(2) < 220.0 * 220.0
-    }).count();
+    let enemy_has_domain = sim.domains.iter().any(|d| d.owner != mage_id);
+    let enemy_has_obelisk = sim.obelisks.iter().any(|o| o.owner != mage_id && o.hp > 0.0);
+    let enemy_has_golem = sim.golems.iter().any(|g| g.owner != mage_id && g.hp > 0.0);
+    let enemy_has_construct_or_buff = enemy_shield_active || enemy_barrier_or_domain || enemy_has_domain || enemy_has_obelisk || enemy_has_golem;
 
-    let phase = ((sim.tick / 70) + (mage_id as u64)) % 14;
+    let in_hazard = t >= 2 && (in_lava_acid || (t >= 3 && in_enemy_zone));
 
-    // T1 Novice: simple 2-rune attacks, mild reaction delay, no Reflect/Warp/Manipulators
-    if tier == SenseiTier::T1Novice {
-        let recipe: Option<&[Rune]> = if !has_los {
-            if dist < 480.0 && me.mana > 25.0 {
-                Some(&[Rune::Bolt, Rune::Shatter])
-            } else {
-                None
-            }
-        } else if (sim.tick / 8 + mage_id as u64) % 5 == 0 {
-            None // Slight reaction hesitation
-        } else if phase % 3 == 0 {
-            Some(&[Rune::Bolt, Rune::Fire])
-        } else if phase % 3 == 1 {
-            Some(&[Rune::Bolt, Rune::Ice])
-        } else {
-            Some(&[Rune::Bolt, Rune::Lightning])
-        };
-        let rune_act = match recipe {
-            Some(rec) => step_live_recipe(&me.rune_buf, rec, me.mana, me.max_mana(), silenced, max_len),
-            None => 0,
-        };
-        return SingleHandAction { aim_dx, aim_dy, move_dir, jump, rune_act, is_live_rune_act: true };
-    }
-
-    // T3/T4 Tactical CLEAR: cancel offensive weave ONLY when an enemy projectile/chunk within 160 px
-    // is flying directly toward Sensei (positive dot product & alignment > 0.5) or Sensei is in hazard!
-    let urgent_proj = sim.projectiles.iter().any(|p| {
+    // Scan hostile projectiles (distinguish urgent, heavy, and dodge perpendicular vector)
+    let mut incoming_proj = false;
+    let mut urgent_proj = false;
+    let mut heavy_proj = false;
+    let mut dodge_perp_x = 0.0_f32;
+    let mut dodge_perp_y = 0.0_f32;
+    let mut closest_threat_d2 = f32::MAX;
+    for p in &sim.projectiles {
         if p.owner == mage_id {
-            return false;
+            continue;
         }
         let to_x = me.x - p.x;
         let to_y = me.y - p.y;
         let d2 = to_x * to_x + to_y * to_y;
-        if d2 >= 160.0 * 160.0 || d2 <= 1.0 {
-            return false;
+        if d2 >= 320.0 * 320.0 || d2 <= 1.0 {
+            continue;
         }
         let spd = (p.vx * p.vx + p.vy * p.vy).sqrt();
-        spd > 40.0 && (to_x * p.vx + to_y * p.vy) / (d2.sqrt() * spd) > 0.5
-    });
-    let urgent_chunk = sim.boulders.iter().any(|b| {
+        if spd < 25.0 {
+            continue;
+        }
+        let align = (to_x * p.vx + to_y * p.vy) / (d2.sqrt() * spd);
+        if align > 0.42 {
+            incoming_proj = true;
+            let is_heavy = p.radius >= 11.0 || p.mass >= 2.0 || matches!(p.segment.delivery, Some(Rune::Meteor | Rune::Orb)) || p.segment.effects.contains(&Rune::WorldSlash);
+            if is_heavy && d2 < 290.0 * 290.0 {
+                heavy_proj = true;
+            }
+            if d2 < 175.0 * 175.0 && align > 0.55 {
+                urgent_proj = true;
+            }
+            if d2 < closest_threat_d2 {
+                closest_threat_d2 = d2;
+                // Perpendicular away from projectile line
+                let cross = p.vx * to_y - p.vy * to_x;
+                let sgn = if cross >= 0.0 { 1.0 } else { -1.0 };
+                dodge_perp_x = (-p.vy / spd) * sgn;
+                dodge_perp_y = (p.vx / spd) * sgn;
+            }
+        }
+    }
+
+    let mut incoming_chunk = false;
+    let mut urgent_chunk = false;
+    for b in &sim.boulders {
         if b.owner == mage_id && b.vy <= 110.0 {
-            return false;
+            continue;
         }
         let to_x = me.x - b.x;
         let to_y = me.y - b.y;
         let d2 = to_x * to_x + to_y * to_y;
-        if d2 >= 160.0 * 160.0 || d2 <= 1.0 {
-            return false;
+        if d2 >= 230.0 * 230.0 || d2 <= 1.0 {
+            continue;
         }
         let spd = (b.vx * b.vx + b.vy * b.vy).sqrt();
-        spd > 130.0 && (to_x * b.vx + to_y * b.vy) / (d2.sqrt() * spd) > 0.5
-    });
-    if matches!(tier, SenseiTier::T3Master | SenseiTier::T4Grandmaster)
-        && me.statuses.clear_cd <= 0.0
-        && me.statuses.jinx_timer <= 0.0
-        && !me.rune_buf.runes.is_empty()
-        && me.rune_buf.runes[0] != Rune::SelfCast
-        && (urgent_proj || urgent_chunk || in_hazard)
-    {
+        if spd > 125.0 {
+            let align = (to_x * b.vx + to_y * b.vy) / (d2.sqrt() * spd);
+            if align > 0.45 {
+                incoming_chunk = true;
+                if d2 < 165.0 * 165.0 {
+                    urgent_chunk = true;
+                }
+            }
+        }
+    }
+
+    // Scan ActiveBeam telegraphs & active rays
+    let mut active_beam_threat = false;
+    let mut beam_dodge_x = 0.0_f32;
+    let mut beam_dodge_y = -0.7_f32;
+    for b in &sim.active_beams {
+        if b.owner == mage_id || (b.telegraph_left <= 0.0 && b.active_left <= 0.0) {
+            continue;
+        }
+        let (bd2, perp_x, perp_y) = dist_sq_point_to_seg(me.x, me.y, b.x0, b.y0, b.x1, b.y1);
+        if bd2 < 68.0 * 68.0 {
+            active_beam_threat = true;
+            let l = (perp_x * perp_x + perp_y * perp_y).sqrt().max(1.0);
+            beam_dodge_x = perp_x / l;
+            beam_dodge_y = if perp_y.abs() > 0.15 { perp_y / l } else { -0.85 };
+            break;
+        }
+    }
+    let beam_telegraphed = active_beam_threat || enemy_telegraph_beam;
+
+    // Scan BlackHole & Maelstrom gravitational pull
+    let mut in_vortex = false;
+    let mut vortex_escape_x = 0.0_f32;
+    for bh in &sim.black_holes {
+        if bh.owner == mage_id {
+            continue;
+        }
+        let d2 = (me.x - bh.x).powi(2) + (me.y - bh.y).powi(2);
+        if d2 < 275.0 * 275.0 {
+            in_vortex = true;
+            vortex_escape_x += if me.x >= bh.x { 1.0 } else { -1.0 };
+        }
+    }
+    for ms in &sim.maelstroms {
+        if ms.owner == mage_id {
+            continue;
+        }
+        let d2 = (me.x - ms.x).powi(2) + (me.y - ms.y).powi(2);
+        if d2 < 240.0 * 240.0 {
+            in_vortex = true;
+            vortex_escape_x += if me.x >= ms.x { 1.0 } else { -1.0 };
+        }
+    }
+
+    let threatened = incoming_proj || incoming_chunk || beam_telegraphed || in_vortex;
+
+    // 4. Advanced Movement, 7-Map Navigation, Anti-Stuck & Tiered Active Dodging
+    let mut move_dir = 1u8;
+    let mut jump = 0u8;
+
+    // Desired tactical combat range
+    let opt_min = if t >= 7 && me.hp < me.max_hp() * 0.42 { 310.0 } else { 195.0 };
+    let opt_max = if t >= 6 { 430.0 } else { 470.0 };
+
+    // Base horizontal positioning
+    if me.x < 280.0 {
+        move_dir = 2;
+    } else if me.x > WORLD_W - 280.0 {
+        move_dir = 0;
+    } else if !has_los {
+        if me.stuck_timer > 0.45 {
+            move_dir = if dx > 0.0 { 0 } else { 2 };
+        } else {
+            move_dir = if dx > 0.0 { 2 } else { 0 };
+        }
+    } else if dist > opt_max {
+        move_dir = if dx > 0.0 { 2 } else { 0 };
+    } else if dist < opt_min {
+        move_dir = if dx > 0.0 { 0 } else { 2 };
+    } else if t >= 5 {
+        // Active strafing rhythm so higher tiers aren't stationary targets
+        let strafe_phase = ((sim.tick / 28) + (mage_id as u64)) % 3;
+        move_dir = match strafe_phase {
+            0 => 0,
+            1 => 2,
+            _ => 1,
+        };
+    }
+
+    // Active Dodging (T3–T6 moderate; T7–T10 sharp reactive perpendicular dodge & vortex escape)
+    if t >= 3 {
+        if in_enemy_zone && zone_escape_dx.abs() > 0.01 {
+            move_dir = if zone_escape_dx > 0.0 { 2 } else { 0 };
+            if me.jumps_left > 0 {
+                jump = 1;
+            }
+        } else if in_lava_acid && me.jumps_left > 0 {
+            jump = 1;
+            move_dir = if WORLD_W * 0.5 > me.x { 2 } else { 0 };
+        }
+    }
+    if t >= 7 && in_vortex {
+        move_dir = if vortex_escape_x >= 0.0 { 2 } else { 0 };
+        if me.jumps_left > 0 {
+            jump = 1;
+        }
+    }
+    if t >= 7 && active_beam_threat {
+        move_dir = if beam_dodge_x >= 0.0 { 2 } else { 0 };
+        if me.jumps_left > 0 && beam_dodge_y < 0.2 {
+            jump = 1;
+        }
+    } else if t >= 3 && (urgent_proj || (t >= 7 && incoming_proj)) {
+        if dodge_perp_x.abs() > 0.2 {
+            move_dir = if dodge_perp_x > 0.0 { 2 } else { 0 };
+        }
+        if me.jumps_left > 0 && (dodge_perp_y < -0.15 || urgent_proj) {
+            jump = 1;
+        }
+    }
+
+    // T7–T10: Stay away from abyss edge when enemy threatens ForcePush / Wind / Maelstrom
+    if t >= 7 && enemy_force_threat {
+        let near_edge_l = sim.terrain.has_abyss_below(me.x - 90.0, me.y);
+        let near_edge_r = sim.terrain.has_abyss_below(me.x + 90.0, me.y);
+        if near_edge_l && !near_edge_r {
+            move_dir = 2;
+        } else if near_edge_r && !near_edge_l {
+            move_dir = 0;
+        }
+    }
+
+    // High ground & platform navigation on vertical/multi-platform biomes (T3+)
+    let dir_sign_pre = (move_dir as f32) - 1.0;
+    if t >= 3 && me.jumps_left > 0 {
+        let high_ground_biome = matches!(
+            sim.biome,
+            Biome::GrandMageSpire
+                | Biome::ShatteredSkyIslands
+                | Biome::FrozenGlacierCitadel
+                | Biome::ObsidianPrismSanctum
+        );
+        let plat_above_ahead = dir_sign_pre != 0.0
+            && !sim.terrain.is_solid_world(me.x, me.y - 44.0)
+            && sim.terrain.is_solid_world(me.x + dir_sign_pre * 54.0, me.y - 46.0);
+        if (high_ground_biome && plat_above_ahead && (dy < -40.0 || t >= 5))
+            || (!has_los && dy < -45.0)
+            || dy < -150.0
+        {
+            jump = 1;
+        }
+    }
+
+    // Abyss avoidance & chasm jumping (T2+: NEVER walk blindly into void!)
+    if t >= 2 {
+        if abyss_here {
+            // Currently over an abyss — steer immediately toward solid ground & jump!
+            let solid_l = !abyss_left || !abyss_far_left;
+            let solid_r = !abyss_right || !abyss_far_right;
+            if solid_l && !solid_r {
+                move_dir = 0;
+            } else if solid_r && !solid_l {
+                move_dir = 2;
+            } else {
+                move_dir = if WORLD_W * 0.5 >= me.x { 2 } else { 0 };
+            }
+            if me.jumps_left > 0 {
+                jump = 1;
+            }
+        } else {
+            if move_dir == 0 && abyss_left {
+                // Jump across narrow chasm only if solid ground exists on the other side and we want to cross
+                if t >= 3 && !abyss_far_left && dx < -40.0 && me.jumps_left > 0 && me.grounded {
+                    jump = 1;
+                } else {
+                    move_dir = if !abyss_right { 2 } else { 1 };
+                }
+            } else if move_dir == 2 && abyss_right {
+                if t >= 3 && !abyss_far_right && dx > 40.0 && me.jumps_left > 0 && me.grounded {
+                    jump = 1;
+                } else {
+                    move_dir = if !abyss_left { 0 } else { 1 };
+                }
+            }
+        }
+    }
+
+    let dir_sign = (move_dir as f32) - 1.0;
+    let wall_ahead = dir_sign != 0.0 && sim.terrain.is_solid_world(me.x + dir_sign * 34.0, me.y);
+    if wall_ahead && me.jumps_left > 0 {
+        jump = 1;
+    }
+
+    // Stuck Detection & Recovery (T3+: 0.6s..1.2s threshold depending on tier)
+    let wall_left = sim.terrain.is_solid_world(me.x - 28.0, me.y);
+    let wall_right = sim.terrain.is_solid_world(me.x + 28.0, me.y);
+    let trapped_in_pit = wall_left && wall_right && me.grounded;
+    let stuck_thresh = (1.20 - (t.saturating_sub(3) as f32) * 0.085).clamp(0.60, 1.20);
+    let is_stuck = t >= 3 && (me.stuck_timer >= stuck_thresh || (trapped_in_pit && me.stuck_timer >= stuck_thresh * 0.55));
+    if is_stuck && me.jumps_left > 0 {
+        jump = 1;
+    }
+
+    // 5. Aim vector & Spellcraft Capabilities
+    let mut aim_dx = (dx / crate::sim::CURSOR_MAX_RADIUS).clamp(-1.0, 1.0);
+    let mut aim_dy = (dy / crate::sim::CURSOR_MAX_RADIUS).clamp(-1.0, 1.0);
+    let tier_max_len = sim.max_live_buffer_len.min(tier.max_runes());
+
+    // T7–T10: Instant POP (action 87) on mana deadlock after Overcharge fades!
+    let est_cost = me.rune_buf.estimated_mana();
+    if t >= 7 && !me.rune_buf.runes.is_empty() && est_cost > me.max_mana() && mask[crate::runes::RUNE_ACTION_POP as usize] {
         return SingleHandAction {
             aim_dx,
             aim_dy,
             move_dir,
             jump,
-            rune_act: 2, // Instant CLEAR!
+            rune_act: crate::runes::RUNE_ACTION_POP,
             is_live_rune_act: true,
         };
     }
 
-    let can_shield = me.statuses.shield_hp <= 10.0 && me.statuses.shield_cd <= 0.0;
+    // Helper: pick safe Warp aim upward & toward center (never over abyss)
+    let compute_safe_warp_aim = |prefer_x: f32, prefer_y: f32| -> (f32, f32) {
+        let mut wx = if prefer_x.abs() > 0.15 {
+            prefer_x.clamp(-0.65, 0.65)
+        } else if me.x > WORLD_W * 0.5 {
+            -0.45
+        } else {
+            0.45
+        };
+        let wy = prefer_y.clamp(-0.68, -0.25);
+        let cand_x = (me.x + wx * crate::sim::CURSOR_MAX_RADIUS).clamp(120.0, WORLD_W - 120.0);
+        let cand_y = (me.y + wy * crate::sim::CURSOR_MAX_RADIUS).clamp(100.0, crate::sim::WORLD_H - 180.0);
+        if sim.terrain.has_abyss_below(cand_x, cand_y) {
+            wx = ((WORLD_W * 0.5 - me.x) / crate::sim::CURSOR_MAX_RADIUS).clamp(-0.60, 0.60);
+        }
+        (wx, wy)
+    };
+
+    // Cooldowns & status flags
+    let hp_frac = me.hp / me.max_hp();
+    let can_shield = me.statuses.shield_hp <= 12.0 && me.statuses.shield_cd <= 0.0;
     let can_heal = me.heal_cd <= 0.0 && me.hp < me.max_hp() - 10.0;
     let can_reflect = me.statuses.reflect_timer <= 0.05 && me.statuses.reflect_cd <= 0.0;
     let can_cleanse = me.statuses.cleanse_cd <= 0.0 && me.statuses.has_any_debuff();
@@ -553,6 +872,7 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
     let can_stasis = me.statuses.stasis_cd <= 0.0;
     let can_jinx = me.statuses.jinx_cd <= 0.0;
     let can_decoy = me.statuses.decoy_cd <= 0.0 && !sim.decoys.iter().any(|d| d.owner == mage_id);
+    let can_anchor = me.statuses.anchor_cd <= 0.0;
     let can_levitator = me.statuses.levitator_cd <= 0.0;
     let can_multiply = me.statuses.multiply_cd <= 0.0;
     let can_obelisk = me.statuses.obelisk_cd <= 0.0 && !sim.obelisks.iter().any(|o| o.owner == mage_id && o.hp > 0.0);
@@ -572,121 +892,260 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
     let can_solidify = me.statuses.solidify_cd <= 0.0;
     let rewind_hp_gain = (me.rewind_sample_ago(149).hp - me.hp).max(0.0) * 0.65;
 
-    let enemy_barrier_nearby = sim.zones.iter().any(|z| {
-        z.owner != mage_id && (z.is_barrier || z.is_leyline) && (z.x - me.x).powi(2) + (z.y - me.y).powi(2) < 420.0 * 420.0
-    });
     let own_prism = sim.prisms.iter().find(|p| p.owner == mage_id).map(|p| (p.x, p.y));
+    let phase = ((sim.tick / 90) + (mage_id as u64)) % 16;
 
-    let recipe: Option<&[Rune]> = if can_cleanse {
+    // Nearby loose matter / chunks for elemental manipulators (T5+)
+    let mut near_water = 0usize;
+    let mut near_matter = 0usize;
+    if t >= 5 {
+        let pcnt = sim.fields.particle_count();
+        let step = if pcnt > 120 { 2 } else { 1 };
+        let mut i = 0;
+        while i < pcnt {
+            let d2 = (sim.fields.px[i] - me.x).powi(2) + (sim.fields.py[i] - me.y).powi(2);
+            if d2 < 210.0 * 210.0 {
+                near_matter += step;
+                if sim.fields.pkind[i] == crate::sim::ParticleKind::Water {
+                    near_water += step;
+                }
+            }
+            i += step;
+        }
+    }
+    let near_chunks = if t >= 5 {
+        sim.boulders.iter().filter(|b| (b.x - me.x).powi(2) + (b.y - me.y).powi(2) < 220.0 * 220.0).count()
+    } else {
+        0
+    };
+
+    // --- T1 (Novice, MaxRunes 4): simple 2-4 rune Bolt/Orb/Fire/Ice, slow pace ---
+    if t == 1 {
+        let recipe: Option<&[Rune]> = if !has_los {
+            if dist < 460.0 && me.mana > 25.0 {
+                Some(&[Rune::Bolt, Rune::Shatter])
+            } else {
+                None
+            }
+        } else if (sim.tick / 6 + mage_id as u64) % 3 == 0 {
+            None
+        } else if phase % 4 == 0 {
+            Some(&[Rune::Bolt, Rune::Fire])
+        } else if phase % 4 == 1 {
+            Some(&[Rune::Bolt, Rune::Ice])
+        } else if phase % 4 == 2 {
+            Some(&[Rune::Orb, Rune::Fire])
+        } else if tier_max_len >= 3 {
+            Some(&[Rune::Bolt, Rune::Accelerate, Rune::Ice])
+        } else {
+            Some(&[Rune::Bolt, Rune::Lightning])
+        };
+        let rune_act = recipe.map_or(0, |rec| step_live_recipe_masked(&me.rune_buf, mask, rec, false));
+        return SingleHandAction { aim_dx, aim_dy, move_dir, jump, rune_act, is_live_rune_act: true };
+    }
+
+    // --- T2 (Apprentice, MaxRunes 6): basic Shield/Heal (<60% HP), simple Water+Lightning / Oil+Fire ---
+    if t == 2 {
+        let recipe: Option<&[Rune]> = if can_heal && hp_frac < 0.60 && !in_hazard && me.mana > 16.0 {
+            Some(&[Rune::SelfCast, Rune::Heal])
+        } else if can_shield && hp_frac < 0.70 && me.mana > 42.0 {
+            Some(&[Rune::SelfCast, Rune::Shield])
+        } else if !has_los {
+            if dist < 500.0 && me.mana > 25.0 {
+                Some(&[Rune::Bolt, Rune::Shatter])
+            } else {
+                None
+            }
+        } else if (sim.tick / 10 + mage_id as u64) % 7 == 0 {
+            None
+        } else if enemy_oiled {
+            Some(&[Rune::Bolt, Rune::Fire])
+        } else if enemy_wet {
+            Some(&[Rune::Bolt, Rune::Lightning])
+        } else if phase % 4 == 0 && tier_max_len >= 3 {
+            Some(&[Rune::Bolt, Rune::Water, Rune::Lightning])
+        } else if phase % 4 == 1 && tier_max_len >= 3 {
+            Some(&[Rune::Bolt, Rune::Oil, Rune::Fire])
+        } else if phase % 4 == 2 {
+            Some(&[Rune::Orb, Rune::Ice])
+        } else {
+            Some(&[Rune::Bolt, Rune::Fire])
+        };
+        let rune_act = recipe.map_or(0, |rec| step_live_recipe_masked(&me.rune_buf, mask, rec, false));
+        return SingleHandAction { aim_dx, aim_dy, move_dir, jump, rune_act, is_live_rune_act: true };
+    }
+
+    // --- T3+ Stuck Recovery (Warp / SpiritWalk / Portal / Quake / Shatter / ForcePush) ---
+    if is_stuck {
+        let (wx, wy) = compute_safe_warp_aim((WORLD_W * 0.5 - me.x).signum() * 0.45, -0.58);
+        let stuck_recipe: Option<&[Rune]> = if me.mana > 22.0 {
+            aim_dx = wx;
+            aim_dy = wy;
+            Some(&[Rune::SelfCast, Rune::Warp])
+        } else if t >= 7 && can_spirit_walk && me.mana > 24.0 {
+            Some(&[Rune::SelfCast, Rune::SpiritWalk])
+        } else if t >= 6 && can_portal && me.mana > 30.0 {
+            aim_dx = wx;
+            aim_dy = wy;
+            Some(&[Rune::SelfCast, Rune::Portal])
+        } else if me.mana > 20.0 {
+            Some(&[Rune::Bolt, Rune::Quake])
+        } else if me.mana > 15.0 {
+            Some(&[Rune::Bolt, Rune::Shatter])
+        } else {
+            None
+        };
+        if let Some(rec) = stuck_recipe {
+            let act = step_live_recipe_masked(&me.rune_buf, mask, rec, true);
+            return SingleHandAction { aim_dx, aim_dy, move_dir, jump, rune_act: act, is_live_rune_act: true };
+        }
+    }
+
+    // --- Urgent Counter-Spell & Defense Selection (scales cleanly from T3 to T10 Sovereign) ---
+    let mut urgent_switch = false;
+    let recipe: Option<&[Rune]> = if t == 10 && hp_frac < 0.35 && (can_rewind || can_stasis || can_spirit_walk || can_heal || can_shield) {
+        // T10 Rule 5: Fatal burst / critical low HP (<35%) -> Rewind / Stasis / SpiritWalk + Heal + Shield
+        urgent_switch = true;
+        if can_rewind && rewind_hp_gain >= 22.0 && me.mana > 26.0 {
+            Some(&[Rune::SelfCast, Rune::Rewind])
+        } else if can_stasis && (threatened || urgent_proj) && me.mana > 24.0 {
+            Some(&[Rune::SelfCast, Rune::Stasis])
+        } else if can_spirit_walk && (threatened || in_hazard) && me.mana > 24.0 {
+            Some(&[Rune::SelfCast, Rune::SpiritWalk])
+        } else if can_heal && me.mana > 16.0 {
+            if tier_max_len >= 3 && me.mana > 28.0 && !urgent_proj {
+                Some(&[Rune::SelfCast, Rune::Heal, Rune::Duration])
+            } else {
+                Some(&[Rune::SelfCast, Rune::Heal])
+            }
+        } else if can_shield && me.mana > 38.0 {
+            Some(&[Rune::SelfCast, Rune::Shield])
+        } else {
+            None
+        }
+    } else if t >= 4 && can_cleanse && me.mana > 14.0 {
+        // T4+ / T10 Rule 4: Instant Cleanse on any debuff (Oiled, Burn, Slow/Chill/Freeze, Jinx, Corroded)
+        urgent_switch = t >= 7;
         Some(&[Rune::SelfCast, Rune::Cleanse])
-    } else if tier == SenseiTier::T4Grandmaster && (incoming_proj || incoming_chunk) && me.mana > 15.0 {
-        // Grandmaster redirects incoming projectiles & chunks straight back at enemy!
-        Some(&[Rune::SelfCast, Rune::Redirect])
-    } else if matches!(tier, SenseiTier::T3Master | SenseiTier::T4Grandmaster) && threatened && can_reflect {
-        Some(&[Rune::SelfCast, Rune::Reflect])
-    } else if can_dispel && (enemy_shield_active || enemy_barrier_nearby) && me.mana > 24.0 && dist < 460.0 {
-        if dist < 115.0 {
+    } else if t == 10 && me.statuses.burning > 0.0 && me.mana > 14.0 {
+        // T10 Rule 4 fallback: SelfCast + Water to extinguish fire when Cleanse is on CD
+        urgent_switch = true;
+        Some(&[Rune::SelfCast, Rune::Water])
+    } else if t >= 4 && beam_telegraphed {
+        // T4+ / T10 Rule 1: Enemy telegraphs Beam -> Counter-Beam Clash or Warp / Shield / Devour
+        urgent_switch = t >= 6;
+        if has_los && dist < 680.0 && me.mana > 34.0 && (t >= 8 || phase % 2 == 0) {
+            if tier_max_len >= 3 && me.mana > 44.0 {
+                Some(&[Rune::Beam, Rune::Amplify, Rune::Lightning])
+            } else {
+                Some(&[Rune::Beam, Rune::Fire])
+            }
+        } else if can_devour && me.mana > 24.0 {
+            Some(&[Rune::SelfCast, Rune::Devour])
+        } else if can_shield && me.mana > 38.0 {
+            Some(&[Rune::SelfCast, Rune::Shield])
+        } else if me.mana > 22.0 {
+            let (wx, wy) = compute_safe_warp_aim(beam_dodge_x * 0.55, -0.48);
+            aim_dx = wx;
+            aim_dy = wy;
+            Some(&[Rune::SelfCast, Rune::Warp])
+        } else {
+            None
+        }
+    } else if t >= 4 && (heavy_proj || ((urgent_proj || urgent_chunk) && (me.rune_buf.runes.is_empty() || hp_frac < 0.55))) {
+        // T4+ / T10 Rule 6: Heavy enemy projectile (Meteor/Orb/WorldSlash) -> Devour / Reflect / Redirect / Warp
+        urgent_switch = heavy_proj && t >= 6;
+        if can_devour && me.mana > 24.0 {
+            Some(&[Rune::SelfCast, Rune::Devour])
+        } else if can_reflect && me.mana > 18.0 {
+            Some(&[Rune::SelfCast, Rune::Reflect])
+        } else if t >= 8 && heavy_proj && me.mana > 18.0 {
+            Some(&[Rune::SelfCast, Rune::Redirect])
+        } else if t >= 6 && heavy_proj && me.mana > 26.0 {
+            let (wx, wy) = compute_safe_warp_aim(dodge_perp_x * 0.55, -0.45);
+            aim_dx = wx;
+            aim_dy = wy;
+            Some(&[Rune::SelfCast, Rune::Warp])
+        } else if can_shield && me.mana > 42.0 {
+            Some(&[Rune::SelfCast, Rune::Shield])
+        } else {
+            None
+        }
+    } else if t >= 7 && (in_vortex || (in_hazard && hp_frac < 0.65)) && me.mana > 22.0 {
+        // T7–T10: Escape BlackHole / Maelstrom / Lava via Warp or SpiritWalk
+        urgent_switch = true;
+        if can_spirit_walk && me.mana > 24.0 && in_lava_acid {
+            Some(&[Rune::SelfCast, Rune::SpiritWalk])
+        } else {
+            let (wx, wy) = compute_safe_warp_aim(if in_vortex { vortex_escape_x * 0.55 } else { 0.0 }, -0.52);
+            aim_dx = wx;
+            aim_dy = wy;
+            Some(&[Rune::SelfCast, Rune::Warp])
+        }
+    } else if t >= 4 && can_dispel && enemy_has_construct_or_buff && me.mana > 22.0 && dist < 520.0 {
+        // T4+ / T9–T10 Rule 2: Priority Dispel vs Shield / Domain / Obelisk / Golem
+        urgent_switch = t >= 9;
+        if dist < 120.0 {
             Some(&[Rune::SelfCast, Rune::Dispel])
-        } else if max_len >= 3 {
+        } else if tier_max_len >= 3 {
             Some(&[Rune::Bolt, Rune::Aoe, Rune::Dispel])
         } else {
             Some(&[Rune::Bolt, Rune::Dispel])
         }
-    } else if can_jinx && enemy_buf_len >= 4 && me.mana > 20.0 && has_los {
-        if max_len >= 3 {
+    } else if t >= 9 && enemy_shield_active && has_los && tier_max_len >= 4 && me.mana > 30.0 {
+        // T9–T10 Rule 2b: OnShieldBreak punishment combo when Dispel is on CD
+        Some(&[Rune::Bolt, Rune::OnShieldBreak, Rune::Amplify, Rune::Lightning])
+    } else if t >= 6 && can_jinx && enemy_buf_len >= (if t >= 10 { 6 } else { 4 }) && has_los && me.mana > 20.0 {
+        // T6+ / T10 Rule 3: Interrupt long enemy weave with Jinx
+        urgent_switch = t >= 9;
+        if tier_max_len >= 3 {
             Some(&[Rune::Bolt, Rune::Accelerate, Rune::Jinx])
         } else {
             Some(&[Rune::Bolt, Rune::Jinx])
         }
-    } else if matches!(tier, SenseiTier::T3Master | SenseiTier::T4Grandmaster)
-        && (in_hazard || (threatened && me.hp < MAGE_MAX_HP * 0.45))
-        && me.mana > 22.0
-    {
-        aim_dx = if me.x > WORLD_W * 0.5 { -0.45 } else { 0.45 };
-        aim_dy = -0.38;
-        Some(&[Rune::SelfCast, Rune::Warp])
-    } else if matches!(tier, SenseiTier::T3Master | SenseiTier::T4Grandmaster)
-        && can_devour
-        && (incoming_proj || incoming_chunk)
-        && me.mana > 24.0
-    {
-        Some(&[Rune::SelfCast, Rune::Devour])
-    } else if matches!(tier, SenseiTier::T3Master | SenseiTier::T4Grandmaster)
-        && can_rewind
-        && rewind_hp_gain >= 32.0
-        && me.hp < me.max_hp() * 0.58
-        && me.mana > 26.0
-    {
+    } else if t >= 7 && can_rewind && rewind_hp_gain >= 32.0 && hp_frac < 0.58 && me.mana > 26.0 {
         Some(&[Rune::SelfCast, Rune::Rewind])
-    } else if matches!(tier, SenseiTier::T3Master | SenseiTier::T4Grandmaster)
-        && can_spirit_walk
-        && (in_hazard || (threatened && me.hp < me.max_hp() * 0.50))
-        && me.mana > 24.0
-    {
+    } else if t >= 7 && can_spirit_walk && (in_hazard || (threatened && hp_frac < 0.48)) && me.mana > 24.0 {
         Some(&[Rune::SelfCast, Rune::SpiritWalk])
-    } else if can_architect
-        && (incoming_proj || incoming_chunk)
-        && !in_hazard
-        && me.mana > 22.0
-        && phase % 4 == 1
-    {
-        Some(&[Rune::SelfCast, Rune::Architect])
-    } else if can_heal && me.hp < me.max_hp() * 0.68 && !urgent_proj && !urgent_chunk && !in_hazard && me.mana > 16.0 {
-        if max_len >= 3 && matches!(tier, SenseiTier::T3Master | SenseiTier::T4Grandmaster) && me.mana > 26.0 {
+    } else if t >= 7 && can_stasis && dist < 320.0 && threatened && hp_frac < 0.50 && me.mana > 24.0 {
+        Some(&[Rune::SelfCast, Rune::Stasis])
+    } else if can_heal && hp_frac < (if t >= 9 { 0.72 } else { 0.68 }) && !urgent_proj && !urgent_chunk && !in_hazard && me.mana > 16.0 {
+        if tier_max_len >= 3 && t >= 4 && me.mana > 28.0 {
             Some(&[Rune::SelfCast, Rune::Heal, Rune::Duration])
         } else {
             Some(&[Rune::SelfCast, Rune::Heal])
         }
-    } else if can_decoy && threatened && me.hp < MAGE_MAX_HP * 0.65 && me.mana > 20.0 {
-        Some(&[Rune::SelfCast, Rune::Decoy])
-    } else if me.hp < MAGE_MAX_HP * 0.60 && !threatened && phase == 11 && me.mana > 16.0 {
-        Some(&[Rune::SelfCast, Rune::Smoke])
-    } else if can_shield && me.hp < MAGE_MAX_HP * 0.72 && me.mana > 42.0 {
+    } else if can_shield && hp_frac < (if t >= 9 { 0.78 } else { 0.72 }) && me.mana > 42.0 {
         Some(&[Rune::SelfCast, Rune::Shield])
-    } else if can_mana_font
-        && ((me.mana < 55.0 && me.mana >= 10.0)
-            || (matches!(tier, SenseiTier::T3Master | SenseiTier::T4Grandmaster)
-                && max_len >= 10
-                && me.mana < 110.0
-                && !threatened
-                && phase % 2 == 0))
-    {
-        if matches!(tier, SenseiTier::T3Master | SenseiTier::T4Grandmaster)
-            && !threatened
-            && dist > 260.0
-            && me.mana >= 21.0
-            && phase == 4
-        {
+    } else if t >= 8 && can_architect && (incoming_proj || incoming_chunk) && !in_hazard && me.mana > 22.0 && phase % 4 == 1 {
+        Some(&[Rune::SelfCast, Rune::Architect])
+    } else if t >= 5 && can_decoy && threatened && hp_frac < 0.62 && me.mana > 20.0 {
+        Some(&[Rune::SelfCast, Rune::Decoy])
+    } else if t >= 7 && can_mana_font && ((me.mana < 48.0 && me.mana >= 12.0) || (tier_max_len >= 12 && me.mana < 85.0 && !threatened && hp_frac > 0.65 && phase == 5)) {
+        // T7+ ManaFont Overcharge engine for 12–16 rune combos
+        if !threatened && dist > 260.0 && me.mana >= 21.0 && phase == 6 {
             aim_dx = (me.x - tx).signum() * 0.15;
             aim_dy = 0.0;
             Some(&[Rune::Zone, Rune::ManaFont])
-        } else if matches!(tier, SenseiTier::T3Master | SenseiTier::T4Grandmaster)
-            && max_len >= 3
-            && me.mana >= 16.0
-        {
+        } else if tier_max_len >= 3 && me.mana >= 16.0 {
             Some(&[Rune::SelfCast, Rune::Amplify, Rune::ManaFont])
         } else {
             Some(&[Rune::SelfCast, Rune::ManaFont])
         }
     } else if !has_los {
+        // Cover-breaking & indirect attacks when LOS is blocked (hold mana if >640px away!)
         if dist < 640.0 && me.mana > 26.0 {
-            if max_len >= 3 && (phase == 0 || phase == 5) && me.mana > 36.0 {
-                // Meteor barrage over walls/columns!
-                Some(&[Rune::Meteor, Rune::Aoe, Rune::Fire])
-            } else if let Some((px, py)) = own_prism {
-                // Ricochet Beam through placed Prism around cover!
+            if let Some((px, py)) = own_prism {
                 aim_dx = ((px - me.x) / crate::sim::CURSOR_MAX_RADIUS).clamp(-1.0, 1.0);
                 aim_dy = ((py - me.y) / crate::sim::CURSOR_MAX_RADIUS).clamp(-1.0, 1.0);
                 Some(&[Rune::Beam, Rune::Lightning])
-            } else if max_len >= 3 && phase == 2 && me.mana > 28.0 {
+            } else if t >= 5 && tier_max_len >= 3 && (phase == 0 || phase == 5) && me.mana > 36.0 {
+                Some(&[Rune::Meteor, Rune::Aoe, Rune::Fire])
+            } else if t >= 5 && tier_max_len >= 3 && phase == 2 && me.mana > 28.0 {
                 Some(&[Rune::Bolt, Rune::Phase, Rune::Lightning])
-            } else if matches!(tier, SenseiTier::T3Master | SenseiTier::T4Grandmaster)
-                && max_len >= 3
-                && phase % 2 == 0
-                && me.mana > 38.0
-            {
-                Some(&[Rune::Bolt, Rune::Warp, Rune::Fire])
-            } else if max_len >= 3 {
+            } else if t >= 5 && tier_max_len >= 3 && phase % 3 == 1 && me.mana > 30.0 {
+                Some(&[Rune::Bolt, Rune::Aoe, Rune::Quake])
+            } else if tier_max_len >= 3 {
                 Some(&[Rune::Bolt, Rune::Aoe, Rune::Shatter])
             } else {
                 Some(&[Rune::Bolt, Rune::Shatter])
@@ -694,142 +1153,181 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
         } else {
             None
         }
-    } else if tier == SenseiTier::T4Grandmaster
-        && max_len >= 10
-        && me.mana >= 155.0
-        && !threatened
-        && phase == 1
-    {
-        // Grandmaster Overcharge payoff: deep 10-rune multi-trigger combo!
-        Some(&[
-            Rune::Bolt,
-            Rune::Fire,
-            Rune::Wind,
-            Rune::OnHit,
-            Rune::Aoe,
-            Rune::Lightning,
-            Rune::OnExpire,
-            Rune::Zone,
-            Rune::Acid,
-            Rune::Shatter,
-        ])
-    } else if can_multiply && near_matter >= 12 && phase == 12 && me.mana > 20.0 {
-        Some(&[Rune::SelfCast, Rune::Multiply])
-    } else if (near_chunks >= 1 || near_matter >= 16) && phase == 10 && me.mana > 18.0 {
-        Some(&[Rune::SelfCast, Rune::Pulverize])
-    } else if tier == SenseiTier::T4Grandmaster && near_water >= 6 && max_len >= 4 && me.mana > 26.0 {
-        // Grandmaster: Water -> Gather -> Transmute (IceShard) -> Hurl at enemy!
-        Some(&[Rune::SelfCast, Rune::Gather, Rune::Transmute, Rune::Hurl])
-    } else if matches!(tier, SenseiTier::T3Master | SenseiTier::T4Grandmaster)
-        && (near_matter >= 8 || near_chunks >= 1)
-        && (phase == 1 || phase == 4)
-        && me.mana > 18.0
-    {
-        if max_len >= 3 {
-            Some(&[Rune::SelfCast, Rune::Gather, Rune::Hurl])
+    } else if t >= 6 && enemy_near_abyss && dist < 520.0 && me.mana > 26.0 {
+        // T6+ / T10 Rule 7a: Void KO push when enemy is near an abyss!
+        if dist < 190.0 {
+            Some(&[Rune::Nova, Rune::ForcePush])
+        } else if t >= 8 && can_maelstrom && me.mana > 36.0 && phase % 3 == 0 {
+            Some(&[Rune::Zone, Rune::Wind, Rune::Maelstrom])
+        } else if tier_max_len >= 4 && me.mana > 34.0 && phase % 2 == 0 {
+            Some(&[Rune::Bolt, Rune::Amplify, Rune::Wind, Rune::ForcePush])
+        } else if tier_max_len >= 3 {
+            Some(&[Rune::Bolt, Rune::Amplify, Rune::ForcePush])
         } else {
-            Some(&[Rune::SelfCast, Rune::Hurl])
+            Some(&[Rune::Bolt, Rune::ForcePush])
         }
-    } else if matches!(tier, SenseiTier::T3Master | SenseiTier::T4Grandmaster)
-        && me.mana < 32.0
-        && me.mana > 16.0
-        && max_len >= 3
-    {
-        // Low mana? Rip a chunk from the floor and Hurl it for ~20 MP!
-        Some(&[Rune::SelfCast, Rune::Gather, Rune::Hurl])
-    } else if enemy_oiled && me.mana > 20.0 {
-        // Ignites oiled puddle for chain detonation!
+    } else if t >= 5 && enemy_on_ice && sim.biome == Biome::FrozenGlacierCitadel && me.mana > 24.0 {
+        // T5+ / T10 Rule 7b: Melt ice bridge beneath enemy on Frozen Glacier Citadel!
+        aim_dy = (aim_dy + 0.08).clamp(-1.0, 1.0);
+        if tier_max_len >= 3 && me.mana > 36.0 && phase % 2 == 0 {
+            Some(&[Rune::Meteor, Rune::Aoe, Rune::Fire])
+        } else if tier_max_len >= 3 && me.mana > 30.0 {
+            Some(&[Rune::Zone, Rune::Fire, Rune::Shatter])
+        } else {
+            Some(&[Rune::Bolt, Rune::Fire])
+        }
+    } else if enemy_oiled && me.mana > 18.0 {
         Some(&[Rune::Bolt, Rune::Fire])
-    } else if enemy_wet {
-        if max_len >= 3 {
+    } else if enemy_wet && me.mana > 20.0 {
+        if tier_max_len >= 3 {
             Some(&[Rune::Beam, Rune::Amplify, Rune::Lightning])
         } else {
             Some(&[Rune::Bolt, Rune::Lightning])
         }
-    } else if dist < 210.0 && me.mana > 28.0 && phase == 5 {
-        if max_len >= 3 && (sim.tick % 2 == 0) {
-            Some(&[Rune::Nova, Rune::ForcePush])
+    } else if enemy_frozen && t >= 5 && me.mana > 22.0 {
+        if tier_max_len >= 3 {
+            Some(&[Rune::Bolt, Rune::Amplify, Rune::Shatter])
         } else {
-            Some(&[Rune::Bolt, Rune::Amplify, Rune::ForcePush])
+            Some(&[Rune::Bolt, Rune::Shatter])
         }
-    } else if can_stasis && dist < 320.0 && threatened && phase == 6 && me.mana > 24.0 {
-        Some(&[Rune::SelfCast, Rune::Stasis])
-    } else if can_levitator && dist < 340.0 && phase == 9 && me.mana > 22.0 {
-        Some(&[Rune::SelfCast, Rune::Levitator])
-    } else if me.hp < MAGE_MAX_HP * 0.55 {
-        if max_len >= 3 {
-            Some(&[Rune::Bolt, Rune::Homing, Rune::Siphon])
+    } else if t >= 7 && tier_max_len >= 12 && me.mana >= 158.0 && !threatened && phase % 4 == 1 {
+        // T7–T10 Overcharge 12–16 rune Mythic Payoff Combos!
+        if t >= 9 && tier_max_len >= 14 && me.mana >= 180.0 {
+            Some(&[
+                Rune::Bolt,
+                Rune::Accelerate,
+                Rune::Fire,
+                Rune::Wind,
+                Rune::OnHit,
+                Rune::Aoe,
+                Rune::Lightning,
+                Rune::Chain,
+                Rune::Ice,
+                Rune::OnExpire,
+                Rune::Zone,
+                Rune::Acid,
+                Rune::GravityWell,
+                Rune::Shatter,
+            ])
         } else {
-            Some(&[Rune::Bolt, Rune::Siphon])
+            Some(&[
+                Rune::Bolt,
+                Rune::Fire,
+                Rune::Wind,
+                Rune::OnHit,
+                Rune::Aoe,
+                Rune::Lightning,
+                Rune::OnExpire,
+                Rune::Zone,
+                Rune::Acid,
+                Rune::GravityWell,
+                Rune::Shatter,
+                Rune::ForcePush,
+            ])
         }
-    } else if tier == SenseiTier::T4Grandmaster && can_chrono_haste && max_len >= 5 && me.mana > 55.0 && phase == 0 {
+    } else if t >= 8 && can_world_slash && dist < 410.0 && me.mana > 34.0 && phase % 5 == 0 {
+        Some(&[Rune::SelfCast, Rune::WorldSlash])
+    } else if t >= 8 && can_black_hole && dist < 480.0 && me.mana > 46.0 && phase == 2 {
+        Some(&[Rune::Zone, Rune::BlackHole])
+    } else if t >= 8 && can_astral_echo && tier_max_len >= 3 && me.mana > 40.0 && phase == 3 {
+        Some(&[Rune::Bolt, Rune::AstralEcho, Rune::Fire])
+    } else if t >= 8 && can_chrono_haste && me.mana > 72.0 && phase == 1 {
         Some(&[Rune::SelfCast, Rune::ChronoHaste])
-    } else if matches!(tier, SenseiTier::T3Master | SenseiTier::T4Grandmaster) && can_domain && me.mana > 42.0 && dist < 380.0 && phase == 1 {
-        if max_len >= 3 {
+    } else if t >= 8 && can_domain && me.mana > 68.0 && dist < 380.0 && phase == 4 {
+        if tier_max_len >= 3 {
             Some(&[Rune::SelfCast, Rune::Lightning, Rune::Domain])
         } else {
             Some(&[Rune::SelfCast, Rune::Domain])
         }
-    } else if matches!(tier, SenseiTier::T3Master | SenseiTier::T4Grandmaster) && can_world_slash && dist < 410.0 && me.mana > 32.0 && phase == 2 {
-        Some(&[Rune::SelfCast, Rune::WorldSlash])
-    } else if matches!(tier, SenseiTier::T3Master | SenseiTier::T4Grandmaster) && can_black_hole && dist < 480.0 && me.mana > 38.0 && phase == 3 {
-        Some(&[Rune::Zone, Rune::BlackHole])
-    } else if can_golem && me.mana > 34.0 && phase == 4 {
+    } else if t >= 8 && can_golem && me.mana > 62.0 && phase == 6 {
         Some(&[Rune::SelfCast, Rune::Golem])
-    } else if can_obelisk && max_len >= 3 && me.mana > 36.0 && phase == 5 {
+    } else if t >= 8 && can_obelisk && tier_max_len >= 3 && me.mana > 62.0 && phase == 8 {
         Some(&[Rune::Obelisk, Rune::Lightning, Rune::Ice])
-    } else if matches!(tier, SenseiTier::T3Master | SenseiTier::T4Grandmaster) && can_maelstrom && me.mana > 34.0 && phase == 6 {
-        if max_len >= 3 {
+    } else if t >= 8 && can_maelstrom && me.mana > 52.0 && phase == 9 {
+        if tier_max_len >= 3 {
             Some(&[Rune::Zone, Rune::Fire, Rune::Maelstrom])
         } else {
             Some(&[Rune::Zone, Rune::Maelstrom])
         }
-    } else if can_portal && dist > 260.0 && me.mana > 30.0 && phase == 8 {
-        Some(&[Rune::SelfCast, Rune::Portal])
-    } else if can_mimic && me.mana > 26.0 && phase == 9 {
+    } else if t >= 8 && can_mimic && me.mana > 44.0 && phase == 11 {
         Some(&[Rune::SelfCast, Rune::Mimic])
-    } else if can_solidify && (near_matter >= 8 || incoming_proj) && me.mana > 24.0 && phase == 10 {
+    } else if t >= 8 && can_solidify && near_matter >= 12 && me.mana > 48.0 && phase == 12 {
         Some(&[Rune::SelfCast, Rune::Solidify])
-    } else if can_astral_echo && max_len >= 3 && me.mana > 34.0 && phase == 11 {
-        Some(&[Rune::Bolt, Rune::AstralEcho, Rune::Fire])
-    } else if max_len >= 5 && phase == 7 && me.mana > 42.0 {
-        // Sticky walking bomb!
-        Some(&[Rune::Bolt, Rune::Sticky, Rune::Fire, Rune::Delay, Rune::Shatter])
-    } else if max_len >= 3 && phase == 8 && me.mana > 30.0 {
-        // Tether conducts Lightning along rope!
-        Some(&[Rune::Tether, Rune::Lightning])
-    } else if max_len >= 3 && phase == 13 && me.mana > 30.0 {
-        Some(&[Rune::Bolt, Rune::Oil, Rune::Fire])
-    } else if max_len >= 3 && phase == 6 && me.mana > 28.0 {
-        Some(&[Rune::Boomerang, Rune::Ice])
-    } else if max_len >= 3 && phase == 9 && me.mana > 28.0 {
-        Some(&[Rune::Bolt, Rune::Quake])
-    } else if max_len >= 3 && phase == 11 && me.mana > 28.0 {
-        Some(&[Rune::Zone, Rune::FrostSpike])
-    } else if own_prism.is_some() && phase == 10 && me.mana > 26.0 {
+    } else if t >= 6 && can_portal && dist > 380.0 && me.mana > 65.0 && phase == 13 {
+        Some(&[Rune::SelfCast, Rune::Portal])
+    } else if t >= 6 && can_anchor && hp_frac > 0.78 && me.mana > 65.0 && phase == 14 {
+        Some(&[Rune::SelfCast, Rune::Anchor])
+    } else if t >= 6 && dist > 360.0 && me.mana > 30.0 && phase == 15 && enemy_near_abyss {
+        Some(&[Rune::Bolt, Rune::Swap])
+    } else if t >= 5 && sim.biome == Biome::ObsidianPrismSanctum && own_prism.is_none() && me.mana > 30.0 && phase % 5 == 0 {
+        aim_dy = (aim_dy - 0.16).clamp(-1.0, 1.0);
+        Some(&[Rune::Prism, Rune::Lightning])
+    } else if t >= 5 && sim.biome == Biome::ObsidianPrismSanctum && me.mana > 28.0 && phase % 5 == 2 && tier_max_len >= 3 {
+        Some(&[Rune::Bolt, Rune::Magnet, Rune::Lightning])
+    } else if t >= 5 && own_prism.is_some() && phase % 4 == 3 && me.mana > 26.0 {
         let (px, py) = own_prism.unwrap();
         aim_dx = ((px - me.x) / crate::sim::CURSOR_MAX_RADIUS).clamp(-1.0, 1.0);
         aim_dy = ((py - me.y) / crate::sim::CURSOR_MAX_RADIUS).clamp(-1.0, 1.0);
         Some(&[Rune::Beam, Rune::Lightning])
-    } else if own_prism.is_none() && phase == 12 && me.mana > 30.0 && dist > 260.0 {
-        aim_dy = (aim_dy - 0.18).clamp(-1.0, 1.0);
-        Some(&[Rune::Prism, Rune::Fire])
-    } else if max_len >= 3 && phase == 0 {
-        Some(&[Rune::Bolt, Rune::Fire, Rune::Wind])
-    } else if max_len >= 3 && phase == 2 {
-        Some(&[Rune::Bolt, Rune::Earth, Rune::Fire])
-    } else if max_len >= 3 && phase == 3 {
-        Some(&[Rune::Bolt, Rune::Water, Rune::Ice])
-    } else if max_len >= 3 {
+    } else if t >= 5 && near_water >= 6 && tier_max_len >= 4 && me.mana > 26.0 {
+        Some(&[Rune::SelfCast, Rune::Gather, Rune::Transmute, Rune::Hurl])
+    } else if t >= 5 && can_multiply && near_matter >= 12 && phase == 13 && me.mana > 20.0 {
+        Some(&[Rune::SelfCast, Rune::Multiply])
+    } else if t >= 5 && (near_matter >= 8 || near_chunks >= 1) && phase == 14 && me.mana > 18.0 {
+        if tier_max_len >= 3 {
+            Some(&[Rune::SelfCast, Rune::Gather, Rune::Hurl])
+        } else {
+            Some(&[Rune::SelfCast, Rune::Hurl])
+        }
+    } else if t >= 5 && can_levitator && dist < 340.0 && phase == 15 && me.mana > 22.0 {
+        Some(&[Rune::SelfCast, Rune::Levitator])
+    } else if hp_frac < 0.55 && me.mana > 22.0 {
+        if tier_max_len >= 3 {
+            Some(&[Rune::Bolt, Rune::Homing, Rune::Siphon])
+        } else {
+            Some(&[Rune::Bolt, Rune::Siphon])
+        }
+    } else if t == 3 {
+        // T3 Adept signature combos: OnHit, Chain, Bounce, Split
+        if tier_max_len >= 4 && phase % 4 == 0 && me.mana > 30.0 {
+            Some(&[Rune::Bolt, Rune::Fire, Rune::OnHit, Rune::Lightning])
+        } else if tier_max_len >= 3 && phase % 4 == 1 {
+            Some(&[Rune::Bolt, Rune::Bounce, Rune::Ice])
+        } else if tier_max_len >= 3 && phase % 4 == 2 {
+            Some(&[Rune::Bolt, Rune::Split, Rune::Fire])
+        } else if tier_max_len >= 3 {
+            Some(&[Rune::Bolt, Rune::Chain, Rune::Lightning])
+        } else {
+            Some(&[Rune::Bolt, Rune::Fire])
+        }
+    } else if tier_max_len >= 5 && phase == 7 && me.mana > 40.0 {
+        Some(&[Rune::Bolt, Rune::Sticky, Rune::Fire, Rune::Delay, Rune::Shatter])
+    } else if t >= 9 && tier_max_len >= 3 && phase % 3 == 0 && me.mana > 52.0 {
+        Some(&[Rune::Beam, Rune::Amplify, Rune::Lightning])
+    } else if t >= 9 && tier_max_len >= 3 && phase % 3 == 1 && me.mana > 34.0 {
+        Some(&[Rune::Bolt, Rune::Homing, Rune::Fire])
+    } else if t >= 9 && me.mana > 22.0 {
         Some(&[Rune::Bolt, Rune::Accelerate, Rune::Lightning])
+    } else if tier_max_len >= 4 && phase % 6 == 0 && me.mana > 34.0 {
+        Some(&[Rune::Bolt, Rune::Fire, Rune::OnHit, Rune::Aoe])
+    } else if tier_max_len >= 3 && phase % 6 == 1 && me.mana > 28.0 {
+        Some(&[Rune::Bolt, Rune::Accelerate, Rune::Lightning])
+    } else if tier_max_len >= 3 && phase % 6 == 2 && me.mana > 30.0 {
+        Some(&[Rune::Bolt, Rune::Oil, Rune::Fire])
+    } else if tier_max_len >= 3 && phase % 6 == 3 && me.mana > 28.0 {
+        Some(&[Rune::Tether, Rune::Lightning])
+    } else if tier_max_len >= 3 && phase % 6 == 4 && me.mana > 28.0 {
+        Some(&[Rune::Boomerang, Rune::Ice])
+    } else if tier_max_len >= 3 {
+        Some(&[Rune::Bolt, Rune::Water, Rune::Ice])
     } else {
         Some(&[Rune::Bolt, Rune::Fire])
     };
 
-    let rune_act = match recipe {
-        Some(rec) => step_live_recipe_sim(sim, mage_id, rec),
-        None => 0,
-    };
+    let mut rune_act = recipe.map_or(0, |rec| step_live_recipe_masked(&me.rune_buf, mask, rec, urgent_switch));
+    if !mask[rune_act as usize] {
+        rune_act = 0;
+    }
 
     SingleHandAction {
         aim_dx,
@@ -841,9 +1339,9 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
     }
 }
 
-/// Default Sensei helper (T3 Master).
+/// Default Sensei helper (T5 Elementalist).
 pub fn sensei_action(sim: &SimState, mage_id: usize) -> SingleHandAction {
-    sensei_action_tier(sim, mage_id, SenseiTier::T3Master)
+    sensei_action_tier(sim, mage_id, SenseiTier::T5Elementalist)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1390,15 +1888,17 @@ impl LeagueManager {
             .iter()
             .map(|a| a.elo)
             .fold(1000.0_f32, f32::max);
-        if self.sensei_tier >= 4 || top_elo >= 1240.0 || self.ppo_updates >= 340 {
+        let tier_runes = SenseiTier::from_u8(self.sensei_tier.clamp(1, SENSEI_MAX_TIER)).max_runes();
+        let fallback_runes = if top_elo >= 1240.0 || self.ppo_updates >= 340 {
             16
-        } else if self.sensei_tier >= 3 || top_elo >= 1140.0 || self.ppo_updates >= 200 {
+        } else if top_elo >= 1140.0 || self.ppo_updates >= 200 {
             12
-        } else if self.sensei_tier >= 2 || top_elo >= 1050.0 || self.ppo_updates >= 90 {
+        } else if top_elo >= 1050.0 || self.ppo_updates >= 90 {
             8
         } else {
             4
-        }
+        };
+        tier_runes.max(fallback_runes)
     }
 
     pub fn top_agent_index(&self) -> usize {
@@ -1624,17 +2124,17 @@ impl LeagueManager {
     pub fn evaluate_vs_sensei(&mut self, matches: usize) -> f32 {
         self.evaluate_vs_sensei_split(matches).0
     }
-    /// Deterministic 40-Match Gauntlet Eval Suite: 10 matches per tier (T1, T2, T3, T4; 5L + 5R across all 5 biomes).
+    /// Deterministic 50-Match Gauntlet Eval Suite: 5 matches per tier (T1..=T10; 25L + 25R across all 7 biomes).
     pub fn evaluate_policy_30_matches(
         policy: &SpatialGRUActorCritic,
         max_runes: usize,
         elo: f32,
     ) -> EvalReport {
-        let mut tasks: Vec<(usize, SenseiTier, Biome, bool)> = Vec::with_capacity(40);
+        let mut tasks: Vec<(usize, SenseiTier, Biome, bool)> = Vec::with_capacity(50);
         for (ti, &tier) in SenseiTier::ALL.iter().enumerate() {
-            for m in 0..10 {
-                let idx = ti * 10 + m;
-                tasks.push((idx, tier, Biome::ALL[m % Biome::ALL.len()], m >= 5));
+            for m in 0..5 {
+                let idx = ti * 5 + m;
+                tasks.push((idx, tier, Biome::ALL[idx % Biome::ALL.len()], idx % 2 == 1));
             }
         }
 
@@ -1769,23 +2269,23 @@ impl LeagueManager {
             .collect();
 
         let (mut l_w, mut r_w) = (0usize, 0usize);
-        let mut tier_wins = [0usize; 4];
+        let mut tier_wins = [0usize; 10];
         let (mut dmg_dealt, mut dmg_taken) = (0.0_f32, 0.0_f32);
         let mut rune_totals = [0u32; Rune::COUNT];
         let mut ag_rune_totals = [0u32; Rune::COUNT];
         let (mut slen, mut scasts) = (0u64, 0u64);
-        let mut wait_by_t = [0u32; 4];
-        let mut clear_by_t = [0u32; 4];
-        let mut cast_off_by_t = [0u32; 4];
-        let mut ang_sum_by_t = [0.0_f32; 4];
-        let mut ang_cnt_by_t = [0u32; 4];
-        let mut ocast_by_t = [0u32; 4];
-        let mut ohit_by_t = [0u32; 4];
-        let mut warp_by_t = [0u32; 4];
-        let mut manip_by_t = [0u32; 4];
+        let mut wait_by_t = [0u32; 10];
+        let mut clear_by_t = [0u32; 10];
+        let mut cast_off_by_t = [0u32; 10];
+        let mut ang_sum_by_t = [0.0_f32; 10];
+        let mut ang_cnt_by_t = [0u32; 10];
+        let mut ocast_by_t = [0u32; 10];
+        let mut ohit_by_t = [0u32; 10];
+        let mut warp_by_t = [0u32; 10];
+        let mut manip_by_t = [0u32; 10];
 
         for r in results {
-            let ti = r.ti;
+            let ti = r.ti.min(9);
             if r.won {
                 tier_wins[ti] += 1;
                 if r.is_r { r_w += 1; } else { l_w += 1; }
@@ -1810,9 +2310,9 @@ impl LeagueManager {
         }
         let mk_tel = |ti: usize| -> TierTelemetry {
             TierTelemetry {
-                wait_per_match: wait_by_t[ti] as f32 / 10.0,
-                clear_per_match: clear_by_t[ti] as f32 / 10.0,
-                cast_off_per_match: cast_off_by_t[ti] as f32 / 10.0,
+                wait_per_match: wait_by_t[ti] as f32 / 5.0,
+                clear_per_match: clear_by_t[ti] as f32 / 5.0,
+                cast_off_per_match: cast_off_by_t[ti] as f32 / 5.0,
                 mean_ang_err_deg: if ang_cnt_by_t[ti] > 0 { ang_sum_by_t[ti] / ang_cnt_by_t[ti] as f32 } else { 0.0 },
                 hit_rate: if ocast_by_t[ti] > 0 { ohit_by_t[ti] as f32 / ocast_by_t[ti] as f32 } else { 0.0 },
                 warp_casts: warp_by_t[ti],
@@ -1838,25 +2338,24 @@ impl LeagueManager {
         };
         let (active_runes_count, rune_list) = build_top(&rune_totals);
         let (agent_active_runes_count, ag_rune_list) = build_top(&ag_rune_totals);
+        let mut tier_wrs = [0.0_f32; 10];
+        for i in 0..10 {
+            tier_wrs[i] = tier_wins[i] as f32 / 5.0;
+        }
 
         EvalReport {
-            matches: 40,
-            sensei_wr_30: (l_w + r_w) as f32 / 40.0,
-            tier_wrs: [
-                tier_wins[0] as f32 / 10.0,
-                tier_wins[1] as f32 / 10.0,
-                tier_wins[2] as f32 / 10.0,
-                tier_wins[3] as f32 / 10.0,
-            ],
-            left_wr: l_w as f32 / 20.0,
-            right_wr: r_w as f32 / 20.0,
+            matches: 50,
+            sensei_wr_50: (l_w + r_w) as f32 / 50.0,
+            tier_wrs,
+            left_wr: l_w as f32 / 25.0,
+            right_wr: r_w as f32 / 25.0,
             avg_spell_len: if scasts > 0 { slen as f32 / scasts as f32 } else { 0.0 },
             active_runes_count,
             agent_active_runes_count,
             top_10_runes: rune_list,
             agent_top_10_runes: ag_rune_list,
-            mean_damage_dealt: dmg_dealt / 40.0,
-            mean_damage_taken: dmg_taken / 40.0,
+            mean_damage_dealt: dmg_dealt / 50.0,
+            mean_damage_taken: dmg_taken / 50.0,
             elo,
             t1_tel: mk_tel(0),
             t2_tel: mk_tel(1),
@@ -2035,7 +2534,7 @@ impl LeagueManager {
                 self.generation = sp.meta.generation;
                 self.total_env_steps = sp.meta.total_env_steps;
                 self.total_sim_ticks = sp.meta.total_sim_ticks;
-                self.sensei_tier = sp.meta.sensei_tier.clamp(1, 4);
+                self.sensei_tier = sp.meta.sensei_tier.clamp(1, SENSEI_MAX_TIER);
                 self.ppo_updates = sp.meta.ppo_updates;
                 self.sensei_pretrained = sp.meta.sensei_pretrained;
                 self.active_checkpoint_name = fname;
@@ -2056,7 +2555,7 @@ impl LeagueManager {
                 self.generation = lp.meta.generation;
                 self.total_env_steps = lp.meta.total_env_steps;
                 self.total_sim_ticks = lp.meta.total_sim_ticks;
-                self.sensei_tier = lp.sensei_tier.clamp(1, 4);
+                self.sensei_tier = lp.sensei_tier.clamp(1, SENSEI_MAX_TIER);
                 self.ppo_updates = lp.meta.ppo_updates;
                 self.sensei_pretrained = lp.meta.sensei_pretrained;
                 self.elo_history = lp.elo_history;
@@ -2102,7 +2601,7 @@ impl LeagueManager {
         self.save_single_model_rfv2(
             best_idx,
             &format!("best_champion ({})", self.agents[best_idx].name),
-            &format!("Best Eval Suite champion (SenseiWR_30 {:.1}%)", wr30 * 100.0),
+            &format!("Best Eval Suite champion (SenseiWR_50 {:.1}%)", wr30 * 100.0),
             "models/best_champion.rfv2",
         )?;
         Ok(())
@@ -2157,11 +2656,16 @@ impl LeagueManager {
                         crate::rl::pool_spatial_features(&obs, &mut pooled);
                         let priv0 = compute_critic_privileged_features(&sim, 0);
                         let mask0 = compute_live_action_mask(&sim, 0);
-                        let bc_tier = match ep_idx % 4 {
-                            0 => SenseiTier::T3Master,
-                            1 | 2 => SenseiTier::T4Grandmaster,
-                            _ => SenseiTier::T2Adept,
+                        let bc_tier = match ep_idx % 8 {
+                            0 => SenseiTier::T4Battlemage,
+                            1 => SenseiTier::T5Elementalist,
+                            2 => SenseiTier::T6Tactician,
+                            3 => SenseiTier::T7Archmage,
+                            4 => SenseiTier::T8MythicWeaver,
+                            5 => SenseiTier::T9Grandmaster,
+                            _ => SenseiTier::T10Sovereign,
                         };
+                        sim.max_live_buffer_len = bc_tier.max_runes().max(max_len);
                         let act0 = sensei_action_tier(&sim, 0, bc_tier);
                         inputs[0] = act0.to_mage_input(sim.mages[0].x, sim.mages[0].y);
                         for s in 1..n_slots {
@@ -2356,11 +2860,12 @@ impl LeagueManager {
             match sensei_setting {
                 SenseiSetting::Fixed(t) => OppPool::Sensei(t),
                 SenseiSetting::Auto => {
-                    let cur_u8 = sensei_tier.clamp(1, 4);
-                    // Past-tier replay prevents catastrophic forgetting as curriculum climbs T1->T2->T3->T4
-                    let past_p = if cur_u8 >= 3 { 0.45 } else { 0.40 };
+                    let cur_u8 = sensei_tier.clamp(1, SENSEI_MAX_TIER);
+                    // Past-tier replay prevents catastrophic forgetting as curriculum climbs T1->T10
+                    let past_p = if cur_u8 >= 5 { 0.45 } else if cur_u8 >= 3 { 0.40 } else { 0.35 };
                     if cur_u8 > 1 && r.gen_bool(past_p) {
-                        OppPool::Sensei(SenseiTier::from_u8(r.gen_range(1..cur_u8)))
+                        let low = cur_u8.saturating_sub(4).max(1);
+                        OppPool::Sensei(SenseiTier::from_u8(r.gen_range(low..cur_u8)))
                     } else {
                         OppPool::Sensei(SenseiTier::from_u8(cur_u8))
                     }
@@ -3214,17 +3719,23 @@ impl LeagueManager {
                 self.best_sensei_winrate = wr_tot;
                 self.best_guard_policies[top_idx] = Some(self.agents[top_idx].policy.clone());
             }
-            let min_upd_next = match self.sensei_tier {
-                1 => 60,
-                2 => 180,
-                _ => 420,
+            let (min_upd_next, req_wr, req_side_wr) = match self.sensei_tier {
+                1 => (20, 0.65, 0.50),
+                2 => (45, 0.67, 0.55),
+                3 => (80, 0.70, 0.58),
+                4 => (120, 0.70, 0.60),
+                5 => (170, 0.72, 0.60),
+                6 => (230, 0.72, 0.62),
+                7 => (300, 0.74, 0.64),
+                8 => (380, 0.75, 0.65),
+                _ => (480, 0.76, 0.66),
             };
             if self.sensei_setting == SenseiSetting::Auto
-                && self.sensei_tier < 4
+                && self.sensei_tier < SENSEI_MAX_TIER
                 && self.ppo_updates >= min_upd_next
-                && wr_tot >= 0.75
-                && wr_l >= 0.66
-                && wr_r >= 0.66
+                && wr_tot >= req_wr
+                && wr_l >= req_side_wr
+                && wr_r >= req_side_wr
             {
                 self.sensei_tier += 1;
                 self.best_sensei_winrate = 0.0;

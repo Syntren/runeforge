@@ -71,6 +71,7 @@ pub struct UiState {
     pub selected_mode: ArenaMode,
     pub run_training_gen: bool,
     pub run_sensei_warmup: bool,
+    pub quick_sensei_tier: SenseiTier,
     pub continue_train_req: bool,
     pub start_fresh_train_req: bool,
     pub diversify_clones_req: bool,
@@ -145,6 +146,7 @@ impl Default for UiState {
             selected_mode: ArenaMode::Duel1v1, // Default startup mode: 1v1 Duel!
             run_training_gen: false,
             run_sensei_warmup: false,
+            quick_sensei_tier: SenseiTier::T10Sovereign,
             continue_train_req: false,
             start_fresh_train_req: false,
             diversify_clones_req: false,
@@ -724,6 +726,44 @@ fn draw_floating_combat_popups(ctx: &egui::Context, sim: &SimState, cam_rect_wor
     }
 }
 
+
+fn draw_sensei_world_labels(ctx: &egui::Context, sim: &SimState, cam_rect_world: [f32; 4]) {
+    let screen_rect = ctx.screen_rect();
+    if screen_rect.width() <= 1.0 || screen_rect.height() <= 1.0 {
+        return;
+    }
+    let [cx0, cy0, cw, ch] = cam_rect_world;
+    if cw <= 1.0 || ch <= 1.0 {
+        return;
+    }
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Background,
+        egui::Id::new("sensei_world_labels"),
+    ));
+    for m in &sim.mages {
+        if !m.alive || !m.is_sensei {
+            continue;
+        }
+        let nx = (m.x - cx0) / cw;
+        let ny = ((m.y - 66.0) - cy0) / ch;
+        if !(-0.05..=1.05).contains(&nx) || !(-0.05..=1.05).contains(&ny) {
+            continue;
+        }
+        let sx = screen_rect.left() + nx * screen_rect.width();
+        let sy = screen_rect.top() + ny * screen_rect.height();
+        let label = format!("SENSEI T{}", m.sensei_tier.clamp(1, 10));
+        let font = egui::FontId::proportional(13.5);
+        let gold = if m.sensei_tier >= 10 {
+            egui::Color32::from_rgb(255, 244, 175)
+        } else {
+            egui::Color32::from_rgb(255, 214, 78)
+        };
+        let shadow = egui::Color32::from_rgba_unmultiplied(10, 8, 4, 225);
+        painter.text(egui::pos2(sx + 1.2, sy + 1.2), egui::Align2::CENTER_CENTER, &label, font.clone(), shadow);
+        painter.text(egui::pos2(sx, sy), egui::Align2::CENTER_CENTER, &label, font, gold);
+    }
+}
+
 pub fn draw_ui(
     ctx: &egui::Context,
     sim: &mut SimState,
@@ -738,13 +778,14 @@ pub fn draw_ui(
     }
     if ui_state.tab == UiTab::Arena {
         draw_floating_combat_popups(ctx, sim, cam_rect_world);
+        draw_sensei_world_labels(ctx, sim, cam_rect_world);
     }
 
     // 1. Clean 2-Row Top Control Bar (zero clipping on 1280x720, 1366x768 & 1920x1080)
     egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
         // ROW 1: Navigation tabs + always-visible Save/Load buttons + Active Trainer Badge
         ui.horizontal_wrapped(|ui| {
-            ui.strong(egui::RichText::new("RuneForge v3.8.0").color(egui::Color32::from_rgb(235, 224, 255)));
+            ui.strong(egui::RichText::new("RuneForge v3.8.1").color(egui::Color32::from_rgb(235, 224, 255)));
             ui.separator();
 
             for (tab, label) in [
@@ -835,6 +876,11 @@ pub fn draw_ui(
                                         FighterController::NeuralNet(2),
                                         FighterController::NeuralNet(3),
                                     ];
+                                }
+                                ArenaMode::SenseiDojo => {
+                                    let top_idx = league.top_agent_index();
+                                    ui_state.fighter_controllers[0] = FighterController::NeuralNet(top_idx);
+                                    ui_state.fighter_controllers[1] = FighterController::SenseiTier(ui_state.quick_sensei_tier);
                                 }
                                 _ => {}
                             }
@@ -940,6 +986,29 @@ pub fn draw_ui(
             if ui.button("Sensei Warmup").clicked() {
                 ui_state.run_sensei_warmup = true;
             }
+            egui::ComboBox::from_id_salt("top_sensei_tier_combo")
+                .width(126.0)
+                .selected_text(
+                    egui::RichText::new(format!("vs {}", ui_state.quick_sensei_tier.short_label()))
+                        .color(egui::Color32::from_rgb(255, 218, 95)),
+                )
+                .show_ui(ui, |ui| {
+                    for tier in SenseiTier::ALL {
+                        let lbl = egui::RichText::new(tier.name()).color(if tier.as_u8() >= 10 {
+                            egui::Color32::from_rgb(255, 240, 165)
+                        } else {
+                            egui::Color32::from_rgb(245, 206, 92)
+                        });
+                        if ui.selectable_label(ui_state.quick_sensei_tier == tier, lbl).clicked() {
+                            ui_state.quick_sensei_tier = tier;
+                            let top_idx = league.top_agent_index();
+                            ui_state.selected_mode = ArenaMode::SenseiDojo;
+                            ui_state.fighter_controllers[0] = FighterController::NeuralNet(top_idx);
+                            ui_state.fighter_controllers[1] = FighterController::SenseiTier(tier);
+                            ui_state.reset_requested = true;
+                        }
+                    }
+                });
 
             ui.separator();
             ui.checkbox(&mut ui_state.auto_camera, "Auto-Cam");
@@ -1228,7 +1297,7 @@ fn fighter_short_label(
                 "Loaded Model".to_string()
             }
         }
-        FighterController::SenseiScript => "Sensei T3 (Master)".to_string(),
+        FighterController::SenseiScript => SenseiTier::T5Elementalist.name().to_string(),
         FighterController::SenseiTier(t) => t.name().to_string(),
         FighterController::HumanP1 => "Human [Play P1]".to_string(),
     }
@@ -1497,13 +1566,26 @@ fn draw_arena_overlay(
                             (m.color[2] * 255.0) as u8,
                         );
                         let is_followed = ui_state.follow_mage == Some(m.id);
-                        let frame = egui::Frame::group(ui.style())
+                        let card_stroke = if m.is_sensei {
+                            egui::Stroke::new(
+                                if is_followed { 2.2_f32 } else { 1.7_f32 },
+                                if m.sensei_tier >= 10 {
+                                    egui::Color32::from_rgb(255, 234, 138)
+                                } else {
+                                    egui::Color32::from_rgb(235, 192, 68)
+                                },
+                            )
+                        } else if is_followed {
+                            egui::Stroke::new(1.5_f32, egui::Color32::GOLD)
+                        } else {
+                            ui.style().visuals.widgets.noninteractive.bg_stroke
+                        };
+                        let mut frame = egui::Frame::group(ui.style())
                             .inner_margin(egui::Margin::symmetric(6.0, 4.0))
-                            .stroke(if is_followed {
-                                egui::Stroke::new(1.5_f32, egui::Color32::GOLD)
-                            } else {
-                                ui.style().visuals.widgets.noninteractive.bg_stroke
-                            });
+                            .stroke(card_stroke);
+                        if m.is_sensei {
+                            frame = frame.fill(egui::Color32::from_rgba_unmultiplied(36, 30, 16, 224));
+                        }
                         frame.show(ui, |ui| {
                             ui.spacing_mut().item_spacing.y = 2.0;
                             ui.horizontal(|ui| {
@@ -1515,7 +1597,11 @@ fn draw_arena_overlay(
                                             m.name,
                                             if m.alive { "" } else { " (KO)" }
                                         ))
-                                        .color(col)
+                                        .color(if m.is_sensei {
+                                            egui::Color32::from_rgb(255, 242, 192)
+                                        } else {
+                                            col
+                                        })
                                         .strong(),
                                     )
                                     .clicked()
@@ -1526,9 +1612,19 @@ fn draw_arena_overlay(
                                         ui_state.auto_camera = false;
                                     }
                                 }
+                                let badge_color = if m.is_sensei {
+                                    if m.sensei_tier >= 10 {
+                                        egui::Color32::from_rgb(255, 238, 155)
+                                    } else {
+                                        egui::Color32::from_rgb(245, 205, 84)
+                                    }
+                                } else {
+                                    egui::Color32::from_rgb(165, 205, 235)
+                                };
                                 ui.small(
                                     egui::RichText::new(&m.controller_label)
-                                        .color(egui::Color32::LIGHT_GRAY),
+                                        .color(badge_color)
+                                        .strong(),
                                 );
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     let focus_txt = if is_followed { "◎ Focused" } else { "◎ Focus" };

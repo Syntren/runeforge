@@ -242,6 +242,8 @@ pub struct RewardSnapshot {
     pub aim_alignment: f32,
     pub has_los: bool,
     pub clear_cd: f32,
+    pub total_pops: u32,
+    pub buf_over_max_mana: bool,
 }
 
 impl RewardSnapshot {
@@ -286,6 +288,8 @@ impl RewardSnapshot {
             aim_alignment,
             has_los,
             clear_cd: m.statuses.clear_cd,
+            total_pops: m.total_pops,
+            buf_over_max_mana: !m.rune_buf.runes.is_empty() && m.rune_buf.estimated_mana() > m.max_mana(),
         }
     }
 }
@@ -330,7 +334,16 @@ pub fn compute_step_reward(
         // Anti-stalling time pressure + anti-CLEAR-spam penalty
         r -= 0.0035;
         if curr.clear_cd > prev.clear_cd + 0.25 {
-            r -= 0.35;
+            // Deadlock amnesty: 0.0 penalty if buffer became uncastable after Overcharge expired
+            if !prev.buf_over_max_mana {
+                r -= 0.35;
+            }
+        }
+        if curr.total_pops > prev.total_pops {
+            // Soft POP penalty (-0.06), or 0.0 amnesty when trimming an Overcharge-deadlocked buffer
+            if !prev.buf_over_max_mana {
+                r -= 0.06;
+            }
         }
         if curr.has_los && curr.aim_alignment > 0.92 {
             r += 0.004;

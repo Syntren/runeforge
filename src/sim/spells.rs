@@ -455,7 +455,7 @@ impl SimState {
             return false;
         }
         if action == 2 {
-            if self.mages[mage_id].statuses.clear_cd > 0.0 {
+            if self.mages[mage_id].statuses.clear_cd > 0.0 || self.mages[mage_id].statuses.jinx_timer > 0.0 {
                 return false;
             }
             let was_len = self.mages[mage_id].rune_buf.runes.len();
@@ -463,15 +463,59 @@ impl SimState {
             self.mages[mage_id].rune_buf.clear();
             self.mages[mage_id].rune_buf.channel_cd = 0;
             self.mages[mage_id].statuses.clear_cd = 0.55;
-            if was_len >= 2 && self.record_visual_events {
-                self.clash_flashes.push(ClashFlash {
+            self.mages[mage_id].max_buf_len_since_cast = 0;
+            self.mages[mage_id].pops_since_cast = 0;
+            if was_len > 0 && self.record_visual_events {
+                self.push_vfx(crate::sim::VisualEvent::SpellClear {
+                    mage_id,
                     x: mx,
-                    y: my - 12.0,
-                    radius: 20.0,
-                    color: [0.65, 0.72, 0.95],
-                    life: 0.16,
+                    y: my,
+                    count: was_len as u8,
+                    life: 0.34,
+                    max_life: 0.34,
                 });
-                self.push_popup(mx, my - 40.0, "CANCEL", [0.72, 0.78, 0.96], 0.92);
+                if was_len >= 2 {
+                    self.clash_flashes.push(ClashFlash {
+                        x: mx,
+                        y: my - 12.0,
+                        radius: 20.0,
+                        color: [0.65, 0.72, 0.95],
+                        life: 0.16,
+                    });
+                    self.push_popup(mx, my - 40.0, "CANCEL", [0.72, 0.78, 0.96], 0.92);
+                }
+            }
+            return true;
+        }
+        if action == crate::runes::RUNE_ACTION_POP {
+            let m = &mut self.mages[mage_id];
+            if m.rune_buf.runes.is_empty() || m.pop_cd > 0.0 || m.statuses.jinx_timer > 0.0 {
+                return false;
+            }
+            let est_cost = m.rune_buf.estimated_mana();
+            let over_max_mana = est_cost > m.max_mana();
+            if m.pops_since_cast >= 4 && !over_max_mana {
+                return false;
+            }
+            let Some(popped) = m.rune_buf.runes.pop() else {
+                return false;
+            };
+            m.rune_buf.stale_timer = 0.0;
+            m.pop_cd = 0.25;
+            m.pops_since_cast = m.pops_since_cast.saturating_add(1);
+            m.total_pops = m.total_pops.saturating_add(1);
+            let (mx, my, buf_after) = (m.x, m.y, m.rune_buf.runes.len() as u8);
+            if self.record_visual_events {
+                self.push_vfx(crate::sim::VisualEvent::RunePop {
+                    mage_id,
+                    x: mx,
+                    y: my,
+                    rune: popped,
+                    buf_len_after: buf_after,
+                    color: popped.color(),
+                    life: 0.30,
+                    max_life: 0.30,
+                });
             }
             return true;
         }
@@ -481,7 +525,7 @@ impl SimState {
         {
             return false;
         }
-        if action >= 3 && (action as usize) < crate::runes::RUNE_ACTION_COUNT {
+        if action >= 3 && (action as usize) < 3 + Rune::COUNT {
             let rune = Rune::ALL[(action - 3) as usize];
             if rune == Rune::Sacrifice && self.mages[mage_id].hp <= 30.0 {
                 return false;
@@ -499,11 +543,29 @@ impl SimState {
             }
             let pushed = self.mages[mage_id].rune_buf.push_rune(rune, max_len);
             if pushed {
-                self.mages[mage_id].hand_glow = 0.65;
+                let m = &mut self.mages[mage_id];
+                m.hand_glow = 0.65;
+                let new_len = m.rune_buf.runes.len() as u8;
+                if new_len > m.max_buf_len_since_cast {
+                    m.max_buf_len_since_cast = new_len;
+                }
+                let (mx, my) = (m.x, m.y);
+                if self.record_visual_events {
+                    self.push_vfx(crate::sim::VisualEvent::RuneWeave {
+                        mage_id,
+                        x: mx,
+                        y: my,
+                        rune,
+                        buf_len: new_len,
+                        color: rune.color(),
+                        life: 0.28,
+                        max_life: 0.28,
+                    });
+                }
             }
             return pushed;
         }
-        let (compiled, formula_str, origin_x, origin_y, dir_x, dir_y, target_x, target_y) = {
+        let (mut compiled, formula_str, origin_x, origin_y, dir_x, dir_y, target_x, target_y) = {
             let m = &self.mages[mage_id];
             if m.rune_buf.runes.is_empty() || m.rune_buf.global_cd > 0.0 {
                 return false;
@@ -525,7 +587,7 @@ impl SimState {
             if comp.runes.contains(&Rune::Shield) && (m.statuses.shield_cd > 0.0 || m.statuses.shield_hp > 10.0) {
                 return false;
             }
-            if comp.runes.contains(&Rune::Heal) {
+            if crate::runes::is_pure_heal_spell(&comp.runes) {
                 let has_wounded_ally = self.mode == ArenaMode::Team2v2
                     && self
                         .mages
@@ -726,7 +788,15 @@ impl SimState {
                 m.statuses.cleanse_cd = 4.5;
             }
             if compiled.runes.contains(&Rune::Heal) {
-                m.heal_cd = 1.5;
+                if m.heal_cd <= 0.0 {
+                    m.heal_cd = 1.5;
+                    m.heal_casts = m.heal_casts.saturating_add(1);
+                } else {
+                    // Mixed spell cast while Heal is on CD: strip Heal from executing segments so other effects still fire
+                    for seg in &mut compiled.segments {
+                        seg.effects.retain(|&e| e != Rune::Heal);
+                    }
+                }
             }
             if compiled.runes.contains(&Rune::ManaFont) {
                 m.statuses.mana_font_cd = 8.5;
@@ -797,6 +867,8 @@ impl SimState {
             m.rune_buf.clear();
             m.rune_buf.global_cd = gcd;
             m.hand_glow = 1.0;
+            m.max_buf_len_since_cast = 0;
+            m.pops_since_cast = 0;
 
             if m.cast_history.len() >= 4 {
                 m.cast_history.remove(0);
@@ -815,6 +887,11 @@ impl SimState {
 
         if mage_id < 4 && !compiled.runes.contains(&Rune::Mimic) {
             self.last_cast_by_mage[mage_id] = (self.tick.max(1), compiled.runes.clone(), compiled.mana_cost);
+        }
+        if self.record_visual_events && compiled.runes.len() >= self.round_best_combo_len {
+            self.round_best_combo_len = compiled.runes.len();
+            self.round_best_combo_runes = compiled.runes.clone();
+            self.round_best_combo_mage = self.mages[mage_id].name.clone();
         }
         self.active_cast_seq = cast_seq;
         self.emit_fusion_and_execute(

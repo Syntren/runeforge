@@ -1367,7 +1367,7 @@ impl GpuState {
         );
     }
 
-    fn build_scene_instances_and_lights(&mut self, sim: &SimState) {
+    fn build_scene_instances_and_lights(&mut self, sim: &SimState, focused_mage: Option<usize>) {
         self.instances.clear();
         self.fluid_splats.clear();
         self.lights.clear();
@@ -2311,6 +2311,131 @@ impl GpuState {
                     });
                     push_light(*x0, *y0, radius * 1.4, 0.9 * frac, *color);
                 }
+                VisualEvent::RuneWeave { mage_id, x, y, rune, buf_len, color, life, max_life } => {
+                    let frac = (*life / max_life.max(0.01)).clamp(0.0, 1.0);
+                    let (mx, my, aim_a) = sim
+                        .mages
+                        .get(*mage_id)
+                        .map(|m| (m.x, m.y, m.aim_angle))
+                        .unwrap_or((*x, *y, 0.0));
+                    let is_mythic = (*rune as usize) >= 69;
+                    let slot_idx = (*buf_len as usize).saturating_sub(1);
+                    let orbit_ang = sim.time * 2.2 + (slot_idx as f32) * 0.62;
+                    let orb_r = 34.0 + (slot_idx as f32).min(15.0) * 0.9;
+                    let tx = mx + orbit_ang.cos() * orb_r;
+                    let ty = my - 10.0 + orbit_ang.sin() * orb_r * 0.72;
+                    let sx = mx + aim_a.cos() * 20.0;
+                    let sy = my - 4.0 + aim_a.sin() * 20.0;
+                    let col = if is_mythic { [0.92, 0.62, 1.0] } else { *color };
+                    // Energy spark arc from staff crystal to orbital rune slot
+                    for k in 0..4 {
+                        let t = (k as f32 + 1.0) * 0.25;
+                        let px = sx + (tx - sx) * t;
+                        let py = sy + (ty - sy) * t - (t * (1.0 - t)) * 18.0;
+                        self.instances.push(InstanceGpu {
+                            pos: [px, py],
+                            size: [7.5 * frac + 2.5, 7.5 * frac + 2.5],
+                            color_a: [col[0], col[1], col[2], 0.85 * frac],
+                            color_b: [1.0, 0.96, 0.82, frac],
+                            rot: 0.0,
+                            kind: 0,
+                            aux: 1.5,
+                            _pad: 0.0,
+                        });
+                    }
+                    // Pop-in glyph flash + 5 category sparks
+                    let flash_sz = (if is_mythic { 34.0 } else { 24.0 }) * (0.65 + (1.0 - frac) * 0.65);
+                    self.instances.push(InstanceGpu {
+                        pos: [tx, ty],
+                        size: [flash_sz, flash_sz],
+                        color_a: [col[0], col[1], col[2], 0.90 * frac],
+                        color_b: [1.0, 0.94, 0.72, frac],
+                        rot: sim.time * 3.5,
+                        kind: 13,
+                        aux: 0.0,
+                        _pad: 0.0,
+                    });
+                    for si in 0..5 {
+                        let a = (si as f32) * (std::f32::consts::TAU / 5.0) + (*buf_len as f32);
+                        let d = (1.0 - frac) * 22.0 + 4.0;
+                        self.instances.push(InstanceGpu {
+                            pos: [tx + a.cos() * d, ty + a.sin() * d],
+                            size: [5.5 * frac + 1.5, 5.5 * frac + 1.5],
+                            color_a: [col[0], col[1], col[2], 0.88 * frac],
+                            color_b: [1.0, 0.95, 0.85, frac],
+                            rot: 0.0,
+                            kind: 0,
+                            aux: 1.3,
+                            _pad: 0.0,
+                        });
+                    }
+                    push_light(tx, ty, if is_mythic { 145.0 } else { 95.0 }, 0.75 * frac, col);
+                }
+                VisualEvent::RunePop { mage_id, x, y, buf_len_after, color, life, max_life, .. } => {
+                    let frac = (*life / max_life.max(0.01)).clamp(0.0, 1.0);
+                    let (mx, my) = sim.mages.get(*mage_id).map(|m| (m.x, m.y)).unwrap_or((*x, *y));
+                    let orbit_ang = sim.time * 2.2 + (*buf_len_after as f32) * 0.62;
+                    let orb_r = 34.0 + (*buf_len_after as f32).min(15.0) * 0.9;
+                    let tx = mx + orbit_ang.cos() * orb_r;
+                    let ty = my - 10.0 + orbit_ang.sin() * orb_r * 0.72;
+                    // Contracting ripple ring
+                    let ring_sz = 12.0 + frac * 34.0;
+                    self.instances.push(InstanceGpu {
+                        pos: [tx, ty],
+                        size: [ring_sz, ring_sz],
+                        color_a: [color[0], color[1], color[2], 0.78 * frac],
+                        color_b: [0.92, 0.96, 1.0, frac],
+                        rot: -sim.time * 3.0,
+                        kind: 4,
+                        aux: 0.14,
+                        _pad: 0.0,
+                    });
+                    // 8 fading sparks scattering from popped orbital rune
+                    for si in 0..8 {
+                        let a = (si as f32) * (std::f32::consts::TAU / 8.0) + 0.35;
+                        let d = (1.0 - frac) * 28.0 + 3.0;
+                        self.instances.push(InstanceGpu {
+                            pos: [tx + a.cos() * d, ty + a.sin() * d + (1.0 - frac) * 10.0],
+                            size: [5.0 * frac + 1.5, 5.0 * frac + 1.5],
+                            color_a: [color[0] * 0.8 + 0.2, color[1] * 0.8 + 0.2, color[2] * 0.8 + 0.2, 0.80 * frac],
+                            color_b: [1.0, 1.0, 1.0, frac],
+                            rot: 0.0,
+                            kind: 0,
+                            aux: 1.2,
+                            _pad: 0.0,
+                        });
+                    }
+                }
+                VisualEvent::SpellClear { mage_id, x, y, count, life, max_life } => {
+                    let frac = (*life / max_life.max(0.01)).clamp(0.0, 1.0);
+                    let (mx, my) = sim.mages.get(*mage_id).map(|m| (m.x, m.y)).unwrap_or((*x, *y));
+                    let ring_sz = 38.0 + (1.0 - frac) * 76.0;
+                    self.instances.push(InstanceGpu {
+                        pos: [mx, my - 8.0],
+                        size: [ring_sz, ring_sz],
+                        color_a: [0.64, 0.76, 1.0, 0.72 * frac],
+                        color_b: [0.90, 0.94, 1.0, frac],
+                        rot: sim.time * 2.4,
+                        kind: 4,
+                        aux: 0.11,
+                        _pad: 0.0,
+                    });
+                    let n_sparks = ((*count as usize) * 2).clamp(6, 16);
+                    for si in 0..n_sparks {
+                        let a = (si as f32) * (std::f32::consts::TAU / n_sparks as f32);
+                        let d = 24.0 + (1.0 - frac) * 44.0;
+                        self.instances.push(InstanceGpu {
+                            pos: [mx + a.cos() * d, my - 8.0 + a.sin() * d * 0.8 + (1.0 - frac) * 14.0],
+                            size: [6.0 * frac + 1.5, 6.0 * frac + 1.5],
+                            color_a: [0.72, 0.80, 0.98, 0.75 * frac],
+                            color_b: [0.95, 0.96, 1.0, frac],
+                            rot: 0.0,
+                            kind: 0,
+                            aux: 1.0,
+                            _pad: 0.0,
+                        });
+                    }
+                }
                 VisualEvent::Popup { .. } => {}
             }
         }
@@ -2668,6 +2793,127 @@ impl GpuState {
                     _pad: 0.0,
                 });
             }
+            // v3.8.0 Clean status auras: Overcharge (golden-cyan pulse), Jinx (violet-crimson sparks), Oiled droplets
+            if m.statuses.overcharge_timer > 0.0 || m.statuses.leyline_max_bonus > 0.0 {
+                let p = 0.85 + 0.15 * (sim.time * 6.5).sin();
+                self.instances.push(InstanceGpu {
+                    pos: [m.x, m.y - 2.0],
+                    size: [72.0 * p, 72.0 * p],
+                    color_a: [0.98, 0.84, 0.34, 0.48],
+                    color_b: [0.35, 0.92, 1.0, 0.85],
+                    rot: sim.time * 2.2,
+                    kind: 4,
+                    aux: 0.08,
+                    _pad: 0.0,
+                });
+            }
+            if m.statuses.jinx_timer > 0.0 {
+                for ji in 0..3 {
+                    let a = sim.time * 5.2 + (ji as f32) * (std::f32::consts::TAU / 3.0);
+                    self.instances.push(InstanceGpu {
+                        pos: [m.x + a.cos() * 18.0, m.y - 26.0 + a.sin() * 7.0],
+                        size: [9.0, 9.0],
+                        color_a: [0.92, 0.22, 0.58, 0.90],
+                        color_b: [0.65, 0.18, 0.96, 1.0],
+                        rot: a,
+                        kind: 0,
+                        aux: 1.4,
+                        _pad: 0.0,
+                    });
+                }
+            }
+            if m.statuses.oiled > 0.0 {
+                for oi in 0..2 {
+                    let ox = if oi == 0 { -9.0 } else { 9.0 };
+                    let oy = ((sim.time * 26.0 + oi as f32 * 13.0) % 24.0) - 4.0;
+                    self.instances.push(InstanceGpu {
+                        pos: [m.x + ox, m.y + oy],
+                        size: [6.0, 8.5],
+                        color_a: [0.12, 0.08, 0.18, 0.85],
+                        color_b: [0.28, 0.14, 0.42, 0.9],
+                        rot: 0.0,
+                        kind: 0,
+                        aux: 0.8,
+                        _pad: 0.0,
+                    });
+                }
+            }
+            // Cast-buffer progress arc (len/16) & mana-readiness indicator around mage
+            if !m.rune_buf.runes.is_empty() {
+                let len = m.rune_buf.runes.len().min(crate::runes::MAX_SPELL_RUNES);
+                let est_cost = m.rune_buf.estimated_mana();
+                let ready = m.mana >= est_cost && m.rune_buf.global_cd <= 0.0 && crate::runes::compile_spell(&m.rune_buf.runes).is_ok();
+                let over_max = est_cost > m.max_mana();
+                let arc_col = if over_max {
+                    [1.0, 0.34, 0.26, 0.88]
+                } else if ready {
+                    [0.36, 0.96, 1.0, 0.88]
+                } else {
+                    [0.95, 0.80, 0.38, 0.72]
+                };
+                for seg in 0..len {
+                    let frac = (seg as f32 + 0.5) / (crate::runes::MAX_SPELL_RUNES as f32);
+                    let ang = std::f32::consts::PI * (0.15 + 0.70 * frac);
+                    let rx = m.x + ang.cos() * 34.0;
+                    let ry = m.y + 8.0 + ang.sin() * 22.0;
+                    self.instances.push(InstanceGpu {
+                        pos: [rx, ry],
+                        size: [4.8, 4.8],
+                        color_a: arc_col,
+                        color_b: [1.0, 1.0, 1.0, 0.9],
+                        rot: 0.0,
+                        kind: 0,
+                        aux: 1.2,
+                        _pad: 0.0,
+                    });
+                }
+            }
+            // Focus mode ring & soft aim line for focused_mage
+            if focused_mage == Some(m.id) {
+                let fp = 1.0 + 0.05 * (sim.time * 5.0).sin();
+                self.instances.push(InstanceGpu {
+                    pos: [m.x, m.y - 2.0],
+                    size: [104.0 * fp, 104.0 * fp],
+                    color_a: [1.0, 0.88, 0.38, 0.72],
+                    color_b: [0.45, 0.95, 1.0, 0.88],
+                    rot: -sim.time * 1.1,
+                    kind: 4,
+                    aux: 0.06,
+                    _pad: 0.0,
+                });
+                let dx = m.aim_x - m.x;
+                let dy = m.aim_y - m.y;
+                for di in 1..=6 {
+                    let t = (di as f32) / 7.0;
+                    self.instances.push(InstanceGpu {
+                        pos: [m.x + dx * t, m.y + dy * t],
+                        size: [5.5, 5.5],
+                        color_a: [1.0, 0.90, 0.45, 0.46],
+                        color_b: [0.55, 0.96, 1.0, 0.65],
+                        rot: 0.0,
+                        kind: 0,
+                        aux: 1.1,
+                        _pad: 0.0,
+                    });
+                }
+            }
+        }
+        // Soft highlight halo on active projectiles belonging to focused_mage
+        if let Some(fid) = focused_mage {
+            for p in &sim.projectiles {
+                if p.owner == fid {
+                    self.instances.push(InstanceGpu {
+                        pos: [p.x, p.y],
+                        size: [p.radius * 3.4 + 14.0, p.radius * 3.4 + 14.0],
+                        color_a: [1.0, 0.90, 0.42, 0.42],
+                        color_b: [0.50, 0.95, 1.0, 0.60],
+                        rot: sim.time * 3.0,
+                        kind: 4,
+                        aux: 0.09,
+                        _pad: 0.0,
+                    });
+                }
+            }
         }
 
         // Everything pushed above is drawn BEFORE screen-space fluid/smoke resolve!
@@ -2801,6 +3047,7 @@ struct InputState {
     lmb: bool,
     rmb: bool,
     clear_req: bool,
+    pop_req: bool,
     cursor_px: [f32; 2],
 }
 
@@ -3419,10 +3666,14 @@ impl RuneForgeApp {
             .as_ref()
             .map(|t| t.active && t.pause_timer > 0.0)
             .unwrap_or(false);
-        if !tourney_paused {
+        let step_once = self.ui_state.speed == SimSpeed::Pause && self.ui_state.step_one_frame_req;
+        if step_once {
+            self.ui_state.step_one_frame_req = false;
+            self.accum = crate::sim::FIXED_DT;
+        } else if !tourney_paused {
             self.accum += dt * speed_mul;
         }
-        let max_steps = 8;
+        let max_steps = if step_once { 1 } else { 8 };
         let mut steps = 0;
         let cam_sz_now = self.cam.view_size(aspect);
         let p1_world_x = self.cam.x + ((self.input.cursor_px[0] / win_w) - 0.5) * cam_sz_now[0];
@@ -3461,6 +3712,9 @@ impl RuneForgeApp {
                         if self.input.clear_req {
                             self.input.clear_req = false;
                             rune_action = 2;
+                        } else if self.input.pop_req {
+                            self.input.pop_req = false;
+                            rune_action = crate::runes::RUNE_ACTION_POP;
                         } else if let Some(act) = self.ui_state.p1_pending_rune_act.take() {
                             rune_action = act;
                         }
@@ -3695,6 +3949,27 @@ impl RuneForgeApp {
                         VisualEvent::PortalFlash { .. } => {
                             if sfx_active { self.audio.play(audio::SfxKind::Warp, audio_pitch); }
                         }
+                        VisualEvent::RuneWeave { buf_len, .. } => {
+                            if sfx_active {
+                                // Smooth pentatonic scale rising across buffer lengths 1..16
+                                const PENTA: [f32; 16] = [
+                                    0.80, 0.90, 1.00, 1.125, 1.25, 1.50, 1.667, 1.80,
+                                    2.00, 2.08, 2.15, 2.22, 2.28, 2.34, 2.39, 2.44,
+                                ];
+                                let idx = (*buf_len as usize).saturating_sub(1).min(15);
+                                self.audio.play_scaled(audio::SfxKind::RuneWeave, PENTA[idx] * audio_pitch, 0.52);
+                            }
+                        }
+                        VisualEvent::RunePop { .. } => {
+                            if sfx_active {
+                                self.audio.play_scaled(audio::SfxKind::RunePop, audio_pitch, 0.56);
+                            }
+                        }
+                        VisualEvent::SpellClear { .. } => {
+                            if sfx_active {
+                                self.audio.play_scaled(audio::SfxKind::SpellClear, audio_pitch, 0.58);
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -3755,7 +4030,7 @@ impl RuneForgeApp {
         };
 
         gpu.upload_terrain(&mut self.sim);
-        gpu.build_scene_instances_and_lights(&self.sim);
+        gpu.build_scene_instances_and_lights(&self.sim, self.ui_state.follow_mage);
 
         let cam_size = self.cam.view_size(aspect);
         let cam_rect_world = [
@@ -3778,6 +4053,8 @@ impl RuneForgeApp {
             Biome::SunkenFloodedTemple => 2,
             Biome::ShatteredSkyIslands => 3,
             Biome::AlchemicalVault => 4,
+            Biome::FrozenGlacierCitadel => 5,
+            Biome::ObsidianPrismSanctum => 6,
         };
         let weather_id = match self.sim.weather {
             Weather::Clear => 0,
@@ -4084,7 +4361,7 @@ impl ApplicationHandler for RuneForgeApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gpu.is_none() {
             let attrs = Window::default_attributes()
-                .with_title("RuneForge v3.7.5 — 84-Rune Mythic Expansion, Universal Void KO & Multi-Map RL")
+                .with_title("RuneForge v3.8.0 — 84-Rune Mythic Expansion, Universal Void KO & Multi-Map RL")
                 .with_inner_size(LogicalSize::new(1440.0, 860.0));
             let window = Arc::new(
                 event_loop
@@ -4145,6 +4422,16 @@ impl ApplicationHandler for RuneForgeApp {
                         KeyCode::Space => self.input.jump = pressed,
                         KeyCode::KeyR if pressed && !kev.repeat && is_p1 => {
                             self.input.clear_req = true;
+                        }
+                        KeyCode::Backspace | KeyCode::KeyX if pressed && !kev.repeat && is_p1 => {
+                            self.input.pop_req = true;
+                        }
+                        KeyCode::Escape if pressed && !kev.repeat => {
+                            self.ui_state.follow_mage = None;
+                            self.ui_state.auto_camera = true;
+                        }
+                        KeyCode::Period if pressed && !kev.repeat && self.ui_state.speed == SimSpeed::Pause => {
+                            self.ui_state.step_one_frame_req = true;
                         }
                         KeyCode::KeyC if pressed && !kev.repeat => {
                             self.ui_state.reset_cam_req = true;

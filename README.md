@@ -1,10 +1,17 @@
-# RuneForge (v3.7.4)
+# RuneForge (v3.8.0)
 
 **RuneForge** is a high-performance 2D Deep RL elemental mage combat arena built from scratch in **100% stable Rust**. Mages weave custom **2–16 rune** spells **live during combat from all 84 physical runes** in a single focused weaving buffer, aim with **direct bounded 2D cursor control**, cancel spells instantaneously with tactical `CLEAR`, pour continuous PIC/FLIP-lite fluids rendered via **Screen-Space Metaball Iso-Surfaces**, hide behind stealth `Smoke` screens, shatter platforms into **real material `TerrainChunk`s**, fight across a **4-Tier Sensei Ladder (`T1 Novice` → `T4 Grandmaster`)**, and render inside a **Dark Arcane** custom `wgpu` WGSL pipeline with ornate SDF crystal staves and 54 procedural rune glyphs.
 
 ---
 
-## Highlights (v2.0.0 – v3.7.4)
+## Highlights (v2.0.0 – v3.8.0)
+
+- **v3.8.0 `POP / Unweave`, 16-Rune Deadlock Fixes, `+4` Perception Channels (`v47`), 7 Biomes & GUI Readability (`94/94` Tests, `0` Warnings, `0` `unsafe`)**:
+  - **Live `POP / Unweave` (`RUNE_ACTION_POP = 87`, `RUNE_ACTION_COUNT = 88`) & Complete 16-Rune Deadlock Fixes**: Mages can now pop the last woven rune (`0 MP`, `0.25s` CD, max `4`/cast, `Backspace`/`X` in `Play P1`) with watermark anti-farm (`max_buf_len_since_cast`), mild `-0.06` penalty, and `0.0` deadlock amnesty + cap bypass when `Overcharge` expires (`compiled_cost > max_mana`). Fixed all 3 16-rune deadlocks: Trigger lookahead on slots 15–16, mixed `Heal` casts allowed when `heal_cd > 0` or full HP (`is_pure_heal_spell`), and un-damped `CLEAR`/`POP` in `act_eval` under mana deadlock.
+  - **`+4` Perception Channels (`v47`) & Bit-Exact `--migrate-v46`**: Expanded `CORE_SCALAR_DIM: 72 → 76` (`SCALAR_OBS_DIM = 360`, `FUSED_IN_DIM = 404`, `CRITIC_FUSED_IN_DIM = 422`) with `buf_over_max_mana`, `pop_ready`, `abyss_left` (`x - 42 px`), and `abyss_right` (`x + 42 px`), preserving exact `Left ↔ Right` symmetry (`74 ↔ 75`, `POP 87 → 87`). `--migrate-v46 <src> <dst>` migrates all 4 agents + HoF policies and `AdamW` moments with bit-exact old logits (`0..87`) and cautious `POP` bias `-1.8`.
+  - **`+2` New Biomes (`5 → 7` Maps)**: Added **Frozen Glacier Citadel** (symmetric meltable `Ice` bridges over an open abyss + Arctic Aurora 3-layer parallax) and **Obsidian Prism Sanctum** (symmetric obsidian-metal hall with vertical `Material::Metal` columns & suspended decks + Obsidian Monolith parallax), fully integrated into training, 7-biome bag tournaments, CLI telemetry, and GUI.
+  - **GUI-Only Readability & Tactile Feedback (`0%` Headless Overhead)**: Added `RuneWeave`, `RunePop`, and `SpellClear` VFX + pentatonic rising/descending procedural SFX (`SfxKind::COUNT = 25`), `◎ Focus` mode on Live Mages cards (`Esc` to exit), `+1f` frame-step button (`.` hotkey) on Pause, clean status auras (`Overcharge`, `ChronoHaste`, `Jinx`, `Oiled`, `SpiritWalk`) + `len/16` buffer progress arc, and a translucent `Round Summary` card with `draw_runic_chip` combo tiles.
+  - **Verified `v3.8.0` Performance**: `Arena_Chaos_4M = 106.96 ms` (`37,399 steps/s`), `Parallel_Rollout_Bo3 = 72.65 ms` (`27,528 steps/s`), `PPO_Update_v2 = 280.31 ms`, `43,762 agent_steps/s` active in 2-min `--train` across all 7 biomes (`13%–16%` each), `0` NaN, `94/94` tests passing.
 
 - **v3.7.4 Survivability Balance & Longer Tactical Duels (`1.7× HP`, Faster Buffed `Heal 1.5s` & Tactical `Shield 2.5s`, `100% v46` Compatible, `89/89` Tests, `0` Warnings, `0` `unsafe`)**:
   - **Higher Mage Survivability & Softer Burst Cap (`src/sim/entities.rs`, `src/sim/mod.rs`, `src/rl/obs.rs`)**: Base mage health raised `1.7×` (`250 → 425 HP`) with strict `m.max_hp()` normalization across `SpatialObservation`, Asymmetric Critic features, and GUI HP bars for seamless `v46` checkpoint compatibility. Per-cast burst compression tightened to **`0..75` 1:1, `>75` at `0.35×`, hard cap `125 HP`**; step rewards scaled proportionally (`+0.076` dealt, `-0.025` taken, `+0.016` self-heal, `+0.018` ally-heal) while preserving the strict anti-exploit inequality (`heal_reward < damage_penalty`).
@@ -17,7 +24,7 @@
   - **16-Rune Spell Mana Economy Audit (`src/runes/mod.rs`)**: Deep trigger-segment scaling (`seg 0–1: 1.00×`, `seg 2: 0.78×`, `seg 3: 0.65×`, `seg 4+: 0.55×`) keeps 2–4 rune spam casts untouched while ensuring 16-rune light/Sacrifice spells fit on base `100 MP` (`<= 95 MP` mask cap) and heavy 16-rune Mythic + `Beam` combos pass `valid_rune_mask` and cast reliably under `ManaFont` Overcharge (`160–185 MP`).
 
 - **v3.7.0 84-Rune Mythic Expansion, Upgraded Entity Vision (`v46`) & Seamless `--migrate-v45` (`83/83` Tests, `0` Warnings, `0` `unsafe`)**:
-  - **15 Physical Mythic Runes (`69 → 84` Total, `RUNE_VOCAB_SIZE = 85`, `RUNE_ACTION_COUNT = 87`)**:
+  - **15 Physical Mythic Runes (`69 → 84` Total, `RUNE_VOCAB_SIZE = 85`, `RUNE_ACTION_COUNT = 88` (`87 = POP`))**:
     - *Delivery (`+1 → 14`) & Modifier (`+1 → 15`)*: `Obelisk` (destructible 65 HP turret auto-firing segment effects every 1.0s), `AstralEcho` (ghostly afterimage replaying the segment after 1.1s with recursion lock).
     - *Elemental & Force (`+3 → 18`)*: `BlackHole` (devours terrain, `TerrainChunk`s, fluids & enemy projectiles to scale Supernova detonation), `Maelstrom` (mobile tornado dynamically mutating into Fire/Storm/Acid tornadoes), `WorldSlash` (0.35s telegraphed 420 px dimensional rift carving solid terrain & triggering `Structural Collapse`).
     - *Arcane & Sustain (`+7 → 21`)*: `Portal` (bidirectional momentum-preserving portal pair with 0.25s anti-pingpong CD), `Rewind` (150-tick zero-alloc ring buffer restoring 65% lost HP on Self or recalling enemies 2.0s back), `Mimic` (replays last enemy spell at -35% mana, masked until enemy casts), `SpiritWalk` (1.8s ethereal phase through solid terrain + exit shockwave/crater), `Domain` (340 px physics-warping field with Wind/Ice/Fire/Lightning/Arcane modes), `Devour` (110° arcane vortex absorbing threats into MP/HP + counter-pulse), `ChronoHaste` (1.55× speed, 2.0× CD & 2× faster rune weaving).
@@ -78,7 +85,7 @@
 
 ## Complete 84-Rune Specification
 
-Grammar: `[Delivery] -> [Modifiers*] -> [Effect+ | Manipulation+] -> ([Trigger] -> [Delivery? -> Modifiers* -> Effect+ | Manipulation+])*` (`2–16` runes, `RUNE_ACTION_COUNT = 87`)
+Grammar: `[Delivery] -> [Modifiers*] -> [Effect+ | Manipulation+] -> ([Trigger] -> [Delivery? -> Modifiers* -> Effect+ | Manipulation+])*` (`2–16` runes, `RUNE_ACTION_COUNT = 88` (`87 = POP`))
 
 | Category | Count | Runes |
 | :--- | :---: | :--- |

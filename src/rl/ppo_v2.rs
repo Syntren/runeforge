@@ -18,7 +18,7 @@ use std::cell::RefCell;
 use std::path::Path;
 use wide::{f32x8, CmpEq};
 
-pub const CHECKPOINT_VERSION_V2: u32 = 46; // v3.7.0: 84 Mythic runes (vocab 85, act 87), FieldEnc 10x10, +12 self-awareness scalars
+pub const CHECKPOINT_VERSION_V2: u32 = 47; // v3.8.0: POP/Unweave (act 88), +4 self-awareness scalars (72..76), 7 biomes
 pub const AUX_DIM: usize = 5; // [Δopp_x, Δopp_y, next_opp_vx, next_opp_vy, net_step_dmg_signal]
 pub const LOCAL_POOL_H: usize = 6;
 pub const LOCAL_POOL_W: usize = 8;
@@ -36,7 +36,7 @@ pub const FIELD_ENC_DIM: usize = 12; // DeepSets Max+Mean -> 24
 pub const OPP_ENC_DIM: usize = 24; // DeepSets Max+Mean -> 48
 pub const ENTITY_POOL_DIM: usize = 2 * (PROJ_ENC_DIM + FIELD_ENC_DIM + OPP_ENC_DIM); // 104
 
-pub const CORE_SCALAR_DIM: usize = 72; // scalar[0..72] (60 v45 + 12 v46 Mythic self-awareness)
+pub const CORE_SCALAR_DIM: usize = 76; // scalar[0..76] (60 v45 + 12 v46 Mythic + 4 v47 POP/Abyss sensors)
 pub const TARGET0_RAW_DIM: usize = 40; // scalar[OPP_BASE..OPP_BASE+40]
 pub const BUF_TOKEN_DIM: usize = 8;
 pub const BUF_TAIL_SLOTS: usize = 4;
@@ -3171,14 +3171,18 @@ impl SpatialGRUActorCritic {
         }
         let inv_t_ctrl = 1.0 / 0.54;
         let inv_t_rune = 1.0 / 0.64;
-        let inv_t_clear = 1.0 / 0.025;
+        let over_max_mana = obs.scalar[crate::rl::spatial::SELF_V38_BASE] > 1e-4;
+        let inv_t_clear = if over_max_mana { inv_t_ctrl } else { 1.0 / 0.025 };
+        let pop_idx = crate::runes::RUNE_ACTION_POP as usize;
         let mut lr_scaled = [0.0_f32; RUNE_ACTION_COUNT];
         for i in 0..RUNE_ACTION_COUNT {
             let gap = out.logits_rune[i] - max_rl;
-            let inv_t_i = match i {
-                0 | 1 => inv_t_ctrl,
-                2 => inv_t_clear,
-                _ => inv_t_rune,
+            let inv_t_i = if i == 0 || i == 1 || i == pop_idx {
+                inv_t_ctrl
+            } else if i == 2 {
+                inv_t_clear
+            } else {
+                inv_t_rune
             };
             lr_scaled[i] = gap * inv_t_i;
         }
@@ -4170,7 +4174,7 @@ impl SpatialGRUActorCritic {
                         if ent_w_rune_s != 0.0 {
                             add_conditional_entropy_grad(&p_rune, &tr.mask.rune, 0, Some(2), ent_w_rune_s, dr);
                         }
-                        let n_valid_w = (3..RUNE_ACTION_COUNT).filter(|&i| tr.mask.rune[i]).count();
+                        let n_valid_w = (3..3 + crate::runes::Rune::COUNT).filter(|&i| tr.mask.rune[i]).count();
                         if n_valid_w >= 4 {
                             let ent_w_weave = -(0.0415 * (n_valid_w as f32).ln() * inv_ln_rune) / count;
                             add_conditional_entropy_grad(&p_rune, &tr.mask.rune, 3, None, ent_w_weave, dr);
@@ -4937,9 +4941,10 @@ fn add_conditional_entropy_grad(
     ent_w: f32,
     out: &mut [f32],
 ) {
+    let end = (3 + crate::runes::Rune::COUNT).min(RUNE_ACTION_COUNT);
     let mut q = [0.0_f32; RUNE_ACTION_COUNT];
     let mut sum = 0.0_f32;
-    for i in start..RUNE_ACTION_COUNT {
+    for i in start..end {
         if skip != Some(i) && mask[i] {
             q[i] = probs[i];
             sum += probs[i];
@@ -4950,13 +4955,13 @@ fn add_conditional_entropy_grad(
     }
     let inv_s = 1.0 / sum;
     let mut sum_q_logq = 0.0_f32;
-    for i in start..RUNE_ACTION_COUNT {
+    for i in start..end {
         q[i] *= inv_s;
         if q[i] > 1e-8 {
             sum_q_logq += q[i] * q[i].ln();
         }
     }
-    for i in start..RUNE_ACTION_COUNT {
+    for i in start..end {
         if skip != Some(i) && q[i] > 1e-8 {
             out[i] += -ent_w * q[i] * (q[i].ln() - sum_q_logq);
         }
@@ -5709,6 +5714,207 @@ pub fn migrate_policy_v45_to_v46(
     policy.kl_anchor = None;
     policy.version = CHECKPOINT_VERSION_V2;
     policy.reset_adam();
+
+    let new_params = policy.param_count();
+    Ok((old_params, new_params))
+}
+
+
+pub const OLD_V46_ACTION_COUNT: usize = 87;
+pub const OLD_V46_CORE_SCALAR_DIM: usize = 72;
+pub const OLD_V46_FUSED_IN_DIM: usize = 400;
+pub const OLD_V46_CRITIC_FUSED_IN_DIM: usize = 418;
+
+fn expand_vec_cols_zero_pad(
+    src: &[f32],
+    out_dim: usize,
+    old_in: usize,
+    new_in: usize,
+    insert_at: usize,
+) -> Vec<f32> {
+    let pad = new_in - old_in;
+    let mut dst = vec![0.0_f32; out_dim * new_in];
+    for o in 0..out_dim {
+        let old_row = &src[o * old_in..(o + 1) * old_in];
+        let new_row = &mut dst[o * new_in..(o + 1) * new_in];
+        new_row[..insert_at].copy_from_slice(&old_row[..insert_at]);
+        new_row[insert_at + pad..].copy_from_slice(&old_row[insert_at..]);
+    }
+    dst
+}
+
+fn migrate_actor_adam_vec_v46_to_v47(
+    old_vec: &[f32],
+    old_offs: &ActorOffsets,
+    fc_out: usize,
+) -> Vec<f32> {
+    let mut out = Vec::with_capacity(old_vec.len() + fc_out * 4 + ACTOR_GRU_DIM + 1 + AIM_HIDDEN_DIM);
+    // 1. StructuredEncoder (unchanged in v47)
+    out.extend_from_slice(&old_vec[..old_offs.fc_fused]);
+    // 2. fc_fused.w: out_dim x 400 -> out_dim x 404 (insert 4 zeros at col 72)
+    let fc_w_end = old_offs.fc_fused + fc_out * OLD_V46_FUSED_IN_DIM;
+    out.extend_from_slice(&expand_vec_cols_zero_pad(
+        &old_vec[old_offs.fc_fused..fc_w_end],
+        fc_out,
+        OLD_V46_FUSED_IN_DIM,
+        FUSED_IN_DIM,
+        OLD_V46_CORE_SCALAR_DIM,
+    ));
+    // 3. fc_fused.b through head_jump.b (unchanged)
+    out.extend_from_slice(&old_vec[fc_w_end..old_offs.head_rune]);
+    // 4. head_rune.w: 87x128 -> 88x128 (append 128 zeros for POP)
+    let hr_w_end = old_offs.head_rune + OLD_V46_ACTION_COUNT * ACTOR_GRU_DIM;
+    out.extend_from_slice(&old_vec[old_offs.head_rune..hr_w_end]);
+    out.resize(out.len() + ACTOR_GRU_DIM, 0.0);
+    // 5. head_rune.b: 87 -> 88 (append 1 zero for POP)
+    let hr_b_end = hr_w_end + OLD_V46_ACTION_COUNT;
+    out.extend_from_slice(&old_vec[hr_w_end..hr_b_end]);
+    out.push(0.0);
+    // 6. aim_ctx.w & aim_ctx.b (unchanged)
+    out.extend_from_slice(&old_vec[hr_b_end..old_offs.aim_rune_emb]);
+    // 7. aim_rune_emb: 87x64 -> 88x64 (append 64 zeros for POP)
+    let emb_end = old_offs.aim_rune_emb + OLD_V46_ACTION_COUNT * AIM_HIDDEN_DIM;
+    out.extend_from_slice(&old_vec[old_offs.aim_rune_emb..emb_end]);
+    out.resize(out.len() + AIM_HIDDEN_DIM, 0.0);
+    // 8. head_aim_mode .. head_aux (unchanged)
+    out.extend_from_slice(&old_vec[emb_end..old_offs.total]);
+    out
+}
+
+fn migrate_critic_adam_vec_v46_to_v47(
+    old_vec: &[f32],
+    old_offs: &CriticOffsets,
+    fc_out: usize,
+) -> Vec<f32> {
+    let mut out = Vec::with_capacity(old_vec.len() + fc_out * 4);
+    // 1. Critic StructuredEncoder (unchanged)
+    out.extend_from_slice(&old_vec[..old_offs.fc_fused]);
+    // 2. Critic fc_fused.w: out_dim x 418 -> out_dim x 422 (insert 4 zeros at col 72)
+    let fc_w_end = old_offs.fc_fused + fc_out * OLD_V46_CRITIC_FUSED_IN_DIM;
+    out.extend_from_slice(&expand_vec_cols_zero_pad(
+        &old_vec[old_offs.fc_fused..fc_w_end],
+        fc_out,
+        OLD_V46_CRITIC_FUSED_IN_DIM,
+        CRITIC_FUSED_IN_DIM,
+        OLD_V46_CORE_SCALAR_DIM,
+    ));
+    // 3. fc_fused.b .. head_value.b (unchanged)
+    out.extend_from_slice(&old_vec[fc_w_end..old_offs.total]);
+    out
+}
+
+/// Bit-exact weight & AdamW migration of a `SpatialGRUActorCritic` from `v46` (87 actions, CORE_SCALAR 72)
+/// to `v47` (88 actions with `87 = POP`, CORE_SCALAR 76 with +4 POP/Abyss sensors).
+///
+/// - Inserts 4 zero-initialized columns at index `72..76` in Actor `fc_fused` (`400 -> 404`) and Critic
+///   `fc_fused` (`418 -> 422`), preserving `TARGET0_RAW`, `SpatialConv`, `EntityPool`, `RuneBufSeq`, and
+///   `PRIV_CRITIC` bit-exact.
+/// - Appends `head_rune` row `87 (POP)` with all-zero weights and cautious `bias = -1.8`, plus zero-initialized
+///   `aim_rune_emb[87]`, so all existing logits `0..87` and values are preserved **bit-exact** at `t = 0`.
+/// - Preserves existing `AdamW` moments (`m`, `v`, `t`, `critic_t`) if provided with matching v46 lengths,
+///   zero-padding only the newly inserted columns/rows.
+pub fn migrate_policy_v46_to_v47(
+    policy: &mut SpatialGRUActorCritic,
+    adam_in: Option<AdamStateData>,
+) -> Result<(usize, usize), String> {
+    if policy.version != 46 {
+        return Err(format!(
+            "Expected v46 policy for migration, found version {}",
+            policy.version
+        ));
+    }
+    if policy.head_rune.in_dim != ACTOR_GRU_DIM || policy.head_rune.out_dim != OLD_V46_ACTION_COUNT {
+        return Err(format!(
+            "Unexpected v46 head_rune shape {}x{} (expected {}x{})",
+            policy.head_rune.out_dim,
+            policy.head_rune.in_dim,
+            OLD_V46_ACTION_COUNT,
+            ACTOR_GRU_DIM
+        ));
+    }
+    if policy.head_rune.w.len() != OLD_V46_ACTION_COUNT * ACTOR_GRU_DIM
+        || policy.head_rune.b.len() != OLD_V46_ACTION_COUNT
+    {
+        return Err("Corrupted v46 head_rune weights/biases length".to_string());
+    }
+    if policy.aim_rune_emb.len() != OLD_V46_ACTION_COUNT * AIM_HIDDEN_DIM {
+        return Err(format!(
+            "Unexpected v46 aim_rune_emb len {} (expected {})",
+            policy.aim_rune_emb.len(),
+            OLD_V46_ACTION_COUNT * AIM_HIDDEN_DIM
+        ));
+    }
+
+    // Capture exact v46 parameter offsets BEFORE mutating shapes so we can migrate AdamW moments 1-to-1
+    let old_a_offs = ActorOffsets::new(policy);
+    let old_c_offs = CriticOffsets::new(&policy.critic);
+    let old_actor_fc_out = policy.fc_fused.out_dim;
+    let old_critic_fc_out = policy.critic.fc_fused.out_dim;
+    let old_params = old_a_offs.total + old_c_offs.total;
+
+    // 1. Expand Actor fc_fused (400 -> 404) & Critic fc_fused (418 -> 422), inserting 4 zero cols at [72..76]
+    expand_linear_in_cols_zero_pad(
+        &mut policy.fc_fused,
+        OLD_V46_FUSED_IN_DIM,
+        FUSED_IN_DIM,
+        OLD_V46_CORE_SCALAR_DIM,
+        "actor.fc_fused",
+    )?;
+    expand_linear_in_cols_zero_pad(
+        &mut policy.critic.fc_fused,
+        OLD_V46_CRITIC_FUSED_IN_DIM,
+        CRITIC_FUSED_IN_DIM,
+        OLD_V46_CORE_SCALAR_DIM,
+        "critic.fc_fused",
+    )?;
+
+    // 2. Expand aim_rune_emb (87 -> 88): zero-init row 87 (POP)
+    let mut new_emb = vec![0.0_f32; RUNE_ACTION_COUNT * AIM_HIDDEN_DIM];
+    new_emb[..OLD_V46_ACTION_COUNT * AIM_HIDDEN_DIM].copy_from_slice(&policy.aim_rune_emb);
+    policy.aim_rune_emb = new_emb;
+
+    // 3. Expand head_rune (87 -> 88): zero-init weights & cautious bias = -1.8 for row 87 (POP)
+    let mut new_w = vec![0.0_f32; RUNE_ACTION_COUNT * ACTOR_GRU_DIM];
+    new_w[..OLD_V46_ACTION_COUNT * ACTOR_GRU_DIM].copy_from_slice(&policy.head_rune.w);
+    let mut new_b = vec![0.0_f32; RUNE_ACTION_COUNT];
+    new_b[..OLD_V46_ACTION_COUNT].copy_from_slice(&policy.head_rune.b);
+    new_b[crate::runes::RUNE_ACTION_POP as usize] = -1.8_f32;
+    policy.head_rune.out_dim = RUNE_ACTION_COUNT;
+    policy.head_rune.w = new_w;
+    policy.head_rune.b = new_b;
+
+    // 4. Clear stale v46 kl_anchor and bump version to v47
+    policy.kl_anchor = None;
+    policy.version = CHECKPOINT_VERSION_V2;
+
+    // 5. Preserve AdamW state if matching v46 lengths, zero-padding only newly added slots
+    if let Some(adam) = adam_in {
+        if adam.m.len() == old_params && adam.v.len() == old_params {
+            let new_am = migrate_actor_adam_vec_v46_to_v47(&adam.m[..old_a_offs.total], &old_a_offs, old_actor_fc_out);
+            let new_av = migrate_actor_adam_vec_v46_to_v47(&adam.v[..old_a_offs.total], &old_a_offs, old_actor_fc_out);
+            let new_cm = migrate_critic_adam_vec_v46_to_v47(&adam.m[old_a_offs.total..], &old_c_offs, old_critic_fc_out);
+            let new_cv = migrate_critic_adam_vec_v46_to_v47(&adam.v[old_a_offs.total..], &old_c_offs, old_critic_fc_out);
+            let mut m = Vec::with_capacity(new_am.len() + new_cm.len());
+            m.extend_from_slice(&new_am);
+            m.extend_from_slice(&new_cm);
+            let mut v = Vec::with_capacity(new_av.len() + new_cv.len());
+            v.extend_from_slice(&new_av);
+            v.extend_from_slice(&new_cv);
+            policy.unpack_adam_state(
+                AdamStateData {
+                    m,
+                    v,
+                    t: adam.t,
+                    critic_t: adam.critic_t,
+                },
+                false,
+            );
+        } else {
+            policy.reset_adam();
+        }
+    } else {
+        policy.reset_adam();
+    }
 
     let new_params = policy.param_count();
     Ok((old_params, new_params))

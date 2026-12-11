@@ -58,6 +58,8 @@ pub struct ComboRecord {
 pub struct UiState {
     pub tab: UiTab,
     pub speed: SimSpeed,
+    pub step_one_frame_req: bool,
+    pub round_summary_dismissed: bool,
     pub turbo_live_preview: bool,
     pub turbo_steps_per_sec: f64,
     pub auto_camera: bool,
@@ -130,6 +132,8 @@ impl Default for UiState {
         Self {
             tab: UiTab::Arena,
             speed: SimSpeed::Normal,
+            step_one_frame_req: false,
+            round_summary_dismissed: false,
             turbo_live_preview: true,
             turbo_steps_per_sec: 0.0,
             auto_camera: true,
@@ -740,7 +744,7 @@ pub fn draw_ui(
     egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
         // ROW 1: Navigation tabs + always-visible Save/Load buttons + Active Trainer Badge
         ui.horizontal_wrapped(|ui| {
-            ui.strong(egui::RichText::new("RuneForge v3.7.5").color(egui::Color32::from_rgb(235, 224, 255)));
+            ui.strong(egui::RichText::new("RuneForge v3.8.0").color(egui::Color32::from_rgb(235, 224, 255)));
             ui.separator();
 
             for (tab, label) in [
@@ -895,6 +899,21 @@ pub fn draw_ui(
                 {
                     ui_state.speed = speed;
                 }
+                if speed == SimSpeed::Pause {
+                    let paused_now = ui_state.speed == SimSpeed::Pause;
+                    let step_lbl = egui::RichText::new("+1f").color(if paused_now {
+                        egui::Color32::from_rgb(130, 240, 255)
+                    } else {
+                        egui::Color32::from_gray(135)
+                    });
+                    if ui
+                        .add_enabled(paused_now, egui::Button::new(step_lbl).small())
+                        .on_hover_text("Advance simulation by 1 tick (1/60s) on Pause [Hotkey: .]")
+                        .clicked()
+                    {
+                        ui_state.step_one_frame_req = true;
+                    }
+                }
             }
 
             let turbo_on = ui_state.speed == SimSpeed::TurboTrain;
@@ -1027,7 +1046,97 @@ pub fn draw_ui(
     }
 
     // Prominent Toast Notification Banner
-    if ui_state.toast_timer > 0.0 && !ui_state.toast_msg.is_empty() {
+        if !sim.round_over {
+        ui_state.round_summary_dismissed = false;
+    } else if !ui_state.round_summary_dismissed && ui_state.tab == UiTab::Arena {
+        egui::Area::new(egui::Id::new("round_summary_card"))
+            .anchor(egui::Align2::CENTER_TOP, egui::vec2(-120.0, 54.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                let frame = egui::Frame::none()
+                    .fill(egui::Color32::from_rgba_unmultiplied(12, 15, 28, 224))
+                    .stroke(egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(125, 165, 255)))
+                    .rounding(egui::Rounding::same(10.0))
+                    .inner_margin(egui::Margin::symmetric(14.0, 10.0));
+                let resp = frame.show(ui, |ui| {
+                    ui.set_max_width(430.0);
+                    let winner_str = if let Some(wt) = sim.winner_team {
+                        if let Some(wm) = sim.mages.iter().find(|m| m.team == wt && m.alive)
+                            .or_else(|| sim.mages.iter().find(|m| m.team == wt))
+                        {
+                            format!("WINNER: {} ({})", wm.name, wm.controller_label)
+                        } else {
+                            format!("WINNER: Team {}", wt + 1)
+                        }
+                    } else {
+                        "ROUND DRAW".to_string()
+                    };
+                    let mvp = sim
+                        .mages
+                        .iter()
+                        .max_by(|a, b| a.damage_dealt.total_cmp(&b.damage_dealt));
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(winner_str)
+                                .strong()
+                                .size(14.5)
+                                .color(egui::Color32::from_rgb(255, 218, 105)),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("x").clicked() {
+                                ui_state.round_summary_dismissed = true;
+                            }
+                            ui.small(
+                                egui::RichText::new(format!("{:.1}s · {}", sim.time, sim.biome.name()))
+                                    .color(egui::Color32::from_gray(180)),
+                            );
+                        });
+                    });
+                    if let Some(mvp_m) = mvp {
+                        ui.small(
+                            egui::RichText::new(format!(
+                                "MVP: {} ({:.0} dmg · {} KO)",
+                                mvp_m.name, mvp_m.damage_dealt, mvp_m.kills
+                            ))
+                            .color(egui::Color32::from_rgb(155, 225, 255)),
+                        );
+                    }
+                    if !sim.round_best_combo_runes.is_empty() {
+                        ui.add_space(3.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.small(
+                                egui::RichText::new(format!(
+                                    "Top Combo ({}, {} runes):",
+                                    sim.round_best_combo_mage,
+                                    sim.round_best_combo_runes.len()
+                                ))
+                                .color(egui::Color32::from_rgb(200, 185, 255)),
+                            );
+                            for &r in sim.round_best_combo_runes.iter().take(12) {
+                                draw_runic_chip(ui, r, false, 0.0);
+                            }
+                        });
+                    }
+                    ui.add_space(4.0);
+                    let total_heals: u32 = sim.mages.iter().map(|m| m.heal_casts).sum();
+                    let total_pops: u32 = sim.mages.iter().map(|m| m.total_pops).sum();
+                    ui.horizontal_wrapped(|ui| {
+                        ui.small(
+                            egui::RichText::new(format!(
+                                "Beam Clashes: {}  ·  Heals: {}  ·  POPs: {}  ·  Void KOs: {}",
+                                sim.beam_clashes, total_heals, total_pops, sim.void_kos
+                            ))
+                            .color(egui::Color32::from_rgb(185, 205, 235)),
+                        );
+                    });
+                });
+                if resp.response.interact(egui::Sense::click()).clicked() {
+                    ui_state.round_summary_dismissed = true;
+                }
+            });
+    }
+
+if ui_state.toast_timer > 0.0 && !ui_state.toast_msg.is_empty() {
         egui::TopBottomPanel::top("toast_banner").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.colored_label(egui::Color32::from_rgb(110, 245, 165), &ui_state.toast_msg);
@@ -1279,11 +1388,18 @@ fn draw_arena_overlay(
         egui::TopBottomPanel::bottom("live_weave_bar").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.strong(
-                    egui::RichText::new("Live 84-Rune Weaving (LMB=CAST · RMB/R=CLEAR)")
+                    egui::RichText::new("Live 84-Rune Weaving (LMB=CAST · Backspace/X=POP · RMB/R=CLEAR)")
                         .color(egui::Color32::from_rgb(255, 200, 110)),
                 );
                 if ui.small_button("CAST (LMB)").clicked() {
                     ui_state.p1_pending_rune_act = Some(1);
+                }
+                if ui
+                    .add_enabled(!p1.rune_buf.runes.is_empty(), egui::Button::new("POP (Bksp/X)").small())
+                    .on_hover_text("Unweave the last rune (0 MP, 0.25s CD)")
+                    .clicked()
+                {
+                    ui_state.p1_pending_rune_act = Some(crate::runes::RUNE_ACTION_POP);
                 }
                 if ui.small_button("CLEAR (RMB / R)").clicked() {
                     ui_state.p1_pending_rune_act = Some(2);
@@ -1356,7 +1472,7 @@ fn draw_arena_overlay(
         .show(ctx, |ui| {
             ui.set_max_width(ui.available_width());
             if show_live_bar {
-                ui.small("P1: A/D Move · W/Space Jump · Mouse Aim · LMB Cast · RMB/R Clear");
+                ui.small("P1: A/D Move · W/Space Jump · LMB Cast · Bksp/X Pop · RMB/R Clear");
                 ui.separator();
             }
 
@@ -1414,6 +1530,24 @@ fn draw_arena_overlay(
                                     egui::RichText::new(&m.controller_label)
                                         .color(egui::Color32::LIGHT_GRAY),
                                 );
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    let focus_txt = if is_followed { "◎ Focused" } else { "◎ Focus" };
+                                    if ui
+                                        .selectable_label(
+                                            is_followed,
+                                            egui::RichText::new(focus_txt).size(10.5).color(if is_followed {
+                                                egui::Color32::GOLD
+                                            } else {
+                                                egui::Color32::from_rgb(155, 195, 230)
+                                            }),
+                                        )
+                                        .on_hover_text("Lock camera & highlight this mage's spells/aim (Esc or Reset Cam to unlock)")
+                                        .clicked()
+                                    {
+                                        ui_state.follow_mage = if is_followed { None } else { Some(m.id) };
+                                        ui_state.auto_camera = ui_state.follow_mage.is_none();
+                                    }
+                                });
                             });
 
                             // Compact HP + Mana bars side by side

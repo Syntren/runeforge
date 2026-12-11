@@ -1252,7 +1252,8 @@ pub struct LeagueManager {
     pub weave_totals: [u32; 6],
     pub rune_usage_totals: [u32; Rune::COUNT],
     pub rounds_played_by_mode: [u64; 3],
-    pub rounds_played_by_biome: [u64; 5],
+    pub rounds_played_by_biome: [u64; 7],
+    pub total_pops: u64,
     pub total_live_spell_len: u64,
     pub total_live_casts: u64,
     pub bo3_r1_wins: u32,
@@ -1334,7 +1335,8 @@ impl LeagueManager {
             weave_totals: [0; 6],
             rune_usage_totals: [0; Rune::COUNT],
             rounds_played_by_mode: [0; 3],
-            rounds_played_by_biome: [0; 5],
+            rounds_played_by_biome: [0; 7],
+            total_pops: 0,
             total_live_spell_len: 0,
             total_live_casts: 0,
             bo3_r1_wins: 0,
@@ -2510,7 +2512,8 @@ impl LeagueManager {
             sensei_games: usize,
             sensei_wins: usize,
             rounds_by_mode: [u64; 3],
-            rounds_by_biome: [u64; 5],
+            rounds_by_biome: [u64; 7],
+            pops: u64,
             env_steps: u64,
             agent_steps: u64,
             sim_ms: f64,
@@ -2545,7 +2548,8 @@ impl LeagueManager {
                 sensei_games: 0,
                 sensei_wins: 0,
                 rounds_by_mode: [0; 3],
-                rounds_by_biome: [0; 5],
+                rounds_by_biome: [0; 7],
+                pops: 0,
                 env_steps: 0,
                 agent_steps: 0,
                 sim_ms: 0.0,
@@ -2568,7 +2572,8 @@ impl LeagueManager {
             sensei_games: usize,
             sensei_wins: usize,
             rounds_by_mode: [u64; 3],
-            rounds_by_biome: [u64; 5],
+            rounds_by_biome: [u64; 7],
+            pops: u64,
             env_steps: u64,
             agent_steps: u64,
             sim_ms: f64,
@@ -2821,12 +2826,15 @@ impl LeagueManager {
                         let mut reward = compute_step_reward(&st.snaps[slot], &cur, round_ended, won, draw);
                         // Repeated CLEAR spam within the same round adds progressive training cost (-0.70 total on 3rd+)
                         // while leaving 1st-2nd genuine resets untouched at -0.35.
-                        if cur.clear_cd > st.snaps[slot].clear_cd + 0.25 {
+                        if cur.clear_cd > st.snaps[slot].clear_cd + 0.25 && !st.snaps[slot].buf_over_max_mana {
                             let c_clr = env.round_clear_counts[slot];
                             env.round_clear_counts[slot] = c_clr.saturating_add(1);
                             if c_clr >= 2 {
                                 reward -= 0.35;
                             }
+                        }
+                        if cur.total_pops > st.snaps[slot].total_pops {
+                            st.pops += (cur.total_pops - st.snaps[slot].total_pops) as u64;
                         }
                         if cur.weaves > st.snaps[slot].weaves {
                             let mut apply_rune_novelty = |tok: u8| -> f32 {
@@ -2845,7 +2853,7 @@ impl LeagueManager {
                             for &tok in &st.obs[slot].rune_buf_ids {
                                 reward += apply_rune_novelty(tok);
                             }
-                            if step.action.rune_act >= 3 {
+                            if step.action.rune_act >= 3 && step.action.rune_act < crate::runes::RUNE_ACTION_POP {
                                 reward += apply_rune_novelty(step.action.rune_act - 2);
                             }
                         }
@@ -3035,6 +3043,7 @@ impl LeagueManager {
                     sensei_wins: st.sensei_wins,
                     rounds_by_mode: st.rounds_by_mode,
                     rounds_by_biome: st.rounds_by_biome,
+                    pops: st.pops,
                     env_steps: st.env_steps,
                     agent_steps: st.agent_steps,
                     sim_ms: st.sim_ms,
@@ -3067,9 +3076,10 @@ impl LeagueManager {
             for k in 0..3 {
                 self.rounds_played_by_mode[k] += res.rounds_by_mode[k];
             }
-            for k in 0..5 {
+            for k in 0..7 {
                 self.rounds_played_by_biome[k] += res.rounds_by_biome[k];
             }
+            self.total_pops += res.pops;
             for k in 0..6 {
                 self.weave_totals[k] += res.weave_counts[k];
             }

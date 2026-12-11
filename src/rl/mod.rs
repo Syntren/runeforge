@@ -12,7 +12,7 @@ pub use checkpoint::{
     CheckpointMeta, CheckpointPayload, FullLeaguePayload, MigrationReport, SingleModelPayload,
     format_sim_time, format_sim_time_long, CHECKPOINT_VERSION_V21, CHECKPOINT_VERSION_V3,
 };
-pub use cli_train::{run_cli_eval, run_cli_migrate_v44, run_cli_migrate_v45, run_cli_training, CliTrainConfig};
+pub use cli_train::{run_cli_eval, run_cli_migrate_v44, run_cli_migrate_v45, run_cli_migrate_v46, run_cli_training, CliTrainConfig};
 pub use league::{
     scan_models_dir, sensei_action, sensei_action_tier, CurriculumOverride, EvalReport, FighterController, HallOfFameEntry, SenseiSetting, SenseiTier, LEAGUE_SIZE, TrainStepProfile,
     LeagueAgent, LeagueManager, LiveTournament, ModelSnapshot, TournamentMatch, TrainMetricPoint,
@@ -825,7 +825,7 @@ mod tests {
         // 2. T4 Grandmaster beats T1 Novice across test matches
         let mut t4_wins = 0usize;
         for m in 0..6 {
-            let mut sim = SimState::new(900 + m as u64, ArenaMode::Duel1v1, Biome::ALL[m % 5]);
+            let mut sim = SimState::new(900 + m as u64, ArenaMode::Duel1v1, Biome::ALL[m % Biome::ALL.len()]);
             sim.max_live_buffer_len = 6;
             for tick in 0..1400 {
                 if sim.round_over { break; }
@@ -1453,7 +1453,7 @@ mod tests {
 
         assert_eq!(MAX_SPELL_RUNES, 16);
         assert_eq!(RUNE_BUF_SLOTS, 16);
-        assert_eq!(FUSED_IN_DIM, 400);
+        assert_eq!(FUSED_IN_DIM, 404);
 
         // 16-rune valid multi-segment combo using 3 triggers (4 segments)
         let spell16 = [
@@ -1498,7 +1498,7 @@ mod tests {
         assert_eq!(buf.runes.len(), 16);
         let mask_end = valid_rune_mask(&buf, 220.0, 220.0, false, 16);
         assert!(mask_end[1], "Complete 16-rune chain must allow CAST");
-        for i in 3..RUNE_ACTION_COUNT {
+        for i in 3..(3 + Rune::COUNT) {
             assert!(!mask_end[i], "No runes may be pushed past slot 16");
         }
 
@@ -1930,7 +1930,7 @@ mod tests {
 
         assert_eq!(Rune::COUNT, 84);
         assert_eq!(RUNE_VOCAB_SIZE, 85);
-        assert_eq!(RUNE_ACTION_COUNT, 87);
+        assert_eq!(RUNE_ACTION_COUNT, 88);
 
         // 1. Complete Left <-> Right mirror symmetry with new v3.5 entities & 69-rune buffers!
         let mut sim_l = SimState::new(35201, ArenaMode::Duel1v1, Biome::GrandMageSpire);
@@ -2468,7 +2468,7 @@ mod tests {
         league.run_parallel_training_round(16, 120);
         assert_eq!(league.persistent_envs.len(), 16);
 
-        let mut init_biomes = [0usize; 5];
+        let mut init_biomes = [0usize; 7];
         let mut init_modes = [0usize; 3];
         for env in &league.persistent_envs {
             init_biomes[env.sim.biome.index()] += 1;
@@ -2479,7 +2479,7 @@ mod tests {
                 _ => {}
             }
         }
-        assert!(init_biomes.iter().all(|&c| c >= 3), "All 5 biomes must be evenly distributed at init: {:?}", init_biomes);
+        assert!(init_biomes.iter().all(|&c| c >= 2), "All 7 biomes must be evenly distributed at init: {:?}", init_biomes);
         assert_eq!(init_modes, [8, 4, 4], "16 arenas must split 50% 1v1 / 25% 2v2 / 25% FFA4");
 
         // Force round_over on every persistent arena and verify biome strictly switches + counters increment
@@ -2504,7 +2504,7 @@ mod tests {
         );
         assert!(
             league.rounds_played_by_biome.iter().all(|&c| c > 0),
-            "All 5 biomes must record completed rounds: {:?}",
+            "All 7 biomes must record completed rounds: {:?}",
             league.rounds_played_by_biome
         );
     }
@@ -2521,11 +2521,11 @@ mod tests {
         assert!(tourney.rotate_all_biomes);
 
         // Collect biomes across 15 sequential draws (simulating full Bo3 tournament + multiple bags)
-        let mut seen = [0usize; 5];
+        let mut seen = [0usize; 7];
         let mut seq = Vec::new();
         seq.push(tourney.matches[0].biome);
         seq.push(tourney.matches[1].biome);
-        for _ in 0..13 {
+        for _ in 0..19 {
             seq.push(tourney.draw_next_biome());
         }
         for (i, &b) in seq.iter().enumerate() {
@@ -2540,7 +2540,7 @@ mod tests {
         }
         assert!(
             seen.iter().all(|&c| c >= 2),
-            "All 5 biomes must be played evenly across tournament rounds: {:?}",
+            "All 7 biomes must be played evenly across tournament rounds: {:?}",
             seen
         );
 
@@ -2725,6 +2725,295 @@ mod tests {
             out_b.6
         );
         assert!(pol.kl_anchor.is_none(), "kl_anchor must be cleared on migration");
+    }
+
+    #[test]
+    fn test_v380_rune_pop_unweave_antifarm_and_deadlock_amnesty() {
+        use crate::rl::obs::{compute_step_reward, RewardSnapshot};
+        use crate::rl::spatial::compute_live_action_mask;
+        use crate::runes::{Rune, MAX_SPELL_RUNES, RUNE_ACTION_POP};
+        use crate::sim::{ArenaMode, Biome, SimState};
+
+        let mut sim = SimState::new(3801, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+        sim.max_live_buffer_len = MAX_SPELL_RUNES;
+        sim.mages[0].mana = 150.0;
+
+        // 1. Weave Bolt + Fire -> POP -> re-weave Fire: anti-farm watermark must give 0 extra weave reward
+        sim.apply_live_rune_action(0, (Rune::Bolt as u8) + 3, MAX_SPELL_RUNES);
+        sim.mages[0].rune_buf.channel_cd = 0;
+        sim.apply_live_rune_action(0, (Rune::Fire as u8) + 3, MAX_SPELL_RUNES);
+        assert_eq!(sim.mages[0].rune_buf.runes.len(), 2);
+        assert_eq!(sim.mages[0].max_buf_len_since_cast, 2);
+
+        let mask = compute_live_action_mask(&sim, 0);
+        assert!(mask.rune[RUNE_ACTION_POP as usize], "POP must be legal when buffer non-empty and pop_cd == 0");
+
+        let prev_snap = RewardSnapshot::from_sim(&sim, 0);
+        assert!(sim.apply_live_rune_action(0, RUNE_ACTION_POP, MAX_SPELL_RUNES));
+        assert_eq!(sim.mages[0].rune_buf.runes.len(), 1);
+        assert_eq!(sim.mages[0].pops_since_cast, 1);
+        assert_eq!(sim.mages[0].total_pops, 1);
+        assert!(sim.mages[0].pop_cd > 0.20, "POP must enforce 0.25s cooldown");
+        let after_pop = RewardSnapshot::from_sim(&sim, 0);
+        let r_pop = compute_step_reward(&prev_snap, &after_pop, false, false, false);
+        assert!(
+            (r_pop - (-0.06)).abs() < 0.02,
+            "Normal POP must apply mild -0.06 penalty, got {r_pop}"
+        );
+
+        // Immediately after POP, pop_cd blocks spamming POP
+        let mask_cd = compute_live_action_mask(&sim, 0);
+        assert!(!mask_cd.rune[RUNE_ACTION_POP as usize], "POP must be masked while pop_cd > 0");
+
+        // Re-weave Fire: watermark is still 2, so re-weaving must give <= 0.0 reward (anti-farm!)
+        sim.mages[0].rune_buf.channel_cd = 0;
+        let before_reweave = RewardSnapshot::from_sim(&sim, 0);
+        sim.apply_live_rune_action(0, (Rune::Fire as u8) + 3, MAX_SPELL_RUNES);
+        let after_reweave = RewardSnapshot::from_sim(&sim, 0);
+        assert_eq!(sim.mages[0].rune_buf.runes.len(), 2);
+        assert_eq!(sim.mages[0].max_buf_len_since_cast, 2, "Watermark stays at 2 on Add->Pop->Add");
+        let r_reweave = compute_step_reward(&before_reweave, &after_reweave, false, false, false);
+        assert!(r_reweave <= 0.0, "Add->Pop->Add must yield <= 0.0 reward, got {r_reweave}");
+
+        // 2. Deadlock amnesty & pops_since_cast bypass when Overcharge expired (compiled_cost > max_mana)
+        sim.mages[0].rune_buf.clear();
+        sim.mages[0].max_buf_len_since_cast = 0;
+        sim.mages[0].pops_since_cast = 4; // normally capped at 4!
+        sim.mages[0].pop_cd = 0.0;
+        sim.mages[0].statuses.overcharge_timer = 0.0;
+        sim.mages[0].statuses.overcharge_max_bonus = 0.0;
+        // Build an expensive spell exceeding base max_mana (150 MP)
+        for &r in &[
+            Rune::Beam,
+            Rune::Amplify,
+            Rune::WorldSlash,
+            Rune::Fire,
+            Rune::OnHit,
+            Rune::Zone,
+            Rune::Amplify,
+            Rune::BlackHole,
+            Rune::Lightning,
+            Rune::OnExpire,
+            Rune::Orb,
+            Rune::Amplify,
+            Rune::Domain,
+            Rune::Ice,
+        ] {
+            sim.mages[0].rune_buf.channel_cd = 0;
+            sim.mages[0].rune_buf.push_rune(r, MAX_SPELL_RUNES);
+        }
+        let cost = crate::runes::compile_spell(&sim.mages[0].rune_buf.runes).map(|s| s.mana_cost).unwrap_or(0.0);
+        assert!(
+            cost > sim.mages[0].max_mana(),
+            "Test spell cost ({cost}) must exceed base max_mana ({})",
+            sim.mages[0].max_mana()
+        );
+        let mask_deadlock = compute_live_action_mask(&sim, 0);
+        assert!(
+            mask_deadlock.rune[RUNE_ACTION_POP as usize],
+            "POP must bypass pops_since_cast=4 cap during Overcharge mana deadlock"
+        );
+        let snap_dl = RewardSnapshot::from_sim(&sim, 0);
+        assert!(snap_dl.buf_over_max_mana, "Snapshot must flag buf_over_max_mana");
+        assert!(sim.apply_live_rune_action(0, RUNE_ACTION_POP, MAX_SPELL_RUNES));
+        let snap_after_dl = RewardSnapshot::from_sim(&sim, 0);
+        let r_amnesty = compute_step_reward(&snap_dl, &snap_after_dl, false, false, false);
+        assert!(
+            r_amnesty.abs() < 0.02,
+            "Deadlock amnesty must waive POP penalty to 0.0, got {r_amnesty}"
+        );
+
+        // 3. Mixed Heal spell must NOT be blocked when HP is full or heal_cd > 0
+        sim.mages[0].rune_buf.clear();
+        sim.mages[0].hp = sim.mages[0].max_hp();
+        sim.mages[0].heal_cd = 5.0;
+        sim.mages[0].mana = 150.0;
+        sim.mages[0].rune_buf.channel_cd = 0;
+        sim.mages[0].rune_buf.push_rune(Rune::SelfCast, MAX_SPELL_RUNES);
+        sim.mages[0].rune_buf.channel_cd = 0;
+        sim.mages[0].rune_buf.push_rune(Rune::Heal, MAX_SPELL_RUNES);
+        sim.mages[0].rune_buf.channel_cd = 0;
+        let mask_pure_heal = compute_live_action_mask(&sim, 0);
+        assert!(!mask_pure_heal.rune[1], "Pure Heal must remain masked at full HP / on heal_cd");
+        sim.mages[0].rune_buf.push_rune(Rune::Fire, MAX_SPELL_RUNES);
+        sim.mages[0].rune_buf.channel_cd = 0;
+        let mask_mixed_heal = compute_live_action_mask(&sim, 0);
+        assert!(mask_mixed_heal.rune[1], "Mixed Heal+Fire spell must NOT be blocked from CAST");
+
+        // 4. 16-rune grammar lookahead: no new Trigger at len >= 14, and len == 15 only allows cast-valid runes
+        sim.mages[0].rune_buf.clear();
+        for &r in &[
+            Rune::Bolt,
+            Rune::Fire,
+            Rune::OnHit,
+            Rune::Zone,
+            Rune::Ice,
+            Rune::OnExpire,
+            Rune::Bolt,
+            Rune::Wind,
+            Rune::OnHit,
+            Rune::Bolt,
+            Rune::Acid,
+            Rune::OnExpire,
+            Rune::Bolt,
+            Rune::Earth,
+        ] {
+            sim.mages[0].rune_buf.channel_cd = 0;
+            sim.mages[0].rune_buf.push_rune(r, MAX_SPELL_RUNES);
+        }
+        assert_eq!(sim.mages[0].rune_buf.runes.len(), 14);
+        sim.mages[0].rune_buf.channel_cd = 0;
+        let mask_14 = compute_live_action_mask(&sim, 0);
+        assert!(!mask_14.rune[(Rune::OnHit as usize) + 3], "Trigger OnHit must be masked at len=14");
+        assert!(!mask_14.rune[(Rune::OnExpire as usize) + 3], "Trigger OnExpire must be masked at len=14");
+    }
+
+    #[test]
+    fn test_v380_abyss_sensors_and_v47_mirror_symmetry() {
+        use crate::rl::spatial::{
+            build_spatial_observation_into, mirror_action, mirror_spatial_obs, SELF_V38_BASE,
+        };
+        use crate::runes::{Rune, MAX_SPELL_RUNES, RUNE_ACTION_POP};
+        use crate::sim::{ArenaMode, Biome, Material, SimState, CELL_SIZE, WORLD_W};
+
+        let mut sim = SimState::new(3802, ArenaMode::Duel1v1, Biome::FrozenGlacierCitadel);
+        // Carve open abyss strictly to the LEFT of mage 0 (x - 42), keep solid ground to the RIGHT (x + 42)
+        let mx = WORLD_W * 0.5;
+        let my = 900.0;
+        sim.mages[0].x = mx;
+        sim.mages[0].y = my;
+        let gx_left = ((mx - 42.0) / CELL_SIZE) as usize;
+        let gx_right = ((mx + 42.0) / CELL_SIZE) as usize;
+        let gy_start = (my / CELL_SIZE) as usize;
+        for gy in gy_start..crate::sim::GRID_H {
+            for dx in -2i32..=2 {
+                let cx = (gx_left as i32 + dx).clamp(0, crate::sim::GRID_W as i32 - 1) as usize;
+                sim.terrain.set(cx, gy, Material::Empty);
+            }
+        }
+        sim.terrain.set(gx_right, (gy_start + 3).min(crate::sim::GRID_H - 1), Material::Stone);
+
+        // Give mage a buffer so pop_ready is active
+        sim.mages[0].rune_buf.push_rune(Rune::Bolt, MAX_SPELL_RUNES);
+        sim.mages[0].pop_cd = 0.0;
+        sim.mages[0].pops_since_cast = 0;
+
+        let mut obs = SpatialObservation::default();
+        build_spatial_observation_into(&sim, 0, false, 0, 0, &mut obs);
+        assert!(obs.scalar[SELF_V38_BASE + 1] > 0.9, "pop_ready must be 1.0 when POP is legal");
+        assert_eq!(obs.scalar[SELF_V38_BASE + 2], 1.0, "abyss_left must detect open void at x-42");
+        assert_eq!(obs.scalar[SELF_V38_BASE + 3], 0.0, "abyss_right must detect solid floor at x+42");
+
+        // Mirror symmetry: 72 & 73 invariant, 74 <-> 75 swapped, POP action 87 -> 87
+        let mir = mirror_spatial_obs(&obs);
+        assert!((mir.scalar[SELF_V38_BASE + 0] - obs.scalar[SELF_V38_BASE + 0]).abs() < 1e-6);
+        assert!((mir.scalar[SELF_V38_BASE + 1] - obs.scalar[SELF_V38_BASE + 1]).abs() < 1e-6);
+        assert_eq!(mir.scalar[SELF_V38_BASE + 2], obs.scalar[SELF_V38_BASE + 3], "abyss_left/right must swap on mirror");
+        assert_eq!(mir.scalar[SELF_V38_BASE + 3], obs.scalar[SELF_V38_BASE + 2], "abyss_right/left must swap on mirror");
+
+        let mir2 = mirror_spatial_obs(&mir);
+        for i in 0..SCALAR_OBS_DIM {
+            assert!(
+                (mir2.scalar[i] - obs.scalar[i]).abs() < 1e-6,
+                "v47 mirror_spatial_obs must be exact involution at idx {i}"
+            );
+        }
+
+        let act_pop = SingleHandAction {
+            aim_dx: 0.5,
+            aim_dy: -0.2,
+            move_dir: 2,
+            jump: 1,
+            rune_act: RUNE_ACTION_POP,
+            is_live_rune_act: true,
+        };
+        let mir_pop = mirror_action(act_pop);
+        assert_eq!(mir_pop.rune_act, RUNE_ACTION_POP, "mirror_action must keep POP = 87");
+    }
+
+    #[test]
+    fn test_migrate_v46_to_v47_preserves_old_logits_bit_exact() {
+        use crate::rl::ppo::LinearLayer;
+        use crate::rl::ppo_v2::{
+            migrate_policy_v46_to_v47, SpatialGRUActorCritic, ACTOR_GRU_DIM, AIM_HIDDEN_DIM,
+            CHECKPOINT_VERSION_V2, CRITIC_DIM_V2, MLP_DIM_V2, OLD_V46_ACTION_COUNT,
+            OLD_V46_CRITIC_FUSED_IN_DIM, OLD_V46_FUSED_IN_DIM,
+        };
+        use crate::rl::spatial::SELF_V38_BASE;
+        use crate::runes::RUNE_ACTION_POP;
+        use rand::SeedableRng;
+        use rand_xoshiro::Xoshiro256PlusPlus;
+
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(4647);
+        let mut pol = SpatialGRUActorCritic::new(&mut rng);
+        // Shrink to exact v46 shapes (400/418 fused, 87 actions)
+        pol.version = 46;
+        pol.fc_fused = LinearLayer::new(OLD_V46_FUSED_IN_DIM, MLP_DIM_V2, 1.414, &mut rng);
+        pol.critic.fc_fused = LinearLayer::new(OLD_V46_CRITIC_FUSED_IN_DIM, CRITIC_DIM_V2, 1.414, &mut rng);
+        pol.aim_rune_emb.truncate(OLD_V46_ACTION_COUNT * AIM_HIDDEN_DIM);
+        pol.head_rune = LinearLayer::new(ACTOR_GRU_DIM, OLD_V46_ACTION_COUNT, 0.1, &mut rng);
+        pol.reset_adam();
+        pol.adam_t = 1234;
+        pol.critic.adam_t = 1234;
+        for (i, m) in pol.adam_m.iter_mut().enumerate() {
+            *m = ((i % 17) as f32) * 0.001;
+        }
+
+        let adam_saved = pol.pack_adam_state();
+        let (old_p, new_p) = migrate_policy_v46_to_v47(&mut pol, Some(adam_saved)).expect("v46->v47 migration must succeed");
+        assert_eq!(pol.version, CHECKPOINT_VERSION_V2);
+        assert!(new_p > old_p);
+        assert_eq!(pol.adam_t, 1234, "AdamW step counter must be preserved");
+        assert_eq!(pol.critic.adam_t, 1234, "Critic AdamW step counter must be preserved");
+        assert!((pol.head_rune.b[RUNE_ACTION_POP as usize] - (-1.8)).abs() < 1e-6, "POP bias must init to -1.8");
+
+        // Two v47 observations identical on all v46 channels, wildly different on channels 72..76
+        let mut obs_a = SpatialObservation::default();
+        obs_a.scalar[0] = 0.25;
+        obs_a.scalar[7] = 0.85;
+        obs_a.scalar[crate::rl::spatial::PROJ_BASE + 2] = 0.6;
+        obs_a.scalar[crate::rl::spatial::OPP_BASE + 1] = -0.4;
+        obs_a.rune_buf_ids[0] = 1;
+        obs_a.rune_buf_ids[1] = 28;
+
+        let mut obs_b = obs_a.clone();
+        obs_b.scalar[SELF_V38_BASE + 0] = 0.95;
+        obs_b.scalar[SELF_V38_BASE + 1] = 1.0;
+        obs_b.scalar[SELF_V38_BASE + 2] = 1.0;
+        obs_b.scalar[SELF_V38_BASE + 3] = 1.0;
+
+        let mut pool_a = [0.0_f32; SPATIAL_POOL_DIM];
+        let mut pool_b = [0.0_f32; SPATIAL_POOL_DIM];
+        crate::rl::spatial::pool_spatial_features(&obs_a, &mut pool_a);
+        crate::rl::spatial::pool_spatial_features(&obs_b, &mut pool_b);
+
+        let priv_c = [0.15_f32; crate::rl::obs::PRIV_CRITIC_DIM];
+        let h_a = [0.02_f32; GRU_DIM_V2];
+        let hc_a = [-0.01_f32; CRITIC_DIM_V2];
+
+        let out_a = crate::rl::ppo_v2::debug_golden_forward_probe(
+            &pol, &pool_a, &obs_a.scalar, &obs_a.rune_buf_ids, &priv_c, &h_a, &hc_a, 1,
+        );
+        let out_b = crate::rl::ppo_v2::debug_golden_forward_probe(
+            &pol, &pool_b, &obs_b.scalar, &obs_b.rune_buf_ids, &priv_c, &h_a, &hc_a, 1,
+        );
+
+        for i in 0..OLD_V46_ACTION_COUNT {
+            assert_eq!(
+                out_a.0.logits_rune[i].to_bits(),
+                out_b.0.logits_rune[i].to_bits(),
+                "Old v46 rune logit {i} must be bit-exact invariant to new v47 channels"
+            );
+        }
+        assert_eq!(
+            out_a.6.to_bits(),
+            out_b.6.to_bits(),
+            "Critic value must be bit-exact invariant to new v47 channels"
+        );
+        assert!(
+            (out_a.0.logits_rune[RUNE_ACTION_POP as usize] - (-1.8)).abs() < 1e-6,
+            "POP logit at t=0 must equal -1.8"
+        );
     }
 
 }

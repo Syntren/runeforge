@@ -1227,7 +1227,7 @@ impl SimState {
                 FIXED_DT
             };
             b.life -= b_dt;
-            if b.hp <= 0.0 || b.y > WORLD_H + 100.0 {
+            if b.hp <= 0.0 || b.y > WORLD_H + 24.0 {
                 self.remove_boulder_swap(i);
                 continue;
             }
@@ -1578,6 +1578,7 @@ impl SimState {
     fn step_mages(&mut self, inputs: &[MageInput], mage_dome_hits: &[u8; 4]) {
         let mut dot_damage: Vec<(usize, Option<usize>, f32)> = Vec::new();
         let mut wall_slams: Vec<(usize, Option<usize>, f32, f32, f32)> = Vec::new();
+        let mut void_kos: Vec<(usize, String, f32)> = Vec::new();
         let now = self.time;
         let max_cursor_y = self.terrain.playable_max_y();
         for idx in 0..self.mages.len() {
@@ -1850,17 +1851,13 @@ impl SimState {
                 }
             }
 
-            if self.biome == Biome::ShatteredSkyIslands {
-                if m.y > WORLD_H + 24.0 {
-                    m.hp = 0.0;
-                    m.alive = false;
-                    continue;
+            if m.y > WORLD_H + 24.0 {
+                m.hp = 0.0;
+                m.alive = false;
+                if self.record_visual_events {
+                    void_kos.push((m.id, m.name.clone(), m.x));
                 }
-            } else if m.y > max_cursor_y {
-                m.y = max_cursor_y;
-                m.vy = m.vy.min(0.0);
-                m.grounded = true;
-                m.jumps_left = 2;
+                continue;
             }
 
             let in_leyline = self.zones.iter().any(|z| {
@@ -1917,11 +1914,7 @@ impl SimState {
                     };
                     let overlap = min_dist - dist;
                     let half = overlap * 0.52;
-                    let max_sep_y = if self.biome == Biome::ShatteredSkyIslands {
-                        WORLD_H + 20.0
-                    } else {
-                        max_cursor_y
-                    };
+                    let max_sep_y = WORLD_H + 80.0;
                     let ix = (self.mages[i].x - nx * half).clamp(BORDER_MARGIN, WORLD_W - BORDER_MARGIN);
                     let iy = (self.mages[i].y - ny * half).clamp(BORDER_MARGIN, max_sep_y);
                     let jx = (self.mages[j].x + nx * half).clamp(BORDER_MARGIN, WORLD_W - BORDER_MARGIN);
@@ -1980,6 +1973,16 @@ impl SimState {
             if dealt >= 1.0 {
                 self.add_shake(10.0);
             }
+        }
+        for (_id, name, vx_pos) in void_kos {
+            self.push_event(format!("{name} VOID KO!"), [0.72, 0.45, 1.0]);
+            self.push_popup(
+                vx_pos.clamp(BORDER_MARGIN, WORLD_W - BORDER_MARGIN),
+                WORLD_H - 64.0,
+                "VOID KO!",
+                [0.78, 0.48, 1.0],
+                1.35,
+            );
         }
     }
 
@@ -2064,11 +2067,9 @@ impl SimState {
         }
     }
 
-    /// End-of-tick safety clamp ensuring no alive mage can ever stay outside invisible side walls/ceiling
-    /// or hang beneath the map.
+    /// End-of-tick safety clamp ensuring no alive mage can ever stay outside invisible side walls/ceiling,
+    /// remain embedded inside solid Material::Bedrock, or survive below the universal abyss (WORLD_H + 24).
     pub fn enforce_mage_arena_bounds(&mut self) {
-        let max_y_floor = self.terrain.playable_max_y().max(BORDER_MARGIN + 16.0);
-        let is_sky = self.biome == Biome::ShatteredSkyIslands;
         let mut void_kos: Vec<(usize, String, f32)> = Vec::new();
         for m in &mut self.mages {
             if !m.alive {
@@ -2089,19 +2090,34 @@ impl SimState {
                 m.y = BORDER_MARGIN;
                 m.vy = m.vy.max(0.0);
             }
-            if is_sky {
-                if m.y > WORLD_H + 24.0 {
-                    m.hp = 0.0;
-                    m.alive = false;
-                    if self.record_visual_events {
-                        void_kos.push((m.id, m.name.clone(), m.x));
+            // Push upward ONLY if the mage physically intersects solid Material::Bedrock (never in empty air!)
+            if m.y <= WORLD_H + 24.0 {
+                let foot_y = m.y + MAGE_RADIUS;
+                let center_in_bedrock = self.terrain.material_at_world(m.x, m.y) == Material::Bedrock;
+                let foot_in_bedrock = self.terrain.material_at_world(m.x, foot_y) == Material::Bedrock;
+                if center_in_bedrock || foot_in_bedrock {
+                    let gx = (m.x / CELL_SIZE).floor().max(0.0) as usize;
+                    let sample_y = if center_in_bedrock { m.y } else { foot_y };
+                    let mut gy = (sample_y.min(WORLD_H - 1.0) / CELL_SIZE).floor().max(0.0) as usize;
+                    while gy > 0 && self.terrain.get(gx, gy) == Material::Bedrock {
+                        gy -= 1;
+                    }
+                    let safe_y = ((gy + 1) as f32 * CELL_SIZE - MAGE_RADIUS - 0.1).max(BORDER_MARGIN);
+                    if safe_y < m.y {
+                        m.y = safe_y;
+                        m.vy = m.vy.min(0.0);
+                        m.grounded = true;
+                        m.jumps_left = 2;
                     }
                 }
-            } else if m.y > max_y_floor {
-                m.y = max_y_floor;
-                m.vy = m.vy.min(0.0);
-                m.grounded = true;
-                m.jumps_left = 2;
+            }
+            // Universal Void KO across ALL 5 biomes (including SpiritWalk)
+            if m.y > WORLD_H + 24.0 {
+                m.hp = 0.0;
+                m.alive = false;
+                if self.record_visual_events {
+                    void_kos.push((m.id, m.name.clone(), m.x));
+                }
             }
         }
         for (_id, name, vx_pos) in void_kos {
@@ -4265,6 +4281,166 @@ x: 1000.0, y: 700.0, vx: 200.0, vy: 0.0, radius: 18.0, mass: 2.0,
             sim.step();
             assert!(!sim.mages[0].alive, "Falling into abyss on Shattered Sky Islands must trigger Void KO");
             assert_eq!(sim.mages[0].hp, 0.0);
+        }
+    }
+
+    #[test]
+    fn test_void_ko_over_abyss_on_grand_mage_spire_and_all_biomes() {
+        // 1. Grand Mage Spire: solid bedrock holds Mage 0; open side abyss lets Mage 1 fall freely to Void KO
+        {
+            let mut sim = SimState::new(37501, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+            sim.record_visual_events = true;
+
+            // Mage 0 above solid central Bedrock (gx 100..700 => x 400..2800, top at gy=360 => y=1440)
+            sim.mages[0].x = 1600.0;
+            sim.mages[0].y = 1400.0;
+            sim.mages[0].vx = 0.0;
+            sim.mages[0].vy = 0.0;
+
+            // Mage 1 over open left side abyss (x = 120 < 400, zero Bedrock beneath)
+            sim.mages[1].x = 120.0;
+            sim.mages[1].y = 1350.0;
+            sim.mages[1].vx = 0.0;
+            sim.mages[1].vy = 0.0;
+
+            // Also drop a Golem and TerrainChunk over the same open side abyss
+            sim.golems.push(GolemEntity {
+                owner: 0,
+                team: 0,
+                x: 120.0,
+                y: 1480.0,
+                vx: 0.0,
+                vy: 100.0,
+                radius: 22.0,
+                hp: 120.0,
+                max_hp: 120.0,
+                life: 10.0,
+                max_life: 10.0,
+                material: Material::Stone,
+                grounded: false,
+                attack_cd: 0.0,
+                cast_seq: 0,
+            });
+            sim.boulders.push(TerrainChunk {
+                x: 160.0,
+                y: 1480.0,
+                vx: 0.0,
+                vy: 100.0,
+                half_w: 14.0,
+                half_h: 12.0,
+                radius: 16.0,
+                mass: 2.0,
+                material: Material::Stone,
+                angle: 0.0,
+                ang_vel: 0.0,
+                hp: 80.0,
+                max_hp: 80.0,
+                life: 10.0,
+                on_ground_time: 0.0,
+                owner: 0,
+                is_magma: false,
+                is_ice: false,
+                is_hurled: false,
+                portal_tp_cd: 0.0,
+            });
+
+            let mut passed_playable_max_y = false;
+            for _ in 0..120 {
+                sim.step();
+                if sim.mages[1].alive && sim.mages[1].y > sim.terrain.playable_max_y() + 10.0 {
+                    passed_playable_max_y = true;
+                }
+                if !sim.mages[1].alive && sim.golems.is_empty() && sim.boulders.is_empty() {
+                    break;
+                }
+            }
+
+            assert!(
+                sim.mages[0].alive && sim.mages[0].grounded && sim.mages[0].y < 1440.0,
+                "Mage 0 must stand solidly on Bedrock on Grand Mage Spire: alive={}, grounded={}, y={}",
+                sim.mages[0].alive, sim.mages[0].grounded, sim.mages[0].y
+            );
+            assert!(
+                passed_playable_max_y,
+                "Mage 1 over side abyss must fall past playable_max_y instead of floating on invisible floor"
+            );
+            assert!(
+                !sim.mages[1].alive && sim.mages[1].hp == 0.0,
+                "Mage 1 falling into side abyss on Grand Mage Spire must trigger Void KO: alive={}, y={}",
+                sim.mages[1].alive, sim.mages[1].y
+            );
+            assert!(
+                sim.combat_log.iter().any(|e| e.text.contains("VOID KO")),
+                "Void KO must push a GUI event log entry when record_visual_events is true"
+            );
+            assert!(
+                sim.golems.is_empty(),
+                "Golem falling into side abyss below WORLD_H + 24 must despawn cleanly"
+            );
+            assert!(
+                sim.boulders.is_empty(),
+                "TerrainChunk falling into side abyss below WORLD_H + 24 must despawn cleanly"
+            );
+        }
+
+        // 2. Universal Void KO on ALL 5 biomes (including living mages in SpiritWalk)
+        for (bi, &biome) in Biome::ALL.iter().enumerate() {
+            let mut sim = SimState::new(37510 + bi as u64, ArenaMode::Duel1v1, biome);
+            sim.record_visual_events = true;
+            sim.mages[0].x = 80.0;
+            sim.mages[0].y = WORLD_H + 30.0;
+            sim.mages[0].vy = 300.0;
+
+            sim.mages[1].x = WORLD_W - 80.0;
+            sim.mages[1].y = WORLD_H + 30.0;
+            sim.mages[1].vy = 300.0;
+            sim.mages[1].statuses.spirit_walk_timer = 2.0;
+
+            sim.step();
+
+            assert!(
+                !sim.mages[0].alive && sim.mages[0].hp == 0.0,
+                "Biome {:?}: normal mage below WORLD_H + 24 must get Void KO",
+                biome
+            );
+            assert!(
+                !sim.mages[1].alive && sim.mages[1].hp == 0.0,
+                "Biome {:?}: SpiritWalk mage below WORLD_H + 24 must get Void KO",
+                biome
+            );
+        }
+
+        // 3. Invisible side walls (BORDER_MARGIN) and ceiling remain active and non-sticky
+        {
+            let mut sim = SimState::new(37520, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+            sim.mages[0].x = 50.0;
+            sim.mages[0].y = 50.0;
+            sim.mages[0].vx = -2500.0;
+            sim.mages[0].vy = -2500.0;
+
+            sim.mages[1].x = WORLD_W - 50.0;
+            sim.mages[1].y = 50.0;
+            sim.mages[1].vx = 2500.0;
+            sim.mages[1].vy = -2500.0;
+
+            for _ in 0..10 {
+                sim.step();
+                for m in &sim.mages {
+                    assert!(m.alive);
+                    assert!(m.x >= BORDER_MARGIN && m.x <= WORLD_W - BORDER_MARGIN);
+                    assert!(m.y >= BORDER_MARGIN);
+                }
+            }
+            let x0 = sim.mages[0].x;
+            let x1 = sim.mages[1].x;
+            for _ in 0..12 {
+                let mut inps = [MageInput::default(); 2];
+                inps[0].move_dir = 1;
+                inps[1].move_dir = -1;
+                sim.step_with_inputs(&inps);
+            }
+            assert!(sim.mages[0].x > x0 + 15.0, "Left wall must remain non-sticky");
+            assert!(sim.mages[1].x < x1 - 15.0, "Right wall must remain non-sticky");
         }
     }
 }

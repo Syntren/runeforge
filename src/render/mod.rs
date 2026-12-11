@@ -4084,7 +4084,7 @@ impl ApplicationHandler for RuneForgeApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gpu.is_none() {
             let attrs = Window::default_attributes()
-                .with_title("RuneForge v3.7.4 — 84-Rune Mythic Expansion, Survivability Balance & Multi-Map RL")
+                .with_title("RuneForge v3.7.5 — 84-Rune Mythic Expansion, Universal Void KO & Multi-Map RL")
                 .with_inner_size(LogicalSize::new(1440.0, 860.0));
             let window = Arc::new(
                 event_loop

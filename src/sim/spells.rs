@@ -6367,7 +6367,14 @@ x,
         let sw_max_y = self.safe_mage_max_y();
         for (owner, raw_sx, raw_sy) in spirit_exits {
             let sx = raw_sx.clamp(BORDER_MARGIN, WORLD_W - BORDER_MARGIN);
-            let sy = raw_sy.clamp(BORDER_MARGIN, sw_max_y);
+            let sy_clamped = raw_sy.max(BORDER_MARGIN);
+            let sy = if self.terrain.material_at_world(sx, sy_clamped) == Material::Bedrock
+                || self.terrain.material_at_world(sx, sy_clamped + MAGE_RADIUS) == Material::Bedrock
+            {
+                sy_clamped.min(sw_max_y)
+            } else {
+                sy_clamped
+            };
             if let Some(m) = self.mages.get_mut(owner) {
                 m.x = sx;
                 m.y = sy;
@@ -7048,7 +7055,7 @@ x,
                 let mut g = self.golems[gi].clone();
                 g.life -= FIXED_DT;
                 g.attack_cd = (g.attack_cd - FIXED_DT).max(0.0);
-                if g.life <= 0.0 || g.hp <= 0.0 || g.y > WORLD_H + 60.0 {
+                if g.life <= 0.0 || g.hp <= 0.0 || g.y > WORLD_H + 24.0 {
                     // Shatter into elemental debris on death
                     let pk = match g.material {
                         Material::Ice => ParticleKind::IceShard,

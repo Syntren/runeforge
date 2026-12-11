@@ -393,3 +393,29 @@ Measured on the target workstation (`RUSTFLAGS="-C target-cpu=native" cargo buil
   - Timing breakdown (`111,282.4 ms` active): `sim_step 36.9%`, `ppo_backward_and_optim 35.2%`, `policy_forward_rollout 18.9%`, `obs_and_spatial_grid 7.9%`, `sensei_eval_overhead 0.6%`, `checkpoint_compress_io 0.4%`.
 - **Post-2m `--eval /tmp/v370_migrated_2m.rfv2` (`0.24 s`)**: **`SenseiWR_40 = 85.0%`** (`Left 90.0% | Right 80.0%`, `T1 80% / T2 90% / T3 80% / T4 90%`, `Elo 1522.6`, `Mean Dmg Dealt/Tk 238.6 / 26.0`, `aim_err = 0.0°`).
 - **Verification**: `83/83` unit, Golden-Trace & GPU WGSL validation tests passed (`1.73 s`), `0` compiler warnings, `0` `unsafe` blocks in `src/`, GUI smoke test (`timeout 4 ./target/release/runeforge`, `GUI_EXIT = 124`).
+
+---
+
+## 18. v3.8.0 Release Benchmarks (`POP / Unweave`, `+4` Perception Channels `v47`, `7` Biomes, `94/94` Tests, `0` Warnings, `0` `unsafe`)
+
+Measured on the target workstation (`RUSTFLAGS="-C target-cpu=native" cargo build --release`, `./target/release/runeforge --bench --runs 5`, fixed `seed = 42`, `CHECKPOINT_VERSION_V2 = 47`, `RUNE_COUNT = 84`, `RUNE_ACTION_COUNT = 88`, `CORE_SCALAR_DIM = 76`, `SCALAR_OBS_DIM = 360`, `FUSED_IN_DIM = 404`, `CRITIC_FUSED_IN_DIM = 422`, `Biome::ALL.len() = 7`):
+
+### 18.1 Hardware & Kernel Microbenchmarks (`--bench --runs 5`, v3.8.0 vs v3.7.0)
+
+| Benchmark | v3.7.0 Median | v3.8.0 Median | v3.8.0 p95 | v3.8.0 Throughput | Delta vs v3.7.0 |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`Arena_Chaos_4M`** (`4000 ticks`) | `119.02 ms` | **`106.96 ms`** | `108.82 ms` | **`37,399 steps/s`** | **`-10.1%` faster** |
+| **`Elemental_Stress`** (`3000 ticks`) | `154.78 ms` | **`153.94 ms`** | `155.51 ms` | **`19,488 steps/s`** | **`-0.5%` faster** |
+| **`Parallel_Rollout_Bo3`** (`2000 steps`) | `77.34 ms` | **`72.65 ms`** | `212.31 ms` | **`27,528 steps/s`** | **`-6.1%` faster** |
+| **`PPO_Update_v2`** (`8192 trans`) | `289.56 ms` | **`280.31 ms`** | `281.95 ms` | `280.31 ms/update` | **`-3.2%` faster** |
+
+- **Per-phase profile (`400` ticks, `4` mages)**: `gru_and_heads_fwd` `0.0793 ms` (`33.2%`), `particles_physics` `0.0691 ms` (`28.9%`), `spatial_grid_build` `0.0594 ms` (`24.8%`), `terrain_grid` `0.0138 ms` (`5.8%`), `spatial_encoder_fwd` `0.0097 ms` (`4.0%`), `fluid_wind_fields` `0.0075 ms` (`3.1%`), `grammar_masking` `0.0003 ms` (`0.1%`).
+
+### 18.2 2-Min Headless Training, 7-Biome Distribution & Verification
+
+- **2-Min `--train --bc-steps 0 --minutes 2 --profile-train --save /tmp/v380_verify.rfv2`**:
+  - `281` PPO updates in `120.09 s` (`1,616,997` env steps, `7h 29m` sim time), **`43,762 agent_steps/s`** active (`14,586 arena_steps/s`) / `40,396 agent_steps/s` e2e, `0` NaN.
+  - Balanced 7-biome × 3-mode rotation (`1,083` rounds): Modes `1v1 63% | 2v2 23% | FFA 14%`; Biomes `Spire 16% | Magma 16% | Temple 14% | Sky 14% | Vault 13% | Glacier 13% | Sanctum 14%`.
+  - Action telemetry: `Heal Casts 322 | POP Unweaves 20,937 (total live casts: 21,285)`.
+  - Timing breakdown (`110,857.8 ms` active): `sim_step 36.2%`, `ppo_backward_and_optim 35.9%`, `policy_forward_rollout 19.6%`, `obs_and_spatial_grid 7.9%`, `checkpoint_compress_io 0.4%`.
+- **Verification**: `94/94` unit, Golden-Trace & GPU WGSL validation tests passed (`1.02 s`), bit-exact `v46 -> v47` migration verified (`test_migrate_v46_to_v47_preserves_old_logits_bit_exact`), `0` compiler warnings, `0` `unsafe` blocks in `src/`, GUI smoke test (`timeout 4 ./target/release/runeforge`, `GUI_EXIT = 124`).

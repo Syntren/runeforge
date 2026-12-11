@@ -161,6 +161,20 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         // Alchemical Vault: toxic-emerald / arcane-indigo glow
         sky_bot = mix(sky_bot, vec3<f32>(0.12, 0.22, 0.16), 0.45);
         layer_far = mix(layer_far, vec3<f32>(0.07, 0.13, 0.12), 0.45);
+    } else if (cam.biome_id == 5u) {
+        // Frozen Glacier Citadel: crisp arctic cyan/indigo twilight
+        sky_top = mix(sky_top, vec3<f32>(0.03, 0.09, 0.20), 0.55);
+        sky_bot = mix(sky_bot, vec3<f32>(0.14, 0.34, 0.46), 0.52);
+        layer_far = mix(layer_far, vec3<f32>(0.12, 0.26, 0.38), 0.55);
+        layer_mid = mix(layer_mid, vec3<f32>(0.09, 0.20, 0.32), 0.55);
+        layer_near = mix(layer_near, vec3<f32>(0.06, 0.14, 0.24), 0.55);
+    } else if (cam.biome_id == 6u) {
+        // Obsidian Prism Sanctum: deep obsidian-violet & magenta prism glow
+        sky_top = mix(sky_top, vec3<f32>(0.04, 0.02, 0.11), 0.65);
+        sky_bot = mix(sky_bot, vec3<f32>(0.22, 0.09, 0.30), 0.55);
+        layer_far = mix(layer_far, vec3<f32>(0.10, 0.05, 0.18), 0.60);
+        layer_mid = mix(layer_mid, vec3<f32>(0.07, 0.04, 0.13), 0.60);
+        layer_near = mix(layer_near, vec3<f32>(0.05, 0.02, 0.09), 0.60);
     }
 
     var base_col = mix(sky_top, sky_bot, pow(y_t, 0.85));
@@ -228,6 +242,31 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let isl_y = y_t - (0.36 + 0.08 * sin(floor(p_far_x * 0.45) * 3.7));
         if (abs(isl_x) < 0.16 && isl_y > 0.0 && isl_y < (0.06 * (1.0 - abs(isl_x) * 5.8))) {
             base_col = mix(base_col, layer_far, 0.68);
+        }
+    } else if (cam.biome_id == 5u) {
+        // Frozen Glacier Citadel: Aurora Borealis ribbons + sharp glacial peaks
+        if (y_t < 0.58) {
+            let ax = p_far_x * 1.15 + sin(y_t * 7.0 + cam.time * 0.45) * 0.55;
+            let band = exp(-pow((y_t - (0.20 + 0.07 * sin(ax * 1.6 + cam.time * 0.35))) * 11.0, 2.0));
+            let curtain = 0.5 + 0.5 * sin(ax * 5.2 - cam.time * 0.7);
+            let aurora_col = mix(vec3<f32>(0.15, 0.95, 0.68), vec3<f32>(0.38, 0.55, 1.0), 0.45 + 0.45 * sin(ax));
+            base_col = base_col + aurora_col * (band * curtain * 0.28);
+        }
+        ridge_far = ridge_far - abs(sin(p_far_x * 1.45 + 0.3)) * 0.13;
+        ridge_mid = ridge_mid - abs(cos(p_mid_x * 1.85)) * 0.08;
+        ridge_near = ridge_near - abs(sin(p_near_x * 2.2)) * 0.05;
+    } else if (cam.biome_id == 6u) {
+        // Obsidian Prism Sanctum: tall obsidian monoliths & floating prism diamonds
+        let mono_f = fract(p_far_x * 0.55);
+        let mono_h = step(0.40, mono_f) * step(mono_f, 0.60) * 0.16;
+        ridge_far = ridge_far - mono_h;
+        let mono_m = fract(p_mid_x * 0.48);
+        let mono_mh = step(0.43, mono_m) * step(mono_m, 0.57) * 0.11;
+        ridge_mid = ridge_mid - mono_mh;
+        let px = fract(p_far_x * 0.50) - 0.5;
+        let py = y_t - (0.30 + 0.05 * sin(cam.time * 0.9 + floor(p_far_x * 0.50) * 2.3));
+        if (abs(px) * 4.5 + abs(py) * 9.0 < 0.28) {
+            base_col = mix(base_col, vec3<f32>(0.55, 0.24, 0.86), 0.40);
         }
     }
 

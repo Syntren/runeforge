@@ -28,13 +28,14 @@ pub const PROJ_STRIDE: usize = 8;
 pub const MAX_OBS_FIELD_ENT: usize = 10;
 pub const FIELD_ENT_STRIDE: usize = 10;
 
-pub const SCALAR_OBS_DIM: usize = 356;
+pub const SCALAR_OBS_DIM: usize = 360;
 pub const CURSOR_BASE: usize = 42;
 pub const MATTER_BASE: usize = 54;
 pub const SELF_MYTHIC_BASE: usize = 60;
-pub const PROJ_BASE: usize = 72;
-pub const FIELD_ENT_BASE: usize = 136;
-pub const OPP_BASE: usize = 236;
+pub const SELF_V38_BASE: usize = 72; // 72=buf_over_max_mana, 73=pop_ready, 74=abyss_left, 75=abyss_right
+pub const PROJ_BASE: usize = 76;
+pub const FIELD_ENT_BASE: usize = 140;
+pub const OPP_BASE: usize = 240;
 pub const OPP_STRIDE: usize = 40;
 
 pub const FIELD_KIND_PORTAL: f32 = 0.92;
@@ -112,9 +113,12 @@ pub fn compute_live_action_mask(sim: &SimState, mage_id: usize) -> LiveActionMas
     if m.statuses.shield_cd > 0.0 || m.statuses.shield_hp > 10.0 {
         block_rune(Rune::Shield);
     }
-    if m.heal_cd > 0.0 || m.hp >= m.max_hp() - 10.0 {
-        block_rune(Rune::Heal);
-    }
+    let has_wounded_ally = sim.mode == ArenaMode::Team2v2
+        && sim
+            .mages
+            .iter()
+            .any(|o| o.alive && o.id != mage_id && o.team == m.team && o.hp < o.max_hp() - 10.0);
+    let block_heal = m.heal_cd > 0.0 || (m.hp >= m.max_hp() - 10.0 && !has_wounded_ally);
     if m.statuses.cleanse_cd > 0.0 || !m.statuses.has_any_debuff() {
         block_rune(Rune::Cleanse);
     }
@@ -187,9 +191,24 @@ pub fn compute_live_action_mask(sim: &SimState, mage_id: usize) -> LiveActionMas
     if m.statuses.solidify_cd > 0.0 {
         block_rune(Rune::Solidify);
     }
+    drop(block_rune);
+    if block_heal {
+        rune[3 + Rune::Heal as usize] = false;
+        // Only block CAST if Rune::Heal is the sole effect in the buffer (allow mixed casts!)
+        if crate::runes::is_pure_heal_spell(&m.rune_buf.runes) {
+            rune[1] = false;
+        }
+    }
     if m.statuses.clear_cd > 0.0 || m.statuses.jinx_timer > 0.0 {
         rune[2] = false;
     }
+    let est_cost = m.rune_buf.estimated_mana();
+    let over_max_mana = !m.rune_buf.runes.is_empty() && est_cost > m.max_mana();
+    rune[crate::runes::RUNE_ACTION_POP as usize] = m.alive
+        && !m.rune_buf.runes.is_empty()
+        && m.pop_cd <= 0.0
+        && m.statuses.jinx_timer <= 0.0
+        && (m.pops_since_cast < 4 || over_max_mana);
     LiveActionMask { rune }
 }
 
@@ -804,6 +823,32 @@ fn build_spatial_observation_inner(
     s[SELF_MYTHIC_BASE + 9] = if sim.golems.iter().any(|g| g.owner == mage_id && g.hp > 0.0) { 1.0 } else { 0.0 };
     s[SELF_MYTHIC_BASE + 10] = if sim.obelisks.iter().any(|o| o.owner == mage_id && o.hp > 0.0) { 1.0 } else { 0.0 };
     s[SELF_MYTHIC_BASE + 11] = in_domain_code;
+
+    // v3.8.0 (+4 self-awareness channels: 72=buf_over_max_mana, 73=pop_ready, 74=abyss_left, 75=abyss_right)
+    let est_cost = me.rune_buf.estimated_mana();
+    let max_m = me.max_mana();
+    let over_max = !me.rune_buf.runes.is_empty() && est_cost > max_m;
+    s[SELF_V38_BASE + 0] = if over_max {
+        ((est_cost - max_m) / 100.0).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let pop_ok = me.alive
+        && !me.rune_buf.runes.is_empty()
+        && me.pop_cd <= 0.0
+        && me.statuses.jinx_timer <= 0.0
+        && (me.pops_since_cast < 4 || over_max);
+    s[SELF_V38_BASE + 1] = if pop_ok {
+        if over_max {
+            1.0
+        } else {
+            ((4u8.saturating_sub(me.pops_since_cast)) as f32 * 0.25).clamp(0.25, 1.0)
+        }
+    } else {
+        0.0
+    };
+    s[SELF_V38_BASE + 2] = if sim.terrain.has_abyss_below(me.x - 42.0, me.y) { 1.0 } else { 0.0 };
+    s[SELF_V38_BASE + 3] = if sim.terrain.has_abyss_below(me.x + 42.0, me.y) { 1.0 } else { 0.0 };
 
     // 8. Explicit 8 Nearest Projectiles / Traps / Orbs [60..124]
     let mut proj_list: [(f32, usize); 32] = [(f32::MAX, 0); 32];
@@ -1454,6 +1499,8 @@ pub fn mirror_spatial_obs(obs: &SpatialObservation) -> SpatialObservation {
 
     // Mythic self-awareness rewind_dx
     s[SELF_MYTHIC_BASE + 4] = -s[SELF_MYTHIC_BASE + 4];
+    // v3.8.0: channels 72 (buf_over_max_mana) and 73 (pop_ready) invariant; 74 (abyss_left) <-> 75 (abyss_right) swap!
+    s.swap(SELF_V38_BASE + 2, SELF_V38_BASE + 3);
 
     // 10 Field entities rel_x, dir_or_vx (+ exit_rel_x in aux_a for Portal)
     for slot in 0..MAX_OBS_FIELD_ENT {

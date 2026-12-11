@@ -5,7 +5,7 @@ use clap::Parser;
 use runeforge::bench::{run_benchmarks, BenchConfig};
 use runeforge::render::run_app;
 use runeforge::rl::{
-    find_best_checkpoint_in_dir, resolve_model_path, run_cli_eval, run_cli_migrate_v44, run_cli_migrate_v45, run_cli_training,
+    find_best_checkpoint_in_dir, resolve_model_path, run_cli_eval, run_cli_migrate_v44, run_cli_migrate_v45, run_cli_migrate_v46, run_cli_training,
     CliTrainConfig, SenseiSetting, SenseiTier, TrainMode,
 };
 use std::path::PathBuf;
@@ -14,9 +14,13 @@ use std::path::PathBuf;
 #[command(
     name = "runeforge",
     version,
-    about = "RuneForge v3.7.5: Universal Void KO, Abyss Physics Fix, 84-Rune Mythic Expansion & Multi-Map RL (v46)"
+    about = "RuneForge v3.8.0: POP/Unweave, 16-Rune Deadlock Fix, +4 Perception Channels, 7 Biomes & GUI Readability (v47)"
 )]
 struct Cli {
+    /// Migrate a v46 checkpoint to v47 (POP/Unweave + 4 perception channels) preserving all weights, AdamW & SimTime
+    #[arg(long = "migrate-v46", num_args = 2, value_names = ["SRC_V46", "DST_V47"])]
+    migrate_v46: Option<Vec<String>>,
+
     /// Migrate a v45 (69-rune) checkpoint to v46 (84-rune + FieldEnc 10x10) preserving all weights & SimTime
     #[arg(long = "migrate-v45", num_args = 2, value_names = ["SRC_V45", "DST_V46"])]
     migrate_v45: Option<Vec<String>>,
@@ -104,7 +108,14 @@ struct Cli {
 
 fn main() {
     let cli = Cli::parse();
-    if let Some(ref paths) = cli.migrate_v45 {
+    if let Some(ref paths) = cli.migrate_v46 {
+        let src = resolve_model_path(&paths[0]);
+        let dst = resolve_model_path(&paths[1]);
+        if let Err(err) = run_cli_migrate_v46(&src, &dst) {
+            eprintln!("RuneForge v46->v47 migration error: {err}");
+            std::process::exit(1);
+        }
+    } else if let Some(ref paths) = cli.migrate_v45 {
         let src = resolve_model_path(&paths[0]);
         let dst = resolve_model_path(&paths[1]);
         if let Err(err) = run_cli_migrate_v45(&src, &dst) {

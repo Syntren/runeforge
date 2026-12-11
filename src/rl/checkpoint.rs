@@ -283,9 +283,9 @@ pub fn load_checkpoint_any<P: AsRef<Path>>(path: P) -> Result<CheckpointPayload,
         match &mut payload {
             CheckpointPayload::SingleModel(sp) => {
                 if sp.meta.format_version != CHECKPOINT_VERSION_V21 {
-                    if sp.meta.format_version == 45 && CHECKPOINT_VERSION_V21 == 46 {
+                    if sp.meta.format_version == 46 && CHECKPOINT_VERSION_V21 == 47 {
                         return Err(format!(
-                            "Incompatible v45 checkpoint ({}) — RuneForge v3.7.0 requires v46 (84 runes, FieldEnc 10x10).\nMigrate without losing weights or SimTime:\n  ./target/release/runeforge --migrate-v45 {} <dst_v46.rfv2>",
+                            "Incompatible v46 checkpoint ({}) — RuneForge v3.8.0 requires v47 (POP/Unweave + 4 perception channels).\nMigrate without losing weights, AdamW state, or SimTime:\n  ./target/release/runeforge --migrate-v46 {} <dst_v47.rfv2>",
                             path.display(),
                             path.display()
                         ));
@@ -300,9 +300,9 @@ pub fn load_checkpoint_any<P: AsRef<Path>>(path: P) -> Result<CheckpointPayload,
             }
             CheckpointPayload::FullLeague(lp) => {
                 if lp.meta.format_version != CHECKPOINT_VERSION_V21 {
-                    if lp.meta.format_version == 45 && CHECKPOINT_VERSION_V21 == 46 {
+                    if lp.meta.format_version == 46 && CHECKPOINT_VERSION_V21 == 47 {
                         return Err(format!(
-                            "Incompatible v45 checkpoint ({}) — RuneForge v3.7.0 requires v46 (84 runes, FieldEnc 10x10).\nMigrate without losing weights or SimTime:\n  ./target/release/runeforge --migrate-v45 {} <dst_v46.rfv2>",
+                            "Incompatible v46 checkpoint ({}) — RuneForge v3.8.0 requires v47 (POP/Unweave + 4 perception channels).\nMigrate without losing weights, AdamW state, or SimTime:\n  ./target/release/runeforge --migrate-v46 {} <dst_v47.rfv2>",
                             path.display(),
                             path.display()
                         ));
@@ -796,6 +796,157 @@ pub fn migrate_checkpoint_v45_to_v46<P: AsRef<Path>, Q: AsRef<Path>>(
             lp.meta.agent_count = lp.agents.len();
             if !lp.meta.description.contains("v45->v46") {
                 lp.meta.description = format!("{} [migrated v45->v46]", lp.meta.description);
+            }
+
+            let rep = MigrationReport {
+                kind: CheckpointKind::FullLeague,
+                agent_count: lp.agents.len(),
+                hof_total: lp.hall_of_fame.len(),
+                hof_migrated,
+                generation: lp.meta.generation,
+                total_sim_ticks: lp.meta.total_sim_ticks,
+                top_elo,
+                sensei_tier: lp.sensei_tier.max(lp.meta.sensei_tier),
+                curriculum_max_runes: lp.meta.curriculum_max_runes,
+                old_params_per_agent: old_p_ref,
+                new_params_per_agent: new_p_ref,
+                total_params_transferred: total_transferred,
+            };
+            (lp.meta.clone(), rep)
+        }
+    };
+
+    save_checkpoint_rfv2(dst, &meta_out, &payload)?;
+    Ok(report)
+}
+
+
+/// Bit-exact migration of an `.rfv2` / `.rfv3` checkpoint from `v46` to `v47` (`POP/Unweave` + 4 perception channels)
+/// without modifying the source file, preserving all 4 agents, Hall of Fame policies, `AdamW` states,
+/// `generation`, `total_sim_ticks`, `elo`, `sensei_tier`, and `curriculum_max_runes`.
+pub fn migrate_checkpoint_v46_to_v47<P: AsRef<Path>, Q: AsRef<Path>>(
+    src_path: P,
+    dst_path: Q,
+) -> Result<MigrationReport, String> {
+    let src = src_path.as_ref();
+    let dst = dst_path.as_ref();
+    if src == dst {
+        return Err("Refusing to overwrite source v46 checkpoint in-place; specify a different destination path".to_string());
+    }
+    if let (Ok(cs), Ok(cd)) = (std::fs::canonicalize(src), std::fs::canonicalize(dst)) {
+        if cs == cd {
+            return Err("Refusing to overwrite source v46 checkpoint in-place; specify a different destination path".to_string());
+        }
+    }
+
+    let data = std::fs::read(src).map_err(|e| format!("read {}: {e}", src.display()))?;
+    if data.len() < 8 || (&data[0..4] != RFV3_LZ4_MAGIC && &data[0..4] != RFV2_MAGIC) {
+        return Err(format!(
+            "Unsupported checkpoint container in {} (expected RFV2 or RFV3 binary checkpoint)",
+            src.display()
+        ));
+    }
+    let is_lz4 = &data[0..4] == RFV3_LZ4_MAGIC;
+    let meta_len = u32::from_le_bytes([data[4], data[5], data[6], data[7]]) as usize;
+    if 8 + meta_len > data.len() {
+        return Err(format!("Truncated checkpoint file {}", src.display()));
+    }
+    let raw = if is_lz4 {
+        lz4_flex::decompress_size_prepended(&data[8 + meta_len..])
+            .map_err(|e| format!("lz4 decompress {}: {e}", src.display()))?
+    } else {
+        let mut dec = ZlibDecoder::new(&data[8 + meta_len..]);
+        let mut tmp = Vec::new();
+        dec.read_to_end(&mut tmp)
+            .map_err(|e| format!("zlib decompress {}: {e}", src.display()))?;
+        tmp
+    };
+
+    let mut payload: CheckpointPayload = bincode::deserialize(&raw)
+        .map_err(|e| format!("bincode decode {}: {e}", src.display()))?;
+
+    let (meta_out, report) = match &mut payload {
+        CheckpointPayload::SingleModel(sp) => {
+            if sp.meta.format_version != 46 {
+                return Err(format!(
+                    "Expected v46 checkpoint in {}, found v{}",
+                    src.display(),
+                    sp.meta.format_version
+                ));
+            }
+            let (old_p, new_p) = crate::rl::ppo_v2::migrate_policy_v46_to_v47(
+                &mut sp.agent.policy,
+                Some(sp.adam.clone()),
+            )?;
+            sp.adam = sp.agent.policy.pack_adam_state();
+            sp.meta.format_version = CHECKPOINT_VERSION_V3;
+            if !sp.meta.description.contains("v46->v47") {
+                sp.meta.description = format!("{} [migrated v46->v47]", sp.meta.description);
+            }
+            let rep = MigrationReport {
+                kind: CheckpointKind::SingleModel,
+                agent_count: 1,
+                hof_total: 0,
+                hof_migrated: 0,
+                generation: sp.meta.generation,
+                total_sim_ticks: sp.meta.total_sim_ticks,
+                top_elo: sp.agent.elo,
+                sensei_tier: sp.meta.sensei_tier,
+                curriculum_max_runes: sp.meta.curriculum_max_runes,
+                old_params_per_agent: old_p,
+                new_params_per_agent: new_p,
+                total_params_transferred: old_p,
+            };
+            (sp.meta.clone(), rep)
+        }
+        CheckpointPayload::FullLeague(lp) => {
+            if lp.meta.format_version != 46 {
+                return Err(format!(
+                    "Expected v46 checkpoint in {}, found v{}",
+                    src.display(),
+                    lp.meta.format_version
+                ));
+            }
+            let mut old_p_ref = 0usize;
+            let mut new_p_ref = 0usize;
+            let mut total_transferred = 0usize;
+            let mut top_elo = lp.meta.elo;
+
+            let mut new_adams = Vec::with_capacity(lp.agents.len());
+            for (idx, ag) in lp.agents.iter_mut().enumerate() {
+                let adam_in = lp.adam_states.get(idx).cloned();
+                let (old_p, new_p) = crate::rl::ppo_v2::migrate_policy_v46_to_v47(
+                    &mut ag.policy,
+                    adam_in,
+                )?;
+                if old_p_ref == 0 {
+                    old_p_ref = old_p;
+                    new_p_ref = new_p;
+                }
+                total_transferred += old_p;
+                if ag.elo > top_elo {
+                    top_elo = ag.elo;
+                }
+                new_adams.push(ag.policy.pack_adam_state());
+            }
+            lp.adam_states = new_adams;
+
+            let mut hof_migrated = 0usize;
+            for hof in lp.hall_of_fame.iter_mut() {
+                if let Some(ref mut pol) = hof.policy {
+                    let (old_p, _) = crate::rl::ppo_v2::migrate_policy_v46_to_v47(pol, None)?;
+                    total_transferred += old_p;
+                    hof_migrated += 1;
+                }
+            }
+
+            if lp.rune_usage_totals.len() < crate::runes::Rune::COUNT {
+                lp.rune_usage_totals.resize(crate::runes::Rune::COUNT, 0);
+            }
+            lp.meta.format_version = CHECKPOINT_VERSION_V3;
+            lp.meta.agent_count = lp.agents.len();
+            if !lp.meta.description.contains("v46->v47") {
+                lp.meta.description = format!("{} [migrated v46->v47]", lp.meta.description);
             }
 
             let rep = MigrationReport {

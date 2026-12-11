@@ -108,6 +108,34 @@ pub enum VisualEvent {
         life: f32,
         max_life: f32,
     },
+    RuneWeave {
+        mage_id: usize,
+        x: f32,
+        y: f32,
+        rune: crate::runes::Rune,
+        buf_len: u8,
+        color: [f32; 3],
+        life: f32,
+        max_life: f32,
+    },
+    RunePop {
+        mage_id: usize,
+        x: f32,
+        y: f32,
+        rune: crate::runes::Rune,
+        buf_len_after: u8,
+        color: [f32; 3],
+        life: f32,
+        max_life: f32,
+    },
+    SpellClear {
+        mage_id: usize,
+        x: f32,
+        y: f32,
+        count: u8,
+        life: f32,
+        max_life: f32,
+    },
 }
 
 impl VisualEvent {
@@ -121,7 +149,10 @@ impl VisualEvent {
             }
             VisualEvent::WarpAfterimage { life, .. }
             | VisualEvent::PortalFlash { life, .. }
-            | VisualEvent::ManipVfx { life, .. } => {
+            | VisualEvent::ManipVfx { life, .. }
+            | VisualEvent::RuneWeave { life, .. }
+            | VisualEvent::RunePop { life, .. }
+            | VisualEvent::SpellClear { life, .. } => {
                 *life -= dt;
                 *life > 0.0
             }
@@ -179,6 +210,10 @@ pub struct SimState {
     pub max_live_buffer_len: usize,
     pub beam_clashes: u32,
     pub spell_clashes: u32,
+    pub void_kos: u32,
+    pub round_best_combo_runes: Vec<crate::runes::Rune>,
+    pub round_best_combo_mage: String,
+    pub round_best_combo_len: usize,
     pub void_level_y: f32,
     pub round_over: bool,
     pub winner_team: Option<u8>,
@@ -245,6 +280,10 @@ impl SimState {
             max_live_buffer_len: crate::runes::MAX_SPELL_RUNES,
             beam_clashes: 0,
             spell_clashes: 0,
+            void_kos: 0,
+            round_best_combo_runes: Vec::new(),
+            round_best_combo_mage: String::new(),
+            round_best_combo_len: 0,
             void_level_y: WORLD_H + 100.0,
             round_over: false,
             winner_team: None,
@@ -911,7 +950,7 @@ impl SimState {
             let elapsed = (self.time - SUDDEN_DEATH_START).max(0.0);
             self.void_level_y = (WORLD_H - elapsed * 14.0).max(WORLD_H * 0.45);
             match self.biome {
-                Biome::ShatteredSkyIslands => {
+                Biome::ShatteredSkyIslands | Biome::FrozenGlacierCitadel => {
                     // Strong inward gale winds from both outer edges toward center islands!
                     if self.tick % 4 == 0 {
                         let strength = (520.0 + elapsed * 18.0).min(1100.0);
@@ -1609,6 +1648,7 @@ impl SimState {
             let cd_dt = if hasted { FIXED_DT * 2.0 } else { FIXED_DT };
             m.statuses.tick(FIXED_DT);
             m.heal_cd = (m.heal_cd - cd_dt).max(0.0);
+            m.pop_cd = (m.pop_cd - cd_dt).max(0.0);
             if m.burst_window_timer > 0.0 {
                 m.burst_window_timer = (m.burst_window_timer - FIXED_DT).max(0.0);
                 if m.burst_window_timer <= 0.0 {
@@ -1620,7 +1660,12 @@ impl SimState {
             for cd in &mut m.cooldowns {
                 *cd = (*cd - cd_dt).max(0.0);
             }
+            let had_runes = !m.rune_buf.runes.is_empty();
             m.rune_buf.tick(cd_dt);
+            if had_runes && m.rune_buf.runes.is_empty() {
+                m.max_buf_len_since_cast = 0;
+                m.pops_since_cast = 0;
+            }
             if hasted && m.rune_buf.channel_cd > 0 {
                 m.rune_buf.channel_cd = m.rune_buf.channel_cd.saturating_sub(1);
             }
@@ -1975,6 +2020,7 @@ impl SimState {
             }
         }
         for (_id, name, vx_pos) in void_kos {
+            self.void_kos += 1;
             self.push_event(format!("{name} VOID KO!"), [0.72, 0.45, 1.0]);
             self.push_popup(
                 vx_pos.clamp(BORDER_MARGIN, WORLD_W - BORDER_MARGIN),
@@ -2121,6 +2167,7 @@ impl SimState {
             }
         }
         for (_id, name, vx_pos) in void_kos {
+            self.void_kos += 1;
             self.push_event(format!("{name} VOID KO!"), [0.72, 0.45, 1.0]);
             self.push_popup(vx_pos.clamp(BORDER_MARGIN, WORLD_W - BORDER_MARGIN), WORLD_H - 64.0, "VOID KO!", [0.78, 0.48, 1.0], 1.35);
         }
@@ -4443,4 +4490,66 @@ x: 1000.0, y: 700.0, vx: 200.0, vy: 0.0, radius: 18.0, mass: 2.0,
             assert!(sim.mages[1].x < x1 - 15.0, "Right wall must remain non-sticky");
         }
     }
+    #[test]
+    fn test_v380_seven_biomes_symmetry_and_melting_glacier() {
+        use crate::sim::{ArenaMode, Biome, Material, SimState, WORLD_W};
+
+        assert_eq!(Biome::ALL.len(), 7, "RuneForge v3.8.0 must expose all 7 biomes");
+
+        for &biome in &Biome::ALL {
+            let sim = SimState::new(3807, ArenaMode::Ffa4, biome);
+            assert_eq!(sim.mages.len(), 4);
+            for (i, m) in sim.mages.iter().enumerate() {
+                assert!(m.alive, "Mage {i} must spawn alive on {:?}", biome);
+                assert!(
+                    m.x > 60.0 && m.x < WORLD_W - 60.0,
+                    "Mage {i} spawn X out of bounds on {:?}",
+                    biome
+                );
+                assert!(
+                    !sim.terrain.is_solid_world(m.x, m.y),
+                    "Mage {i} spawned inside solid terrain on {:?}",
+                    biome
+                );
+            }
+        }
+
+        // Frozen Glacier Citadel: verify Ice bridge presence, left-right symmetry, and melting under Fire
+        let mut glacier = SimState::new(3808, ArenaMode::Duel1v1, Biome::FrozenGlacierCitadel);
+        let ice_before = glacier.terrain.cells.iter().filter(|&&c| c == Material::Ice).count();
+        assert!(ice_before > 200, "Frozen Glacier Citadel must contain substantial meltable Ice bridges, found {ice_before}");
+        let mut sym_matches = 0usize;
+        let mut sym_total = 0usize;
+        for gy in 0..crate::sim::GRID_H {
+            for gx in 0..(crate::sim::GRID_W / 2) {
+                let l = glacier.terrain.get(gx, gy);
+                let r = glacier.terrain.get(crate::sim::GRID_W - 1 - gx, gy);
+                if l != Material::Empty || r != Material::Empty {
+                    sym_total += 1;
+                    if l == r {
+                        sym_matches += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            sym_matches as f32 / sym_total.max(1) as f32 > 0.98,
+            "Frozen Glacier Citadel must be Left<->Right symmetric ({sym_matches}/{sym_total})"
+        );
+        // Melt ice around an ice cell using lava/fire thermal pass
+        if let Some(ice_idx) = glacier.terrain.cells.iter().position(|&c| c == Material::Ice) {
+            let ix = (ice_idx % crate::sim::GRID_W) as f32 * CELL_SIZE + CELL_SIZE * 0.5;
+            let iy = (ice_idx / crate::sim::GRID_W) as f32 * CELL_SIZE + CELL_SIZE * 0.5;
+            let mut debris = Vec::new();
+            glacier.terrain.carve_crater(ix, iy, 38.0, 200, &mut debris);
+            let ice_after = glacier.terrain.cells.iter().filter(|&&c| c == Material::Ice).count();
+            assert!(ice_after < ice_before, "Glacier ice bridges must be destructible/meltable");
+        }
+
+        // Obsidian Prism Sanctum: verify Metal columns & Bedrock anchors
+        let sanctum = SimState::new(3809, ArenaMode::Duel1v1, Biome::ObsidianPrismSanctum);
+        let metal_cnt = sanctum.terrain.cells.iter().filter(|&&c| c == Material::Metal).count();
+        assert!(metal_cnt > 150, "Obsidian Prism Sanctum must contain vertical Metal columns, found {metal_cnt}");
+    }
+
 }

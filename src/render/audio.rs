@@ -31,10 +31,13 @@ pub enum SfxKind {
     Devour = 19,
     Domain = 20,
     BeamClash = 21,
+    RuneWeave = 22,
+    RunePop = 23,
+    SpellClear = 24,
 }
 
 impl SfxKind {
-    pub const COUNT: usize = 22;
+    pub const COUNT: usize = 25;
     pub const ALL: [SfxKind; Self::COUNT] = [
         SfxKind::Fire,
         SfxKind::Water,
@@ -58,6 +61,9 @@ impl SfxKind {
         SfxKind::Devour,
         SfxKind::Domain,
         SfxKind::BeamClash,
+        SfxKind::RuneWeave,
+        SfxKind::RunePop,
+        SfxKind::SpellClear,
     ];
 }
 
@@ -76,7 +82,7 @@ fn next_noise(state: &mut u64) -> f32 {
 /// Pure procedural DSP synthesizer (zero external WAV assets, safe in headless tests).
 /// Returns mono f32 samples at 44.1 kHz, strictly finite and soft-clipped within [-1.0, 1.0].
 pub fn synthesize_sfx(kind: SfxKind, pitch_scale: f32) -> Vec<f32> {
-    let pitch = pitch_scale.clamp(0.42, 1.25);
+    let pitch = pitch_scale.clamp(0.42, 2.45);
     let dur_s = match kind {
         SfxKind::Fire => 0.24,
         SfxKind::Water => 0.22,
@@ -100,6 +106,9 @@ pub fn synthesize_sfx(kind: SfxKind, pitch_scale: f32) -> Vec<f32> {
         SfxKind::Devour => 0.36,
         SfxKind::Domain => 0.56,
         SfxKind::BeamClash => 0.42,
+        SfxKind::RuneWeave => 0.095,
+        SfxKind::RunePop => 0.11,
+        SfxKind::SpellClear => 0.18,
     } / pitch.min(1.0).max(0.55);
 
     let n = ((dur_s * SAMPLE_RATE as f32) as usize).clamp(512, 44_100);
@@ -311,6 +320,32 @@ pub fn synthesize_sfx(kind: SfxKind, pitch_scale: f32) -> Vec<f32> {
                 lp += (noise - lp) * 0.32;
                 (phase.sin() * 0.52 + crackle + ring + lp * 0.24) * env * 0.96
             }
+            SfxKind::RuneWeave => {
+                // Soft crystalline chime rising smoothly along pentatonic scale with buffer length 1..16
+                let env = (u * 38.0).min(1.0) * (-u * 7.2).exp();
+                let base_f = 523.25 * pitch;
+                phase += TAU * base_f * dt;
+                phase2 += TAU * (base_f * 2.0) * dt;
+                let shimmer = (t * TAU * base_f * 3.0).sin() * 0.12 * (-u * 10.0).exp();
+                (phase.sin() * 0.52 + phase2.sin() * 0.24 + shimmer) * env * 0.44
+            }
+            SfxKind::RunePop => {
+                // Short descending crystalline reverse-chime
+                let env = (u * 30.0).min(1.0) * (-u * 6.4).exp();
+                let freq = (780.0 * (1.0 - 0.38 * u)) * pitch;
+                phase += TAU * freq * dt;
+                phase2 += TAU * (freq * 1.5) * dt;
+                (phase.sin() * 0.48 + phase2.sin() * 0.20 + noise * 0.06) * env * 0.46
+            }
+            SfxKind::SpellClear => {
+                // Light dissipative crystal scatter / airy hiss
+                let env = (u * 24.0).min(1.0) * (-u * 5.6).exp();
+                let hp = noise - lp;
+                lp += (noise - lp) * 0.28;
+                let f = (960.0 * (1.0 - 0.55 * u)) * pitch;
+                phase += TAU * f * dt;
+                (hp * 0.42 + phase.sin() * 0.24) * env * 0.50
+            }
         };
 
         // Slowmo lowpass softening + tanh soft clipping for distortion-free polyphony
@@ -350,6 +385,10 @@ impl AudioEngine {
     }
 
     pub fn play(&mut self, kind: SfxKind, slowmo_scale: f32) {
+        self.play_scaled(kind, slowmo_scale, 1.0);
+    }
+
+    pub fn play_scaled(&mut self, kind: SfxKind, pitch_scale: f32, gain: f32) {
         if self.muted || self.volume <= 0.001 {
             return;
         }
@@ -358,7 +397,11 @@ impl AudioEngine {
         };
         let now = Instant::now();
         let idx = kind as usize;
-        if now.duration_since(self.last_played[idx]) < Duration::from_millis(THROTTLE_MS) {
+        let throttle = match kind {
+            SfxKind::RuneWeave | SfxKind::RunePop => 26,
+            _ => THROTTLE_MS,
+        };
+        if now.duration_since(self.last_played[idx]) < Duration::from_millis(throttle) {
             return;
         }
         self.sinks.retain(|s| !s.empty());
@@ -366,8 +409,8 @@ impl AudioEngine {
             return;
         }
         if let Ok(sink) = Sink::try_new(handle) {
-            let samples = synthesize_sfx(kind, slowmo_scale);
-            sink.set_volume(self.volume.clamp(0.0, 1.0));
+            let samples = synthesize_sfx(kind, pitch_scale);
+            sink.set_volume((self.volume * gain).clamp(0.0, 1.0));
             sink.append(SamplesBuffer::new(1, SAMPLE_RATE, samples));
             self.sinks.push(sink);
             self.last_played[idx] = now;
@@ -382,7 +425,7 @@ mod tests {
     #[test]
     fn test_procedural_audio_synth_buffers_finite_and_headless_safe() {
         for &kind in &SfxKind::ALL {
-            for &pitch in &[0.55_f32, 1.0_f32] {
+            for &pitch in &[0.55_f32, 1.0_f32, 2.0_f32] {
                 let buf = synthesize_sfx(kind, pitch);
                 assert!(!buf.is_empty(), "Empty DSP buffer for {:?}", kind);
                 for &s in &buf {

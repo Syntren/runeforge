@@ -1523,7 +1523,25 @@ pub fn unique_mage_color(index: usize) -> [f32; 3] {
 }
 
 
-pub const RUNE_ACTION_COUNT: usize = 87; // 0=Idle, 1=CAST, 2=CLEAR, 3..87 = 84 Runes
+pub const RUNE_ACTION_COUNT: usize = 88; // 0=Idle, 1=CAST, 2=CLEAR, 3..87 = 84 Runes, 87=POP
+pub const RUNE_ACTION_POP: u8 = 87;
+
+/// Returns true iff `Rune::Heal` is present and is the ONLY Effect/Manipulation rune in the spell.
+#[inline]
+pub fn is_pure_heal_spell(runes: &[Rune]) -> bool {
+    let mut has_heal = false;
+    for &r in runes {
+        if r == Rune::Heal {
+            has_heal = true;
+        } else if matches!(
+            r.category(),
+            RuneCategory::Elemental | RuneCategory::Arcane | RuneCategory::Manipulation
+        ) {
+            return false;
+        }
+    }
+    has_heal
+}
 pub const RUNE_CHANNEL_TICKS: u8 = 4;    // ~0.067s per rune at 60 Hz
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1637,6 +1655,7 @@ pub fn valid_rune_mask(
     mask[0] = true; // Idle always allowed
     if !buf.runes.is_empty() {
         mask[2] = true; // CLEAR allowed whenever buffer is non-empty
+        mask[RUNE_ACTION_POP as usize] = true; // POP allowed whenever buffer is non-empty (refined in compute_live_action_mask)
     }
     if silenced {
         return mask;
@@ -1746,11 +1765,21 @@ pub fn valid_rune_mask(
                         && (seg_used_bits & rune_bit(r)) == 0
                 }
                 RuneCategory::Trigger => {
-                    seg_has_effect && trigger_count < 5 && remaining_after >= 1
+                    // Forbid starting a new Trigger on the last 2 slots (len >= max_len - 2) since Trigger -> Effect needs >= 2 slots
+                    seg_has_effect && trigger_count < 5 && remaining_after >= 2
                 }
             };
             if !allowed_cat {
                 continue;
+            }
+            // On the final slot (len == max_len - 1), only allow runes that leave the compiled spell valid for CAST
+            if remaining_after == 0 {
+                let mut tmp = [Rune::SelfCast; MAX_SPELL_RUNES];
+                tmp[..cur_len].copy_from_slice(&buf.runes);
+                tmp[cur_len] = r;
+                if compile_spell(&tmp[..cur_len + 1]).is_err() {
+                    continue;
+                }
             }
             let new_mana = estimate_mana_with_extra(&buf.runes, Some(r));
             if new_mana <= mana_cap {
@@ -2231,7 +2260,7 @@ mod tests {
                 let allowed: Vec<usize> = mask
                     .iter()
                     .enumerate()
-                    .filter(|&(i, &ok)| ok && i != 0 && i != 2)
+                    .filter(|&(i, &ok)| ok && i != 0 && i != 2 && i != RUNE_ACTION_POP as usize)
                     .map(|(i, _)| i)
                     .collect();
                 if allowed.is_empty() {
@@ -2311,7 +2340,7 @@ mod tests {
                 let allowed: Vec<usize> = mask
                     .iter()
                     .enumerate()
-                    .filter(|&(i, &ok)| ok && i != 0 && i != 2)
+                    .filter(|&(i, &ok)| ok && i != 0 && i != 2 && i != RUNE_ACTION_POP as usize)
                     .map(|(i, _)| i)
                     .collect();
                 if allowed.is_empty() {

@@ -66,15 +66,19 @@ pub enum Biome {
     SunkenFloodedTemple,
     ShatteredSkyIslands,
     AlchemicalVault,
+    FrozenGlacierCitadel,
+    ObsidianPrismSanctum,
 }
 
 impl Biome {
-    pub const ALL: [Biome; 5] = [
+    pub const ALL: [Biome; 7] = [
         Biome::GrandMageSpire,
         Biome::ObsidianMagmaRift,
         Biome::SunkenFloodedTemple,
         Biome::ShatteredSkyIslands,
         Biome::AlchemicalVault,
+        Biome::FrozenGlacierCitadel,
+        Biome::ObsidianPrismSanctum,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -84,6 +88,8 @@ impl Biome {
             Biome::SunkenFloodedTemple => "Sunken Flooded Temple",
             Biome::ShatteredSkyIslands => "Shattered Sky Islands",
             Biome::AlchemicalVault => "Alchemical Vault",
+            Biome::FrozenGlacierCitadel => "Frozen Glacier Citadel",
+            Biome::ObsidianPrismSanctum => "Obsidian Prism Sanctum",
         }
     }
 
@@ -95,6 +101,8 @@ impl Biome {
             Biome::SunkenFloodedTemple => 2,
             Biome::ShatteredSkyIslands => 3,
             Biome::AlchemicalVault => 4,
+            Biome::FrozenGlacierCitadel => 5,
+            Biome::ObsidianPrismSanctum => 6,
         }
     }
 }
@@ -200,6 +208,23 @@ impl TerrainGrid {
     #[inline]
     pub fn playable_max_y(&self) -> f32 {
         self.playable_max_y
+    }
+
+    /// Returns true iff the vertical column at world coordinate `wx` (within arena bounds)
+    /// contains zero solid terrain cells from `wy` all the way down to `WORLD_H` (open abyss).
+    #[inline]
+    pub fn has_abyss_below(&self, wx: f32, wy: f32) -> bool {
+        if wx < 0.0 || wx >= WORLD_W {
+            return false;
+        }
+        let gx = ((wx / CELL_SIZE) as usize).min(GRID_W - 1);
+        let start_gy = ((wy.max(0.0) / CELL_SIZE) as usize).min(GRID_H);
+        for gy in start_gy..GRID_H {
+            if self.cells[gy * GRID_W + gx] != Material::Empty {
+                return false;
+            }
+        }
+        true
     }
 
     #[inline]
@@ -1127,8 +1152,80 @@ impl TerrainGrid {
                     (1940.0, 660.0),
                 ]
             }
+            Biome::FrozenGlacierCitadel => {
+                // Symmetric glacial citadel suspended over an open abyss:
+                // Central bedrock island + two side bedrock bastions linked by meltable Ice bridges & upper arches.
+                self.fill_rect(350, 320, 450, 336, Material::Stone);
+                self.fill_rect(365, 336, 435, 348, Material::Bedrock);
+
+                // Left & right bedrock-anchored glacier bastions (open abyss on outer flanks [0..90), [710..800))
+                self.fill_rect(90, 290, 210, 310, Material::Stone);
+                self.fill_rect(115, 310, 185, 322, Material::Bedrock);
+                self.fill_rect(90, 282, 210, 290, Material::Ice);
+
+                self.fill_rect(590, 290, 710, 310, Material::Stone);
+                self.fill_rect(615, 310, 685, 322, Material::Bedrock);
+                self.fill_rect(590, 282, 710, 290, Material::Ice);
+
+                // Lower meltable Ice bridges over open abyss (no bedrock below!)
+                self.fill_rect(210, 294, 350, 310, Material::Ice);
+                self.fill_rect(450, 294, 590, 310, Material::Ice);
+
+                // Supporting Stone columns rising to upper glacial decks & high Ice arch
+                self.fill_rect(142, 195, 158, 282, Material::Stone);
+                self.fill_rect(642, 195, 658, 282, Material::Stone);
+                self.fill_rect(110, 180, 270, 195, Material::Ice);
+                self.fill_rect(530, 180, 690, 195, Material::Ice);
+                self.fill_rect(270, 182, 530, 195, Material::Ice);
+
+                vec![
+                    (600.0, 1060.0),
+                    (2600.0, 1060.0),
+                    (760.0, 660.0),
+                    (2440.0, 660.0),
+                ]
+            }
+            Biome::ObsidianPrismSanctum => {
+                // Symmetric obsidian-metal hall with vertical conductive Metal columns, suspended decks, and side abyss slits.
+                self.fill_rect(55, 348, 745, 362, Material::Stone);
+                self.fill_rect(65, 362, 735, 380, Material::Bedrock);
+
+                // Outer obsidian walls with lower side slits ([290..348] open to flanks) & bedrock ceiling anchors
+                self.fill_rect(65, 100, 80, 118, Material::Bedrock);
+                self.fill_rect(720, 100, 735, 118, Material::Bedrock);
+                self.fill_rect(65, 118, 85, 290, Material::Stone);
+                self.fill_rect(715, 118, 735, 290, Material::Stone);
+                // Vaulted ceiling with reflective Metal inlay
+                self.fill_rect(80, 100, 720, 118, Material::Stone);
+                self.fill_rect(260, 118, 540, 126, Material::Metal);
+
+                // Vertical conductive Metal prism columns (symmetric pairs)
+                self.fill_rect(210, 190, 224, 348, Material::Metal);
+                self.fill_rect(576, 190, 590, 348, Material::Metal);
+                self.fill_rect(325, 198, 339, 348, Material::Metal);
+                self.fill_rect(461, 198, 475, 348, Material::Metal);
+
+                // Suspended stone/metal side decks
+                self.fill_rect(120, 255, 280, 268, Material::Stone);
+                self.fill_rect(155, 268, 245, 274, Material::Metal);
+                self.fill_rect(520, 255, 680, 268, Material::Stone);
+                self.fill_rect(555, 268, 645, 274, Material::Metal);
+
+                // Central high metal-stone prism bridge & lower sanctum altar
+                self.fill_rect(310, 185, 490, 198, Material::Metal);
+                self.fill_rect(340, 178, 460, 185, Material::Stone);
+                self.fill_rect(365, 285, 435, 298, Material::Metal);
+                self.fill_rect(392, 298, 408, 348, Material::Stone);
+
+                vec![
+                    (760.0, 960.0),
+                    (2440.0, 960.0),
+                    (1120.0, 1320.0),
+                    (2080.0, 1320.0),
+                ]
+            }
         };
-        self.playable_max_y = if biome == Biome::ShatteredSkyIslands {
+        self.playable_max_y = if matches!(biome, Biome::ShatteredSkyIslands | Biome::FrozenGlacierCitadel) {
             WORLD_H - 120.0
         } else {
             let mut floor_gy: Option<usize> = None;

@@ -6,7 +6,7 @@ pub mod terrain;
 pub use entities::{
     ArcaneCrystal, TerrainChunk, CURSOR_MAX_RADIUS, MAX_CHUNKS, RewindSample, REWIND_HIST_LEN,
     Boulder, GravityWell, MageState, OpponentStyleCounters, StatusEffects, CURSOR_MAX_ANGULAR_SPEED, MAGE_MAX_HP,
-    MAGE_MAX_MANA, MAGE_RADIUS, MANA_REGEN_AIR, MANA_REGEN_GROUND,
+    BORDER_MARGIN, MAGE_MAX_MANA, MAGE_RADIUS, MANA_REGEN_AIR, MANA_REGEN_GROUND,
 };
 pub use fields::{
     ElementalFields, LightningArc, Particle, ParticleKind, ShieldDome, TimeOfDay, Weather,
@@ -1104,6 +1104,7 @@ impl SimState {
         self.step_v35_entities();
         self.step_v37_entities();
         self.step_spells();
+        self.enforce_mage_arena_bounds();
         self.check_round_end();
     }
 
@@ -1382,6 +1383,25 @@ impl SimState {
                 b.x = nx;
                 b.y = ny;
                 b.on_ground_time = 0.0;
+            }
+            // Invisible arena side walls & ceiling for TerrainChunks
+            let b_min_x = BORDER_MARGIN.max(b.radius);
+            let b_max_x = WORLD_W - b_min_x;
+            let b_min_y = BORDER_MARGIN.max(b.radius);
+            if b.x <= b_min_x {
+                b.x = b_min_x;
+                if b.vx < 0.0 {
+                    b.vx = -b.vx * 0.35;
+                }
+            } else if b.x >= b_max_x {
+                b.x = b_max_x;
+                if b.vx > 0.0 {
+                    b.vx = -b.vx * 0.35;
+                }
+            }
+            if b.y <= b_min_y {
+                b.y = b_min_y;
+                b.vy = b.vy.max(0.0);
             }
 
             // BarrierDome physical deflection for TerrainChunk
@@ -1748,68 +1768,99 @@ impl SimState {
             m.last_x = m.x;
             let knocked_recently = (now - m.last_knockback_time) <= 2.2;
             let slam_mult = if in_ice_dom { 1.6 } else { 1.0 };
-            let nx = (m.x + m.vx * m_dt).clamp(MAGE_RADIUS, WORLD_W - MAGE_RADIUS);
-            let blocked_x = if is_spirit {
-                self.terrain.material_at_world(nx + m.vx.signum() * MAGE_RADIUS, m.y) == Material::Bedrock
-            } else {
-                self.terrain.is_solid_world(nx + m.vx.signum() * MAGE_RADIUS, m.y)
-            };
-            if !blocked_x {
-                m.x = nx;
-            } else {
-                let impact = m.vx.abs();
-                if !is_spirit && impact > 460.0 && (knocked_recently || impact > 560.0) {
-                    let slam_dmg = ((impact - 460.0) * 0.065 * slam_mult).clamp(8.0, 56.0);
-                    wall_slams.push((idx, m.last_hit_by, slam_dmg, m.x + m.vx.signum() * MAGE_RADIUS, m.y));
-                    m.last_knockback_time = -10.0;
+            let raw_nx = m.x + m.vx * m_dt;
+            if raw_nx <= BORDER_MARGIN {
+                m.x = BORDER_MARGIN;
+                if m.vx < 0.0 {
+                    m.vx = (-m.vx * 0.35).min(380.0);
                 }
-                m.vx *= -0.18;
+            } else if raw_nx >= WORLD_W - BORDER_MARGIN {
+                m.x = WORLD_W - BORDER_MARGIN;
+                if m.vx > 0.0 {
+                    m.vx = (-m.vx * 0.35).max(-380.0);
+                }
+            } else {
+                let probe_x = raw_nx + m.vx.signum() * MAGE_RADIUS;
+                let blocked_x = if probe_x <= 0.0 || probe_x >= WORLD_W {
+                    false
+                } else if is_spirit {
+                    self.terrain.material_at_world(probe_x, m.y) == Material::Bedrock
+                } else {
+                    self.terrain.is_solid_world(probe_x, m.y)
+                };
+                if !blocked_x {
+                    m.x = raw_nx;
+                } else {
+                    let impact = m.vx.abs();
+                    if !is_spirit && impact > 460.0 && (knocked_recently || impact > 560.0) {
+                        let slam_dmg = ((impact - 460.0) * 0.065 * slam_mult).clamp(8.0, 56.0);
+                        wall_slams.push((idx, m.last_hit_by, slam_dmg, m.x + m.vx.signum() * MAGE_RADIUS, m.y));
+                        m.last_knockback_time = -10.0;
+                    }
+                    m.vx *= -0.18;
+                }
             }
 
-            let ny = m.y + m.vy * m_dt;
-            let blocked_down = if is_spirit {
-                self.terrain.material_at_world(m.x, ny + MAGE_RADIUS) == Material::Bedrock
-            } else {
-                self.terrain.is_solid_world(m.x, ny + MAGE_RADIUS)
-            };
-            let blocked_up = if is_spirit {
-                self.terrain.material_at_world(m.x, ny - MAGE_RADIUS) == Material::Bedrock
-            } else {
-                self.terrain.is_solid_world(m.x, ny - MAGE_RADIUS)
-            };
-            if m.vy >= 0.0 && blocked_down {
-                let impact = m.vy.abs();
-                if !is_spirit && impact > 460.0 && knocked_recently {
-                    let slam_dmg = ((impact - 460.0) * 0.065 * slam_mult).clamp(8.0, 56.0);
-                    wall_slams.push((idx, m.last_hit_by, slam_dmg, m.x, ny + MAGE_RADIUS));
-                    m.last_knockback_time = -10.0;
-                }
-                let mat = self.terrain.material_at_world(m.x, ny + MAGE_RADIUS);
-                let gy = ((ny + MAGE_RADIUS) / CELL_SIZE).floor();
-                m.y = gy * CELL_SIZE - MAGE_RADIUS - 0.1;
-                m.vy = 0.0;
-                m.grounded = true;
-                m.on_ice = mat == Material::Ice;
-                m.jumps_left = 2;
-            } else if m.vy < 0.0 && blocked_up {
-                let impact = m.vy.abs();
-                if !is_spirit && impact > 460.0 && knocked_recently {
-                    let slam_dmg = ((impact - 460.0) * 0.065 * slam_mult).clamp(8.0, 56.0);
-                    wall_slams.push((idx, m.last_hit_by, slam_dmg, m.x, ny - MAGE_RADIUS));
-                    m.last_knockback_time = -10.0;
-                }
-                m.vy = 0.0;
-                m.grounded = false;
-            } else {
-                m.y = ny.clamp(MAGE_RADIUS, WORLD_H + 80.0);
+            let raw_ny = m.y + m.vy * m_dt;
+            if raw_ny <= BORDER_MARGIN {
+                m.y = BORDER_MARGIN;
+                m.vy = m.vy.max(0.0);
                 m.grounded = false;
                 m.on_ice = false;
+            } else {
+                let blocked_down = if is_spirit {
+                    self.terrain.material_at_world(m.x, raw_ny + MAGE_RADIUS) == Material::Bedrock
+                } else {
+                    self.terrain.is_solid_world(m.x, raw_ny + MAGE_RADIUS)
+                };
+                let blocked_up = if raw_ny - MAGE_RADIUS <= 0.0 {
+                    false
+                } else if is_spirit {
+                    self.terrain.material_at_world(m.x, raw_ny - MAGE_RADIUS) == Material::Bedrock
+                } else {
+                    self.terrain.is_solid_world(m.x, raw_ny - MAGE_RADIUS)
+                };
+                if m.vy >= 0.0 && blocked_down {
+                    let impact = m.vy.abs();
+                    if !is_spirit && impact > 460.0 && knocked_recently {
+                        let slam_dmg = ((impact - 460.0) * 0.065 * slam_mult).clamp(8.0, 56.0);
+                        wall_slams.push((idx, m.last_hit_by, slam_dmg, m.x, raw_ny + MAGE_RADIUS));
+                        m.last_knockback_time = -10.0;
+                    }
+                    let mat = self.terrain.material_at_world(m.x, raw_ny + MAGE_RADIUS);
+                    let gy = ((raw_ny + MAGE_RADIUS) / CELL_SIZE).floor();
+                    m.y = (gy * CELL_SIZE - MAGE_RADIUS - 0.1).max(BORDER_MARGIN);
+                    m.vy = 0.0;
+                    m.grounded = true;
+                    m.on_ice = mat == Material::Ice;
+                    m.jumps_left = 2;
+                } else if m.vy < 0.0 && blocked_up {
+                    let impact = m.vy.abs();
+                    if !is_spirit && impact > 460.0 && knocked_recently {
+                        let slam_dmg = ((impact - 460.0) * 0.065 * slam_mult).clamp(8.0, 56.0);
+                        wall_slams.push((idx, m.last_hit_by, slam_dmg, m.x, raw_ny - MAGE_RADIUS));
+                        m.last_knockback_time = -10.0;
+                    }
+                    m.vy = 0.0;
+                    m.grounded = false;
+                } else {
+                    m.y = raw_ny.clamp(BORDER_MARGIN, WORLD_H + 80.0);
+                    m.grounded = false;
+                    m.on_ice = false;
+                }
             }
 
-            if m.y > WORLD_H + 60.0 {
-                m.hp = 0.0;
-                m.alive = false;
-                continue;
+            if self.biome == Biome::ShatteredSkyIslands {
+                if m.y > WORLD_H + 24.0 {
+                    m.hp = 0.0;
+                    m.alive = false;
+                    continue;
+                }
+            } else if m.y > max_cursor_y {
+                m.y = max_cursor_y;
+                m.vy = m.vy.min(0.0);
+                m.grounded = true;
+                m.jumps_left = 2;
             }
 
             let in_leyline = self.zones.iter().any(|z| {
@@ -1866,10 +1917,15 @@ impl SimState {
                     };
                     let overlap = min_dist - dist;
                     let half = overlap * 0.52;
-                    let ix = (self.mages[i].x - nx * half).clamp(MAGE_RADIUS, WORLD_W - MAGE_RADIUS);
-                    let iy = (self.mages[i].y - ny * half).clamp(MAGE_RADIUS, WORLD_H - MAGE_RADIUS);
-                    let jx = (self.mages[j].x + nx * half).clamp(MAGE_RADIUS, WORLD_W - MAGE_RADIUS);
-                    let jy = (self.mages[j].y + ny * half).clamp(MAGE_RADIUS, WORLD_H - MAGE_RADIUS);
+                    let max_sep_y = if self.biome == Biome::ShatteredSkyIslands {
+                        WORLD_H + 20.0
+                    } else {
+                        max_cursor_y
+                    };
+                    let ix = (self.mages[i].x - nx * half).clamp(BORDER_MARGIN, WORLD_W - BORDER_MARGIN);
+                    let iy = (self.mages[i].y - ny * half).clamp(BORDER_MARGIN, max_sep_y);
+                    let jx = (self.mages[j].x + nx * half).clamp(BORDER_MARGIN, WORLD_W - BORDER_MARGIN);
+                    let jy = (self.mages[j].y + ny * half).clamp(BORDER_MARGIN, max_sep_y);
                     if !self.terrain.is_solid_world(ix, iy) {
                         self.mages[i].x = ix;
                         self.mages[i].y = iy;
@@ -1995,6 +2051,62 @@ impl SimState {
                     }
                 }
             }
+        }
+    }
+
+    /// Maximum safe Y coordinate for teleports/clamping (playable floor on bedrock biomes, above abyss on Sky Islands).
+    #[inline]
+    pub fn safe_mage_max_y(&self) -> f32 {
+        if self.biome == Biome::ShatteredSkyIslands {
+            WORLD_H - BORDER_MARGIN
+        } else {
+            self.terrain.playable_max_y().max(BORDER_MARGIN + 16.0)
+        }
+    }
+
+    /// End-of-tick safety clamp ensuring no alive mage can ever stay outside invisible side walls/ceiling
+    /// or hang beneath the map.
+    pub fn enforce_mage_arena_bounds(&mut self) {
+        let max_y_floor = self.terrain.playable_max_y().max(BORDER_MARGIN + 16.0);
+        let is_sky = self.biome == Biome::ShatteredSkyIslands;
+        let mut void_kos: Vec<(usize, String, f32)> = Vec::new();
+        for m in &mut self.mages {
+            if !m.alive {
+                continue;
+            }
+            if m.x <= BORDER_MARGIN {
+                m.x = BORDER_MARGIN;
+                if m.vx < 0.0 {
+                    m.vx = (-m.vx * 0.35).min(380.0);
+                }
+            } else if m.x >= WORLD_W - BORDER_MARGIN {
+                m.x = WORLD_W - BORDER_MARGIN;
+                if m.vx > 0.0 {
+                    m.vx = (-m.vx * 0.35).max(-380.0);
+                }
+            }
+            if m.y <= BORDER_MARGIN {
+                m.y = BORDER_MARGIN;
+                m.vy = m.vy.max(0.0);
+            }
+            if is_sky {
+                if m.y > WORLD_H + 24.0 {
+                    m.hp = 0.0;
+                    m.alive = false;
+                    if self.record_visual_events {
+                        void_kos.push((m.id, m.name.clone(), m.x));
+                    }
+                }
+            } else if m.y > max_y_floor {
+                m.y = max_y_floor;
+                m.vy = m.vy.min(0.0);
+                m.grounded = true;
+                m.jumps_left = 2;
+            }
+        }
+        for (_id, name, vx_pos) in void_kos {
+            self.push_event(format!("{name} VOID KO!"), [0.72, 0.45, 1.0]);
+            self.push_popup(vx_pos.clamp(BORDER_MARGIN, WORLD_W - BORDER_MARGIN), WORLD_H - 64.0, "VOID KO!", [0.78, 0.48, 1.0], 1.35);
         }
     }
 
@@ -4023,6 +4135,136 @@ x: 1000.0, y: 700.0, vx: 200.0, vy: 0.0, radius: 18.0, mass: 2.0,
                 sim.step();
             }
             assert!(sim.beam_clashes >= 1, "4-Mage FFA crossing beams must clash and expire cleanly");
+        }
+    }
+
+    #[test]
+    fn test_invisible_arena_walls_prevent_offscreen_stuck() {
+        // 1. Extreme impulse into left wall, right wall, and ceiling on GrandMageSpire
+        {
+            let mut sim = SimState::new(37301, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+            // Clear a strip near top-left and top-right so terrain doesn't block before the invisible walls
+            let mut d = Vec::new();
+            sim.terrain.carve_crater(60.0, 80.0, 90.0, 255, &mut d);
+            sim.terrain.carve_crater(WORLD_W - 60.0, 80.0, 90.0, 255, &mut d);
+
+            // Launch mage 0 hard into top-left corner (vx = -3000, vy = -3000)
+            sim.mages[0].x = 80.0;
+            sim.mages[0].y = 80.0;
+            sim.mages[0].vx = -3000.0;
+            sim.mages[0].vy = -3000.0;
+
+            // Launch mage 1 hard into top-right corner (vx = +3000, vy = -3000)
+            sim.mages[1].x = WORLD_W - 80.0;
+            sim.mages[1].y = 80.0;
+            sim.mages[1].vx = 3000.0;
+            sim.mages[1].vy = -3000.0;
+
+            for _ in 0..15 {
+                sim.step();
+                for m in &sim.mages {
+                    assert!(m.alive);
+                    assert!(
+                        m.x >= BORDER_MARGIN && m.x <= WORLD_W - BORDER_MARGIN,
+                        "Mage {} escaped horizontal walls: x={}",
+                        m.id, m.x
+                    );
+                    assert!(
+                        m.y >= BORDER_MARGIN && m.y <= sim.terrain.playable_max_y(),
+                        "Mage {} escaped vertical bounds: y={}",
+                        m.id, m.y
+                    );
+                }
+            }
+
+            // Verify both mages bounced inward and can freely move away from the walls
+            let x0_before = sim.mages[0].x;
+            let x1_before = sim.mages[1].x;
+            for _ in 0..12 {
+                let mut inps = [MageInput::default(); 2];
+                inps[0].move_dir = 1;
+                inps[1].move_dir = -1;
+                sim.step_with_inputs(&inps);
+            }
+            assert!(
+                sim.mages[0].x > x0_before + 15.0,
+                "Mage 0 must move freely off left wall: before={x0_before}, after={}",
+                sim.mages[0].x
+            );
+            assert!(
+                sim.mages[1].x < x1_before - 15.0,
+                "Mage 1 must move freely off right wall: before={x1_before}, after={}",
+                sim.mages[1].x
+            );
+        }
+
+        // 2. Warp, Portal, and SpiritWalk aimed outside map edges (-200, -200) and (WORLD_W + 200, -200)
+        {
+            let mut sim = SimState::new(37302, ArenaMode::Duel1v1, Biome::ShatteredSkyIslands);
+            // Warp toward (-200, -200)
+            sim.mages[0].x = 220.0;
+            sim.mages[0].y = 220.0;
+            sim.mages[0].aim_x = -200.0;
+            sim.mages[0].aim_y = -200.0;
+            sim.mages[0].mana = 200.0;
+            sim.mages[0].grimoire.slots[0] = SpellFormula::new(vec![Rune::SelfCast, Rune::Warp]);
+            assert!(sim.cast_spell(0, 0));
+            sim.step();
+            assert!(sim.mages[0].x >= BORDER_MARGIN && sim.mages[0].x <= WORLD_W - BORDER_MARGIN);
+            assert!(sim.mages[0].y >= BORDER_MARGIN);
+
+            // Portal with out-of-bounds exit (WORLD_W + 200, -200)
+            sim.portals.push(PortalPair {
+                owner: 0,
+                ax: sim.mages[0].x,
+                ay: sim.mages[0].y,
+                bx: WORLD_W + 200.0,
+                by: -200.0,
+                radius: 30.0,
+                life: 4.0,
+                max_life: 4.0,
+            });
+            sim.mages[0].statuses.portal_tp_cd = 0.0;
+            sim.step();
+            assert!(
+                sim.mages[0].x >= BORDER_MARGIN && sim.mages[0].x <= WORLD_W - BORDER_MARGIN,
+                "Portal exit must clamp inside arena X: x={}",
+                sim.mages[0].x
+            );
+            assert!(
+                sim.mages[0].y >= BORDER_MARGIN,
+                "Portal exit must clamp below ceiling: y={}",
+                sim.mages[0].y
+            );
+
+            // SpiritWalk expiring at extreme edge (-200, -200)
+            sim.mages[1].x = -200.0;
+            sim.mages[1].y = -200.0;
+            sim.mages[1].vx = -3000.0;
+            sim.mages[1].vy = -3000.0;
+            sim.mages[1].statuses.spirit_walk_timer = FIXED_DT * 0.5;
+            sim.step();
+            assert!(
+                sim.mages[1].x >= BORDER_MARGIN && sim.mages[1].x <= WORLD_W - BORDER_MARGIN,
+                "SpiritWalk exit must clamp inside arena X: x={}",
+                sim.mages[1].x
+            );
+            assert!(
+                sim.mages[1].y >= BORDER_MARGIN,
+                "SpiritWalk exit must clamp below ceiling: y={}",
+                sim.mages[1].y
+            );
+        }
+
+        // 3. Shattered Sky Islands: falling into the abyss below WORLD_H + 24 cleanly triggers Void KO
+        {
+            let mut sim = SimState::new(37303, ArenaMode::Duel1v1, Biome::ShatteredSkyIslands);
+            sim.mages[0].x = 400.0;
+            sim.mages[0].y = WORLD_H + 30.0;
+            sim.mages[0].vy = 400.0;
+            sim.step();
+            assert!(!sim.mages[0].alive, "Falling into abyss on Shattered Sky Islands must trigger Void KO");
+            assert_eq!(sim.mages[0].hp, 0.0);
         }
     }
 }

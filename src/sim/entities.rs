@@ -7,6 +7,7 @@ pub const MAGE_MAX_MANA: f32 = 150.0;
 pub const MANA_REGEN_GROUND: f32 = 22.0;
 pub const MANA_REGEN_AIR: f32 = 9.0;
 pub const MAGE_RADIUS: f32 = 18.0;
+pub const BORDER_MARGIN: f32 = 22.0;
 pub const CURSOR_MAX_ANGULAR_SPEED: f32 = 7.5;
 pub const CURSOR_MAX_RADIUS: f32 = 620.0;
 pub const CURSOR_MAX_STEP_PER_TICK: f32 = 260.0;

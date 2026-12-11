@@ -220,14 +220,16 @@ impl Camera2D {
         let mut alive_pos: Vec<[f32; 2]> = Vec::with_capacity(4);
         for m in &sim.mages {
             if m.alive {
-                min_x = min_x.min(m.x);
-                max_x = max_x.max(m.x);
-                min_y = min_y.min(m.y);
-                max_y = max_y.max(m.y);
+                let mx = m.x.clamp(0.0, WORLD_W);
+                let my = m.y.clamp(0.0, WORLD_H);
+                min_x = min_x.min(mx);
+                max_x = max_x.max(mx);
+                min_y = min_y.min(my);
+                max_y = max_y.max(my);
                 alive_count += 1;
                 max_weave_len = max_weave_len.max(m.rune_buf.runes.len());
                 max_speed = max_speed.max((m.vx * m.vx + m.vy * m.vy).sqrt());
-                alive_pos.push([m.x, m.y]);
+                alive_pos.push([mx, my]);
             }
         }
         if alive_count == 0 {
@@ -286,6 +288,31 @@ impl Camera2D {
             // Smooth zoom-out during rapid leaps, knockbacks, or terrain collapses
             if max_speed > 560.0 || !sim.boulders.is_empty() {
                 target_zoom = (target_zoom - 0.16).max(1.0);
+            }
+            // Guarantee all alive mages stay inside the camera frame within [0..WORLD_W, 0..WORLD_H]
+            let max_view_h = WORLD_H;
+            let max_view_w = (max_view_h * aspect.max(0.25)).min(WORLD_W);
+            let fit_w = (max_x - min_x + 340.0).max(520.0);
+            let fit_h = (max_y - min_y + 260.0).max(320.0);
+            let max_fit_zoom = (max_view_w / fit_w).min(max_view_h / fit_h).clamp(1.0, 2.35);
+            target_zoom = target_zoom.min(max_fit_zoom);
+            let view_w = (max_view_w / target_zoom).clamp(520.0, WORLD_W);
+            let view_h = (view_w / aspect.max(0.25)).min(WORLD_H);
+            let hw = (view_w * 0.5).min(WORLD_W * 0.5);
+            let hh = (view_h * 0.5).min(WORLD_H * 0.5);
+            let min_cx = (max_x - hw + 90.0).max(hw);
+            let max_cx = (min_x + hw - 90.0).min(WORLD_W - hw);
+            if min_cx <= max_cx {
+                target_x = target_x.clamp(min_cx, max_cx);
+            } else {
+                target_x = ((min_x + max_x) * 0.5).clamp(hw, (WORLD_W - hw).max(hw));
+            }
+            let min_cy = (max_y - hh + 80.0).max(hh);
+            let max_cy = (min_y + hh - 80.0).min(WORLD_H - hh);
+            if min_cy <= max_cy {
+                target_y = target_y.clamp(min_cy, max_cy);
+            } else {
+                target_y = ((min_y + max_y) * 0.5).clamp(hh, (WORLD_H - hh).max(hh));
             }
         }
 
@@ -4057,7 +4084,7 @@ impl ApplicationHandler for RuneForgeApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gpu.is_none() {
             let attrs = Window::default_attributes()
-                .with_title("RuneForge v3.7.2 — 84-Rune Mythic Expansion, Physical Beam Clash & Multi-Map RL")
+                .with_title("RuneForge v3.7.3 — 84-Rune Mythic Expansion, Physical Beam Clash & Multi-Map RL")
                 .with_inner_size(LogicalSize::new(1440.0, 860.0));
             let window = Arc::new(
                 event_loop

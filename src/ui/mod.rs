@@ -259,6 +259,413 @@ fn rune_cat_border(cat: RuneCategory) -> egui::Color32 {
     }
 }
 
+fn beveled_oct_points(rect: egui::Rect, chamfer: f32) -> Vec<egui::Pos2> {
+    let c = chamfer.min(rect.width() * 0.25).min(rect.height() * 0.42);
+    vec![
+        egui::pos2(rect.left() + c, rect.top()),
+        egui::pos2(rect.right() - c, rect.top()),
+        egui::pos2(rect.right(), rect.top() + c),
+        egui::pos2(rect.right(), rect.bottom() - c),
+        egui::pos2(rect.right() - c, rect.bottom()),
+        egui::pos2(rect.left() + c, rect.bottom()),
+        egui::pos2(rect.left(), rect.bottom() - c),
+        egui::pos2(rect.left(), rect.top() + c),
+    ]
+}
+
+fn draw_runic_glyph(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    r: Rune,
+    color: egui::Color32,
+    mythic: bool,
+) {
+    let cx = center.x;
+    let cy = center.y;
+    let h = 5.4_f32;
+    let glow_col = egui::Color32::from_rgba_unmultiplied(
+        color.r(),
+        color.g(),
+        color.b(),
+        if mythic { 96 } else { 62 },
+    );
+    let core_col = if mythic {
+        egui::Color32::from_rgb(
+            color.r().saturating_add(36),
+            color.g().saturating_add(32),
+            color.b().saturating_add(24),
+        )
+    } else {
+        color
+    };
+
+    for pass in 0..2 {
+        let stroke = if pass == 0 {
+            egui::Stroke::new(if mythic { 2.7_f32 } else { 2.2_f32 }, glow_col)
+        } else {
+            egui::Stroke::new(if mythic { 1.3_f32 } else { 1.15_f32 }, core_col)
+        };
+        let seg = |x0: f32, y0: f32, x1: f32, y1: f32| {
+            painter.line_segment([egui::pos2(cx + x0, cy + y0), egui::pos2(cx + x1, cy + y1)], stroke);
+        };
+
+        match r {
+            Rune::Fire => {
+                // Upward carved flame rune + inner spark stave
+                seg(0.0, -h, h * 0.72, h * 0.35);
+                seg(h * 0.72, h * 0.35, 0.0, h * 0.92);
+                seg(0.0, h * 0.92, -h * 0.72, h * 0.35);
+                seg(-h * 0.72, h * 0.35, 0.0, -h);
+                seg(0.0, -h * 0.25, 0.0, h * 0.65);
+            }
+            Rune::Ice | Rune::FrostSpike => {
+                // 6-ray crystalline snowflake rune
+                seg(0.0, -h, 0.0, h);
+                seg(-h * 0.86, -h * 0.5, h * 0.86, h * 0.5);
+                seg(-h * 0.86, h * 0.5, h * 0.86, -h * 0.5);
+            }
+            Rune::Lightning => {
+                // Sharp zigzag thunderbolt rune
+                seg(h * 0.35, -h, -h * 0.45, -h * 0.05);
+                seg(-h * 0.45, -h * 0.05, h * 0.42, h * 0.05);
+                seg(h * 0.42, h * 0.05, -h * 0.38, h);
+            }
+            Rune::Water | Rune::Maelstrom => {
+                // Double wave / vortex rune
+                seg(-h * 0.85, -h * 0.25, -h * 0.28, -h * 0.68);
+                seg(-h * 0.28, -h * 0.68, h * 0.28, -h * 0.05);
+                seg(h * 0.28, -h * 0.05, h * 0.85, -h * 0.45);
+                seg(-h * 0.85, h * 0.45, -h * 0.28, h * 0.05);
+                seg(-h * 0.28, h * 0.05, h * 0.28, h * 0.68);
+                seg(h * 0.28, h * 0.68, h * 0.85, h * 0.25);
+            }
+            Rune::Oil | Rune::Acid | Rune::Smoke => {
+                // Alchemical droplet + inner ring
+                seg(0.0, -h, h * 0.72, h * 0.25);
+                seg(0.0, -h, -h * 0.72, h * 0.25);
+                painter.circle_stroke(egui::pos2(cx, cy + h * 0.28), h * 0.55, stroke);
+            }
+            Rune::BlackHole | Rune::GravityWell => {
+                // Singularity concentric ring + event horizon slash
+                painter.circle_stroke(center, h * 0.78, stroke);
+                painter.circle_stroke(center, h * 0.30, stroke);
+                seg(-h * 0.92, h * 0.55, h * 0.92, -h * 0.55);
+            }
+            Rune::WorldSlash => {
+                // Dimensional diagonal cleave + twin crescent ticks
+                seg(-h * 0.92, h * 0.88, h * 0.92, -h * 0.88);
+                seg(-h * 0.65, -h * 0.15, -h * 0.12, -h * 0.68);
+                seg(h * 0.12, h * 0.68, h * 0.65, h * 0.15);
+            }
+            Rune::Earth | Rune::Quake | Rune::Shatter => {
+                // Carved mountain chevron + bedrock base
+                seg(-h * 0.88, h * 0.72, 0.0, -h * 0.82);
+                seg(0.0, -h * 0.82, h * 0.88, h * 0.72);
+                seg(-h * 0.88, h * 0.72, h * 0.88, h * 0.72);
+                seg(0.0, -h * 0.15, 0.0, h * 0.72);
+            }
+            Rune::Wind | Rune::ForcePush => {
+                // Sweeping gale staves + directional tip
+                seg(-h * 0.88, -h * 0.38, h * 0.75, -h * 0.38);
+                seg(-h * 0.62, h * 0.12, h * 0.88, h * 0.12);
+                seg(-h * 0.85, h * 0.62, h * 0.45, h * 0.62);
+                seg(h * 0.42, -h * 0.72, h * 0.78, -h * 0.38);
+            }
+            Rune::Portal | Rune::Warp | Rune::Swap => {
+                // Twin portal gate rings + vertical rift
+                painter.circle_stroke(egui::pos2(cx - h * 0.34, cy), h * 0.52, stroke);
+                painter.circle_stroke(egui::pos2(cx + h * 0.34, cy), h * 0.52, stroke);
+                seg(0.0, -h * 0.82, 0.0, h * 0.82);
+            }
+            Rune::Rewind | Rune::ChronoHaste | Rune::Stasis => {
+                // Geometric temporal hourglass
+                seg(-h * 0.72, -h * 0.88, h * 0.72, -h * 0.88);
+                seg(-h * 0.72, h * 0.88, h * 0.72, h * 0.88);
+                seg(-h * 0.68, -h * 0.88, h * 0.68, h * 0.88);
+                seg(h * 0.68, -h * 0.88, -h * 0.68, h * 0.88);
+            }
+            Rune::Domain | Rune::Obelisk | Rune::Golem => {
+                // Arcane hex / monolith sigil
+                let pts = [
+                    egui::pos2(cx, cy - h * 0.92),
+                    egui::pos2(cx + h * 0.80, cy - h * 0.45),
+                    egui::pos2(cx + h * 0.80, cy + h * 0.45),
+                    egui::pos2(cx, cy + h * 0.92),
+                    egui::pos2(cx - h * 0.80, cy + h * 0.45),
+                    egui::pos2(cx - h * 0.80, cy - h * 0.45),
+                ];
+                painter.add(egui::Shape::closed_line(pts.to_vec(), stroke));
+                seg(0.0, -h * 0.52, 0.0, h * 0.52);
+            }
+            _ => match r.category() {
+                RuneCategory::Delivery => {
+                    // Spear / arrow rune
+                    seg(0.0, -h * 0.92, 0.0, h * 0.92);
+                    seg(0.0, -h * 0.92, -h * 0.68, -h * 0.15);
+                    seg(0.0, -h * 0.92, h * 0.68, -h * 0.15);
+                    seg(-h * 0.42, h * 0.58, h * 0.42, h * 0.58);
+                }
+                RuneCategory::Trigger => {
+                    // Linked hourglass / chain diamond
+                    seg(0.0, -h * 0.92, h * 0.65, -h * 0.28);
+                    seg(h * 0.65, -h * 0.28, -h * 0.65, h * 0.28);
+                    seg(-h * 0.65, h * 0.28, 0.0, h * 0.92);
+                    seg(0.0, h * 0.92, h * 0.65, h * 0.28);
+                    seg(-h * 0.65, -h * 0.28, 0.0, -h * 0.92);
+                }
+                RuneCategory::Modifier => {
+                    // Faceted crystal prism
+                    let pts = [
+                        egui::pos2(cx, cy - h * 0.94),
+                        egui::pos2(cx + h * 0.74, cy),
+                        egui::pos2(cx, cy + h * 0.94),
+                        egui::pos2(cx - h * 0.74, cy),
+                    ];
+                    painter.add(egui::Shape::closed_line(pts.to_vec(), stroke));
+                    seg(0.0, -h * 0.94, 0.0, h * 0.94);
+                }
+                RuneCategory::Elemental => {
+                    // Elemental diamond + central stave
+                    let pts = [
+                        egui::pos2(cx, cy - h * 0.88),
+                        egui::pos2(cx + h * 0.82, cy),
+                        egui::pos2(cx, cy + h * 0.88),
+                        egui::pos2(cx - h * 0.82, cy),
+                    ];
+                    painter.add(egui::Shape::closed_line(pts.to_vec(), stroke));
+                    seg(-h * 0.42, 0.0, h * 0.42, 0.0);
+                }
+                RuneCategory::Arcane => {
+                    // Arcane eye / 4-point star
+                    painter.circle_stroke(center, h * 0.72, stroke);
+                    seg(0.0, -h * 0.95, 0.0, h * 0.95);
+                    seg(-h * 0.95, 0.0, h * 0.95, 0.0);
+                }
+                RuneCategory::Manipulation => {
+                    // Geometric cube / spiral sigil
+                    let pts = [
+                        egui::pos2(cx, cy - h * 0.88),
+                        egui::pos2(cx + h * 0.78, cy - h * 0.42),
+                        egui::pos2(cx + h * 0.78, cy + h * 0.44),
+                        egui::pos2(cx, cy + h * 0.90),
+                        egui::pos2(cx - h * 0.78, cy + h * 0.44),
+                        egui::pos2(cx - h * 0.78, cy - h * 0.42),
+                    ];
+                    painter.add(egui::Shape::closed_line(pts.to_vec(), stroke));
+                    seg(0.0, 0.0, 0.0, h * 0.90);
+                    seg(0.0, 0.0, -h * 0.78, -h * 0.42);
+                    seg(0.0, 0.0, h * 0.78, -h * 0.42);
+                }
+            },
+        }
+    }
+}
+
+fn measure_runic_chip_width(ui: &egui::Ui, r: Rune) -> f32 {
+    let font_id = egui::FontId::proportional(10.5);
+    let text_w = ui.fonts(|f| f.layout_no_wrap(r.name().to_owned(), font_id, egui::Color32::WHITE).size().x);
+    6.0 + 13.0 + 4.5 + text_w + 7.5
+}
+
+fn draw_runic_chip(ui: &mut egui::Ui, r: Rune, is_latest: bool, pulse_t: f32) -> egui::Response {
+    let mythic = r.is_mythic();
+    let rc = r.color();
+    let rune_col = egui::Color32::from_rgb(
+        (rc[0] * 255.0) as u8,
+        (rc[1] * 255.0) as u8,
+        (rc[2] * 255.0) as u8,
+    );
+    let cat_col = rune_cat_border(r.category());
+    let font_id = egui::FontId::proportional(10.5);
+    let text_col = if mythic {
+        egui::Color32::from_rgb(252, 236, 192)
+    } else {
+        rune_col
+    };
+    let galley = ui.fonts(|f| f.layout_no_wrap(r.name().to_owned(), font_id, text_col));
+    let chip_w = (6.0 + 13.0 + 4.5 + galley.size().x + 7.5).ceil();
+    let chip_h = 21.0_f32;
+
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(chip_w, chip_h), egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let hovered = resp.hovered();
+        let pulse = if is_latest {
+            0.5 + 0.5 * (pulse_t * 6.5).sin()
+        } else {
+            0.0
+        };
+
+        let outer_accent = if mythic {
+            egui::Color32::from_rgb(176, 96, 255)
+        } else {
+            cat_col
+        };
+        let inner_accent = if mythic {
+            egui::Color32::from_rgb(246, 202, 92)
+        } else {
+            egui::Color32::from_rgba_unmultiplied(
+                ((cat_col.r() as u16 + rune_col.r() as u16) / 2) as u8,
+                ((cat_col.g() as u16 + rune_col.g() as u16) / 2) as u8,
+                ((cat_col.b() as u16 + rune_col.b() as u16) / 2) as u8,
+                215,
+            )
+        };
+
+        // 1. Soft outer neon aura (intensified on latest woven rune or hover)
+        let halo_alpha = (if mythic { 92.0 } else { 58.0 }
+            + if is_latest { 78.0 * pulse } else { 0.0 }
+            + if hovered { 45.0 } else { 0.0 })
+            .min(220.0) as u8;
+        let halo_col = egui::Color32::from_rgba_unmultiplied(
+            outer_accent.r(),
+            outer_accent.g(),
+            outer_accent.b(),
+            halo_alpha,
+        );
+        let halo_pts = beveled_oct_points(rect.expand(if is_latest { 1.4 } else { 0.9 }), 4.6);
+        painter.add(egui::Shape::closed_line(
+            halo_pts,
+            egui::Stroke::new(if is_latest { 2.4_f32 } else { 1.9_f32 }, halo_col),
+        ));
+
+        // 2. Dark obsidian-purple beveled rune tablet body
+        let fill_col = match (mythic, hovered) {
+            (true, true) => egui::Color32::from_rgb(42, 28, 68),
+            (true, false) => egui::Color32::from_rgb(28, 19, 48),
+            (false, true) => egui::Color32::from_rgb(31, 26, 52),
+            (false, false) => egui::Color32::from_rgb(20, 17, 35),
+        };
+        let body_pts = beveled_oct_points(rect, 4.0);
+        painter.add(egui::Shape::convex_polygon(
+            body_pts.clone(),
+            fill_col,
+            egui::Stroke::new(if mythic { 1.2_f32 } else { 1.0_f32 }, outer_accent),
+        ));
+
+        // 3. Crisp inner engraved line (gold for Mythic, category/element for standard)
+        let inner_pts = beveled_oct_points(rect.shrink(1.8), 2.8);
+        painter.add(egui::Shape::closed_line(
+            inner_pts,
+            egui::Stroke::new(if mythic { 0.95_f32 } else { 0.75_f32 }, inner_accent),
+        ));
+
+        // 4. Subtle carved corner dots
+        let dot_col = egui::Color32::from_rgba_unmultiplied(
+            inner_accent.r(),
+            inner_accent.g(),
+            inner_accent.b(),
+            if mythic { 210 } else { 145 },
+        );
+        for pt in [
+            egui::pos2(rect.left() + 3.2, rect.top() + 3.2),
+            egui::pos2(rect.right() - 3.2, rect.top() + 3.2),
+            egui::pos2(rect.left() + 3.2, rect.bottom() - 3.2),
+            egui::pos2(rect.right() - 3.2, rect.bottom() - 3.2),
+        ] {
+            painter.circle_filled(pt, 0.85, dot_col);
+        }
+
+        // 5. Procedural 13x13 vector runic glyph on the left
+        let glyph_center = egui::pos2(rect.left() + 6.0 + 6.5, rect.center().y);
+        draw_runic_glyph(painter, glyph_center, r, if mythic { inner_accent } else { rune_col }, mythic);
+
+        // 6. Rune name label
+        let text_pos = egui::pos2(
+            rect.left() + 6.0 + 13.0 + 4.5,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        painter.galley(text_pos, galley, text_col);
+    }
+
+    let meta = r.meta();
+    let (cat_lbl, _) = rune_cat_badge(r.category());
+    let mythic_tag = if mythic { " · MYTHIC" } else { "" };
+    let cd_part = if meta.cooldown != "-" {
+        format!(" · CD {}", meta.cooldown)
+    } else {
+        String::new()
+    };
+    resp.on_hover_text(format!(
+        "{} [{}]{} · MP {:.0}{}\n{}\nSynergy: {}",
+        r.name(),
+        cat_lbl,
+        mythic_tag,
+        r.base_mana(),
+        cd_part,
+        meta.description,
+        meta.synergy
+    ))
+}
+
+fn draw_runic_chain(
+    ui: &mut egui::Ui,
+    runes: &[Rune],
+    max_width: f32,
+    highlight_last: bool,
+    show_connectors: bool,
+) {
+    if runes.is_empty() {
+        return;
+    }
+    let pulse_t = ui.ctx().input(|i| i.time) as f32;
+    let avail_w = max_width.max(80.0);
+    let gap_x = 3.0_f32;
+    let conn_w = if show_connectors { 7.0_f32 } else { 0.0 };
+
+    // Precompute exact rows so chips NEVER squish vertically even with 16 runes!
+    let mut rows: Vec<Vec<usize>> = Vec::new();
+    let mut cur_row: Vec<usize> = Vec::new();
+    let mut cur_w = 0.0_f32;
+    for (idx, &r) in runes.iter().enumerate() {
+        let cw = measure_runic_chip_width(ui, r);
+        let extra = if cur_row.is_empty() {
+            cw
+        } else {
+            gap_x + conn_w + (if show_connectors { gap_x } else { 0.0 }) + cw
+        };
+        if !cur_row.is_empty() && cur_w + extra > avail_w {
+            rows.push(cur_row);
+            cur_row = vec![idx];
+            cur_w = cw;
+        } else {
+            cur_row.push(idx);
+            cur_w += extra;
+        }
+    }
+    if !cur_row.is_empty() {
+        rows.push(cur_row);
+    }
+
+    let last_idx = runes.len().saturating_sub(1);
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 3.0;
+        for row in rows {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap_x;
+                for (pos, &idx) in row.iter().enumerate() {
+                    if show_connectors && pos > 0 {
+                        let (crect, _) = ui.allocate_exact_size(egui::vec2(conn_w, 21.0), egui::Sense::hover());
+                        let p = ui.painter();
+                        let cc = crect.center();
+                        let col = egui::Color32::from_rgba_unmultiplied(168, 148, 224, 170);
+                        p.line_segment(
+                            [egui::pos2(cc.x - 1.8, cc.y - 2.8), egui::pos2(cc.x + 1.8, cc.y)],
+                            egui::Stroke::new(1.1_f32, col),
+                        );
+                        p.line_segment(
+                            [egui::pos2(cc.x + 1.8, cc.y), egui::pos2(cc.x - 1.8, cc.y + 2.8)],
+                            egui::Stroke::new(1.1_f32, col),
+                        );
+                    }
+                    let is_latest = highlight_last && idx == last_idx;
+                    draw_runic_chip(ui, runes[idx], is_latest, pulse_t);
+                }
+            });
+        }
+    });
+}
+
 fn draw_floating_combat_popups(ctx: &egui::Context, sim: &SimState, cam_rect_world: [f32; 4]) {
     if sim.visual_events.is_empty() {
         return;
@@ -333,7 +740,7 @@ pub fn draw_ui(
     egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
         // ROW 1: Navigation tabs + always-visible Save/Load buttons + Active Trainer Badge
         ui.horizontal_wrapped(|ui| {
-            ui.strong(egui::RichText::new("RuneForge v3.7.2").color(egui::Color32::from_rgb(235, 224, 255)));
+            ui.strong(egui::RichText::new("RuneForge v3.7.3").color(egui::Color32::from_rgb(235, 224, 255)));
             ui.separator();
 
             for (tab, label) in [
@@ -524,26 +931,38 @@ pub fn draw_ui(
             ui.checkbox(&mut ui_state.fx_shake_enabled, "FX Shake");
             ui.checkbox(&mut ui_state.cinema_fx_enabled, "Cinema FX")
                 .on_hover_text("Micro slow-motion on KO, Wall Slam, Shield Break, Collapse & Crystal Shatter (1x/2x)");
-            let sfx_lbl = if ui_state.sfx_muted { "Mute" } else { "SFX" };
-            if ui.selectable_label(!ui_state.sfx_muted, sfx_lbl)
-                .on_hover_text("Toggle procedural combat sound effects")
-                .clicked()
-            {
-                ui_state.sfx_muted = !ui_state.sfx_muted;
-            }
-            let mut vol_pct = (ui_state.sfx_volume * 100.0).round();
-            if ui.add_sized(
-                [58.0, 18.0],
-                egui::Slider::new(&mut vol_pct, 0.0..=100.0).show_value(false).suffix("%"),
-            )
-            .on_hover_text(format!("SFX Volume: {:.0}%", vol_pct))
-            .changed()
-            {
-                ui_state.sfx_volume = (vol_pct / 100.0).clamp(0.0, 1.0);
-                if ui_state.sfx_volume > 0.01 {
-                    ui_state.sfx_muted = false;
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.spacing_mut().slider_width = 64.0;
+                let sfx_lbl = if ui_state.sfx_muted { "Mute" } else { "SFX" };
+                if ui
+                    .add_sized(
+                        [38.0, 18.0],
+                        egui::SelectableLabel::new(!ui_state.sfx_muted, sfx_lbl),
+                    )
+                    .on_hover_text("Toggle procedural combat sound effects")
+                    .clicked()
+                {
+                    ui_state.sfx_muted = !ui_state.sfx_muted;
                 }
-            }
+                let mut vol_pct = (ui_state.sfx_volume * 100.0).round();
+                if ui
+                    .add(
+                        egui::Slider::new(&mut vol_pct, 0.0..=100.0)
+                            .show_value(false)
+                            .suffix("%"),
+                    )
+                    .on_hover_text(format!("SFX Volume: {:.0}%", vol_pct))
+                    .changed()
+                {
+                    ui_state.sfx_volume = (vol_pct / 100.0).clamp(0.0, 1.0);
+                    if ui_state.sfx_volume > 0.01 {
+                        ui_state.sfx_muted = false;
+                    }
+                }
+            });
+            ui.separator();
             if ui.button("Reset").on_hover_text("Reset Match").clicked() {
                 ui_state.reset_requested = true;
             }
@@ -1044,33 +1463,16 @@ fn draw_arena_overlay(
                                 );
                             }
 
-                            // Compact Color-Coded Rune Pills + Last 2 Cast Formulas
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = egui::vec2(3.0, 2.0);
-                                if m.rune_buf.runes.is_empty() {
-                                    ui.small(
-                                        egui::RichText::new("Weave: (idle)")
-                                            .color(egui::Color32::from_rgb(115, 120, 140)),
-                                    );
-                                } else {
-                                    for &r in &m.rune_buf.runes {
-                                        let rc = r.color();
-                                        let tc = egui::Color32::from_rgb(
-                                            (rc[0] * 255.0) as u8,
-                                            (rc[1] * 255.0) as u8,
-                                            (rc[2] * 255.0) as u8,
-                                        );
-                                        egui::Frame::none()
-                                            .fill(egui::Color32::from_rgb(26, 30, 44))
-                                            .stroke(egui::Stroke::new(0.8_f32, rune_cat_border(r.category())))
-                                            .rounding(egui::Rounding::same(3.0))
-                                            .inner_margin(egui::Margin::symmetric(4.0, 1.0))
-                                            .show(ui, |ui| {
-                                                ui.label(egui::RichText::new(r.name()).size(10.5).color(tc));
-                                            });
-                                    }
-                                }
-                            });
+                            // Dark Arcane Carved Runic Tablets (exact row-wrap layout, zero vertical squishing)
+                            if m.rune_buf.runes.is_empty() {
+                                ui.small(
+                                    egui::RichText::new("Weave: (idle)")
+                                        .color(egui::Color32::from_rgb(115, 120, 140)),
+                                );
+                            } else {
+                                let chain_w = (ui.available_width() - 2.0).max(180.0);
+                                draw_runic_chain(ui, &m.rune_buf.runes, chain_w, true, true);
+                            }
                             for (ci, spell) in m.cast_history.iter().rev().take(2).enumerate() {
                                 let c = if ci == 0 {
                                     egui::Color32::from_rgb(175, 182, 202)
@@ -2114,8 +2516,9 @@ fn draw_grimoire_tab(ctx: &egui::Context, league: &LeagueManager, ui_state: &mut
                             ui.group(|ui| {
                                 ui.set_width(left_w - 18.0);
                                 ui.horizontal_wrapped(|ui| {
+                                    let _ = rc32;
+                                    draw_runic_chip(ui, r, false, 0.0);
                                     ui.colored_label(cat_col, format!("[{cat_lbl}]"));
-                                    ui.strong(egui::RichText::new(r.name()).color(rc32));
                                     ui.small(format!("MP: {:.0}", r.base_mana()));
                                     if meta.cooldown != "-" {
                                         ui.colored_label(
@@ -2179,29 +2582,7 @@ fn draw_grimoire_tab(ctx: &egui::Context, league: &LeagueManager, ui_state: &mut
                                         );
                                         ui.small(format!("· {}x", rec.uses));
                                     });
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.spacing_mut().item_spacing = egui::vec2(3.0, 3.0);
-                                        for &rn in &rec.runes {
-                                            let rc = rn.color();
-                                            let c32 = egui::Color32::from_rgb(
-                                                (rc[0] * 255.0) as u8,
-                                                (rc[1] * 255.0) as u8,
-                                                (rc[2] * 255.0) as u8,
-                                            );
-                                            egui::Frame::none()
-                                                .fill(egui::Color32::from_rgba_unmultiplied(
-                                                    c32.r() / 3,
-                                                    c32.g() / 3,
-                                                    c32.b() / 3,
-                                                    210,
-                                                ))
-                                                .rounding(4.0)
-                                                .inner_margin(egui::Margin::symmetric(5.0, 2.0))
-                                                .show(ui, |ui| {
-                                                    ui.small(egui::RichText::new(rn.name()).color(c32));
-                                                });
-                                        }
-                                    });
+                                    draw_runic_chain(ui, &rec.runes, (right_w - 34.0).max(160.0), false, true);
                                 });
                             }
                         }

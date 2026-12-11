@@ -2,7 +2,7 @@ use crate::sim::ArenaMode;
 use crate::runes::{
     detect_spell_fusion, CompiledSpell, Rune, SpellSegment, WeaveType,
 };
-use crate::sim::entities::{GravityWell, TerrainChunk, MAGE_RADIUS};
+use crate::sim::entities::{GravityWell, TerrainChunk, BORDER_MARGIN, MAGE_RADIUS};
 use crate::sim::fields::{ElementalFields, FIELD_W};
 use crate::sim::fields::ParticleKind;
 use crate::sim::terrain::{Material, CELL_SIZE, WORLD_H, WORLD_W};
@@ -3066,9 +3066,10 @@ x,
                             x: bx, y: by, radius: 52.0, color: [0.35, 0.92, 1.0], life: 0.36, max_life: 0.36,
                         });
                         self.push_popup(bx, by - 42.0, "WARP!", [0.76, 0.52, 1.0], 1.15);
+                        let safe_max_y = self.safe_mage_max_y();
                         if let Some(m_mut) = self.mages.get_mut(owner) {
-                            m_mut.x = bx;
-                            m_mut.y = by;
+                            m_mut.x = bx.clamp(BORDER_MARGIN, WORLD_W - BORDER_MARGIN);
+                            m_mut.y = by.clamp(BORDER_MARGIN, safe_max_y);
                             m_mut.vy = m_mut.vy.min(0.0);
                             m_mut.statuses.dodge_timer = m_mut.statuses.dodge_timer.max(0.15);
                         }
@@ -3092,10 +3093,11 @@ x,
                         if tid < self.mages.len() && owner < self.mages.len() {
                             let (ax, ay) = (self.mages[owner].x, self.mages[owner].y);
                             let (bx, by) = (self.mages[tid].x, self.mages[tid].y);
-                            self.mages[owner].x = bx;
-                            self.mages[owner].y = by;
-                            self.mages[tid].x = ax;
-                            self.mages[tid].y = ay;
+                            let safe_max_y = self.safe_mage_max_y();
+                            self.mages[owner].x = bx.clamp(BORDER_MARGIN, WORLD_W - BORDER_MARGIN);
+                            self.mages[owner].y = by.clamp(BORDER_MARGIN, safe_max_y);
+                            self.mages[tid].x = ax.clamp(BORDER_MARGIN, WORLD_W - BORDER_MARGIN);
+                            self.mages[tid].y = ay.clamp(BORDER_MARGIN, safe_max_y);
                         }
                     }
                 }
@@ -3799,8 +3801,9 @@ x,
                             let oy = m.y;
                             let facing = if m.aim_angle.cos() >= 0.0 { 1.0 } else { -1.0 };
                             let col = m.color;
-                            m.x = mark.x;
-                            m.y = mark.y;
+                            let safe_max_y = self.terrain.playable_max_y().max(BORDER_MARGIN + 16.0);
+                            m.x = mark.x.clamp(BORDER_MARGIN, WORLD_W - BORDER_MARGIN);
+                            m.y = mark.y.clamp(BORDER_MARGIN, safe_max_y);
                             m.vx = 0.0;
                             m.vy = m.vy.min(0.0);
                             m.statuses.dodge_timer = m.statuses.dodge_timer.max(0.15);
@@ -4178,8 +4181,8 @@ x,
                             let old_y = m.y;
                             let sample = m.rewind_sample_ago(149); // 2.5s ago
                             let max_y = (self.terrain.playable_max_y() - 24.0).max(80.0);
-                            let nx = sample.x.clamp(MAGE_RADIUS + 4.0, WORLD_W - MAGE_RADIUS - 4.0);
-                            let ny = sample.y.clamp(MAGE_RADIUS + 4.0, max_y);
+                            let nx = sample.x.clamp(BORDER_MARGIN, WORLD_W - BORDER_MARGIN);
+                            let ny = sample.y.clamp(BORDER_MARGIN, max_y);
                             let lost_hp = (sample.hp - m.hp).max(0.0);
                             let heal_amt = lost_hp * 0.65;
                             m.x = nx;
@@ -4217,8 +4220,8 @@ x,
                         for tid in self.targets_in_radius(x, y, rad, owner, direct_target) {
                             if let Some(tm) = self.mages.get_mut(tid) {
                                 let sample = tm.rewind_sample_ago(120); // 2.0s ago
-                                tm.x = sample.x.clamp(MAGE_RADIUS + 4.0, WORLD_W - MAGE_RADIUS - 4.0);
-                                tm.y = sample.y.clamp(MAGE_RADIUS + 4.0, max_y);
+                                tm.x = sample.x.clamp(BORDER_MARGIN, WORLD_W - BORDER_MARGIN);
+                                tm.y = sample.y.clamp(BORDER_MARGIN, max_y);
                                 tm.vx *= 0.2;
                                 tm.vy = 0.0;
                                 let (rx, ry) = (tm.x, tm.y);
@@ -4586,20 +4589,23 @@ x,
 
     /// Ray-steps from (ox, oy) to (tx, ty) and returns the last clear air position before any solid wall.
     pub fn find_safe_blink_pos(&self, ox: f32, oy: f32, tx: f32, ty: f32) -> (f32, f32) {
-        let tx = tx.clamp(MAGE_RADIUS + 8.0, WORLD_W - MAGE_RADIUS - 8.0);
-        let ty = ty.clamp(MAGE_RADIUS + 8.0, WORLD_H - MAGE_RADIUS - 8.0);
-        let dx = tx - ox;
-        let dy = ty - oy;
+        let max_y = self.safe_mage_max_y();
+        let ox_c = ox.clamp(BORDER_MARGIN, WORLD_W - BORDER_MARGIN);
+        let oy_c = oy.clamp(BORDER_MARGIN, max_y);
+        let tx = tx.clamp(BORDER_MARGIN, WORLD_W - BORDER_MARGIN);
+        let ty = ty.clamp(BORDER_MARGIN, max_y);
+        let dx = tx - ox_c;
+        let dy = ty - oy_c;
         let dist = (dx * dx + dy * dy).sqrt();
         if dist < 1.0 {
-            return (ox, oy);
+            return (ox_c, oy_c);
         }
         let steps = (dist / 8.0).ceil() as usize;
-        let mut last_ok = (ox, oy);
+        let mut last_ok = (ox_c, oy_c);
         for s in 1..=steps {
             let t = s as f32 / steps as f32;
-            let px = (ox + dx * t).clamp(MAGE_RADIUS + 8.0, WORLD_W - MAGE_RADIUS - 8.0);
-            let py = (oy + dy * t).clamp(MAGE_RADIUS + 8.0, WORLD_H - MAGE_RADIUS - 8.0);
+            let px = (ox_c + dx * t).clamp(BORDER_MARGIN, WORLD_W - BORDER_MARGIN);
+            let py = (oy_c + dy * t).clamp(BORDER_MARGIN, max_y);
             if self.terrain.is_aabb_clear(px, py, MAGE_RADIUS * 0.75, MAGE_RADIUS * 0.75) {
                 last_ok = (px, py);
             } else {
@@ -5053,6 +5059,39 @@ x,
                 } else {
                     p.x = nx;
                     p.y = ny;
+                }
+                // Invisible arena side walls & ceiling for projectiles (except descending Meteors)
+                if p.x <= BORDER_MARGIN {
+                    p.x = BORDER_MARGIN;
+                    if p.vx < 0.0 {
+                        if p.bounces_left > 0 {
+                            p.bounces_left -= 1;
+                            p.vx = -p.vx * 0.85;
+                        } else {
+                            p.vx = -p.vx * 0.35;
+                        }
+                    }
+                } else if p.x >= WORLD_W - BORDER_MARGIN {
+                    p.x = WORLD_W - BORDER_MARGIN;
+                    if p.vx > 0.0 {
+                        if p.bounces_left > 0 {
+                            p.bounces_left -= 1;
+                            p.vx = -p.vx * 0.85;
+                        } else {
+                            p.vx = -p.vx * 0.35;
+                        }
+                    }
+                }
+                if !meteor_sky_pass && p.y <= BORDER_MARGIN {
+                    p.y = BORDER_MARGIN;
+                    if p.vy < 0.0 {
+                        if p.bounces_left > 0 {
+                            p.bounces_left -= 1;
+                            p.vy = (-p.vy * 0.85).max(0.0);
+                        } else {
+                            p.vy = 0.0;
+                        }
+                    }
                 }
             }
 
@@ -6325,7 +6364,22 @@ x,
             }
         }
         let mut sw_debris = Vec::new();
-        for (owner, sx, sy) in spirit_exits {
+        let sw_max_y = self.safe_mage_max_y();
+        for (owner, raw_sx, raw_sy) in spirit_exits {
+            let sx = raw_sx.clamp(BORDER_MARGIN, WORLD_W - BORDER_MARGIN);
+            let sy = raw_sy.clamp(BORDER_MARGIN, sw_max_y);
+            if let Some(m) = self.mages.get_mut(owner) {
+                m.x = sx;
+                m.y = sy;
+                if m.x <= BORDER_MARGIN && m.vx < 0.0 {
+                    m.vx = (-m.vx * 0.35).min(380.0);
+                } else if m.x >= WORLD_W - BORDER_MARGIN && m.vx > 0.0 {
+                    m.vx = (-m.vx * 0.35).max(-380.0);
+                }
+                if m.y <= BORDER_MARGIN && m.vy < 0.0 {
+                    m.vy = 0.0;
+                }
+            }
             if self.terrain.is_solid_world(sx, sy) {
                 self.terrain.carve_crater(sx, sy, 34.0, 250, &mut sw_debris);
             }
@@ -6828,7 +6882,8 @@ x,
                 }
                 let pp = self.portals[pi].clone();
                 let r2 = pp.radius * pp.radius;
-                // Teleport mages
+                let p_max_y = self.safe_mage_max_y();
+                // Teleport mages (strictly clamped inside invisible arena bounds)
                 for m in &mut self.mages {
                     if !m.alive || m.statuses.portal_tp_cd > 0.0 {
                         continue;
@@ -6836,12 +6891,12 @@ x,
                     let da2 = (m.x - pp.ax).powi(2) + (m.y - pp.ay).powi(2);
                     let db2 = (m.x - pp.bx).powi(2) + (m.y - pp.by).powi(2);
                     if da2 <= r2 {
-                        m.x = pp.bx;
-                        m.y = pp.by;
+                        m.x = pp.bx.clamp(BORDER_MARGIN, WORLD_W - BORDER_MARGIN);
+                        m.y = pp.by.clamp(BORDER_MARGIN, p_max_y);
                         m.statuses.portal_tp_cd = 0.25;
                     } else if db2 <= r2 {
-                        m.x = pp.ax;
-                        m.y = pp.ay;
+                        m.x = pp.ax.clamp(BORDER_MARGIN, WORLD_W - BORDER_MARGIN);
+                        m.y = pp.ay.clamp(BORDER_MARGIN, p_max_y);
                         m.statuses.portal_tp_cd = 0.25;
                     }
                 }
@@ -7052,22 +7107,39 @@ x,
                     g.vx *= 0.88;
                 }
                 g.vy += 860.0 * FIXED_DT;
-                let nx = (g.x + g.vx * FIXED_DT).clamp(g.radius, WORLD_W - g.radius);
-                if !self.terrain.is_solid_world(nx + g.vx.signum() * g.radius, g.y) {
-                    g.x = nx;
+                let g_min_x = BORDER_MARGIN.max(g.radius);
+                let g_max_x = WORLD_W - g_min_x;
+                let raw_nx = g.x + g.vx * FIXED_DT;
+                if raw_nx <= g_min_x {
+                    g.x = g_min_x;
+                    if g.vx < 0.0 {
+                        g.vx = -g.vx * 0.35;
+                    }
+                } else if raw_nx >= g_max_x {
+                    g.x = g_max_x;
+                    if g.vx > 0.0 {
+                        g.vx = -g.vx * 0.35;
+                    }
+                } else if !self.terrain.is_solid_world(raw_nx + g.vx.signum() * g.radius, g.y) {
+                    g.x = raw_nx;
                 } else {
                     g.vx = 0.0;
                 }
-                let ny = g.y + g.vy * FIXED_DT;
-                if g.vy >= 0.0 && self.terrain.is_solid_world(g.x, ny + g.radius) {
-                    let gy = ((ny + g.radius) / CELL_SIZE).floor();
-                    g.y = gy * CELL_SIZE - g.radius - 0.1;
+                let g_min_y = BORDER_MARGIN.max(g.radius);
+                let raw_ny = g.y + g.vy * FIXED_DT;
+                if raw_ny <= g_min_y {
+                    g.y = g_min_y;
+                    g.vy = g.vy.max(0.0);
+                    g.grounded = false;
+                } else if g.vy >= 0.0 && self.terrain.is_solid_world(g.x, raw_ny + g.radius) {
+                    let gy = ((raw_ny + g.radius) / CELL_SIZE).floor();
+                    g.y = (gy * CELL_SIZE - g.radius - 0.1).max(g_min_y);
                     g.vy = 0.0;
                     g.grounded = true;
-                } else if g.vy < 0.0 && self.terrain.is_solid_world(g.x, ny - g.radius) {
+                } else if g.vy < 0.0 && self.terrain.is_solid_world(g.x, raw_ny - g.radius) {
                     g.vy = 0.0;
                 } else {
-                    g.y = ny;
+                    g.y = raw_ny;
                     g.grounded = false;
                 }
                 self.golems[gi] = g;

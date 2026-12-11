@@ -141,6 +141,12 @@ pub enum Rune {
 impl Rune {
     pub const COUNT: usize = 84;
 
+    /// Returns true for the 15 v3.7.0 Mythic runes (indices 69..=83).
+    #[inline]
+    pub const fn is_mythic(self) -> bool {
+        (self as u8) >= 69
+    }
+
     pub const ALL: [Rune; 84] = [
         Rune::SelfCast,
         Rune::Touch,

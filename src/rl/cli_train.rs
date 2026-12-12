@@ -166,8 +166,8 @@ pub fn run_cli_eval(path: &Path) -> Result<(), String> {
 
 
 pub fn run_cli_arena(path_a: &Path, path_b: &Path) -> Result<(), String> {
-    let snap_a = crate::rl::checkpoint::load_playable_snapshot(path_a)?;
-    let snap_b = crate::rl::checkpoint::load_playable_snapshot(path_b)?;
+    let snap_a = crate::rl::checkpoint::load_playable_snapshot_any_version(path_a)?;
+    let snap_b = crate::rl::checkpoint::load_playable_snapshot_any_version(path_b)?;
     let label_a = path_a
         .file_name()
         .and_then(|s| s.to_str())

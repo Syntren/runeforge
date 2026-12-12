@@ -173,10 +173,11 @@ pub fn run_cli_training(cfg: CliTrainConfig) -> Result<(), String> {
     }
 
     let mode_banner = match cfg.mode {
-        TrainMode::All => "all (1v1/2v2/FFA)",
+        TrainMode::All => "all (1v1/2v2/FFA/3v1)",
         TrainMode::Bo3_1v1 => "1v1 (Duel)",
         TrainMode::Ffa4 => "ffa4 (4-Mage FFA)",
         TrainMode::VsSensei => "sensei (1v1 vs Sensei)",
+        TrainMode::Boss3v1 => "3v1 (Boss/Clutch)",
     };
 
     if let Some(ref resume_p) = cfg.resume_path {
@@ -187,7 +188,7 @@ pub fn run_cli_training(cfg: CliTrainConfig) -> Result<(), String> {
             league.sensei_tier = t as u8;
         }
         println!(
-            "[CLI] Resumed RuneForge v3.9.0 '{}' ({:?}) | Gen {} | {} steps | {} updates | Elo {:.0} | Mode: {} | Biomes: All 7 | reset_opt={}",
+            "[CLI] Resumed RuneForge v3.9.1 '{}' ({:?}) | Gen {} | {} steps | {} updates | Elo {:.0} | Mode: {} | Biomes: All 7 | reset_opt={}",
             meta.name,
             meta.kind,
             league.generation,
@@ -206,7 +207,7 @@ pub fn run_cli_training(cfg: CliTrainConfig) -> Result<(), String> {
             format!("{} updates", cfg.updates.unwrap_or(0))
         };
         println!(
-            "[CLI] Starting fresh RuneForge v3.9.0 training | pop={} | Mode: {} | Biomes: All 7 | envs={} | {} | bc_steps={} | save={}",
+            "[CLI] Starting fresh RuneForge v3.9.1 training | pop={} | Mode: {} | Biomes: All 7 | envs={} | {} | bc_steps={} | save={}",
             LEAGUE_SIZE,
             mode_banner,
             cfg.envs,
@@ -345,7 +346,8 @@ pub fn run_cli_training(cfg: CliTrainConfig) -> Result<(), String> {
         ),
         &cfg.save_path,
     )?;
-    if report.sensei_wr_50 >= league.best_sensei_winrate && report.sensei_wr_50 > 0.0 {
+    let is_default_autosave = cfg.save_path == PathBuf::from("models/autosave_latest.rfv2");
+    if is_default_autosave && report.sensei_wr_50 >= league.best_sensei_winrate && report.sensei_wr_50 > 0.0 {
         let _ = league.save_best_champion(report.sensei_wr_50);
     }
 
@@ -356,7 +358,7 @@ pub fn run_cli_training(cfg: CliTrainConfig) -> Result<(), String> {
     };
     let heal_casts = league.rune_usage_totals[crate::runes::Rune::Heal as usize];
 
-    println!("\n=== RuneForge v3.9.0 CLI Training Summary ===");
+    println!("\n=== RuneForge v3.9.1 CLI Training Summary ===");
     println!("  Saved checkpoint : {}", cfg.save_path.display());
     println!("  Train Elapsed    : {:.2} s ({} updates)", train_elapsed, done_updates);
     println!(
@@ -366,10 +368,11 @@ pub fn run_cli_training(cfg: CliTrainConfig) -> Result<(), String> {
     println!("  Generation / Stp : Gen {} | {} env steps", league.generation, league.total_env_steps);
     println!("  Simulated Time   : {} ({} ticks)", format_sim_time_long(league.total_sim_ticks), league.total_sim_ticks);
     println!(
-        "  Modes Played     : 1v1 {:.0}% | 2v2 {:.0}% | FFA {:.0}% ({} rounds)",
+        "  Modes Played     : 1v1 {:.0}% | 2v2 {:.0}% | FFA {:.0}% | 3v1 {:.0}% ({} rounds)",
         pct(league.rounds_played_by_mode[0], mode_tot),
         pct(league.rounds_played_by_mode[1], mode_tot),
         pct(league.rounds_played_by_mode[2], mode_tot),
+        pct(league.rounds_played_by_mode[3], mode_tot),
         mode_tot
     );
     println!(

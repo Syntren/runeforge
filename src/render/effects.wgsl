@@ -1036,6 +1036,27 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(col, in.color_a.a);
     }
 
+    if (sub == 20u) {
+        // 3v1 Solo Boss Crimson-Gold Aura Ring & Royal Crown Halo (v3.9.1 GUI-only)
+        if (r > 1.0) { discard; }
+        let pulse = 0.88 + 0.12 * sin(cam.time * 4.2);
+        let outer_ring = smoothstep(0.065, 0.0, abs(r - 0.86)) * (0.68 + 0.32 * sin(ang * 6.0 + cam.time * 2.4));
+        let inner_ring = smoothstep(0.045, 0.0, abs(r - 0.68)) * 0.52;
+        let aura_fill = smoothstep(0.92, 0.30, r) * 0.13 * pulse;
+        // Crisp 3-point golden crown silhouette above mage head (in.uv.y in [-0.95, -0.48])
+        let cy = in.uv.y + 0.68;
+        let cx = abs(in.uv.x);
+        let crown_band = step(cx, 0.34) * smoothstep(0.11, 0.04, abs(cy - 0.06));
+        let peak_mid = smoothstep(0.07, 0.0, cx) * step(-0.20, cy) * step(cy, 0.06);
+        let peak_side = smoothstep(0.065, 0.0, abs(cx - 0.24)) * step(-0.14, cy) * step(cy, 0.06);
+        let crown = clamp(crown_band + peak_mid + peak_side, 0.0, 1.0);
+        let a = clamp((outer_ring * 0.88 + inner_ring + aura_fill + crown * 0.96) * in.color_a.a, 0.0, 1.0);
+        if (a < 0.03) { discard; }
+        let ring_col = mix(in.color_a.rgb, in.color_b.rgb, outer_ring * 0.55 + 0.25);
+        let col = mix(ring_col * 1.45, in.color_b.rgb * 1.95, crown);
+        return vec4<f32>(col, a);
+    }
+
     // sub == 8: Informative Runic 2D Cursor Reticle
     if (r > 1.0) { discard; }
     let ring = smoothstep(0.11, 0.0, abs(r - 0.74));

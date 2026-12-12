@@ -72,6 +72,7 @@ pub struct UiState {
     pub run_training_gen: bool,
     pub run_sensei_warmup: bool,
     pub quick_sensei_tier: SenseiTier,
+    pub boss3v1_sensei_is_boss: bool,
     pub continue_train_req: bool,
     pub start_fresh_train_req: bool,
     pub diversify_clones_req: bool,
@@ -147,6 +148,7 @@ impl Default for UiState {
             run_training_gen: false,
             run_sensei_warmup: false,
             quick_sensei_tier: SenseiTier::T10Sovereign,
+            boss3v1_sensei_is_boss: false,
             continue_train_req: false,
             start_fresh_train_req: false,
             diversify_clones_req: false,
@@ -217,6 +219,7 @@ fn mode_name(m: ArenaMode) -> &'static str {
         ArenaMode::Sandbox => "Sandbox",
         ArenaMode::SenseiDojo => "Sensei Dojo",
         ArenaMode::PlayP1 => "Play P1",
+        ArenaMode::Boss3v1 => "3v1 Boss",
     }
 }
 
@@ -788,7 +791,26 @@ fn draw_sensei_world_labels(ctx: &egui::Context, sim: &SimState, cam_rect_world:
         egui::Id::new("sensei_world_labels"),
     ));
     for m in &sim.mages {
-        if !m.alive || !m.is_sensei {
+        if !m.alive {
+            continue;
+        }
+        if sim.mode == ArenaMode::Boss3v1 && m.team == 0 {
+            let nx = ((m.x + 42.0) - cx0) / cw;
+            let ny = ((m.y - 47.0) - cy0) / ch;
+            if (-0.05..=1.05).contains(&nx) && (-0.05..=1.05).contains(&ny) {
+                let sx = screen_rect.left() + nx * screen_rect.width();
+                let sy = screen_rect.top() + ny * screen_rect.height();
+                let font = egui::FontId::proportional(12.5);
+                let shadow = egui::Color32::from_rgba_unmultiplied(16, 4, 4, 235);
+                let boss_col = egui::Color32::from_rgb(255, 208, 86);
+                let pill = egui::Rect::from_center_size(egui::pos2(sx, sy), egui::vec2(30.0, 15.0));
+                painter.rect_filled(pill, 4.0, egui::Color32::from_rgba_unmultiplied(120, 22, 28, 220));
+                painter.rect_stroke(pill, 4.0, egui::Stroke::new(1.0_f32, boss_col));
+                painter.text(egui::pos2(sx + 0.8, sy + 0.8), egui::Align2::CENTER_CENTER, "1v3", font.clone(), shadow);
+                painter.text(egui::pos2(sx, sy), egui::Align2::CENTER_CENTER, "1v3", font, boss_col);
+            }
+        }
+        if !m.is_sensei {
             continue;
         }
         let nx = (m.x - cx0) / cw;
@@ -832,7 +854,7 @@ pub fn draw_ui(
     egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
         // ROW 1: Navigation tabs + always-visible Save/Load buttons + Active Trainer Badge
         ui.horizontal_wrapped(|ui| {
-            ui.strong(egui::RichText::new("RuneForge v3.9.0").color(egui::Color32::from_rgb(235, 224, 255)));
+            ui.strong(egui::RichText::new("RuneForge v3.9.1").color(egui::Color32::from_rgb(235, 224, 255)));
             ui.separator();
 
             for (tab, label) in [
@@ -900,6 +922,7 @@ pub fn draw_ui(
                         ArenaMode::Duel1v1,
                         ArenaMode::Team2v2,
                         ArenaMode::Ffa4,
+                        ArenaMode::Boss3v1,
                         ArenaMode::PlayP1,
                         ArenaMode::Sandbox,
                         ArenaMode::Tournament,
@@ -924,6 +947,21 @@ pub fn draw_ui(
                                         FighterController::NeuralNet(3),
                                     ];
                                 }
+                                ArenaMode::Boss3v1 => {
+                                    let top_idx = league.top_agent_index();
+                                    let mut others = Vec::with_capacity(3);
+                                    for ai in 0..league.agents.len() {
+                                        if ai != top_idx {
+                                            others.push(ai);
+                                        }
+                                    }
+                                    ui_state.fighter_controllers = [
+                                        FighterController::NeuralNet(top_idx),
+                                        FighterController::NeuralNet(*others.get(0).unwrap_or(&0)),
+                                        FighterController::NeuralNet(*others.get(1).unwrap_or(&1)),
+                                        FighterController::NeuralNet(*others.get(2).unwrap_or(&2)),
+                                    ];
+                                }
                                 ArenaMode::SenseiDojo => {
                                     let top_idx = league.top_agent_index();
                                     ui_state.fighter_controllers[0] = FighterController::NeuralNet(top_idx);
@@ -935,6 +973,55 @@ pub fn draw_ui(
                         }
                     }
                 });
+
+            // Quick mode buttons: 1v1 | 2v2 | FFA | 3v1
+            for (lbl, qm) in [
+                ("1v1", ArenaMode::Duel1v1),
+                ("2v2", ArenaMode::Team2v2),
+                ("FFA", ArenaMode::Ffa4),
+                ("3v1", ArenaMode::Boss3v1),
+            ] {
+                let active = ui_state.selected_mode == qm;
+                let txt = if qm == ArenaMode::Boss3v1 {
+                    egui::RichText::new(lbl).strong().color(if active {
+                        egui::Color32::from_rgb(255, 214, 92)
+                    } else {
+                        egui::Color32::from_rgb(240, 128, 108)
+                    })
+                } else {
+                    egui::RichText::new(lbl)
+                };
+                if ui.selectable_label(active, txt).clicked() && !active {
+                    ui_state.selected_mode = qm;
+                    match qm {
+                        ArenaMode::Ffa4 | ArenaMode::Team2v2 => {
+                            ui_state.fighter_controllers = [
+                                FighterController::NeuralNet(0),
+                                FighterController::NeuralNet(1),
+                                FighterController::NeuralNet(2),
+                                FighterController::NeuralNet(3),
+                            ];
+                        }
+                        ArenaMode::Boss3v1 => {
+                            let top_idx = league.top_agent_index();
+                            let mut others = Vec::with_capacity(3);
+                            for ai in 0..league.agents.len() {
+                                if ai != top_idx {
+                                    others.push(ai);
+                                }
+                            }
+                            ui_state.fighter_controllers = [
+                                FighterController::NeuralNet(top_idx),
+                                FighterController::NeuralNet(*others.get(0).unwrap_or(&0)),
+                                FighterController::NeuralNet(*others.get(1).unwrap_or(&1)),
+                                FighterController::NeuralNet(*others.get(2).unwrap_or(&2)),
+                            ];
+                        }
+                        _ => {}
+                    }
+                    ui_state.reset_requested = true;
+                }
+            }
 
             egui::ComboBox::from_id_salt("biome_combo")
                 .width(136.0)
@@ -1049,13 +1136,66 @@ pub fn draw_ui(
                         if ui.selectable_label(ui_state.quick_sensei_tier == tier, lbl).clicked() {
                             ui_state.quick_sensei_tier = tier;
                             let top_idx = league.top_agent_index();
-                            ui_state.selected_mode = ArenaMode::SenseiDojo;
-                            ui_state.fighter_controllers[0] = FighterController::NeuralNet(top_idx);
-                            ui_state.fighter_controllers[1] = FighterController::SenseiTier(tier);
+                            if ui_state.selected_mode == ArenaMode::Boss3v1 {
+                                if ui_state.boss3v1_sensei_is_boss {
+                                    ui_state.fighter_controllers = [
+                                        FighterController::SenseiTier(tier),
+                                        FighterController::NeuralNet(0),
+                                        FighterController::NeuralNet(1),
+                                        FighterController::NeuralNet(2),
+                                    ];
+                                } else {
+                                    ui_state.fighter_controllers = [
+                                        FighterController::NeuralNet(top_idx),
+                                        FighterController::SenseiTier(tier),
+                                        FighterController::SenseiTier(tier),
+                                        FighterController::SenseiTier(tier),
+                                    ];
+                                }
+                            } else {
+                                ui_state.selected_mode = ArenaMode::SenseiDojo;
+                                ui_state.fighter_controllers[0] = FighterController::NeuralNet(top_idx);
+                                ui_state.fighter_controllers[1] = FighterController::SenseiTier(tier);
+                            }
                             ui_state.reset_requested = true;
                         }
                     }
                 });
+            if ui_state.selected_mode == ArenaMode::Boss3v1 {
+                let role_lbl = if ui_state.boss3v1_sensei_is_boss {
+                    "Boss: Sensei"
+                } else {
+                    "Boss: NN"
+                };
+                if ui
+                    .button(
+                        egui::RichText::new(role_lbl)
+                            .color(egui::Color32::from_rgb(255, 206, 98)),
+                    )
+                    .on_hover_text("Toggle 3v1 Sensei sparring: 1 NN vs 3x Sensei or 3 NN vs 1x Sensei (Boss)")
+                    .clicked()
+                {
+                    ui_state.boss3v1_sensei_is_boss = !ui_state.boss3v1_sensei_is_boss;
+                    let tier = ui_state.quick_sensei_tier;
+                    let top_idx = league.top_agent_index();
+                    if ui_state.boss3v1_sensei_is_boss {
+                        ui_state.fighter_controllers = [
+                            FighterController::SenseiTier(tier),
+                            FighterController::NeuralNet(0),
+                            FighterController::NeuralNet(1),
+                            FighterController::NeuralNet(2),
+                        ];
+                    } else {
+                        ui_state.fighter_controllers = [
+                            FighterController::NeuralNet(top_idx),
+                            FighterController::SenseiTier(tier),
+                            FighterController::SenseiTier(tier),
+                            FighterController::SenseiTier(tier),
+                        ];
+                    }
+                    ui_state.reset_requested = true;
+                }
+            }
 
             ui.separator();
             ui.checkbox(&mut ui_state.auto_camera, "Auto-Cam");
@@ -1176,7 +1316,19 @@ pub fn draw_ui(
                     .inner_margin(egui::Margin::symmetric(14.0, 10.0));
                 let resp = frame.show(ui, |ui| {
                     ui.set_max_width(430.0);
-                    let winner_str = if let Some(wt) = sim.winner_team {
+                    let winner_str = if sim.mode == ArenaMode::Boss3v1 {
+                        match sim.winner_team {
+                            Some(0) => {
+                                if let Some(solo) = sim.mages.iter().find(|m| m.team == 0) {
+                                    format!("SOLO CLUTCH VICTORY! — {} ({})", solo.name, solo.controller_label)
+                                } else {
+                                    "SOLO CLUTCH VICTORY!".to_string()
+                                }
+                            }
+                            Some(1) => "HUNTERS VICTORY — Team 3".to_string(),
+                            _ => "ROUND DRAW (3v1)".to_string(),
+                        }
+                    } else if let Some(wt) = sim.winner_team {
                         if let Some(wm) = sim.mages.iter().find(|m| m.team == wt && m.alive)
                             .or_else(|| sim.mages.iter().find(|m| m.team == wt))
                         {
@@ -1424,7 +1576,9 @@ fn draw_fighter_picker_combo(
                     .clicked()
             {
                 ui_state.fighter_controllers[slot] = FighterController::HumanP1;
-                ui_state.selected_mode = ArenaMode::PlayP1;
+                if ui_state.selected_mode != ArenaMode::Boss3v1 && ui_state.selected_mode != ArenaMode::Sandbox {
+                    ui_state.selected_mode = ArenaMode::PlayP1;
+                }
                 changed = true;
             }
         });
@@ -1446,6 +1600,40 @@ fn draw_arena_overlay(
         egui::TopBottomPanel::top("arena_matchup_bar").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
                 match ui_state.selected_mode {
+                    ArenaMode::Boss3v1 => {
+                        ui.small(
+                            egui::RichText::new("SOLO (1v3):")
+                                .strong()
+                                .color(egui::Color32::from_rgb(255, 198, 86)),
+                        );
+                        draw_fighter_picker_combo(ui, "inline_boss_0", 0, 128.0, league, ui_state);
+                        ui.strong("VS");
+                        for slot in 1..4 {
+                            ui.small(format!("H{slot}:"));
+                            draw_fighter_picker_combo(
+                                ui,
+                                &format!("inline_boss_{slot}"),
+                                slot,
+                                118.0,
+                                league,
+                                ui_state,
+                            );
+                        }
+                        if ui
+                            .button(egui::RichText::new("Play P1 (1v3)").color(egui::Color32::from_rgb(255, 200, 105)))
+                            .on_hover_text("Play as the Solo mage 1v3 against three AI hunters")
+                            .clicked()
+                        {
+                            ui_state.fighter_controllers[0] = FighterController::HumanP1;
+                            ui_state.reset_requested = true;
+                        }
+                        if ui
+                            .button(egui::RichText::new("Fight!").strong().color(egui::Color32::from_rgb(130, 240, 165)))
+                            .clicked()
+                        {
+                            ui_state.reset_requested = true;
+                        }
+                    }
                     ArenaMode::Team2v2 | ArenaMode::Ffa4 => {
                         for slot in 0..4 {
                             ui.small(format!("F{}:", slot + 1));
@@ -1613,7 +1801,14 @@ fn draw_arena_overlay(
                             (m.color[2] * 255.0) as u8,
                         );
                         let is_followed = ui_state.follow_mage == Some(m.id);
-                        let card_stroke = if m.is_sensei {
+                        let is_boss_solo = sim.mode == ArenaMode::Boss3v1 && m.team == 0;
+                        let is_boss_hunter = sim.mode == ArenaMode::Boss3v1 && m.team == 1;
+                        let card_stroke = if is_boss_solo {
+                            egui::Stroke::new(
+                                if is_followed { 2.4_f32 } else { 1.9_f32 },
+                                egui::Color32::from_rgb(238, 108, 68),
+                            )
+                        } else if m.is_sensei {
                             egui::Stroke::new(
                                 if is_followed { 2.2_f32 } else { 1.7_f32 },
                                 if m.sensei_tier >= 10 {
@@ -1630,7 +1825,9 @@ fn draw_arena_overlay(
                         let mut frame = egui::Frame::group(ui.style())
                             .inner_margin(egui::Margin::symmetric(6.0, 4.0))
                             .stroke(card_stroke);
-                        if m.is_sensei {
+                        if is_boss_solo {
+                            frame = frame.fill(egui::Color32::from_rgba_unmultiplied(46, 18, 22, 230));
+                        } else if m.is_sensei {
                             frame = frame.fill(egui::Color32::from_rgba_unmultiplied(36, 30, 16, 224));
                         }
                         frame.show(ui, |ui| {
@@ -1668,6 +1865,19 @@ fn draw_arena_overlay(
                                 } else {
                                     egui::Color32::from_rgb(165, 205, 235)
                                 };
+                                if is_boss_solo {
+                                    ui.small(
+                                        egui::RichText::new("[SOLO 1v3]")
+                                            .color(egui::Color32::from_rgb(255, 206, 86))
+                                            .strong(),
+                                    );
+                                } else if is_boss_hunter {
+                                    ui.small(
+                                        egui::RichText::new("[TEAM 3]")
+                                            .color(egui::Color32::from_rgb(120, 210, 245))
+                                            .strong(),
+                                    );
+                                }
                                 ui.small(
                                     egui::RichText::new(&m.controller_label)
                                         .color(badge_color)
@@ -2229,7 +2439,7 @@ fn draw_models_tab(ctx: &egui::Context, league: &mut LeagueManager, ui_state: &m
                         ui.strong("2. Training & Fine-Tuning Controls");
                         ui.horizontal_wrapped(|ui| {
                             ui.label("Mode:");
-                            for tm in [TrainMode::All, TrainMode::Bo3_1v1, TrainMode::Ffa4, TrainMode::VsSensei] {
+                            for tm in [TrainMode::All, TrainMode::Bo3_1v1, TrainMode::Ffa4, TrainMode::Boss3v1, TrainMode::VsSensei] {
                                 ui.selectable_value(&mut league.train_mode, tm, tm.label());
                             }
                         });

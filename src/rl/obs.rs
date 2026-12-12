@@ -148,7 +148,7 @@ pub fn build_observation_into(sim: &SimState, mage_id: usize, out: &mut [f32; OB
         out[base + 3] = (o.vy / 600.0).clamp(-2.0, 2.0);
         out[base + 4] = o.hp / o.max_hp();
         out[base + 5] = o.mana / MAGE_MAX_MANA;
-        out[base + 6] = if sim.mode == ArenaMode::Team2v2 && o.team == me.team {
+        out[base + 6] = if sim.mode.is_team_mode() && o.team == me.team {
             1.0
         } else {
             -1.0
@@ -244,6 +244,8 @@ pub struct RewardSnapshot {
     pub clear_cd: f32,
     pub total_pops: u32,
     pub buf_over_max_mana: bool,
+    pub is_boss3v1: bool,
+    pub is_boss_solo: bool,
 }
 
 impl RewardSnapshot {
@@ -252,7 +254,7 @@ impl RewardSnapshot {
         let mut best_d2 = f32::MAX;
         let mut target: Option<(f32, f32)> = None;
         for o in &sim.mages {
-            if !o.alive || o.id == mage_id || (sim.mode == ArenaMode::Team2v2 && o.team == m.team) {
+            if !o.alive || o.id == mage_id || (sim.mode.is_team_mode() && o.team == m.team) {
                 continue;
             }
             let d2 = (o.x - m.x).powi(2) + (o.y - m.y).powi(2);
@@ -290,6 +292,8 @@ impl RewardSnapshot {
             clear_cd: m.statuses.clear_cd,
             total_pops: m.total_pops,
             buf_over_max_mana: !m.rune_buf.runes.is_empty() && m.rune_buf.estimated_mana() > m.max_mana(),
+            is_boss3v1: sim.mode == ArenaMode::Boss3v1,
+            is_boss_solo: sim.mode == ArenaMode::Boss3v1 && m.team == 0,
         }
     }
 }
@@ -317,7 +321,8 @@ pub fn compute_step_reward(
     // Primary combat outcomes scaled for v3.7.4 1.7x HP (425 HP): ~32.3 full-KO dmg reward, kill = +5.0, win = +5.0
     r += d_dealt * 0.076;
     r -= d_taken * 0.025;
-    r += (d_kills as f32) * 5.0;
+    let kill_bonus = if curr.is_boss_solo { 6.5 } else { 5.0 };
+    r += (d_kills as f32) * kill_bonus;
     r += (d_reflects as f32) * 0.35;
     r += (d_weaves as f32) * 0.025;
     r += (d_manip as f32) * 0.05;
@@ -361,7 +366,12 @@ pub fn compute_step_reward(
     }
     if round_over {
         if won {
-            r += 5.0;
+            let win_mult = if curr.is_boss3v1 {
+                if curr.is_boss_solo { 1.35 } else { 0.75 }
+            } else {
+                1.0
+            };
+            r += 5.0 * win_mult;
         } else if draw {
             r -= if curr.damage_dealt < 40.0 { 2.5 } else { 1.5 };
         } else {
@@ -393,7 +403,7 @@ pub fn compute_critic_privileged_features(sim: &SimState, mage_id: usize) -> [f3
         if !m.alive {
             continue;
         }
-        if m.id == mage_id || (sim.mode == ArenaMode::Team2v2 && m.team == me.team) {
+        if m.id == mage_id || (sim.mode.is_team_mode() && m.team == me.team) {
             ally_hp += m.hp;
         } else {
             opp_hp += m.hp;

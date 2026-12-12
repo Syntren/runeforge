@@ -14,7 +14,7 @@ use std::path::PathBuf;
 #[command(
     name = "runeforge",
     version,
-    about = "RuneForge v3.9.0: Full 1x-4x Rune Resonance System for All 84 Runes, WGSL Evolution, Collapsed Chips & Sensei T1-T10 (v47)"
+    about = "RuneForge v3.9.1: Full 1x-4x Rune Resonance System for All 84 Runes, WGSL Evolution, Collapsed Chips & Sensei T1-T10 (v47)"
 )]
 struct Cli {
     /// Migrate a v46 checkpoint to v47 (POP/Unweave + 4 perception channels) preserving all weights, AdamW & SimTime
@@ -156,6 +156,7 @@ fn main() {
         let mode = match cli.mode.to_lowercase().as_str() {
             "1v1" | "duel" | "bo3" => TrainMode::Bo3_1v1,
             "ffa4" | "ffa" | "4m" => TrainMode::Ffa4,
+            "3v1" | "1v3" | "boss" | "boss3v1" => TrainMode::Boss3v1,
             "sensei" | "vs-sensei" | "vssensei" => TrainMode::VsSensei,
             _ => TrainMode::All,
         };

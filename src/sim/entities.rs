@@ -348,6 +348,8 @@ pub struct MageState {
     pub aim_angle: f32,
     pub aim_dist: f32,
     pub hp: f32,
+    pub max_hp_mult: f32,
+    pub mana_regen_mult: f32,
     pub mana: f32,
     pub grounded: bool,
     pub on_ice: bool,
@@ -426,6 +428,8 @@ impl MageState {
             aim_angle: 0.0,
             aim_dist: 160.0,
             hp: MAGE_MAX_HP,
+            max_hp_mult: 1.0,
+            mana_regen_mult: 1.0,
             mana: MAGE_MAX_MANA,
             grounded: false,
             on_ice: false,
@@ -483,7 +487,7 @@ impl MageState {
 
     #[inline]
     pub fn max_hp(&self) -> f32 {
-        MAGE_MAX_HP
+        MAGE_MAX_HP * self.max_hp_mult
     }
 
     /// External fluid/impact knockback multiplier while physical Shield is intact (v3.8.4):

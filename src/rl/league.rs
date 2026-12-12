@@ -816,7 +816,7 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
     let mut best_d2 = f32::MAX;
     let mut target_id = None;
     for m in &sim.mages {
-        if !m.alive || m.id == mage_id || (sim.mode == ArenaMode::Team2v2 && m.team == me.team) {
+        if !m.alive || m.id == mage_id || (sim.mode.is_team_mode() && m.team == me.team) {
             continue;
         }
         let d2 = (m.x - me.x).powi(2) + (m.y - me.y).powi(2);
@@ -1576,13 +1576,14 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
             return None;
         }
         if t >= 9 {
-            let want_4x = has_overcharge
-                || (in_enemy_zone && (water_threat || incoming_chunk))
-                || (hp_frac < 0.45 && heavy_burst);
+            let urgent_now = urgent_proj || urgent_chunk || in_enemy_zone;
+            let want_4x = !urgent_now
+                && (has_overcharge || (hp_frac < 0.45 && heavy_burst));
             if want_4x && tier_max_len >= 5 && me.mana >= 60.0 {
                 return Some(SHIELD_4X);
             }
-            if (heavy_burst || incoming_chunk || water_threat || in_enemy_zone || hp_frac < 0.55)
+            if !urgent_now
+                && (heavy_burst || incoming_chunk || water_threat || hp_frac < 0.55)
                 && tier_max_len >= 4
                 && me.mana >= 46.0
             {
@@ -1621,7 +1622,8 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
         let has_cleanseable_debuff =
             me.statuses.wet > 0.0 || me.statuses.burning > 0.0 || me.statuses.corroded > 0.0;
         if t >= 9 {
-            if hp_frac < 0.35 && tier_max_len >= 5 && me.mana >= 52.0 {
+            let urgent_now = urgent_proj || urgent_chunk || in_enemy_zone;
+            if !urgent_now && hp_frac < 0.35 && tier_max_len >= 5 && me.mana >= 52.0 {
                 return Some(HEAL_4X);
             }
             if (hp_frac < 0.52 || (hp_frac < 0.65 && has_cleanseable_debuff))
@@ -1655,10 +1657,20 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
         }
         Some(HEAL_1X)
     };
-    // T9–T10: Under ManaFont Overcharge with high mana, raise 4x Imperial Bastion before channeling 15–16R Ult!
+    // v3.9.1: Safe-window gate for T9–T10 3x–4x Resonance & 14–16R Ults:
+    // Require active Shield OR spacing >= 260 px AND no active enemy Zone / close projectile / lethal hazard.
+    let safe_window_t9 = (me.statuses.shield_hp >= 25.0 || dist >= 260.0)
+        && !in_enemy_zone
+        && !in_lava_acid
+        && !urgent_proj
+        && !urgent_chunk
+        && !active_beam_threat
+        && closest_threat_d2 >= 210.0 * 210.0;
+
+    // T9–T10: Under ManaFont Overcharge with high mana in a safe window, raise 4x Imperial Bastion before channeling 15–16R Ult!
     let weaving_bastion = me.rune_buf.runes.is_empty()
         || (me.rune_buf.runes.len() <= SHIELD_4X.len() && SHIELD_4X.starts_with(&me.rune_buf.runes));
-    if t >= 9 && has_overcharge && can_shield && me.mana >= 135.0 && hp_frac < 0.78 && weaving_bastion {
+    if t >= 9 && safe_window_t9 && has_overcharge && can_shield && me.mana >= 135.0 && hp_frac < 0.78 && weaving_bastion {
         if let Some(bastion) = pick_shield_stack(true) {
             let act = step_live_recipe_masked(&me.rune_buf, mask, bastion, false);
             if act != 0 || me.rune_buf.channel_cd > 0 {
@@ -1693,7 +1705,7 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
 
     // --- TWO-PHASE OVERCHARGE & EFFICIENT 14–16 RUNE ULT ENGINE (T7–T10) ---
     // Phase B1: Overcharge is active -> IMMEDIATELY weave & cast a real 15–16 rune OverchargeUlt (zero mana stall)!
-    if t >= 7 && tier_max_len >= 15 && has_overcharge && !wall_ahead && !in_enemy_zone && !in_lava_acid && !in_water && !urgent_proj && !urgent_chunk && !active_beam_threat && dist <= 780.0 && (dist >= 180.0 || me.statuses.shield_hp >= 30.0) && hp_frac >= 0.42 && !lethal_threat && me.mana >= 72.0 {
+    if t >= 7 && tier_max_len >= 15 && has_overcharge && !wall_ahead && !in_enemy_zone && !in_lava_acid && !in_water && !urgent_proj && !urgent_chunk && !active_beam_threat && dist <= 780.0 && (if t >= 9 { safe_window_t9 } else { dist >= 180.0 || me.statuses.shield_hp >= 30.0 }) && hp_frac >= 0.42 && !lethal_threat && me.mana >= 72.0 {
         let oc_ults: &[&[Rune]] = &[
             SENSEI_SPELLBOOK[SENSEI_SPELLBOOK.len() - 3].runes, // 16R Sovereign Cataclysm
             SENSEI_SPELLBOOK[SENSEI_SPELLBOOK.len() - 2].runes, // 16R Astral Maelstrom Sovereign
@@ -1876,7 +1888,7 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
             Some(&[Rune::Meteor, Rune::Aoe, Rune::Fire])
         }
     } else if t >= 3 && water_threat && me.mana >= 16.0 && (
-        (can_cleanse && me.statuses.wet > 0.0 && (t <= 5 || hp_frac < 0.55))
+        (can_cleanse && me.statuses.wet > 0.0 && (t <= 5 || t >= 9 || hp_frac < 0.55))
         || (t <= 5 && enemy_near_water >= 4)
         || (t >= 6 && enemy_near_water >= 10 && near_water_pos.map_or(false, |(wx_p, wy_p)| (wx_p - me.x).powi(2) + (wy_p - me.y).powi(2) < 95.0 * 95.0) && !in_enemy_zone && (sim.tick % 90) < 18)
     ) {
@@ -1929,14 +1941,22 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
         pick_shield_stack(heavy)
     } else if can_heal && hp_frac < (if t >= 7 { 0.62 } else if t >= 6 { 0.52 } else { 0.48 }) && !urgent_proj && !urgent_chunk && !in_lava_acid && !in_enemy_zone && me.mana >= 16.0 {
         pick_heal_stack()
-    } else if t >= 7 && tier_max_len >= 14 && can_mana_font && !in_enemy_zone && !in_lava_acid && !urgent_proj && !urgent_chunk && !active_beam_threat && (dist >= 230.0 || me.statuses.shield_hp >= 30.0) && me.mana >= 50.0 && hp_frac >= 0.55 && (sim.tick >= 40) && ((sim.tick / 280 + mage_id as u64) % 3 == 0) {
+    } else if t >= 9 && !safe_window_t9 && dist < 245.0 && can_sensei_warp && hp_frac < 0.54 && me.mana >= 20.0 {
+        // v3.9.1 T9–T10 under close direct pressure: instant tactical Warp to regain spacing!
+        let esc_x = (me.x - raw_tx).signum() * 0.72;
+        if let Some((wx, wy)) = find_safe_warp_target(esc_x, -0.58) {
+            let (adx, ady, act) = step_warp_with_cursor_gate(wx, wy, !mask[1]);
+            return SingleHandAction { aim_dx: adx, aim_dy: ady, move_dir, jump, rune_act: act, is_live_rune_act: true };
+        }
+        if can_shield && me.mana >= 28.0 { pick_shield_stack(true) } else { Some(&[Rune::Bolt, Rune::Accelerate, Rune::Lightning]) }
+    } else if t >= 7 && tier_max_len >= 14 && can_mana_font && !in_enemy_zone && !in_lava_acid && !urgent_proj && !urgent_chunk && !active_beam_threat && (if t >= 9 { safe_window_t9 } else { dist >= 230.0 || me.statuses.shield_hp >= 30.0 }) && me.mana >= 50.0 && hp_frac >= 0.55 && (sim.tick >= 40) && ((sim.tick / 280 + mage_id as u64) % 3 == 0) {
         // TWO-PHASE OVERCHARGE ULT — Phase A: Cast SelfCast -> Amplify -> ManaFont (only in a safe advantage window!)
         if tier_max_len >= 3 {
             Some(&[Rune::SelfCast, Rune::Amplify, Rune::ManaFont])
         } else {
             Some(&[Rune::SelfCast, Rune::ManaFont])
         }
-    } else if t >= 7 && tier_max_len >= 14 && !incoming_chunk && !in_enemy_zone && !in_lava_acid && !urgent_proj && !active_beam_threat && dist <= 580.0 && (dist >= 230.0 || me.statuses.shield_hp >= 30.0) && me.mana >= 68.0 && hp_frac >= 0.55 && has_los && ((sim.tick / 280 + mage_id as u64) % 3 == 2) {
+    } else if t >= 7 && tier_max_len >= 14 && !incoming_chunk && !in_enemy_zone && !in_lava_acid && !urgent_proj && !active_beam_threat && dist <= 580.0 && (if t >= 9 { safe_window_t9 } else { dist >= 230.0 || me.statuses.shield_hp >= 30.0 }) && me.mana >= 68.0 && hp_frac >= 0.55 && has_los && ((sim.tick / 280 + mage_id as u64) % 3 == 2) {
         // MANA-EFFICIENT 14–16 RUNE ULT (NO Overcharge needed! Starts at >=74 MP so CAST fires immediately on rune #16!)
         let base_i = SENSEI_SPELLBOOK.len() - 8; // 5 EfficientUlts right before 3 OverchargeUlts
         // Always prefer No-Sacrifice 16R/14R EfficientUlts (indices 0 & 1) so T7-T10 never gift self-damage HP
@@ -2124,11 +2144,13 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
                     aim_dy = instant_aim_dy;
                     Some(&[Rune::Zone, Rune::Water, Rune::Amplify, Rune::Lightning])
                 }
-                1 if t >= 9 && tier_max_len >= 5 && me.mana >= 58.0 => Some(&[Rune::Bolt, Rune::Lightning, Rune::Lightning, Rune::Lightning, Rune::Lightning]),
+                1 if t >= 9 && safe_window_t9 && tier_max_len >= 5 && me.mana >= 58.0 => Some(&[Rune::Bolt, Rune::Lightning, Rune::Lightning, Rune::Lightning, Rune::Lightning]),
                 1 if tier_max_len >= 3 && me.mana >= 28.0 => Some(&[Rune::Bolt, Rune::Accelerate, Rune::Lightning]),
-                2 if t >= 9 && tier_max_len >= 5 && me.mana >= 56.0 => Some(&[Rune::Bolt, Rune::Fire, Rune::Fire, Rune::Fire, Rune::Fire]),
-                2 if tier_max_len >= 4 && me.mana >= 44.0 => Some(&[Rune::Bolt, Rune::Fire, Rune::Fire, Rune::Fire]),
-                3 if tier_max_len >= 4 && me.mana >= 42.0 => Some(&[Rune::Bolt, Rune::Ice, Rune::Ice, Rune::Ice]),
+                2 if t >= 9 && safe_window_t9 && tier_max_len >= 5 && me.mana >= 56.0 => Some(&[Rune::Bolt, Rune::Fire, Rune::Fire, Rune::Fire, Rune::Fire]),
+                2 if (t < 9 || safe_window_t9) && tier_max_len >= 4 && me.mana >= 44.0 => Some(&[Rune::Bolt, Rune::Fire, Rune::Fire, Rune::Fire]),
+                2 if tier_max_len >= 3 && me.mana >= 28.0 => Some(&[Rune::Bolt, Rune::Accelerate, Rune::Fire]),
+                3 if (t < 9 || safe_window_t9) && tier_max_len >= 4 && me.mana >= 42.0 => Some(&[Rune::Bolt, Rune::Ice, Rune::Ice, Rune::Ice]),
+                3 if tier_max_len >= 3 && me.mana >= 28.0 => Some(&[Rune::Bolt, Rune::Homing, Rune::FrostSpike]),
                 4 if use_zone && tier_max_len >= 3 && me.mana >= 40.0 => {
                     aim_dx = instant_aim_dx;
                     aim_dy = instant_aim_dy;
@@ -2225,7 +2247,7 @@ impl ModelSnapshot {
             }
         }
         let json = serde_json::to_string_pretty(self).map_err(|e| format!("serialize: {e}"))?;
-        std::fs::write(path, json).map_err(|e| format!("write: {e}"))
+        crate::rl::checkpoint::atomic_write_bytes(path, json.as_bytes())
     }
 
     pub fn load_from_path<P: AsRef<Path>>(path: P) -> Result<Self, String> {
@@ -2485,6 +2507,7 @@ pub enum TrainMode {
     Bo3_1v1,
     Ffa4,
     VsSensei,
+    Boss3v1,
 }
 
 impl TrainMode {
@@ -2494,6 +2517,7 @@ impl TrainMode {
             TrainMode::Bo3_1v1 => "1v1 Bo3",
             TrainMode::Ffa4 => "4-Mage FFA",
             TrainMode::VsSensei => "vs Sensei",
+            TrainMode::Boss3v1 => "3v1 Boss",
         }
     }
 }
@@ -2592,7 +2616,7 @@ pub struct LeagueManager {
     pub elo_history: Vec<(u32, f32, f32)>,
     pub weave_totals: [u32; 6],
     pub rune_usage_totals: [u32; Rune::COUNT],
-    pub rounds_played_by_mode: [u64; 3],
+    pub rounds_played_by_mode: [u64; 4],
     pub rounds_played_by_biome: [u64; 7],
     pub total_pops: u64,
     pub total_live_spell_len: u64,
@@ -2675,7 +2699,7 @@ impl LeagueManager {
             elo_history: vec![(0, 1000.0, 1000.0)],
             weave_totals: [0; 6],
             rune_usage_totals: [0; Rune::COUNT],
-            rounds_played_by_mode: [0; 3],
+            rounds_played_by_mode: [0; 4],
             rounds_played_by_biome: [0; 7],
             total_pops: 0,
             total_live_spell_len: 0,
@@ -3717,14 +3741,24 @@ impl LeagueManager {
         };
         match tmode {
             TrainMode::All => {
-                let m = match arena_idx % 4 {
-                    0 | 1 => ArenaMode::Duel1v1,
-                    2 => ArenaMode::Team2v2,
-                    _ => ArenaMode::Ffa4,
+                // 16 persistent arenas: 6x 1v1 (37.5%), 4x 2v2 (25%), 3x FFA (18.75%), 3x 3v1 (18.75%)
+                let m = match arena_idx % 16 {
+                    0..=5 => ArenaMode::Duel1v1,
+                    6..=9 => ArenaMode::Team2v2,
+                    10..=12 => ArenaMode::Ffa4,
+                    _ => ArenaMode::Boss3v1,
                 };
                 let roll: f32 = rng.gen();
                 let o = if m == ArenaMode::Ffa4 {
                     if roll < 0.35 { pick_sensei(rng) } else { OppPool::LiveSelfPlay }
+                } else if m == ArenaMode::Boss3v1 {
+                    if roll < 0.35 {
+                        pick_sensei(rng)
+                    } else if roll < 0.60 && has_hof {
+                        OppPool::HallOfFame(rng.gen_range(0..hof_len))
+                    } else {
+                        OppPool::LiveSelfPlay
+                    }
                 } else if roll < 0.40 {
                     pick_sensei(rng)
                 } else if roll < 0.65 && has_hof {
@@ -3747,6 +3781,17 @@ impl LeagueManager {
             }
             TrainMode::Ffa4 => (ArenaMode::Ffa4, OppPool::LiveSelfPlay),
             TrainMode::VsSensei => (ArenaMode::Duel1v1, pick_sensei(rng)),
+            TrainMode::Boss3v1 => {
+                let roll: f32 = rng.gen();
+                let o = if roll < 0.35 {
+                    pick_sensei(rng)
+                } else if roll < 0.60 && has_hof {
+                    OppPool::HallOfFame(rng.gen_range(0..hof_len))
+                } else {
+                    OppPool::LiveSelfPlay
+                };
+                (ArenaMode::Boss3v1, o)
+            }
         }
     }
 
@@ -3851,7 +3896,7 @@ impl LeagueManager {
             sampled: [Option<SampledStepV2>; 4],
             was_alive: [bool; 4],
             is_live_pol: [bool; 4],
-            elo_events: Vec<(usize, Option<usize>, f32, bool)>,
+            elo_events: Vec<(usize, Option<usize>, f32, bool, f32, f32)>,
             weave_counts: [u32; 6],
             rune_usage: [u32; Rune::COUNT],
             spell_len_sum: u64,
@@ -3859,7 +3904,7 @@ impl LeagueManager {
             mage_weaves: [u32; 4],
             sensei_games: usize,
             sensei_wins: usize,
-            rounds_by_mode: [u64; 3],
+            rounds_by_mode: [u64; 4],
             rounds_by_biome: [u64; 7],
             pops: u64,
             env_steps: u64,
@@ -3895,7 +3940,7 @@ impl LeagueManager {
                 mage_weaves: [0; 4],
                 sensei_games: 0,
                 sensei_wins: 0,
-                rounds_by_mode: [0; 3],
+                rounds_by_mode: [0; 4],
                 rounds_by_biome: [0; 7],
                 pops: 0,
                 env_steps: 0,
@@ -3911,7 +3956,7 @@ impl LeagueManager {
             opp: OppPool,
             ids: [usize; 4],
             transitions: Vec<(usize, TransitionV2)>,
-            elo_events: Vec<(usize, Option<usize>, f32, bool)>,
+            elo_events: Vec<(usize, Option<usize>, f32, bool, f32, f32)>,
             weave_counts: [u32; 6],
             rune_usage: [u32; Rune::COUNT],
             spell_len_sum: u64,
@@ -3919,7 +3964,7 @@ impl LeagueManager {
             mage_weaves: [u32; 4],
             sensei_games: usize,
             sensei_wins: usize,
-            rounds_by_mode: [u64; 3],
+            rounds_by_mode: [u64; 4],
             rounds_by_biome: [u64; 7],
             pops: u64,
             env_steps: u64,
@@ -3934,6 +3979,7 @@ impl LeagueManager {
                 ArenaMode::Duel1v1 => slot == 1 && !matches!(opp, OppPool::LiveSelfPlay),
                 ArenaMode::Team2v2 => slot >= 2 && !matches!(opp, OppPool::LiveSelfPlay),
                 ArenaMode::Ffa4 => slot == 3 && matches!(opp, OppPool::Sensei(_)),
+                ArenaMode::Boss3v1 => slot >= 1 && !matches!(opp, OppPool::LiveSelfPlay),
                 _ => false,
             }
         };
@@ -4285,19 +4331,25 @@ impl LeagueManager {
                             } else {
                                 (hp0 - hp1) + (dmg0 - dmg1) * 0.5 > 0.0
                             };
+                            let is_3v1 = env.mode == ArenaMode::Boss3v1;
+                            // Handicap for Solo (team 0) in 3v1 so numerical disadvantage does not skew league Elo
+                            let handicap = if is_3v1 { -180.0_f32 } else { 0.0_f32 };
+                            let k_fac = if is_3v1 { 10.0_f32 } else { 20.0_f32 };
                             match env.opp {
                                 OppPool::Sensei(tier) => {
-                                    st.sensei_games += 1;
-                                    if team0_won {
-                                        st.sensei_wins += 1;
+                                    if !is_3v1 {
+                                        st.sensei_games += 1;
+                                        if team0_won {
+                                            st.sensei_wins += 1;
+                                        }
                                     }
-                                    st.elo_events.push((env.ids[0], None, tier.ref_elo(), team0_won));
+                                    st.elo_events.push((env.ids[0], None, tier.ref_elo(), team0_won, handicap, k_fac));
                                 }
                                 OppPool::HallOfFame(hi) => {
-                                    st.elo_events.push((env.ids[0], None, hof_policies[hi].0, team0_won));
+                                    st.elo_events.push((env.ids[0], None, hof_policies[hi].0, team0_won, handicap, k_fac));
                                 }
                                 OppPool::LiveSelfPlay => {
-                                    st.elo_events.push((env.ids[0], Some(env.ids[1]), 0.0, team0_won));
+                                    st.elo_events.push((env.ids[0], Some(env.ids[1]), 0.0, team0_won, handicap, k_fac));
                                 }
                             }
                         }
@@ -4305,6 +4357,8 @@ impl LeagueManager {
                         let mode_idx = match env.mode {
                             ArenaMode::Duel1v1 => 0,
                             ArenaMode::Team2v2 => 1,
+                            ArenaMode::Ffa4 => 2,
+                            ArenaMode::Boss3v1 => 3,
                             _ => 2,
                         };
                         st.rounds_by_mode[mode_idx] += 1;
@@ -4421,7 +4475,7 @@ impl LeagueManager {
             sum_fwd_ms += res.fwd_ms;
             sensei_games += res.sensei_games;
             sensei_wins += res.sensei_wins;
-            for k in 0..3 {
+            for k in 0..4 {
                 self.rounds_played_by_mode[k] += res.rounds_by_mode[k];
             }
             for k in 0..7 {
@@ -4441,7 +4495,7 @@ impl LeagueManager {
             }
 
             // Apply all real match Elo updates (Live Self-Play, vs Sensei, vs Hall of Fame!)
-            for (a_id, opt_b, ext_elo, a_won) in res.elo_events {
+            for (a_id, opt_b, ext_elo, a_won, handicap, k_fac) in res.elo_events {
                 self.agents[a_id].matches += 1;
                 if a_won {
                     self.agents[a_id].wins += 1;
@@ -4454,17 +4508,17 @@ impl LeagueManager {
                         }
                         let ra = self.agents[a_id].elo;
                         let rb = self.agents[b_id].elo;
-                        let ea = 1.0 / (1.0 + 10.0_f32.powf((rb - ra) / 400.0));
+                        let ea = 1.0 / (1.0 + 10.0_f32.powf((rb - (ra + handicap)) / 400.0));
                         let sa = if a_won { 1.0 } else { 0.0 };
-                        let delta = 20.0 * (sa - ea);
+                        let delta = k_fac * (sa - ea);
                         self.agents[a_id].elo = (ra + delta).max(600.0);
                         self.agents[b_id].elo = (rb - delta).max(600.0);
                     }
                 } else {
                     let ra = self.agents[a_id].elo;
-                    let ea = 1.0 / (1.0 + 10.0_f32.powf((ext_elo - ra) / 400.0));
+                    let ea = 1.0 / (1.0 + 10.0_f32.powf((ext_elo - (ra + handicap)) / 400.0));
                     let sa = if a_won { 1.0 } else { 0.0 };
-                    self.agents[a_id].elo = (ra + 20.0 * (sa - ea)).max(600.0);
+                    self.agents[a_id].elo = (ra + k_fac * (sa - ea)).max(600.0);
                 }
             }
 

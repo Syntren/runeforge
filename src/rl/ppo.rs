@@ -996,7 +996,7 @@ impl PolicyNet {
 
     pub fn save_checkpoint<P: AsRef<Path>>(&self, path: P) -> Result<(), String> {
         let json = serde_json::to_string(self).map_err(|e| format!("serialize error: {e}"))?;
-        std::fs::write(path, json).map_err(|e| format!("write error: {e}"))
+        crate::rl::checkpoint::atomic_write_bytes(path, json.as_bytes())
     }
 
     pub fn load_checkpoint<P: AsRef<Path>>(path: P) -> Result<Self, String> {

@@ -1,7 +1,7 @@
 use crate::rl::obs::SingleHandAction;
 use crate::runes::{valid_rune_mask, RUNE_ACTION_COUNT};
 use crate::sim::{
-    ArenaMode, ElementalFields, Material, ParticleKind, SimState, CURSOR_MAX_RADIUS, FIELD_CELL,
+    ElementalFields, Material, ParticleKind, SimState, CURSOR_MAX_RADIUS, FIELD_CELL,
     FIELD_H, FIELD_W, GRID_H, GRID_W, MAGE_MAX_MANA, SUDDEN_DEATH_START, WORLD_H,
     WORLD_W,
 };
@@ -117,7 +117,7 @@ pub fn compute_live_action_mask(sim: &SimState, mage_id: usize) -> LiveActionMas
     if m.statuses.shield_cd > 0.0 || m.statuses.shield_lockout > 0.0 || m.statuses.shield_hp > 10.0 {
         block_rune(Rune::Shield);
     }
-    let has_wounded_ally = sim.mode == ArenaMode::Team2v2
+    let has_wounded_ally = sim.mode.is_team_mode()
         && sim
             .mages
             .iter()
@@ -658,7 +658,7 @@ fn build_spatial_observation_inner(
         if !m.alive {
             continue;
         }
-        let is_ally = m.id == mage_id || (sim.mode == ArenaMode::Team2v2 && m.team == me.team);
+        let is_ally = m.id == mage_id || (sim.mode.is_team_mode() && m.team == me.team);
         let sign = if is_ally { 1.0 } else { -1.0 };
         let occluded = !is_ally && !sim.has_arcane_domain_reveal(me.team, m.x, m.y) && is_smoke_occluded(&sim.fields, me.x, me.y, m.x, m.y);
         if occluded {
@@ -677,7 +677,7 @@ fn build_spatial_observation_inner(
         if dc.hp <= 0.0 || dc.owner == mage_id {
             continue;
         }
-        let is_ally = sim.mode == ArenaMode::Team2v2 && dc.team == me.team;
+        let is_ally = sim.mode.is_team_mode() && dc.team == me.team;
         let sign = if is_ally { 1.0 } else { -1.0 };
         if !is_ally && is_smoke_occluded(&sim.fields, me.x, me.y, dc.x, dc.y) {
             continue;
@@ -808,7 +808,7 @@ fn build_spatial_observation_inner(
     let rw_hp_gain = ((rs.hp - me.hp).max(0.0) * 0.65 / me.max_hp()).clamp(0.0, 1.0);
     let in_domain_code = if let Some((dom_owner, _dom_team, dom_elem)) = sim.domain_at(me.x, me.y) {
         let dom_ally = dom_owner == mage_id
-            || (sim.mode == ArenaMode::Team2v2
+            || (sim.mode.is_team_mode()
                 && sim.mages.get(dom_owner).map(|o| o.team == me.team).unwrap_or(false));
         let sign = if dom_ally { 1.0 } else { -1.0 };
         sign * ((dom_elem as f32) + 1.0) * 0.2
@@ -894,7 +894,7 @@ fn build_spatial_observation_inner(
     // Layout: [rel_x/800, rel_y/800, dir_or_vx, dir_or_vy, radius_or_len, kind_code, team_sign (-1=own/ally, +1=enemy, 0=neutral), aux_a, aux_b, life_frac]
     let team_sign_of = |owner: usize| -> f32 {
         if owner == mage_id
-            || (sim.mode == ArenaMode::Team2v2
+            || (sim.mode.is_team_mode()
                 && sim.mages.get(owner).map(|o| o.team == me.team).unwrap_or(false))
         {
             -1.0
@@ -1283,7 +1283,7 @@ fn build_spatial_observation_inner(
             continue;
         }
         let d2 = (m.x - me.x).powi(2) + (m.y - me.y).powi(2);
-        let is_ally = u8::from(sim.mode == ArenaMode::Team2v2 && m.team == me.team);
+        let is_ally = u8::from(sim.mode.is_team_mode() && m.team == me.team);
         if oc < 8 {
             others[oc] = (is_ally, d2, OppRef::Mage(m.id));
             oc += 1;
@@ -1293,7 +1293,7 @@ fn build_spatial_observation_inner(
         if dc.hp <= 0.0 || dc.owner == mage_id {
             continue;
         }
-        let is_ally = u8::from(sim.mode == ArenaMode::Team2v2 && dc.team == me.team);
+        let is_ally = u8::from(sim.mode.is_team_mode() && dc.team == me.team);
         if is_ally != 0 {
             continue;
         }
@@ -1312,7 +1312,7 @@ fn build_spatial_observation_inner(
         match oref {
             OppRef::Mage(oid) => {
                 let o = &sim.mages[oid];
-                let is_ally = sim.mode == ArenaMode::Team2v2 && o.team == me.team;
+                let is_ally = sim.mode.is_team_mode() && o.team == me.team;
                 let occluded = !is_ally && !sim.has_arcane_domain_reveal(me.team, o.x, o.y) && is_smoke_occluded(&sim.fields, me.x, me.y, o.x, o.y);
                 let has_los = !occluded && sim.terrain.has_line_of_sight(me.x, me.y, o.x, o.y);
 

@@ -1,4 +1,3 @@
-use crate::sim::ArenaMode;
 use crate::runes::{
     detect_spell_fusion, CompiledSpell, Rune, SpellSegment, WeaveType,
 };
@@ -573,7 +572,7 @@ impl SimState {
             }
             if rune == Rune::Heal {
                 let m = &self.mages[mage_id];
-                let has_wounded_ally = self.mode == ArenaMode::Team2v2
+                let has_wounded_ally = self.mode.is_team_mode()
                     && self
                         .mages
                         .iter()
@@ -640,7 +639,7 @@ impl SimState {
                 return false;
             }
             if crate::runes::is_pure_heal_spell(&comp.runes) {
-                let has_wounded_ally = self.mode == ArenaMode::Team2v2
+                let has_wounded_ally = self.mode.is_team_mode()
                     && self
                         .mages
                         .iter()
@@ -2157,7 +2156,7 @@ x: ox + dx * 32.0,
                 if o1 == o2 {
                     continue;
                 }
-                if self.mode == crate::sim::ArenaMode::Team2v2 {
+                if self.mode.is_team_mode() {
                     let t1 = self.mages.get(o1).map(|m| m.team).unwrap_or(0);
                     let t2 = self.mages.get(o2).map(|m| m.team).unwrap_or(1);
                     if t1 == t2 {
@@ -2645,7 +2644,7 @@ x: ox + dx * 32.0,
                     for m in &self.mages {
                         if !m.alive
                             || m.id == owner
-                            || (self.mode == crate::sim::ArenaMode::Team2v2
+                            || (self.mode.is_team_mode()
                                 && m.team == owner_team)
                         {
                             continue;
@@ -3778,7 +3777,7 @@ x: ox + dx * 32.0,
                                     });
                                 }
                             }
-                            if self.mode == ArenaMode::Team2v2 && aid != owner && gained > 0.0 {
+                            if self.mode.is_team_mode() && aid != owner && gained > 0.0 {
                                 ally_healed_sum += gained;
                             }
                         }
@@ -5851,7 +5850,7 @@ x: ox + dx * 32.0,
         let owner_team = self.mages.get(owner).map(|m| m.team).unwrap_or(0);
         let r2 = (rad + MAGE_RADIUS).powi(2);
         for m in &self.mages {
-            if !m.alive || m.id == owner || (self.mode == crate::sim::ArenaMode::Team2v2 && m.team == owner_team) {
+            if !m.alive || m.id == owner || (self.mode.is_team_mode() && m.team == owner_team) {
                 continue;
             }
             let d2 = (m.x - x).powi(2) + (m.y - y).powi(2);
@@ -7718,7 +7717,7 @@ x: ox + dx * 32.0,
                         if !m.alive || m.id == ob.owner {
                             continue;
                         }
-                        if self.mode == ArenaMode::Team2v2 && m.team == ob.team {
+                        if self.mode.is_team_mode() && m.team == ob.team {
                             continue;
                         }
                         let occluded = crate::rl::spatial::is_smoke_occluded(&self.fields, ob.x, ob.y, m.x, m.y)
@@ -8350,7 +8349,7 @@ x: ox + dx * 32.0,
                             if !m.alive || m.id == dom.owner {
                                 continue;
                             }
-                            if self.mode == ArenaMode::Team2v2 && m.team == dom.team {
+                            if self.mode.is_team_mode() && m.team == dom.team {
                                 continue;
                             }
                             if (m.x - dom.x).powi(2) + (m.y - dom.y).powi(2) <= r2 && m.y < best_y {
@@ -8414,7 +8413,7 @@ x: ox + dx * 32.0,
                     if !m.alive || m.id == g.owner {
                         continue;
                     }
-                    if self.mode == ArenaMode::Team2v2 && m.team == g.team {
+                    if self.mode.is_team_mode() && m.team == g.team {
                         continue;
                     }
                     let d2 = (m.x - g.x).powi(2) + (m.y - g.y).powi(2);

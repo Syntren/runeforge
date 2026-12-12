@@ -4365,7 +4365,7 @@ impl SpatialGRUActorCritic {
 
     pub fn save_v2<P: AsRef<Path>>(&self, path: P) -> Result<(), String> {
         let json = serde_json::to_string(self).map_err(|e| format!("serialize v2: {e}"))?;
-        std::fs::write(path, json).map_err(|e| format!("write v2: {e}"))
+        crate::rl::checkpoint::atomic_write_bytes(path, json.as_bytes())
     }
 
     pub fn load_v2<P: AsRef<Path>>(path: P) -> Result<Self, String> {

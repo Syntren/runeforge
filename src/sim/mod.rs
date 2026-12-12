@@ -42,6 +42,15 @@ pub enum ArenaMode {
     Sandbox,
     SenseiDojo,
     PlayP1,
+    Boss3v1,
+}
+
+impl ArenaMode {
+    /// True for team-based modes where mages with equal `team` are allies (2v2 and 3v1).
+    #[inline]
+    pub const fn is_team_mode(self) -> bool {
+        matches!(self, ArenaMode::Team2v2 | ArenaMode::Boss3v1)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -351,16 +360,38 @@ impl SimState {
             ArenaMode::Duel1v1 | ArenaMode::SenseiDojo | ArenaMode::Tournament => 2,
             _ => 4,
         };
+        let mut spawn_perm: [usize; 4] = [0, 1, 2, 3];
+        if self.mode == ArenaMode::Boss3v1 && !spawns.is_empty() {
+            // Shuffle which validated spawn slot (0..3) the Solo mage and 3 Hunters receive
+            for k in (1..4).rev() {
+                let j = self.rng.gen_range(0..=k);
+                spawn_perm.swap(k, j);
+            }
+        }
         let mut name_gen = UniqueNameGen::default();
         self.mages.clear();
         for i in 0..count {
             let team = match self.mode {
                 ArenaMode::Team2v2 => (i / 2) as u8,
+                ArenaMode::Boss3v1 => if i == 0 { 0 } else { 1 },
                 _ => i as u8,
             };
-            let (pref_x, pref_y) = spawns[i % spawns.len()];
+            let sp_idx = if self.mode == ArenaMode::Boss3v1 {
+                spawn_perm[i] % spawns.len()
+            } else {
+                i % spawns.len()
+            };
+            let (pref_x, pref_y) = spawns[sp_idx];
             let (sx, sy) = self.terrain.find_safe_spawn(pref_x, pref_y, MAGE_RADIUS);
             let mut m = MageState::new(i, team, sx, sy, unique_mage_color(i));
+            if self.mode == ArenaMode::Boss3v1 && team == 0 {
+                m.max_hp_mult = 1.55;
+                m.mana_regen_mult = 1.25;
+                m.hp = m.max_hp();
+                for sample in &mut m.rewind_hist {
+                    sample.hp = m.hp;
+                }
+            }
             m.name = name_gen.next_unique();
             // Completely free random valid Grimoire from all 40 runes (no hardcoded classes!)
             let g = Grimoire::random_free(&mut self.rng, 3);
@@ -819,7 +850,7 @@ impl SimState {
                 continue;
             }
             if let Some(om) = self.mages.get(i) {
-                if self.mode == ArenaMode::Team2v2 && om.team == my_team {
+                if self.mode.is_team_mode() && om.team == my_team {
                     continue;
                 }
             }
@@ -2134,6 +2165,7 @@ impl SimState {
             if m.statuses.mana_regen_slow > 0.0 {
                 regen *= 0.50;
             }
+            regen *= m.mana_regen_mult;
             m.mana = (m.mana + regen * FIXED_DT).min(m.max_mana());
             m.step_cape(wx, wy, FIXED_DT);
         }

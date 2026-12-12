@@ -3222,6 +3222,23 @@ impl GpuState {
             }
         }
 
+        // v3.9.1: 3v1 Solo Boss crimson-gold aura & crown halo (GUI-only, 0% headless overhead)
+        if sim.mode == ArenaMode::Boss3v1 {
+            if let Some(boss) = sim.mages.iter().find(|m| m.alive && m.team == 0) {
+                let bp = 1.0 + 0.04 * (sim.time * 4.5).sin();
+                self.instances.push(InstanceGpu {
+                    pos: [boss.x, boss.y - 6.0],
+                    size: [92.0 * bp, 92.0 * bp],
+                    color_a: [0.95, 0.20, 0.24, 0.86],
+                    color_b: [1.0, 0.84, 0.28, 0.96],
+                    rot: 0.0,
+                    kind: 14,
+                    aux: 20.0,
+                    _pad: 0.0,
+                });
+            }
+        }
+
         // Everything pushed above is drawn BEFORE screen-space fluid/smoke resolve!
         // Cursors and HP/Mana/Shield bars are drawn AFTER fluid_resolve so HUD stays crisp.
         self.world_instance_count = self.instances.len() as u32;
@@ -4702,7 +4719,7 @@ impl ApplicationHandler for RuneForgeApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gpu.is_none() {
             let attrs = Window::default_attributes()
-                .with_title("RuneForge v3.9.0 — Full 1x–4x Rune Resonance (84 Runes), WGSL Evolution & Sensei T1–T10")
+                .with_title("RuneForge v3.9.1 — Full 1x–4x Rune Resonance (84 Runes), WGSL Evolution & Sensei T1–T10")
                 .with_inner_size(LogicalSize::new(1440.0, 860.0));
             let window = Arc::new(
                 event_loop

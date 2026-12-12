@@ -2472,18 +2472,19 @@ mod tests {
         assert_eq!(league.persistent_envs.len(), 16);
 
         let mut init_biomes = [0usize; 7];
-        let mut init_modes = [0usize; 3];
+        let mut init_modes = [0usize; 4];
         for env in &league.persistent_envs {
             init_biomes[env.sim.biome.index()] += 1;
             match env.mode {
                 ArenaMode::Duel1v1 => init_modes[0] += 1,
                 ArenaMode::Team2v2 => init_modes[1] += 1,
                 ArenaMode::Ffa4 => init_modes[2] += 1,
+                ArenaMode::Boss3v1 => init_modes[3] += 1,
                 _ => {}
             }
         }
         assert!(init_biomes.iter().all(|&c| c >= 2), "All 7 biomes must be evenly distributed at init: {:?}", init_biomes);
-        assert_eq!(init_modes, [8, 4, 4], "16 arenas must split 50% 1v1 / 25% 2v2 / 25% FFA4");
+        assert_eq!(init_modes, [6, 4, 3, 3], "16 arenas must split 6x 1v1 / 4x 2v2 / 3x FFA4 / 3x 3v1");
 
         // Force round_over on every persistent arena and verify biome strictly switches + counters increment
         let prev_biomes: Vec<Biome> = league.persistent_envs.iter().map(|e| e.sim.biome).collect();
@@ -4046,4 +4047,194 @@ mod tests {
         );
     }
 
+
+    #[test]
+    fn test_v391_mode_3v1_teams_scaling_obs_symmetry_and_termination() {
+        use crate::rl::obs::{compute_critic_privileged_features, mirror_priv_critic};
+        use crate::rl::spatial::{build_spatial_observation_into, mirror_spatial_obs, SpatialObservation, OPP_BASE, OPP_STRIDE};
+        use crate::runes::Rune;
+        use crate::sim::{ArenaMode, Biome, MageInput, SimState, MAGE_MAX_HP, WORLD_W};
+
+        // 1. Teams (1 Solo vs 3 Hunters) & safe spawn across ALL 7 biomes + spawn shuffling
+        let mut solo_spawn_xs = Vec::new();
+        for (bi, &biome) in Biome::ALL.iter().enumerate() {
+            let sim = SimState::new(39100 + bi as u64, ArenaMode::Boss3v1, biome);
+            assert_eq!(sim.mages.len(), 4, "3v1 must spawn 4 mages on {:?}", biome);
+            let solo_cnt = sim.mages.iter().filter(|m| m.team == 0).count();
+            let hunter_cnt = sim.mages.iter().filter(|m| m.team == 1).count();
+            assert_eq!(solo_cnt, 1, "3v1 must have exactly 1 Solo mage (team=0)");
+            assert_eq!(hunter_cnt, 3, "3v1 must have exactly 3 Hunters (team=1)");
+            for m in &sim.mages {
+                assert!(m.alive);
+                assert!(m.x > 0.0 && m.x < WORLD_W && m.y > 0.0 && m.y < 1400.0);
+                assert!(!sim.terrain.is_solid_world(m.x, m.y), "Mage must not spawn inside solid terrain on {:?}", biome);
+            }
+            solo_spawn_xs.push(sim.mages[0].x);
+        }
+        // Verify Solo spawn shuffles across seeds
+        let mut distinct_x = std::collections::HashSet::new();
+        for s in 0..16u64 {
+            let sim = SimState::new(39200 + s, ArenaMode::Boss3v1, Biome::GrandMageSpire);
+            distinct_x.insert(sim.mages[0].x.round() as i32);
+        }
+        assert!(distinct_x.len() >= 2, "Solo spawn slot must shuffle across seeds: {:?}", distinct_x);
+
+        // 2. Solo 1.55x HP (~658.75) & 1.25x mana regen + normalized SpatialObservation hp_frac <= 1.0
+        let mut sim = SimState::new(39101, ArenaMode::Boss3v1, Biome::GrandMageSpire);
+        let solo = &sim.mages[0];
+        let hunter = &sim.mages[1];
+        assert!((solo.max_hp() - MAGE_MAX_HP * 1.55).abs() < 1e-3, "Solo max_hp must be 1.55x: {}", solo.max_hp());
+        assert!((solo.hp - solo.max_hp()).abs() < 1e-3);
+        assert!((solo.mana_regen_mult - 1.25).abs() < 1e-5);
+        assert!((hunter.max_hp() - MAGE_MAX_HP).abs() < 1e-3);
+        assert!((hunter.mana_regen_mult - 1.0).abs() < 1e-5);
+
+        let mut obs_solo = SpatialObservation::default();
+        let mut obs_hunter = SpatialObservation::default();
+        build_spatial_observation_into(&sim, 0, false, 0, 0, &mut obs_solo);
+        build_spatial_observation_into(&sim, 1, false, 0, 0, &mut obs_hunter);
+        assert!(obs_solo.scalar[7] <= 1.0 + 1e-5 && obs_solo.scalar[7] >= 0.99, "Solo hp_frac must normalize to 1.0");
+        assert!(obs_hunter.scalar[7] <= 1.0 + 1e-5 && obs_hunter.scalar[7] >= 0.99, "Hunter hp_frac must normalize to 1.0");
+        // Solo sees 3 enemies (-1.0), Hunter sees 1 enemy (-1.0) in slot 0 and 2 allies (+1.0) in slots 1..2
+        for slot in 0..3 {
+            assert_eq!(obs_solo.scalar[OPP_BASE + slot * OPP_STRIDE + 9], -1.0, "Solo must see 3 enemies");
+        }
+        assert_eq!(obs_hunter.scalar[OPP_BASE + 9], -1.0, "Hunter slot 0 must be Solo enemy");
+        assert_eq!(obs_hunter.scalar[OPP_BASE + OPP_STRIDE + 9], 1.0, "Hunter slot 1 must be allied Hunter");
+        assert_eq!(obs_hunter.scalar[OPP_BASE + 2 * OPP_STRIDE + 9], 1.0, "Hunter slot 2 must be allied Hunter");
+
+        // Verify 1.25x mana regen runtime advantage
+        sim.mages[0].mana = 20.0;
+        sim.mages[1].mana = 20.0;
+        sim.mages[0].grounded = true;
+        sim.mages[1].grounded = true;
+        sim.mages[0].x = 700.0;
+        sim.mages[0].y = 1200.0;
+        sim.mages[1].x = 1200.0;
+        sim.mages[1].y = 1200.0;
+        let idle = [MageInput::default(); 4];
+        sim.step_with_inputs(&idle);
+        assert!(
+            sim.mages[0].mana > sim.mages[1].mana + 0.01,
+            "Solo must regenerate mana faster (1.25x): solo={} vs hunter={}",
+            sim.mages[0].mana,
+            sim.mages[1].mana
+        );
+
+        // 3. Exact Left <-> Right mirror symmetry for BOTH Solo and Hunter
+        let mut sim_l = SimState::new(39102, ArenaMode::Boss3v1, Biome::GrandMageSpire);
+        let mut sim_r = SimState::new(39102, ArenaMode::Boss3v1, Biome::GrandMageSpire);
+        // Place mages at symmetric positions on flat arena
+        let coords = [(700.0_f32, 1180.0_f32), (1050.0, 1180.0), (1350.0, 1180.0), (1750.0, 1180.0)];
+        for (i, &(x, y)) in coords.iter().enumerate() {
+            sim_l.mages[i].x = x;
+            sim_l.mages[i].y = y;
+            sim_l.mages[i].aim_x = x + 120.0;
+            sim_l.mages[i].aim_y = y - 20.0;
+            sim_l.mages[i].vx = 40.0 * (i as f32 + 1.0);
+            sim_r.mages[i].x = WORLD_W - x;
+            sim_r.mages[i].y = y;
+            sim_r.mages[i].aim_x = WORLD_W - (x + 120.0);
+            sim_r.mages[i].aim_y = y - 20.0;
+            sim_r.mages[i].vx = -40.0 * (i as f32 + 1.0);
+        }
+        for role_id in [0usize, 1usize] {
+            let mut ob_l = SpatialObservation::default();
+            let mut ob_r = SpatialObservation::default();
+            build_spatial_observation_into(&sim_l, role_id, false, 0, 0, &mut ob_l);
+            build_spatial_observation_into(&sim_r, role_id, false, 0, 0, &mut ob_r);
+            let ob_lm = mirror_spatial_obs(&ob_l);
+            // Check exact symmetry on opponent slots (rel_x, rel_y, hp_frac, team_sign) & self scalars
+            assert!((ob_lm.scalar[0] - ob_r.scalar[0]).abs() < 1e-4, "Self x mirror mismatch for role {role_id}");
+            assert!((ob_lm.scalar[2] - ob_r.scalar[2]).abs() < 1e-4, "Self vx mirror mismatch for role {role_id}");
+            assert!((ob_lm.scalar[7] - ob_r.scalar[7]).abs() < 1e-4, "Self hp mirror mismatch for role {role_id}");
+            for slot in 0..3 {
+                let b = OPP_BASE + slot * OPP_STRIDE;
+                assert!((ob_lm.scalar[b] - ob_r.scalar[b]).abs() < 1e-4, "Opp rel_x mirror mismatch role={role_id} slot={slot}");
+                assert!((ob_lm.scalar[b + 6] - ob_r.scalar[b + 6]).abs() < 1e-4, "Opp hp mirror mismatch role={role_id} slot={slot}");
+                assert!((ob_lm.scalar[b + 9] - ob_r.scalar[b + 9]).abs() < 1e-4, "Opp team_sign mirror mismatch role={role_id} slot={slot}");
+            }
+            let priv_l = compute_critic_privileged_features(&sim_l, role_id);
+            let priv_r = compute_critic_privileged_features(&sim_r, role_id);
+            let priv_lm = mirror_priv_critic(priv_l);
+            for k in 0..priv_lm.len() {
+                assert!(
+                    (priv_lm[k] - priv_r[k]).abs() < 1e-4,
+                    "Priv critic mirror mismatch at idx {k} for role {role_id}: {} vs {}",
+                    priv_lm[k],
+                    priv_r[k]
+                );
+            }
+        }
+
+        // 4. Allied healing inside the 3-Hunter team (team = 1)
+        let mut sim_heal = SimState::new(39103, ArenaMode::Boss3v1, Biome::GrandMageSpire);
+        let hx = sim_heal.mages[1].x;
+        let hy = sim_heal.mages[1].y;
+        sim_heal.mages[2].x = hx + 24.0;
+        sim_heal.mages[2].y = hy;
+        sim_heal.mages[3].x = hx - 24.0;
+        sim_heal.mages[3].y = hy;
+        sim_heal.mages[1].hp = sim_heal.mages[1].max_hp();
+        sim_heal.mages[2].hp = 200.0;
+        sim_heal.mages[3].hp = 200.0;
+        sim_heal.mages[1].mana = 100.0;
+        sim_heal.mages[1].aim_x = hx;
+        sim_heal.mages[1].aim_y = hy;
+        sim_heal.mages[1].rune_buf.runes = vec![Rune::Nova, Rune::Heal];
+        let mut inps = [MageInput::default(); 4];
+        inps[1].rune_action = 1; // CAST
+        sim_heal.step_with_inputs(&inps);
+        assert!(sim_heal.mages[2].hp > 200.0, "Hunter 2 must be healed by allied Hunter 1");
+        assert!(sim_heal.mages[3].hp > 200.0, "Hunter 3 must be healed by allied Hunter 1");
+        assert!(sim_heal.mages[1].ally_healed_hp_total > 0.0, "Hunter 1 must receive ally_healed_hp_total credit");
+
+        // 5. Round termination in BOTH scenarios: Solo clutch victory (team=0) & Hunters victory (team=1)
+        let mut sim_hunters_win = SimState::new(39104, ArenaMode::Boss3v1, Biome::GrandMageSpire);
+        sim_hunters_win.mages[0].alive = false;
+        sim_hunters_win.mages[0].hp = 0.0;
+        sim_hunters_win.step_with_inputs(&[MageInput::default(); 4]);
+        assert!(sim_hunters_win.round_over);
+        assert_eq!(sim_hunters_win.winner_team, Some(1), "Hunters (team=1) must win when Solo dies");
+
+        let mut sim_solo_win = SimState::new(39105, ArenaMode::Boss3v1, Biome::GrandMageSpire);
+        for i in 1..4 {
+            sim_solo_win.mages[i].alive = false;
+            sim_solo_win.mages[i].hp = 0.0;
+        }
+        sim_solo_win.step_with_inputs(&[MageInput::default(); 4]);
+        assert!(sim_solo_win.round_over);
+        assert_eq!(sim_solo_win.winner_team, Some(0), "Solo (team=0) must win clutch when all 3 Hunters die");
+    }
+
+    #[test]
+    fn test_v391_atomic_checkpoint_save_and_reload() {
+        use crate::rl::checkpoint::{load_checkpoint_any, read_checkpoint_meta, CHECKPOINT_VERSION_V3};
+        let mut league = LeagueManager::new(LEAGUE_SIZE, 39109);
+        league.train_mode = TrainMode::Boss3v1;
+        let path = std::env::temp_dir().join("runeforge_test_v391_atomic.rfv2");
+        let tmp_path = std::env::temp_dir().join("runeforge_test_v391_atomic.rfv2.tmp");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&tmp_path);
+
+        league
+            .save_full_league_rfv2("atomic_test", "v3.9.1 atomic checkpoint test", &path)
+            .expect("atomic save must succeed");
+        assert!(path.is_file(), "Target checkpoint file must exist after atomic rename");
+        assert!(!tmp_path.exists(), "Temporary .tmp file must NOT remain after atomic rename");
+
+        let meta = read_checkpoint_meta(&path).expect("meta read must succeed");
+        assert_eq!(meta.format_version, CHECKPOINT_VERSION_V3);
+        assert_eq!(meta.format_version, 47);
+
+        let loaded = load_checkpoint_any(&path).expect("reload must succeed");
+        match loaded {
+            crate::rl::checkpoint::CheckpointPayload::FullLeague(fl) => {
+                assert_eq!(fl.train_mode, TrainMode::Boss3v1);
+                assert_eq!(fl.agents.len(), LEAGUE_SIZE);
+            }
+            _ => panic!("Expected FullLeague payload"),
+        }
+        let _ = std::fs::remove_file(&path);
+    }
 }

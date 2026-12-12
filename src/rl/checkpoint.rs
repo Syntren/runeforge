@@ -166,7 +166,8 @@ pub fn current_timestamp_label() -> String {
     format!("{yr:04}-{m:02}-{d:02} {hh:02}:{mm:02}")
 }
 
-/// Atomic file write: writes to `<path>.tmp`, flushes, and renames into place.
+/// Atomic file write: writes to `<path>.tmp`, calls `sync_all()`, and atomically renames into place.
+/// Cleans up the `.tmp` file on any I/O failure so a sudden Ctrl+C or power loss never corrupts the target.
 pub fn atomic_write_bytes<P: AsRef<Path>>(path: P, data: &[u8]) -> Result<(), String> {
     let path = path.as_ref();
     if let Some(parent) = path.parent() {
@@ -174,19 +175,27 @@ pub fn atomic_write_bytes<P: AsRef<Path>>(path: P, data: &[u8]) -> Result<(), St
             std::fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
         }
     }
-    let tmp_path = path.with_extension(format!(
-        "{}.tmp",
-        path.extension().and_then(|s| s.to_str()).unwrap_or("rfv2")
-    ));
-    {
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(".tmp");
+    let tmp_path = PathBuf::from(tmp_os);
+    let write_res: Result<(), String> = (|| {
         let mut f = std::fs::File::create(&tmp_path)
             .map_err(|e| format!("create tmp {}: {e}", tmp_path.display()))?;
         f.write_all(data)
             .map_err(|e| format!("write tmp {}: {e}", tmp_path.display()))?;
-        let _ = f.sync_all();
+        f.sync_all()
+            .map_err(|e| format!("sync tmp {}: {e}", tmp_path.display()))?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
     }
-    std::fs::rename(&tmp_path, path)
-        .map_err(|e| format!("rename {} -> {}: {e}", tmp_path.display(), path.display()))
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("rename {} -> {}: {e}", tmp_path.display(), path.display()));
+    }
+    Ok(())
 }
 
 pub fn save_checkpoint_rfv2<P: AsRef<Path>>(

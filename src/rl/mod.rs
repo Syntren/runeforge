@@ -3673,4 +3673,222 @@ mod tests {
         );
     }
 
+
+    #[test]
+    fn test_v383_warp_actually_teleports_and_sensei_never_warp_loops() {
+        use crate::runes::Rune;
+        use crate::sim::{ArenaMode, Biome, MageInput, Material, SimState, BORDER_MARGIN, MAGE_RADIUS, WORLD_W};
+
+        // 1a. Self -> Warp in open air must teleport toward 2D cursor (aim_x, aim_y) by >= 100 px
+        {
+            let mut sim = SimState::new(38301, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+            sim.max_live_buffer_len = 16;
+            let start_x = 420.0_f32;
+            let start_y = 420.0_f32;
+            sim.mages[0].x = start_x;
+            sim.mages[0].y = start_y;
+            sim.mages[0].mana = 100.0;
+            sim.terrain.fill_circle(start_x, start_y, 70.0, Material::Empty);
+            sim.terrain.fill_circle(start_x + 280.0, start_y - 120.0, 70.0, Material::Empty);
+            sim.mages[0].aim_x = start_x + 280.0;
+            sim.mages[0].aim_y = start_y - 120.0;
+            sim.mages[0].rune_buf.clear();
+            sim.mages[0].rune_buf.push_rune(Rune::SelfCast, 16);
+            sim.mages[0].rune_buf.channel_cd = 0;
+            sim.mages[0].rune_buf.push_rune(Rune::Warp, 16);
+            sim.mages[0].rune_buf.channel_cd = 0;
+            let inp0 = MageInput {
+                aim_target_x: start_x + 280.0,
+                aim_target_y: start_y - 120.0,
+                rune_action: 1, // CAST
+                ..Default::default()
+            };
+            let inp1 = MageInput {
+                aim_target_x: sim.mages[1].aim_x,
+                aim_target_y: sim.mages[1].aim_y,
+                ..Default::default()
+            };
+            sim.step_with_inputs(&[inp0, inp1]);
+            let moved = (sim.mages[0].x - start_x).hypot(sim.mages[0].y - start_y);
+            assert!(
+                moved >= 100.0,
+                "Self -> Warp in open air must teleport toward cursor by >= 100 px (moved={moved:.1})"
+            );
+            assert!(
+                sim.mages[0].last_warp_dist >= 100.0,
+                "last_warp_dist must record actual warp displacement ({:.1})",
+                sim.mages[0].last_warp_dist
+            );
+        }
+
+        // 1b. Self -> Warp out of a walled pit/corner must escape upward into open air (>= 100 px)
+        {
+            let mut sim = SimState::new(38302, ArenaMode::Duel1v1, Biome::ObsidianPrismSanctum);
+            sim.max_live_buffer_len = 16;
+            let pit_x = 500.0_f32;
+            let pit_y = 620.0_f32;
+            sim.terrain.fill_circle(pit_x, pit_y, 58.0, Material::Stone);
+            sim.terrain.fill_circle(pit_x, pit_y, 24.0, Material::Empty);
+            // Open air above the pit ceiling
+            sim.terrain.fill_circle(pit_x + 40.0, pit_y - 160.0, 85.0, Material::Empty);
+            sim.mages[0].x = pit_x;
+            sim.mages[0].y = pit_y;
+            sim.mages[0].vx = 0.0;
+            sim.mages[0].vy = 0.0;
+            sim.mages[0].mana = 100.0;
+            sim.mages[0].aim_x = pit_x + 40.0;
+            sim.mages[0].aim_y = pit_y - 160.0;
+            sim.mages[0].rune_buf.clear();
+            sim.mages[0].rune_buf.push_rune(Rune::SelfCast, 16);
+            sim.mages[0].rune_buf.channel_cd = 0;
+            sim.mages[0].rune_buf.push_rune(Rune::Warp, 16);
+            sim.mages[0].rune_buf.channel_cd = 0;
+            let inp0 = MageInput {
+                aim_target_x: pit_x + 40.0,
+                aim_target_y: pit_y - 160.0,
+                rune_action: 1,
+                ..Default::default()
+            };
+            let inp1 = MageInput {
+                aim_target_x: sim.mages[1].aim_x,
+                aim_target_y: sim.mages[1].aim_y,
+                ..Default::default()
+            };
+            sim.step_with_inputs(&[inp0, inp1]);
+            let moved = (sim.mages[0].x - pit_x).hypot(sim.mages[0].y - pit_y);
+            assert!(
+                moved >= 100.0 && sim.mages[0].y < pit_y - 60.0,
+                "Self -> Warp must escape walled pit upward by >= 100 px (moved={moved:.1}, y={:.1} vs pit_y={pit_y:.1})",
+                sim.mages[0].y
+            );
+            assert!(
+                !sim.terrain.is_solid_world(sim.mages[0].x, sim.mages[0].y),
+                "Post-warp landing spot must not be inside solid terrain"
+            );
+        }
+
+        // 1c. Self -> Warp rescue while falling over an abyss
+        {
+            let mut sim = SimState::new(38303, ArenaMode::Duel1v1, Biome::ShatteredSkyIslands);
+            sim.max_live_buffer_len = 16;
+            let fall_x = WORLD_W * 0.5;
+            let fall_y = 660.0_f32;
+            sim.terrain.fill_circle(fall_x, fall_y, 70.0, Material::Empty);
+            sim.terrain.fill_circle(fall_x - 240.0, 360.0, 90.0, Material::Empty);
+            sim.mages[0].x = fall_x;
+            sim.mages[0].y = fall_y;
+            sim.mages[0].vy = 320.0;
+            sim.mages[0].mana = 100.0;
+            sim.mages[0].aim_x = fall_x - 240.0;
+            sim.mages[0].aim_y = 360.0;
+            sim.mages[0].rune_buf.clear();
+            sim.mages[0].rune_buf.push_rune(Rune::SelfCast, 16);
+            sim.mages[0].rune_buf.channel_cd = 0;
+            sim.mages[0].rune_buf.push_rune(Rune::Warp, 16);
+            sim.mages[0].rune_buf.channel_cd = 0;
+            let inp0 = MageInput {
+                aim_target_x: fall_x - 240.0,
+                aim_target_y: 360.0,
+                rune_action: 1,
+                ..Default::default()
+            };
+            let inp1 = MageInput {
+                aim_target_x: sim.mages[1].aim_x,
+                aim_target_y: sim.mages[1].aim_y,
+                ..Default::default()
+            };
+            sim.step_with_inputs(&[inp0, inp1]);
+            let moved = (sim.mages[0].x - fall_x).hypot(sim.mages[0].y - fall_y);
+            assert!(
+                moved >= 100.0 && sim.mages[0].y < fall_y - 100.0,
+                "Self -> Warp must rescue falling mage upward over abyss (moved={moved:.1}, y={:.1})",
+                sim.mages[0].y
+            );
+            assert!(
+                sim.mages[0].x >= BORDER_MARGIN && sim.mages[0].x <= WORLD_W - BORDER_MARGIN
+                    && sim.mages[0].y >= BORDER_MARGIN + MAGE_RADIUS * 0.5,
+                "Post-warp position must stay strictly inside arena bounds"
+            );
+        }
+
+        // 2. Sensei T10 Sovereign under stress (abyss fall, walled pit trap, and live combat pressure):
+        //    must NEVER loop zero-displacement Warps (max_consecutive_zero_displacement_warps == 0).
+        let run_t10_stress = |mut sim: SimState, ticks: usize| -> (usize, usize, usize) {
+            let mut total_warps = 0usize;
+            let mut zero_warps = 0usize;
+            let mut consec_zero = 0usize;
+            let mut max_consec_zero = 0usize;
+            let mut prev_warp_time = sim.mages[0].last_warp_time;
+            let mut last_i0 = MageInput::default();
+            let mut last_i1 = MageInput::default();
+            for tick in 0..ticks {
+                if sim.round_over {
+                    break;
+                }
+                if tick % 4 == 0 {
+                    last_i0 = sensei_action_tier(&sim, 0, SenseiTier::T10Sovereign)
+                        .to_mage_input(sim.mages[0].x, sim.mages[0].y);
+                    last_i1 = sensei_action_tier(&sim, 1, SenseiTier::T9Grandmaster)
+                        .to_mage_input(sim.mages[1].x, sim.mages[1].y);
+                } else {
+                    last_i0.rune_action = 0;
+                    last_i0.jump = false;
+                    last_i1.rune_action = 0;
+                    last_i1.jump = false;
+                }
+                sim.step_with_inputs(&[last_i0, last_i1]);
+                if sim.mages[0].last_warp_time > prev_warp_time + 1e-4 {
+                    prev_warp_time = sim.mages[0].last_warp_time;
+                    total_warps += 1;
+                    if sim.mages[0].last_warp_dist < 16.0 {
+                        zero_warps += 1;
+                    }
+                    if sim.mages[0].last_warp_dist < 40.0 {
+                        consec_zero += 1;
+                        max_consec_zero = max_consec_zero.max(consec_zero);
+                    } else {
+                        consec_zero = 0;
+                    }
+                }
+            }
+            (total_warps, zero_warps, max_consec_zero)
+        };
+
+        // 2a. Abyss fall scenario
+        {
+            let mut sim = SimState::new(38310, ArenaMode::Duel1v1, Biome::ShatteredSkyIslands);
+            sim.max_live_buffer_len = 16;
+            sim.mages[0].x = WORLD_W * 0.5;
+            sim.mages[0].y = 580.0;
+            sim.mages[0].vy = 210.0;
+            sim.mages[0].mana = 100.0;
+            let (_tw, zw, mcz) = run_t10_stress(sim, 360);
+            assert!(zw == 0 && mcz <= 1, "T10 abyss fall must have 0 zero-disp warps and never loop short warps (zero={zw}, max_consec_short={mcz})");
+        }
+
+        // 2b. Trapped in walled pit scenario
+        {
+            let mut sim = SimState::new(38311, ArenaMode::Duel1v1, Biome::ObsidianPrismSanctum);
+            sim.max_live_buffer_len = 16;
+            let px = sim.mages[0].x;
+            let py = sim.mages[0].y;
+            sim.terrain.fill_circle(px, py, 48.0, Material::Stone);
+            sim.terrain.fill_circle(px, py, 22.0, Material::Empty);
+            sim.mages[0].stuck_timer = 1.1;
+            let (_tw, zw, mcz) = run_t10_stress(sim, 480);
+            assert!(zw == 0 && mcz <= 1, "T10 pit trap must have 0 zero-disp warps and never loop short warps (zero={zw}, max_consec_short={mcz})");
+        }
+
+        // 2c. Live combat under pressure across 3 biomes
+        for (idx, biome) in [Biome::ObsidianPrismSanctum, Biome::FrozenGlacierCitadel, Biome::GrandMageSpire].iter().enumerate() {
+            let mut sim = SimState::new(38320 + idx as u64, ArenaMode::Duel1v1, *biome);
+            sim.max_live_buffer_len = 16;
+            let (_tw, zw, mcz) = run_t10_stress(sim, 1200);
+            assert!(
+                zw == 0 && mcz <= 1,
+                "T10 combat on {biome:?} must have 0 zero-disp warps and never loop short warps (zero={zw}, max_consec_short={mcz})"
+            );
+        }
+    }
+
 }

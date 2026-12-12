@@ -10,7 +10,7 @@
 | [src/rl/spatial.rs](file:///mnt/storage/My/Projects/RuneForge/src/rl/spatial.rs) | `SpatialObservation`, `LiveActionMask` (blocking `Sacrifice` at `hp <= 30`, `Heal` at `heal_cd > 0` or `hp >= max_hp - 8.0`), `LocalGrid` (`9×12×16`) / `GlobalGrid` (`6×8×16`) + `SPATIAL_POOL_DIM = 624`, Smoke LOS/stealth occlusion (`smoke_density >= 2`), enemy `DecoyIllusion` & v3.5 field entities, per-arena `fill_arena_global_grid` cache, `local_cell_xy`, discrete polar aim encoding/decoding (`21×5` relative + `16×5` ego), horizontal mirroring (`mirror_spatial_obs`, `mirror_action`, `mirror_discrete_polar_bin`). |
 | [src/rl/obs.rs](file:///mnt/storage/My/Projects/RuneForge/src/rl/obs.rs) | `RewardSnapshot`, `compute_step_reward`, `SingleHandAction`, `PRIV_CRITIC_DIM = 18`, `compute_critic_privileged_features`, `mirror_priv_critic`. |
 | [src/rl/ppo_v2.rs](file:///mnt/storage/My/Projects/RuneForge/src/rl/ppo_v2.rs) | `SpatialGRUActorCritic` (`CHECKPOINT_VERSION_V2 = 47`), `StructuredEncoder` (`FieldEnc 10×10` with `team_sign` & Portal exits, `+12` self-awareness scalars, `64`-dim compact `16`-slot `RuneBufSeq` with `85×8` vocab), `CriticNet` (`HL-Gauss 31` bins `[-4.2, +4.2]`), `BcActorAnchor`, `head_rune` (`128×88`), `head_aux` (`AUX_DIM = 5`), `PpoScratch`/`PolGatherScratch`, `f32x8` SIMD kernels (`AdamW`, `RMSNorm`, `SwiGLU`, `minGRU`, `m <= 16` GEMM microkernel), `Accum::Replace` `faer` SGEMM + T-BPTT (`TBPTT_HORIZON = 32`), `debug_verify_finite_diff_gradients`. |
-| [src/rl/league.rs](file:///mnt/storage/My/Projects/RuneForge/src/rl/league.rs) | 4-agent non-clone league (**Vaelor, Nyxis, Kaelen, Sorin**), `PersistentTrainEnv` (v3.6.0 uniform 7-biome × 3-mode rotation with `TimeOfDay`/`Weather` & `rounds_played_by_mode`/`rounds_played_by_biome`, `round_rune_counts`, `round_clear_counts`), `LiveTournament` (7-biome bag rotation), `SenseiTier` (`T1–T4` with 84-rune combos), `curriculum_max_runes` (`4→8→12→16`), Auto-Ladder (`evaluate_vs_sensei_split`), 40-match `evaluate_policy_30_matches` gauntlet, hyperparameter-only PBT (`pbt_evolve_step`). |
+| [src/rl/league.rs](file:///mnt/storage/My/Projects/RuneForge/src/rl/league.rs) | 4-agent non-clone league (**Vaelor, Nyxis, Kaelen, Sorin**), `PersistentTrainEnv` (v3.6.0 uniform 7-biome × 3-mode rotation with `TimeOfDay`/`Weather` & `rounds_played_by_mode`/`rounds_played_by_biome`, `round_rune_counts`, `round_clear_counts`), `LiveTournament` (7-biome bag rotation), `SenseiTier` (`T1–T10`, `SENSEI_MAX_TIER = 10`, `84/84`-rune `SENSEI_SPELLBOOK`), `curriculum_max_runes` (`4..16`), Auto-Ladder (`evaluate_vs_sensei_split`), 50-match `SenseiWR_50` gauntlet (5 matches/tier across 7 biomes), hyperparameter-only PBT (`pbt_evolve_step`). |
 | [src/rl/checkpoint.rs](file:///mnt/storage/My/Projects/RuneForge/src/rl/checkpoint.rs) | `RFV2` (zlib) / `RFV3` (`lz4_flex`) serializer (`CHECKPOINT_VERSION_V3 = 47`), fast header metadata scan (`CheckpointMeta`), `models/` best-checkpoint autoloading. |
 | [src/rl/cli_train.rs](file:///mnt/storage/My/Projects/RuneForge/src/rl/cli_train.rs) | Headless CLI training/eval loop, `--profile-train` timing reporter, Ctrl+C / SIGTERM safe autosave (`models/autosave_latest.rfv2`). |
 | [src/bench/mod.rs](file:///mnt/storage/My/Projects/RuneForge/src/bench/mod.rs) & [src/bench/golden_trace.rs](file:///mnt/storage/My/Projects/RuneForge/src/bench/golden_trace.rs) | Deterministic `--bench --runs N` harness (`Arena_Chaos_4M`, `Elemental_Stress`, `Parallel_Rollout_Bo3`, `PPO_Update_v2`), per-phase microprofiler, and differential Golden-Trace parity suite (`test_golden_sim_and_obs_parity`, `test_golden_nn_forward_backward_parity`). |
@@ -34,7 +34,7 @@
   - Current version: `CHECKPOINT_VERSION_V2 = 47`. Always bump `CHECKPOINT_VERSION_V2` when adding/resizing weights or changing `SpatialObservation` / `PRIV_CRITIC_DIM` layouts (`models/*.rfv2` is gitignored).
 
 ### Non-Negotiable Simulation, Symmetry & Evaluation Rules
-1. **Zero Anti-Goodhart / Cheating Tolerance**: NEVER weaken `SenseiTier` (`T1–T4`) AI, simplify 3-layer physics, reduce the 84 runes or `MAX_SPELL_RUNES = 16`, add aim-bot snapping inside `SimState`, or loosen unit-test assertions to pass checks. Keep `0%` GPU/visual allocation inside headless `--train` and zero `unsafe` code in `src/`.
+1. **Zero Anti-Goodhart / Cheating Tolerance**: NEVER weaken `SenseiTier` (`T1–T10`) AI, simplify 3-layer physics, reduce the 84 runes or `MAX_SPELL_RUNES = 16`, add aim-bot snapping inside `SimState`, or loosen unit-test assertions to pass checks. Keep `0%` GPU/visual allocation inside headless `--train` and zero `unsafe` code in `src/`.
 2. **Exact Mirror Symmetry**: Any change to observations, polar bins, or `PRIV_CRITIC` **must** preserve exact `Left ↔ Right` mirroring (`test_v3_mirror_obs_and_action_symmetry`, `test_hl_gauss_and_priv_critic_symmetry`, `test_hybrid_polar_aim_mirror_and_roundtrip`).
 3. **Training / Eval / GUI Parity**: All inference paths (`league.rs`, `cli_train.rs`, `render/mod.rs`) step neural policies at `ACTION_REPEAT = 4` (`15 Hz`), clearing `rune_action = 0` and `jump = false` on sub-ticks `1..3` while holding movement/aim.
 4. **Sentinel Index Invariant**: `PersistentTrainEnv::round_rune_counts[slot][0]` corresponds to token `0` (empty slot) and **must always remain `0`** (enforced by `test_exp9_ladder_curriculum_and_bc_smoothing`). Track non-rune per-round counters (such as `round_clear_counts`) in separate fields.
@@ -56,7 +56,7 @@ RUSTFLAGS="-C target-cpu=native" cargo build --release
 ./target/release/runeforge --train --fresh --bc-steps 8000 --bc-epochs 10 \
   --minutes 10 --autosave-every 100 --profile-train --save models/best_champion.rfv2
 
-# Deterministic 40-Match Gauntlet Eval Suite (10 matches per tier T1–T4, 5L+5R)
+# Deterministic 50-Match Gauntlet Eval Suite (5 matches per tier T1–T10 across 7 biomes)
 ./target/release/runeforge --eval models/best_champion.rfv2
 
 # Seamless v46 -> v47 (POP action + 4 perception channels, AdamW preserved) bit-exact weight migration
@@ -123,7 +123,7 @@ Measured on `research/v3.5-fluids-69runes` (`72` release unit/golden/WGSL tests 
 
 ## 7. v3.7.0 84-Rune Mythic Expansion & v46 Upgraded Vision Baseline
 
-Measured on `research/v3.7-mythic-84runes` (`83/83` release unit/golden/WGSL tests passing, `0` warnings, `0` `unsafe`, `CHECKPOINT_VERSION_V2 = 47`, `RUNE_COUNT = 84`, `RUNE_ACTION_COUNT = 88` (`87 = POP`), `SCALAR_OBS_DIM = 356`, `FUSED_IN_DIM = 404`, `CRITIC_FUSED_IN_DIM = 422`):
+Measured on `research/v3.7-mythic-84runes` (`83/83` release unit/golden/WGSL tests passing, `0` warnings, `0` `unsafe`, `CHECKPOINT_VERSION_V2 = 46`, `RUNE_COUNT = 84`, `RUNE_ACTION_COUNT = 87`, `SCALAR_OBS_DIM = 356`, `FUSED_IN_DIM = 400`, `CRITIC_FUSED_IN_DIM = 418`):
 
 - **`--bench --runs 5`**: `Arena_Chaos_4M = 119.02 ms` (`33,609 steps/s`, p95 `119.97 ms`), `Elemental_Stress = 154.78 ms` (`19,382 steps/s`, p95 `158.30 ms`), `Parallel_Rollout_Bo3 = 77.34 ms` (`25,860 steps/s`, p95 `184.22 ms`), `PPO_Update_v2 = 289.56 ms` (p95 `299.81 ms`).
 - **Real `v45 -> v46` Migration (`--migrate-v45 models/autosave_latest.rfv2 models/legend_v370_migrated.rfv2`, `0.41 s`)**: `4` agents + `24` HoF policies migrated (`313,405 -> 320,164` params/agent, `8,775,340` v45 params preserved bit-exact); immediate `--eval`: `SenseiWR_40 = 82.5%` (`T1 80% / T2 80% / T3 90% / T4 80%`, `Elo 1572.1`, `aim_err = 0.0°`).
@@ -133,7 +133,7 @@ Measured on `research/v3.7-mythic-84runes` (`83/83` release unit/golden/WGSL tes
 
 ## 8. v3.7.1 Isolated `--save`, Physical `Beam Clash` & 16-Rune Mana Audit (`100% v46` Compatible)
 
-Measured on `main` (`86/86` release unit/golden/WGSL tests passing, `0` warnings, `0` `unsafe`, `CHECKPOINT_VERSION_V2 = 47`, `RUNE_COUNT = 84`, `MAX_SPELL_RUNES = 16`):
+Measured on `main` (`86/86` release unit/golden/WGSL tests passing, `0` warnings, `0` `unsafe`, `CHECKPOINT_VERSION_V2 = 46`, `RUNE_COUNT = 84`, `MAX_SPELL_RUNES = 16`):
 
 - **`--save <custom_path>` Isolation**: `save_cli_periodic_checkpoint` and final save in `src/rl/cli_train.rs` write strictly to `<custom_path>` without touching `models/autosave_latest.rfv2` (`test_cli_save_custom_path_does_not_overwrite_autosave`).
 - **`Beam` Telegraph & Physical `Beam Clash`**: `Rune::Beam` (`18 MP`) spawns `ActiveBeam` (`0.12s` / 7-tick telegraph visible in `LocalGrid Ch4` & `effects.wgsl` + `0.22s` / 13-tick active window, max 1 hit per mage via `hit_mages_mask`). Crossing or head-on enemy beams trigger mutual annihilation (`<=20%` diff, both cut off at `(cx, cy)` with `0.5×` payload detonation) or overpower (`>20%` diff, residual `(p_strong - p_weak) * 0.65`), plus `SfxKind::BeamClash` (`COUNT = 22`).
@@ -144,7 +144,7 @@ Measured on `main` (`86/86` release unit/golden/WGSL tests passing, `0` warnings
 
 ## 9. v3.7.4 Survivability Balance & Longer Tactical Duels (`100% v46` Compatible)
 
-Measured on `main` (`89/89` release unit/golden/WGSL tests passing, `0` warnings, `0` `unsafe`, `CHECKPOINT_VERSION_V2 = 47`, `RUNE_COUNT = 84`, `MAX_SPELL_RUNES = 16`):
+Measured on `main` (`89/89` release unit/golden/WGSL tests passing, `0` warnings, `0` `unsafe`, `CHECKPOINT_VERSION_V2 = 46`, `RUNE_COUNT = 84`, `MAX_SPELL_RUNES = 16`):
 
 - **1.7× Base Mage HP (`250 → 425 HP`) & Softer Burst Compression**: `MAGE_MAX_HP = 425.0`; all HP normalizations in `SpatialObservation`, `compute_critic_privileged_features`, and GUI HP bars divide strictly by `m.max_hp()` for 100% `v46` compatibility. Per-cast/0.35s burst compression in `apply_damage` tightened from `0..90` (cap `150`) to **`0..75` 1:1, `>75` at `0.35×`, hard cap `125 HP`**.
 - **Proportional Reward Scaling (`src/rl/obs.rs`)**: `d_dealt * 0.076`, `d_taken * 0.025`, `d_healed * 0.016`, `d_ally_healed * 0.018` — preserving `v46` Critic return scale and the strict anti-exploit inequality (`0.016 < 0.025`).
@@ -190,3 +190,14 @@ Measured on `main` (`98/98` release unit/golden/WGSL tests passing in `2.36 s`, 
 - **Verified `v3.8.2` Live Checks (`models/autosave_latest.rfv2` untouched, SHA-256 unchanged)**:
   - `--eval models/autosave_latest.rfv2` (`0.64 s`): `SenseiWR_50 = 72.0%` (`T1 40% T2 60% T3 80% T4 80% T5 60% | T6 100% T7 60% T8 80% T9 100% T10 60%`, `T10` dropped 66d `Zone+Water+Hurl` meta WR from `80% → 60%`).
   - 1-min `--train --fresh --bc-steps 2000 --bc-epochs 3 --minutes 1 --save /tmp/v382_verify.rfv2` + `--eval`: `135` updates (`778,903` env steps, `3h 36m` sim time), **`38,644 agent_steps/s`** e2e (`12,881 arena_steps/s`), `0` NaN, all 7 biomes balanced (`13%–17%` each, `468` rounds), `Heal Casts 1,107 | POP Unweaves 17,426`, `--eval` `0.52 s` (`AgentActiveRunes 19/84`, `AvgSpellLen 5.00`), GUI smoke test `GUI_EXIT = 124`.
+---
+
+## 13. v3.8.3 `Warp` Fizzle/Loop Fix, Targeted `T6–T10` Combat Strengthening & Docs Cleanup (`100% v47` Compatible)
+
+Measured on `main` (`99/99` release unit/golden/WGSL tests passing in `2.36 s`, `0` warnings, `0` `unsafe`, `CHECKPOINT_VERSION_V2 = 47`, `RUNE_COUNT = 84`, `RUNE_ACTION_COUNT = 88`, `MAX_SPELL_RUNES = 16`, `0%` headless overhead):
+
+- **Physics Fix for `Rune::Warp` & `find_safe_blink_pos` (`src/sim/spells.rs`, `src/sim/entities.rs`)**: `Self -> Warp` now explicitly teleports toward the mage's 2D cursor `(m.aim_x, m.aim_y)` clamped to `CURSOR_MAX_RADIUS` (`620 px`) and arena bounds. `find_safe_blink_pos` ignores initial `16 px` wall-graze along the ray and falls back to direct target clearance + upward-biased 16-angle spiral search (`r = 18..230 px`) + upward origin escape spiral (`r = 48..270 px`) with `MAGE_RADIUS * 0.85` AABB checks, enabling reliable escape from pits/corners/thin walls. Added runtime-only `last_warp_time` / `last_warp_dist` tracking on `MageState` and `stuck_timer = 0.0` reset on real blinks (`>= 24 px`).
+- **Safe Sensei `Warp` Aiming & Hard Anti-Loop (`src/rl/league.rs`)**: Added `find_safe_warp_target` (verified open-air AABB, no `Lava`/`Acid`, `!has_abyss_below`, `dist >= 110 px`, prefers outside enemy `Zone`), `step_warp_with_cursor_gate` (holds `CAST` as `WAIT` until cursor travels `>= 90 px` from mage and within `110 px` of target), and `can_sensei_warp` (`1.2s` CD after normal Warp, `2.5s` lockout + fallback to `Quake`/`Shatter`/`ForcePush`/attack if `last_warp_dist < 40 px`). Diagnostic sparring (`T6`/`T9`/`T10` vs `models/autosave_latest.rfv2`) dropped zero-displacement Warps from `1/2` (`T6`), `8/9` (`T9`, `max_consec=5`), `12/13` (`T10`, `max_consec=12`, `max_stuck=1452 ticks`) down to **`0/19` across all three tiers** (`avg 213–272 px`, `max_consec=0`, `T10 max_stuck = 78–98 ticks`).
+- **Targeted `T6–T10` Combat Strengthening (`src/rl/league.rs`)**: Fixed CD-blocked buffer deadlocks, preserved ready-to-cast spells in `step_live_recipe_masked`, added high-priority anti-`Zone` (`Dispel`/`Warp`/`Shield`), hitscan/instant aim for `Zone`/`Beam`, mana-gated `T6–T10` burst combos, proactive `Shield`/`Heal`, and safe advantage gating for `14–16R` Ults.
+- **Verified `v3.8.3` Live Checks (`models/autosave_latest.rfv2` untouched, SHA-256 unchanged)**:
+  - `--eval models/autosave_latest.rfv2` (`0.68 s`): `SenseiWR_50 = 74.0%` (`T1 40% T2 60% T3 100% T4 80% T5 80% | T6 100% T7 60% T8 80% T9 80% T10 60%`, `Left 72.0% | Right 76.0%`), Sensei `Mean Dmg` increased **`103.3 → 127.7`** (`+23.6%`), `T9` Sensei wins `0/5 → 1/5`, `T10` & `T7` each `2/5`; GUI smoke test `GUI_EXIT = 124`.

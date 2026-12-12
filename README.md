@@ -1,10 +1,15 @@
-# RuneForge (v3.8.2)
+# RuneForge (v3.8.3)
 
 **RuneForge** is a high-performance 2D Deep RL elemental mage combat arena built from scratch in **100% stable Rust**. Mages weave custom **2–16 rune** spells **live during combat from all 84 physical runes** in a single focused weaving buffer, aim with **direct bounded 2D cursor control**, cancel spells instantaneously with tactical `CLEAR`, pour continuous PIC/FLIP-lite fluids rendered via **Screen-Space Metaball Iso-Surfaces**, hide behind stealth `Smoke` screens, shatter platforms into **real material `TerrainChunk`s**, fight across a **10-Tier Sensei Ladder (`T1 Novice` → `T10 Sovereign`)**, and render inside a **Dark Arcane** custom `wgpu` WGSL pipeline with ornate SDF crystal staves and 54 procedural rune glyphs.
 
 ---
 
-## Highlights (v2.0.0 – v3.8.2)
+## Highlights (v2.0.0 – v3.8.3)
+
+- **v3.8.3 `Warp` Fizzle/Loop Fix, Targeted `T6–T10` Combat Strengthening & Docs Cleanup (`100% v47` Compatible, `99/99` Tests, `0` Warnings, `0` `unsafe`)**:
+  - **Physics & Aiming Fix for `Rune::Warp` (`src/sim/spells.rs`, `src/sim/entities.rs`, `src/rl/league.rs`)**: `Self -> Warp` now teleports toward the mage's 2D cursor `(aim_x, aim_y)` with upward-biased spiral clearance in `find_safe_blink_pos` (escaping pits, corners, and thin walls). Senseis verify a safe open-air landing spot (no solid terrain, `Lava`/`Acid`, or abyss below), wait until the cursor travels `>= 90 px` before pressing `CAST`, and enforce a `1.2s` Warp CD (`2.5s` lockout + fallback if displacement `< 40 px`) — eliminating the "5× `Warp` on the spot" loop (`0/19` zero-displacement Warps in diagnostics, avg `213–272 px`).
+  - **Stronger `T6–T10` Combat AI (`src/rl/league.rs`)**: Fixed CD-blocked buffer deadlocks, added priority anti-`Zone` (`Dispel`/`Warp`/`Shield`), instant aim for `Zone`/`Beam`, mana-gated `T6–T10` burst combos, proactive `Shield`/`Heal`, and safe windows for `14–16R` ults — lifting Sensei average damage in `--eval` from `103.3 → 127.7` (`+23.6%`) and `T9` Sensei wins from `0/5 → 1/5` (`99/99` tests passing in `2.36 s`).
+  - **Documentation & Quickstart Sync (`AGENTS.md`, `README.md`)**: Updated all `T1–T10` / `50-Match Gauntlet (SenseiWR_50)` references and restored exact historical `v46` / `87` / `400` / `418` invariants in `v3.7.0–v3.7.4` sections.
 
 - **v3.8.2 Physical Counters (`Water`/`Lava`/`Acid`/`TerrainChunk`/`Zone`), 84/84-Rune Sensei Spellbook & Aggressive 16-Rune `T10 Sovereign` (`100% v47` Compatible, `98/98` Tests, `0` Warnings, `0` `unsafe`)**:
   - **Physical Threat Counters in Engine (`src/sim/fields.rs`, `src/sim/mod.rs`, `src/sim/spells.rs`)**: Fair physics counters shared by NN agents, Senseis, and players — `Ice`/`FrostSpike` freezes `Water` into solid `Material::Ice` (breaking `Lightning` conduction), `Fire`/`Supernova` evaporates `Water` & dries `Wet`, `Water`/`Ice` quenches `Lava` into `Material::Stone`, `Water` neutralizes `Acid` into `Steam`, `ForcePush`/`Wind`/`Reflect` deflects flying enemy `TerrainChunk`s back with `owner` flip while `Shatter`/`Pulverize`/`WorldSlash`/`Devour` destroys them mid-air (plus single-hit `step_boulders` momentum separation), and `Dispel`/`Devour`/`BlackHole`/`WorldSlash` destroys or drains enemy `Zone`s, `RuneTrap`s, `Obelisk`s, and `Golem`s.
@@ -36,7 +41,7 @@
   - **16-Rune Spell Mana Economy Audit (`src/runes/mod.rs`)**: Deep trigger-segment scaling (`seg 0–1: 1.00×`, `seg 2: 0.78×`, `seg 3: 0.65×`, `seg 4+: 0.55×`) keeps 2–4 rune spam casts untouched while ensuring 16-rune light/Sacrifice spells fit on base `100 MP` (`<= 95 MP` mask cap) and heavy 16-rune Mythic + `Beam` combos pass `valid_rune_mask` and cast reliably under `ManaFont` Overcharge (`160–185 MP`).
 
 - **v3.7.0 84-Rune Mythic Expansion, Upgraded Entity Vision (`v46`) & Seamless `--migrate-v45` (`83/83` Tests, `0` Warnings, `0` `unsafe`)**:
-  - **15 Physical Mythic Runes (`69 → 84` Total, `RUNE_VOCAB_SIZE = 85`, `RUNE_ACTION_COUNT = 88` (`87 = POP`))**:
+  - **15 Physical Mythic Runes (`69 → 84` Total, `RUNE_VOCAB_SIZE = 85`, `RUNE_ACTION_COUNT = 87`)**:
     - *Delivery (`+1 → 14`) & Modifier (`+1 → 15`)*: `Obelisk` (destructible 65 HP turret auto-firing segment effects every 1.0s), `AstralEcho` (ghostly afterimage replaying the segment after 1.1s with recursion lock).
     - *Elemental & Force (`+3 → 18`)*: `BlackHole` (devours terrain, `TerrainChunk`s, fluids & enemy projectiles to scale Supernova detonation), `Maelstrom` (mobile tornado dynamically mutating into Fire/Storm/Acid tornadoes), `WorldSlash` (0.35s telegraphed 420 px dimensional rift carving solid terrain & triggering `Structural Collapse`).
     - *Arcane & Sustain (`+7 → 21`)*: `Portal` (bidirectional momentum-preserving portal pair with 0.25s anti-pingpong CD), `Rewind` (150-tick zero-alloc ring buffer restoring 65% lost HP on Self or recalling enemies 2.0s back), `Mimic` (replays last enemy spell at -35% mana, masked until enemy casts), `SpiritWalk` (1.8s ethereal phase through solid terrain + exit shockwave/crater), `Domain` (340 px physics-warping field with Wind/Ice/Fire/Lightning/Arcane modes), `Devour` (110° arcane vortex absorbing threats into MP/HP + counter-pulse), `ChronoHaste` (1.55× speed, 2.0× CD & 2× faster rune weaving).
@@ -120,8 +125,8 @@ cargo run --release
 ./train.sh                           # Continuous training until Ctrl+C (auto-saves cleanly)
 ./train.sh --minutes 15              # Train for 15 minutes wall-clock (Sensei auto-ladder)
 ./train.sh --fresh --minutes 10      # Fresh 4-agent session with T2+T3 Sensei BC warmup
-./train.sh --sensei 3 --minutes 10   # Train against fixed Sensei Tier 3 (Master)
-./train.sh --eval                    # Run 40-Match Gauntlet Eval Suite (T1–T4) on latest/best model
+./train.sh --sensei 10 --minutes 10  # Train against fixed Sensei Tier 1–10 (--sensei <auto|1..10>)
+./train.sh --eval                    # Run 50-Match Gauntlet Eval Suite (T1–T10, SenseiWR_50) on latest/best model
 
 # Direct CLI examples
 cargo run --release -- --train --fresh --minutes 10 --sensei auto --save pro_v3
@@ -130,7 +135,7 @@ cargo run --release -- --eval pro_v3
 ./target/release/runeforge --migrate-v45 models/autosave_latest.rfv2 models/legend_v370_migrated.rfv2
 ./target/release/runeforge --migrate-v44 models/legend_v341_82d.rfv2 models/legend_v350_migrated.rfv2
 
-# Run all 83 unit, Golden-Trace & GPU WGSL validation tests
+# Run all 99 unit, Golden-Trace & GPU WGSL validation tests
 RUSTFLAGS="-C target-cpu=native" cargo test --release
 
 # Build with native AVX2/FMA/AVX-512 optimizations & run benchmarks

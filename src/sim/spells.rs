@@ -2,7 +2,7 @@ use crate::sim::ArenaMode;
 use crate::runes::{
     detect_spell_fusion, CompiledSpell, Rune, SpellSegment, WeaveType,
 };
-use crate::sim::entities::{GravityWell, TerrainChunk, BORDER_MARGIN, MAGE_RADIUS};
+use crate::sim::entities::{GravityWell, TerrainChunk, BORDER_MARGIN, CURSOR_MAX_RADIUS, MAGE_RADIUS};
 use crate::sim::fields::{ElementalFields, FIELD_W};
 use crate::sim::fields::ParticleKind;
 use crate::sim::terrain::{Material, CELL_SIZE, WORLD_H, WORLD_W};
@@ -3295,11 +3295,22 @@ x,
                 Rune::Warp => {
                     if let Some(m) = self.mages.get(owner) {
                         let (ox, oy, ax, ay) = (m.x, m.y, m.aim_x, m.aim_y);
-                        let (target_x, target_y) = if seg.delivery == Some(Rune::SelfCast) {
+                        let (raw_tx, raw_ty) = if seg.delivery == Some(Rune::SelfCast) || seg.delivery.is_none() {
                             (ax, ay)
                         } else {
                             (x, y)
                         };
+                        let safe_max_y = self.safe_mage_max_y();
+                        let mut ddx = raw_tx - ox;
+                        let mut ddy = raw_ty - oy;
+                        let rdist = (ddx * ddx + ddy * ddy).sqrt();
+                        if rdist > CURSOR_MAX_RADIUS {
+                            let s = CURSOR_MAX_RADIUS / rdist;
+                            ddx *= s;
+                            ddy *= s;
+                        }
+                        let target_x = (ox + ddx).clamp(BORDER_MARGIN, WORLD_W - BORDER_MARGIN);
+                        let target_y = (oy + ddy).clamp(BORDER_MARGIN, safe_max_y);
                         let (bx, by) = self.find_safe_blink_pos(ox, oy, target_x, target_y);
                         self.mandalas.push(MandalaEvent {
                             x: ox, y: oy, radius: 28.0,
@@ -3326,12 +3337,17 @@ x,
                             x: bx, y: by, radius: 52.0, color: [0.35, 0.92, 1.0], life: 0.36, max_life: 0.36,
                         });
                         self.push_popup(bx, by - 42.0, "WARP!", [0.76, 0.52, 1.0], 1.15);
-                        let safe_max_y = self.safe_mage_max_y();
                         if let Some(m_mut) = self.mages.get_mut(owner) {
                             m_mut.x = bx.clamp(BORDER_MARGIN, WORLD_W - BORDER_MARGIN);
                             m_mut.y = by.clamp(BORDER_MARGIN, safe_max_y);
                             m_mut.vy = m_mut.vy.min(0.0);
                             m_mut.statuses.dodge_timer = m_mut.statuses.dodge_timer.max(0.15);
+                            let warp_dist = ((m_mut.x - ox).powi(2) + (m_mut.y - oy).powi(2)).sqrt();
+                            m_mut.last_warp_time = self.time;
+                            m_mut.last_warp_dist = warp_dist;
+                            if warp_dist >= 24.0 {
+                                m_mut.stuck_timer = 0.0;
+                            }
                         }
                     }
                 }
@@ -4861,31 +4877,120 @@ x,
         hit_defense
     }
 
-    /// Ray-steps from (ox, oy) to (tx, ty) and returns the last clear air position before any solid wall.
+    /// Finds a safe open-air teleport destination from (ox, oy) toward (tx, ty) (v3.8.3):
+    /// 1. Ray-steps from (ox, oy) to (tx, ty) ignoring immediate floor/wall graze in the first 16px.
+    ///    If ray-stepping advances >= 24px into clear air, returns the furthest clear point before any wall.
+    /// 2. If blocked immediately (pit, corner, overhang, or thin wall right in front of the mage), checks
+    ///    (tx, ty) directly to blink out of pits / through thin walls, then performs an upward-biased
+    ///    spiral search around (tx, ty) and finally an upward escape spiral from (ox, oy) with full mage AABB clearance.
     pub fn find_safe_blink_pos(&self, ox: f32, oy: f32, tx: f32, ty: f32) -> (f32, f32) {
         let max_y = self.safe_mage_max_y();
         let ox_c = ox.clamp(BORDER_MARGIN, WORLD_W - BORDER_MARGIN);
         let oy_c = oy.clamp(BORDER_MARGIN, max_y);
-        let tx = tx.clamp(BORDER_MARGIN, WORLD_W - BORDER_MARGIN);
-        let ty = ty.clamp(BORDER_MARGIN, max_y);
+        let mut dx = tx - ox_c;
+        let mut dy = ty - oy_c;
+        let raw_dist = (dx * dx + dy * dy).sqrt();
+        if raw_dist > CURSOR_MAX_RADIUS {
+            let sc = CURSOR_MAX_RADIUS / raw_dist;
+            dx *= sc;
+            dy *= sc;
+        }
+        let tx = (ox_c + dx).clamp(BORDER_MARGIN, WORLD_W - BORDER_MARGIN);
+        let ty = (oy_c + dy).clamp(BORDER_MARGIN, max_y);
         let dx = tx - ox_c;
         let dy = ty - oy_c;
         let dist = (dx * dx + dy * dy).sqrt();
         if dist < 1.0 {
             return (ox_c, oy_c);
         }
+
+        let ray_half = MAGE_RADIUS * 0.78;
+        let safe_half = MAGE_RADIUS * 0.85;
         let steps = (dist / 8.0).ceil() as usize;
         let mut last_ok = (ox_c, oy_c);
+        let mut hit_wall_early = false;
         for s in 1..=steps {
             let t = s as f32 / steps as f32;
             let px = (ox_c + dx * t).clamp(BORDER_MARGIN, WORLD_W - BORDER_MARGIN);
             let py = (oy_c + dy * t).clamp(BORDER_MARGIN, max_y);
-            if self.terrain.is_aabb_clear(px, py, MAGE_RADIUS * 0.75, MAGE_RADIUS * 0.75) {
+            if self.terrain.is_aabb_clear(px, py, ray_half, ray_half) {
                 last_ok = (px, py);
+            } else if (s as f32) * 8.0 <= 16.0 {
+                // Allow escaping immediate floor/corner graze at origin
+                continue;
             } else {
+                hit_wall_early = true;
                 break;
             }
         }
+        let ray_moved = ((last_ok.0 - ox_c).powi(2) + (last_ok.1 - oy_c).powi(2)).sqrt();
+        if ray_moved >= 24.0 && self.terrain.is_aabb_clear(last_ok.0, last_ok.1, ray_half, ray_half) {
+            return last_ok;
+        }
+
+        // Blocked immediately (trapped in pit, corner, overhang, or thin wall right in front):
+        // 1) If target (tx, ty) itself is clear open air, blink straight there!
+        if dist >= 24.0 && self.terrain.is_aabb_clear(tx, ty, safe_half, safe_half) {
+            return (tx, ty);
+        }
+
+        // 2) Spiral search around (tx, ty) prioritizing upward clearance & proximity to target
+        let mut best: Option<(f32, f32, f32)> = None; // (score, x, y)
+        let dir_x = dx / dist;
+        let dir_y = dy / dist;
+        for &r in &[18.0_f32, 36.0, 56.0, 80.0, 110.0, 145.0, 185.0, 230.0] {
+            for k in 0..16 {
+                let ang = -std::f32::consts::FRAC_PI_2 + (k as f32) * (std::f32::consts::TAU / 16.0);
+                let cx = (tx + ang.cos() * r).clamp(BORDER_MARGIN, WORLD_W - BORDER_MARGIN);
+                let cy = (ty + ang.sin() * r).clamp(BORDER_MARGIN, max_y);
+                let d_orig = ((cx - ox_c).powi(2) + (cy - oy_c).powi(2)).sqrt();
+                if d_orig < 24.0 || d_orig > CURSOR_MAX_RADIUS {
+                    continue;
+                }
+                if self.terrain.is_aabb_clear(cx, cy, safe_half, safe_half) {
+                    // Lower score is better: close to target, strongly prefer upward (cy <= ty)
+                    let up_bias = if cy <= ty { 0.0 } else { (cy - ty) * 0.65 };
+                    let score = r + up_bias;
+                    if best.map_or(true, |(bs, _, _)| score < bs) {
+                        best = Some((score, cx, cy));
+                    }
+                }
+            }
+            if let Some((_, bx, by)) = best {
+                return (bx, by);
+            }
+        }
+
+        // 3) Upward escape spiral from (ox_c, oy_c) biased toward (tx, ty) so a trapped mage never fizzles in place
+        let _ = hit_wall_early;
+        for &r in &[48.0_f32, 80.0, 120.0, 165.0, 215.0, 270.0] {
+            let mut esc_best: Option<(f32, f32, f32)> = None;
+            for k in 0..16 {
+                let ang = -std::f32::consts::FRAC_PI_2 + (k as f32) * (std::f32::consts::TAU / 16.0);
+                let ux = ang.cos();
+                let uy = ang.sin();
+                if uy > 0.25 {
+                    continue; // prefer upward / lateral escape out of pits
+                }
+                let cx = (ox_c + ux * r).clamp(BORDER_MARGIN, WORLD_W - BORDER_MARGIN);
+                let cy = (oy_c + uy * r).clamp(BORDER_MARGIN, max_y);
+                let d_orig = ((cx - ox_c).powi(2) + (cy - oy_c).powi(2)).sqrt();
+                if d_orig < 24.0 {
+                    continue;
+                }
+                if self.terrain.is_aabb_clear(cx, cy, safe_half, safe_half) {
+                    let align = ux * dir_x + uy * dir_y;
+                    let score = r - align * 45.0 + uy * 25.0;
+                    if esc_best.map_or(true, |(bs, _, _)| score < bs) {
+                        esc_best = Some((score, cx, cy));
+                    }
+                }
+            }
+            if let Some((_, bx, by)) = esc_best {
+                return (bx, by);
+            }
+        }
+
         last_ok
     }
 

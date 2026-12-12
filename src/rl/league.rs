@@ -4776,6 +4776,263 @@ impl LeagueManager {
     }
 }
 
+
+/// Result of a deterministic 42-match 1v1 head-to-head sparring arena between two policies
+/// (7 biomes x 6 matches: 3 Left + 3 Right per biome, seed=42, ACTION_REPEAT=4, act_eval).
+#[derive(Debug, Clone)]
+pub struct ArenaReport {
+    pub name_a: String,
+    pub name_b: String,
+    pub matches: usize,
+    pub a_wins: usize,
+    pub b_wins: usize,
+    pub a_left_wins: usize,
+    pub a_right_wins: usize,
+    pub a_wr: f32,
+    pub a_left_wr: f32,
+    pub a_right_wr: f32,
+    pub mean_dmg_a: f32,
+    pub mean_dmg_b: f32,
+    pub avg_spell_len_a: f32,
+    pub avg_spell_len_b: f32,
+    pub active_runes_a: usize,
+    pub active_runes_b: usize,
+    pub biome_a_wins: [usize; 7],
+}
+
+impl ArenaReport {
+    pub fn print_report(&self, elapsed_secs: f64) {
+        println!(
+            "\n=== RuneForge 42-Match 1v1 Arena: {} vs {} ({:.2}s) ===",
+            self.name_a, self.name_b, elapsed_secs
+        );
+        println!(
+            "  A_WR% (L/R)      : {:.1}% ({}/{}) | Left {:.1}% ({}/21) | Right {:.1}% ({}/21)",
+            self.a_wr * 100.0,
+            self.a_wins,
+            self.matches,
+            self.a_left_wr * 100.0,
+            self.a_left_wins,
+            self.a_right_wr * 100.0,
+            self.a_right_wins
+        );
+        println!(
+            "  Mean Dmg A/B     : {:.1} / {:.1}",
+            self.mean_dmg_a, self.mean_dmg_b
+        );
+        println!(
+            "  AvgSpellLen A/B  : {:.2} / {:.2}",
+            self.avg_spell_len_a, self.avg_spell_len_b
+        );
+        println!(
+            "  ActiveRunes A/B  : {}/{} / {}/{}",
+            self.active_runes_a,
+            Rune::COUNT,
+            self.active_runes_b,
+            Rune::COUNT
+        );
+        println!(
+            "  By Biome (A/6)   : Spire {} | Magma {} | Temple {} | Sky {} | Vault {} | Glacier {} | Sanctum {}",
+            self.biome_a_wins[0],
+            self.biome_a_wins[1],
+            self.biome_a_wins[2],
+            self.biome_a_wins[3],
+            self.biome_a_wins[4],
+            self.biome_a_wins[5],
+            self.biome_a_wins[6],
+        );
+    }
+}
+
+/// Trait abstracting deterministic evaluation-time inference (`act_eval`) for `--arena` sparring,
+/// allowing seamless cross-version duels (e.g. v49 vs legacy v48 checkpoints).
+pub trait ArenaEvalPolicy: Sync {
+    fn arena_act_eval<R: Rng>(
+        &self,
+        obs: &SpatialObservation,
+        h_prev: &[f32; GRU_DIM_V2],
+        mask: &LiveActionMask,
+        rng: &mut R,
+    ) -> (SingleHandAction, [f32; GRU_DIM_V2]);
+}
+
+impl ArenaEvalPolicy for SpatialGRUActorCritic {
+    fn arena_act_eval<R: Rng>(
+        &self,
+        obs: &SpatialObservation,
+        h_prev: &[f32; GRU_DIM_V2],
+        mask: &LiveActionMask,
+        rng: &mut R,
+    ) -> (SingleHandAction, [f32; GRU_DIM_V2]) {
+        self.act_eval(obs, h_prev, mask, rng)
+    }
+}
+
+/// Runs 42 deterministic 1v1 matches (7 biomes x 6 matches: 3 Left + 3 Right for A, seed=42).
+pub fn evaluate_arena_1v1<A: ArenaEvalPolicy, B: ArenaEvalPolicy>(
+    policy_a: &A,
+    name_a: &str,
+    policy_b: &B,
+    name_b: &str,
+    max_runes: usize,
+) -> ArenaReport {
+    let mut tasks: Vec<(usize, usize, Biome, bool)> = Vec::with_capacity(42);
+    for (bi, &biome) in Biome::ALL.iter().enumerate() {
+        for m in 0..6 {
+            let idx = bi * 6 + m;
+            tasks.push((idx, bi, biome, m >= 3));
+        }
+    }
+
+    struct ArenaMatchRes {
+        bi: usize,
+        a_right: bool,
+        a_won: bool,
+        dmg_a: f32,
+        dmg_b: f32,
+        sl_a: u64,
+        sc_a: u64,
+        sl_b: u64,
+        sc_b: u64,
+        ru_a: [u32; Rune::COUNT],
+        ru_b: [u32; Rune::COUNT],
+    }
+
+    let results: Vec<ArenaMatchRes> = tasks
+        .into_par_iter()
+        .map(|(idx, bi, biome, a_right)| {
+            let pair_idx = bi * 3 + (idx % 3);
+            let seed = 42_u64.wrapping_add((pair_idx as u64).wrapping_mul(7919));
+            let mut sim = SimState::new(seed, ArenaMode::Duel1v1, biome);
+            sim.max_live_buffer_len = max_runes;
+            if a_right {
+                LeagueManager::swap_spawn_sides(&mut sim);
+            }
+            let mut rng_a = Xoshiro256PlusPlus::seed_from_u64(seed ^ if a_right { 0xB0B_5EED } else { 0xA11CE_5EED });
+            let mut rng_b = Xoshiro256PlusPlus::seed_from_u64(seed ^ if a_right { 0xA11CE_5EED } else { 0xB0B_5EED });
+            let mut h_a = [0.0_f32; GRU_DIM_V2];
+            let mut h_b = [0.0_f32; GRU_DIM_V2];
+            let mut obs_a = SpatialObservation::default();
+            let mut obs_b = SpatialObservation::default();
+            let mut inputs = [MageInput::default(); 2];
+            let mut ru_a = [0u32; Rune::COUNT];
+            let mut ru_b = [0u32; Rune::COUNT];
+            let (mut sl_a, mut sc_a, mut sl_b, mut sc_b) = (0u64, 0u64, 0u64, 0u64);
+
+            for tick in 0..1500 {
+                if sim.round_over {
+                    break;
+                }
+                if tick % ACTION_REPEAT == 0 {
+                    build_spatial_observation_into(&sim, 0, false, 0, 0, &mut obs_a);
+                    let mask_a = compute_live_action_mask(&sim, 0);
+                    let (act_a, h_an) = policy_a.arena_act_eval(&obs_a, &h_a, &mask_a, &mut rng_a);
+                    h_a = h_an;
+                    if act_a.rune_act == 1 && mask_a.rune[1] {
+                        let buf = &sim.mages[0].rune_buf.runes;
+                        sl_a += buf.len() as u64;
+                        sc_a += 1;
+                        for &r in buf {
+                            ru_a[r as usize] += 1;
+                        }
+                    }
+                    inputs[0] = act_a.to_mage_input(sim.mages[0].x, sim.mages[0].y);
+
+                    build_spatial_observation_into(&sim, 1, false, 0, 0, &mut obs_b);
+                    let mask_b = compute_live_action_mask(&sim, 1);
+                    let (act_b, h_bn) = policy_b.arena_act_eval(&obs_b, &h_b, &mask_b, &mut rng_b);
+                    h_b = h_bn;
+                    if act_b.rune_act == 1 && mask_b.rune[1] {
+                        let buf = &sim.mages[1].rune_buf.runes;
+                        sl_b += buf.len() as u64;
+                        sc_b += 1;
+                        for &r in buf {
+                            ru_b[r as usize] += 1;
+                        }
+                    }
+                    inputs[1] = act_b.to_mage_input(sim.mages[1].x, sim.mages[1].y);
+                } else {
+                    for s in 0..2 {
+                        inputs[s].rune_action = 0;
+                        inputs[s].jump = false;
+                    }
+                }
+                sim.step_with_inputs(&inputs);
+            }
+
+            let a_won = if let Some(wt) = sim.winner_team {
+                wt == sim.mages[0].team
+            } else {
+                sim.mages[0].hp > sim.mages[1].hp + 1.0
+                    || ((sim.mages[0].hp - sim.mages[1].hp).abs() <= 1.0
+                        && sim.mages[0].damage_dealt > sim.mages[1].damage_dealt)
+            };
+
+            ArenaMatchRes {
+                bi,
+                a_right,
+                a_won,
+                dmg_a: sim.mages[0].damage_dealt,
+                dmg_b: sim.mages[1].damage_dealt,
+                sl_a,
+                sc_a,
+                sl_b,
+                sc_b,
+                ru_a,
+                ru_b,
+            }
+        })
+        .collect();
+
+    let (mut a_l, mut a_r) = (0usize, 0usize);
+    let mut biome_a_wins = [0usize; 7];
+    let (mut dmg_a, mut dmg_b) = (0.0_f32, 0.0_f32);
+    let (mut sl_a, mut sc_a, mut sl_b, mut sc_b) = (0u64, 0u64, 0u64, 0u64);
+    let mut ru_a = [0u32; Rune::COUNT];
+    let mut ru_b = [0u32; Rune::COUNT];
+    for r in results {
+        if r.a_won {
+            biome_a_wins[r.bi] += 1;
+            if r.a_right { a_r += 1; } else { a_l += 1; }
+        }
+        dmg_a += r.dmg_a;
+        dmg_b += r.dmg_b;
+        sl_a += r.sl_a;
+        sc_a += r.sc_a;
+        sl_b += r.sl_b;
+        sc_b += r.sc_b;
+        for k in 0..Rune::COUNT {
+            ru_a[k] += r.ru_a[k];
+            ru_b[k] += r.ru_b[k];
+        }
+    }
+    let count_active = |counts: &[u32; Rune::COUNT]| -> usize {
+        let tot: u32 = counts.iter().sum();
+        if tot == 0 { return 0; }
+        counts.iter().filter(|&&c| (c as f32 / tot as f32) >= 0.01).count()
+    };
+    let a_wins = a_l + a_r;
+    ArenaReport {
+        name_a: name_a.to_string(),
+        name_b: name_b.to_string(),
+        matches: 42,
+        a_wins,
+        b_wins: 42 - a_wins,
+        a_left_wins: a_l,
+        a_right_wins: a_r,
+        a_wr: a_wins as f32 / 42.0,
+        a_left_wr: a_l as f32 / 21.0,
+        a_right_wr: a_r as f32 / 21.0,
+        mean_dmg_a: dmg_a / 42.0,
+        mean_dmg_b: dmg_b / 42.0,
+        avg_spell_len_a: if sc_a > 0 { sl_a as f32 / sc_a as f32 } else { 0.0 },
+        avg_spell_len_b: if sc_b > 0 { sl_b as f32 / sc_b as f32 } else { 0.0 },
+        active_runes_a: count_active(&ru_a),
+        active_runes_b: count_active(&ru_b),
+        biome_a_wins,
+    }
+}
+
 #[cfg(test)]
 mod v390_resonance_tests {
     use super::*;

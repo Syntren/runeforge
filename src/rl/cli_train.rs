@@ -164,6 +164,30 @@ pub fn run_cli_eval(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+
+pub fn run_cli_arena(path_a: &Path, path_b: &Path) -> Result<(), String> {
+    let snap_a = crate::rl::checkpoint::load_playable_snapshot(path_a)?;
+    let snap_b = crate::rl::checkpoint::load_playable_snapshot(path_b)?;
+    let label_a = path_a
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&snap_a.name);
+    let label_b = path_b
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&snap_b.name);
+    let t0 = Instant::now();
+    let report = crate::rl::league::evaluate_arena_1v1(
+        &snap_a.policy,
+        label_a,
+        &snap_b.policy,
+        label_b,
+        16,
+    );
+    report.print_report(t0.elapsed().as_secs_f64());
+    Ok(())
+}
+
 pub fn run_cli_training(cfg: CliTrainConfig) -> Result<(), String> {
     let mut league = LeagueManager::new(LEAGUE_SIZE, cfg.seed);
     league.train_mode = cfg.mode;

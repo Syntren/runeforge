@@ -228,3 +228,8 @@ Measured on `research/v3.9-rune-resonance` (`104/104` release unit/golden/WGSL t
   - `--bench --runs 5`: `Arena_Chaos_4M = 76.80 ms` (`52,080 steps/s`), `Elemental_Stress = 134.75 ms` (`22,263 steps/s`), `Parallel_Rollout_Bo3 = 75.99 ms` (`26,319 steps/s`), `PPO_Update_v2 = 284.65 ms`, `grammar_masking = 0.0003 ms/step (0.1%)`.
   - `--eval models/best_champion.rfv2` (`0.76 s`, v47 compatible): `SenseiWR_50 = 80.0%` (`Left 76.0% | Right 84.0%`, `Elo 1709.4`, `Mean Dmg 412.1 / 119.7`).
   - 1-min `--train --fresh --bc-steps 2000 --bc-epochs 3 --minutes 1 --save /tmp/v390_verify.rfv2`: `133` updates (`767,121` env steps), **`38,243 agent_steps/s`** e2e (`12,748 arena_steps/s`), `0` NaN, `600` rounds, `18,992` live casts; GUI smoke test `GUI_EXIT = 124`.
+
+## v4.1.0 Architecture & Training Notes (v49)
+- `CHECKPOINT_VERSION_V2 = 49`, `CHECKPOINT_VERSION_V3 = 49` (Resonance-Aware `StructuredEncoder`: `buf_res_emb` `[4×8]`, `buf_pool_res_emb` `[4×16]`).
+- AlphaStar PFSP opponent sampling in `LeagueManager` (`pfsp_wr_agents`, `pfsp_wr_hof`, `p ∝ (1 - wr)^2`, 15% uniform tail).
+- `--arena <model_a> <model_b>` CLI runs 42 paired-seed 1v1 matches (7 biomes × 3L/3R) with automatic `v48` compatibility for `v4.1.0` vs `v4.0.0` benchmarking.

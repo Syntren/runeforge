@@ -12,7 +12,7 @@ pub use checkpoint::{
     CheckpointMeta, CheckpointPayload, FullLeaguePayload, MigrationReport, SingleModelPayload,
     format_sim_time, format_sim_time_long, CHECKPOINT_VERSION_V21, CHECKPOINT_VERSION_V3,
 };
-pub use cli_train::{run_cli_eval, run_cli_migrate_v44, run_cli_migrate_v45, run_cli_migrate_v46, run_cli_training, CliTrainConfig};
+pub use cli_train::{run_cli_arena, run_cli_eval, run_cli_migrate_v44, run_cli_migrate_v45, run_cli_migrate_v46, run_cli_training, CliTrainConfig};
 pub use league::{
     scan_models_dir, sensei_action, sensei_action_tier, CurriculumOverride, EvalReport, FighterController, HallOfFameEntry, SenseiSetting, SenseiTier, LEAGUE_SIZE, SENSEI_MAX_TIER, TrainStepProfile,
     LeagueAgent, LeagueManager, LiveTournament, ModelSnapshot, TournamentMatch, TrainMetricPoint,
@@ -2467,8 +2467,9 @@ mod tests {
         let mut league = LeagueManager::new(LEAGUE_SIZE, 360);
         league.train_mode = TrainMode::All;
 
-        // First training round initializes 16 persistent arenas across all 5 biomes & all 3 modes
-        league.run_parallel_training_round(16, 120);
+        // First training round initializes 16 persistent arenas across all 7 biomes & all 4 modes
+        // (32 ticks = 8 decision steps so no random mage completes a void-KO round before init_biomes is inspected)
+        league.run_parallel_training_round(16, 32);
         assert_eq!(league.persistent_envs.len(), 16);
 
         let mut init_biomes = [0usize; 7];
@@ -4225,7 +4226,7 @@ mod tests {
 
         let meta = read_checkpoint_meta(&path).expect("meta read must succeed");
         assert_eq!(meta.format_version, CHECKPOINT_VERSION_V3);
-        assert_eq!(meta.format_version, 48);
+        assert_eq!(meta.format_version, CHECKPOINT_VERSION_V2);
 
         let loaded = load_checkpoint_any(&path).expect("reload must succeed");
         match loaded {
@@ -4439,7 +4440,7 @@ mod tests {
         use crate::rl::ppo_v2::CHECKPOINT_VERSION_V2;
         use crate::runes::{compile_spell, Rune, RUNE_ACTION_COUNT, RUNE_ACTION_POP};
 
-        assert_eq!(CHECKPOINT_VERSION_V2, 48);
+        assert_eq!(CHECKPOINT_VERSION_V2, 49);
         assert_eq!(Rune::COUNT, 88);
         assert_eq!(RUNE_ACTION_COUNT, 92);
         assert_eq!(RUNE_ACTION_POP, 91);
@@ -4461,7 +4462,7 @@ mod tests {
             .save_full_league_rfv2("v48_test", "RuneForge v4.0.0 v48 roundtrip", &path)
             .expect("v48 atomic save must succeed");
         let meta = read_checkpoint_meta(&path).expect("v48 metadata read must succeed");
-        assert_eq!(meta.format_version, 48);
+        assert_eq!(meta.format_version, CHECKPOINT_VERSION_V2);
         let loaded = load_checkpoint_any(&path).expect("v48 atomic load must succeed");
         match loaded {
             CheckpointPayload::FullLeague(fl) => {
@@ -4471,4 +4472,57 @@ mod tests {
         }
         let _ = std::fs::remove_file(&path);
     }
+
+    #[test]
+    fn test_v410_pfsp_winrate_matrix_and_hard_opponent_priority() {
+        use rand::SeedableRng;
+        let mut league = LeagueManager::new(LEAGUE_SIZE, 410);
+        // Agent 0 loses repeatedly to Agent 1 and beats Agent 2 and 3
+        for _ in 0..20 {
+            league.pfsp_record_result(0, Some(1), None, false);
+            league.pfsp_record_result(0, Some(2), None, true);
+            league.pfsp_record_result(0, Some(3), None, true);
+        }
+        assert!(league.pfsp_wr_agents[0][1] < 0.15, "WR vs hard opp 1 must drop");
+        assert!(league.pfsp_wr_agents[1][0] > 0.85, "Symmetric WR for opp 1 must rise");
+        assert!(league.pfsp_wr_agents[0][2] > 0.85, "WR vs weak opp 2 must rise");
+
+        let mut rng = rand_xoshiro::Xoshiro256PlusPlus::seed_from_u64(410);
+        let mut counts = [0usize; 4];
+        for _ in 0..2000 {
+            let pick = LeagueManager::pfsp_sample_idx(&league.pfsp_wr_agents[0], Some(0), &mut rng);
+            assert_ne!(pick, 0, "PFSP must exclude self");
+            counts[pick] += 1;
+        }
+        assert!(
+            counts[1] > counts[2] * 5 && counts[1] > counts[3] * 5,
+            "PFSP must strongly prioritize hard opponent 1: counts={counts:?}"
+        );
+        assert!(
+            counts[2] > 40 && counts[3] > 40,
+            "PFSP 15% anti-forgetting tail must keep weak opponents sampled: counts={counts:?}"
+        );
+    }
+
+    #[test]
+    fn test_v410_resonance_aware_buf_encoder_and_gradients() {
+        assert_eq!(CHECKPOINT_VERSION_V2, 49);
+        assert_eq!(CHECKPOINT_VERSION_V3, 49);
+        crate::rl::ppo_v2::debug_verify_finite_diff_gradients()
+            .expect("v4.1.0 Resonance-Aware StructuredEncoder finite-diff gradients must pass");
+    }
+
+    #[test]
+    fn test_v410_arena_42_match_paired_seed_determinism() {
+        use rand::SeedableRng;
+        let mut rng = rand_xoshiro::Xoshiro256PlusPlus::seed_from_u64(4101);
+        let pol = SpatialGRUActorCritic::new(&mut rng);
+        let rep1 = crate::rl::league::evaluate_arena_1v1(&pol, "A", &pol, "B", 8);
+        let rep2 = crate::rl::league::evaluate_arena_1v1(&pol, "A", &pol, "B", 8);
+        assert_eq!(rep1.matches, 42);
+        assert_eq!(rep1.a_wins, rep2.a_wins, "--arena must be 100% deterministic");
+        assert_eq!(rep1.biome_a_wins, rep2.biome_a_wins);
+        assert_eq!(rep1.a_wins + rep1.b_wins, 42);
+    }
+
 }

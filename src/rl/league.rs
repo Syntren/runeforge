@@ -2682,6 +2682,10 @@ pub struct LeagueManager {
     pub last_profile: TrainStepProfile,
     pub persistent_envs: Vec<PersistentTrainEnv>,
     pub persistent_train_mode: TrainMode,
+    /// AlphaStar PFSP EMA winrate matrix: pfsp_wr_agents[agent][opp_agent] in [0, 1]
+    pub pfsp_wr_agents: Vec<Vec<f32>>,
+    /// AlphaStar PFSP EMA winrate matrix vs Hall of Fame: pfsp_wr_hof[agent][hof_idx] in [0, 1]
+    pub pfsp_wr_hof: Vec<Vec<f32>>,
     pub name_gen: UniqueNameGen,
     pub rng: Xoshiro256PlusPlus,
 }
@@ -2765,6 +2769,8 @@ impl LeagueManager {
             last_profile: TrainStepProfile::default(),
             persistent_envs: Vec::new(),
             persistent_train_mode: TrainMode::All,
+            pfsp_wr_agents: vec![vec![0.5_f32; pop]; pop],
+            pfsp_wr_hof: vec![Vec::new(); pop],
             name_gen,
             rng,
         }
@@ -3833,6 +3839,109 @@ impl LeagueManager {
         }
     }
 
+    /// AlphaStar PFSP opponent sampler: 15% uniform anti-forgetting tail,
+    /// 85% hard-opponent squared loss priority `p(i) ∝ (1 - wr_i)^2`.
+    pub fn pfsp_sample_idx(
+        wrs: &[f32],
+        exclude: Option<usize>,
+        rng: &mut Xoshiro256PlusPlus,
+    ) -> usize {
+        let n = wrs.len();
+        if n == 0 {
+            return 0;
+        }
+        let mut eligible_cnt = 0usize;
+        for i in 0..n {
+            if Some(i) != exclude {
+                eligible_cnt += 1;
+            }
+        }
+        if eligible_cnt == 0 {
+            return 0;
+        }
+        // 15% uniform anti-forgetting tail across all eligible opponents
+        if rng.gen_bool(0.15) {
+            let pick = rng.gen_range(0..eligible_cnt);
+            let mut seen = 0usize;
+            for i in 0..n {
+                if Some(i) != exclude {
+                    if seen == pick {
+                        return i;
+                    }
+                    seen += 1;
+                }
+            }
+        }
+        let mut total_w = 0.0_f32;
+        for (i, &wr) in wrs.iter().enumerate() {
+            if Some(i) != exclude {
+                let d = 1.0 - wr.clamp(0.05, 0.95);
+                total_w += d * d;
+            }
+        }
+        if total_w <= 1e-8 {
+            return (0..n).find(|&i| Some(i) != exclude).unwrap_or(0);
+        }
+        let mut r = rng.gen::<f32>() * total_w;
+        let mut last = 0usize;
+        for (i, &wr) in wrs.iter().enumerate() {
+            if Some(i) != exclude {
+                last = i;
+                let d = 1.0 - wr.clamp(0.05, 0.95);
+                r -= d * d;
+                if r <= 0.0 {
+                    return i;
+                }
+            }
+        }
+        last
+    }
+
+    fn pfsp_pick_fighter_ids(
+        pop: usize,
+        pfsp_agents: &[Vec<f32>],
+        rng: &mut Xoshiro256PlusPlus,
+    ) -> [usize; 4] {
+        let a0 = rng.gen_range(0..pop);
+        let a1 = if a0 < pfsp_agents.len() && pfsp_agents[a0].len() == pop {
+            Self::pfsp_sample_idx(&pfsp_agents[a0], Some(a0), rng)
+        } else {
+            (a0 + 1) % pop
+        };
+        let mut rest: Vec<usize> = (0..pop).filter(|&i| i != a0 && i != a1).collect();
+        for i in (1..rest.len()).rev() {
+            let j = rng.gen_range(0..=i);
+            rest.swap(i, j);
+        }
+        let a2 = rest.first().copied().unwrap_or(a0);
+        let a3 = rest.get(1).copied().unwrap_or(a1);
+        [a0, a1, a2, a3]
+    }
+
+    pub fn pfsp_record_result(
+        &mut self,
+        a_id: usize,
+        opp_agent: Option<usize>,
+        opp_hof: Option<usize>,
+        a_won: bool,
+    ) {
+        const ALPHA: f32 = 0.15;
+        let s = if a_won { 1.0_f32 } else { 0.0_f32 };
+        if let Some(b_id) = opp_agent {
+            if a_id < self.pfsp_wr_agents.len() && b_id < self.pfsp_wr_agents[a_id].len() {
+                self.pfsp_wr_agents[a_id][b_id] = (1.0 - ALPHA) * self.pfsp_wr_agents[a_id][b_id] + ALPHA * s;
+            }
+            if b_id < self.pfsp_wr_agents.len() && a_id < self.pfsp_wr_agents[b_id].len() {
+                self.pfsp_wr_agents[b_id][a_id] = (1.0 - ALPHA) * self.pfsp_wr_agents[b_id][a_id] + ALPHA * (1.0 - s);
+            }
+        } else if let Some(hi) = opp_hof {
+            if a_id < self.pfsp_wr_hof.len() && hi < self.pfsp_wr_hof[a_id].len() {
+                self.pfsp_wr_hof[a_id][hi] = (1.0 - ALPHA) * self.pfsp_wr_hof[a_id][hi] + ALPHA * s;
+            }
+        }
+    }
+
+    #[allow(dead_code)]
     fn shuffle_fighter_ids(pop: usize, rng: &mut Xoshiro256PlusPlus) -> [usize; 4] {
         let mut perm: Vec<usize> = (0..pop).collect();
         for i in (1..perm.len()).rev() {
@@ -3859,6 +3968,18 @@ impl LeagueManager {
             .filter_map(|e| e.policy.as_ref().map(|p| (e.elo, p.clone())))
             .collect();
         let has_hof = !hof_policies.is_empty();
+        if self.pfsp_wr_agents.len() != pop {
+            self.pfsp_wr_agents = vec![vec![0.5_f32; pop]; pop];
+        }
+        if self.pfsp_wr_hof.len() != pop {
+            self.pfsp_wr_hof = vec![vec![0.5_f32; hof_policies.len()]; pop];
+        } else {
+            for row in &mut self.pfsp_wr_hof {
+                row.resize(hof_policies.len(), 0.5_f32);
+            }
+        }
+        let pfsp_agents_snap = self.pfsp_wr_agents.clone();
+        let pfsp_hof_snap = self.pfsp_wr_hof.clone();
 
         // Initialize persistent training arenas once per session/mode; across updates they continue seamlessly!
         if self.persistent_envs.len() != num_arenas || self.persistent_train_mode != tmode {
@@ -3869,9 +3990,9 @@ impl LeagueManager {
             for a in 0..num_arenas {
                 let seed: u64 = self.rng.gen();
                 let mut local_rng = Xoshiro256PlusPlus::seed_from_u64(seed ^ 0x9E37_79B9);
-                let ids = Self::shuffle_fighter_ids(pop, &mut local_rng);
+                let ids = Self::pfsp_pick_fighter_ids(pop, &pfsp_agents_snap, &mut local_rng);
                 let biome = Biome::ALL[a % Biome::ALL.len()];
-                let (mode, opp) = Self::pick_opp_pool(
+                let (mode, mut opp) = Self::pick_opp_pool(
                     tmode,
                     a,
                     has_hof,
@@ -3880,6 +4001,10 @@ impl LeagueManager {
                     sensei_tier,
                     &mut local_rng,
                 );
+                if matches!(opp, OppPool::HallOfFame(_)) && has_hof {
+                    let hi = Self::pfsp_sample_idx(&pfsp_hof_snap[ids[0]], None, &mut local_rng);
+                    opp = OppPool::HallOfFame(hi);
+                }
                 let mut sim = SimState::new(seed, mode, biome);
                 sim.time_of_day = ALL_TIMES[a % ALL_TIMES.len()];
                 sim.weather = ALL_WEATHERS[(a / 2) % ALL_WEATHERS.len()];
@@ -3934,7 +4059,7 @@ impl LeagueManager {
             sampled: [Option<SampledStepV2>; 4],
             was_alive: [bool; 4],
             is_live_pol: [bool; 4],
-            elo_events: Vec<(usize, Option<usize>, f32, bool, f32, f32)>,
+            elo_events: Vec<(usize, Option<usize>, Option<usize>, f32, bool, f32, f32)>,
             weave_counts: [u32; 6],
             rune_usage: [u32; Rune::COUNT],
             spell_len_sum: u64,
@@ -3994,7 +4119,7 @@ impl LeagueManager {
             opp: OppPool,
             ids: [usize; 4],
             transitions: Vec<(usize, TransitionV2)>,
-            elo_events: Vec<(usize, Option<usize>, f32, bool, f32, f32)>,
+            elo_events: Vec<(usize, Option<usize>, Option<usize>, f32, bool, f32, f32)>,
             weave_counts: [u32; 6],
             rune_usage: [u32; Rune::COUNT],
             spell_len_sum: u64,
@@ -4381,13 +4506,13 @@ impl LeagueManager {
                                             st.sensei_wins += 1;
                                         }
                                     }
-                                    st.elo_events.push((env.ids[0], None, tier.ref_elo(), team0_won, handicap, k_fac));
+                                    st.elo_events.push((env.ids[0], None, None, tier.ref_elo(), team0_won, handicap, k_fac));
                                 }
                                 OppPool::HallOfFame(hi) => {
-                                    st.elo_events.push((env.ids[0], None, hof_policies[hi].0, team0_won, handicap, k_fac));
+                                    st.elo_events.push((env.ids[0], None, Some(hi), hof_policies[hi].0, team0_won, handicap, k_fac));
                                 }
                                 OppPool::LiveSelfPlay => {
-                                    st.elo_events.push((env.ids[0], Some(env.ids[1]), 0.0, team0_won, handicap, k_fac));
+                                    st.elo_events.push((env.ids[0], Some(env.ids[1]), None, 0.0, team0_won, handicap, k_fac));
                                 }
                             }
                         }
@@ -4406,7 +4531,8 @@ impl LeagueManager {
                         let cur_b = env.sim.biome.index();
                         let next_b = (cur_b + 1 + env.rng.gen_range(0..(Biome::ALL.len() - 1))) % Biome::ALL.len();
                         let next_biome = Biome::ALL[next_b];
-                        let (next_mode, next_opp) = Self::pick_opp_pool(
+                        let next_ids = Self::pfsp_pick_fighter_ids(pop, &pfsp_agents_snap, &mut env.rng);
+                        let (next_mode, mut next_opp) = Self::pick_opp_pool(
                             tmode,
                             arena_idx,
                             has_hof,
@@ -4415,9 +4541,13 @@ impl LeagueManager {
                             sensei_tier,
                             &mut env.rng,
                         );
+                        if matches!(next_opp, OppPool::HallOfFame(_)) && has_hof {
+                            let hi = Self::pfsp_sample_idx(&pfsp_hof_snap[next_ids[0]], None, &mut env.rng);
+                            next_opp = OppPool::HallOfFame(hi);
+                        }
                         env.mode = next_mode;
                         env.opp = next_opp;
-                        env.ids = Self::shuffle_fighter_ids(pop, &mut env.rng);
+                        env.ids = next_ids;
                         env.sim = SimState::new(next_seed, env.mode, next_biome);
                         const ALL_TIMES: [TimeOfDay; 3] = [TimeOfDay::Day, TimeOfDay::Dusk, TimeOfDay::Night];
                         const ALL_WEATHERS: [Weather; 4] = [Weather::Clear, Weather::Rain, Weather::Windstorm, Weather::Ashfall];
@@ -4532,8 +4662,9 @@ impl LeagueManager {
                 self.agents[res.ids[s]].total_weaves += res.mage_weaves[s];
             }
 
-            // Apply all real match Elo updates (Live Self-Play, vs Sensei, vs Hall of Fame!)
-            for (a_id, opt_b, ext_elo, a_won, handicap, k_fac) in res.elo_events {
+            // Apply all real match Elo & PFSP winrate matrix updates (Live Self-Play, vs Sensei, vs Hall of Fame!)
+            for (a_id, opt_b, opt_hof, ext_elo, a_won, handicap, k_fac) in res.elo_events {
+                self.pfsp_record_result(a_id, opt_b, opt_hof, a_won);
                 self.agents[a_id].matches += 1;
                 if a_won {
                     self.agents[a_id].wins += 1;
@@ -4752,8 +4883,16 @@ impl LeagueManager {
             grimoire: best.grimoire.clone(),
             policy: Some(best.policy.clone()),
         });
+        for row in &mut self.pfsp_wr_hof {
+            row.push(0.5_f32);
+        }
         if self.hall_of_fame.len() > 24 {
             self.hall_of_fame.remove(0);
+            for row in &mut self.pfsp_wr_hof {
+                if !row.is_empty() {
+                    row.remove(0);
+                }
+            }
         }
 
         // Hyperparameters-ONLY PBT (v2.2.1): NEVER copy neural weights or overwrite agent names!
@@ -4773,6 +4912,263 @@ impl LeagueManager {
             self.agents[weak_id].rl_cfg.lr = (blended_lr * lr_mult).clamp(5e-5, 4.5e-4);
             self.agents[weak_id].rl_cfg.entropy_coef = (blended_ent * ent_mult).clamp(0.004, 0.012);
         }
+    }
+}
+
+
+/// Result of a deterministic 42-match 1v1 head-to-head sparring arena between two policies
+/// (7 biomes x 6 matches: 3 Left + 3 Right per biome, seed=42, ACTION_REPEAT=4, act_eval).
+#[derive(Debug, Clone)]
+pub struct ArenaReport {
+    pub name_a: String,
+    pub name_b: String,
+    pub matches: usize,
+    pub a_wins: usize,
+    pub b_wins: usize,
+    pub a_left_wins: usize,
+    pub a_right_wins: usize,
+    pub a_wr: f32,
+    pub a_left_wr: f32,
+    pub a_right_wr: f32,
+    pub mean_dmg_a: f32,
+    pub mean_dmg_b: f32,
+    pub avg_spell_len_a: f32,
+    pub avg_spell_len_b: f32,
+    pub active_runes_a: usize,
+    pub active_runes_b: usize,
+    pub biome_a_wins: [usize; 7],
+}
+
+impl ArenaReport {
+    pub fn print_report(&self, elapsed_secs: f64) {
+        println!(
+            "\n=== RuneForge 42-Match 1v1 Arena: {} vs {} ({:.2}s) ===",
+            self.name_a, self.name_b, elapsed_secs
+        );
+        println!(
+            "  A_WR% (L/R)      : {:.1}% ({}/{}) | Left {:.1}% ({}/21) | Right {:.1}% ({}/21)",
+            self.a_wr * 100.0,
+            self.a_wins,
+            self.matches,
+            self.a_left_wr * 100.0,
+            self.a_left_wins,
+            self.a_right_wr * 100.0,
+            self.a_right_wins
+        );
+        println!(
+            "  Mean Dmg A/B     : {:.1} / {:.1}",
+            self.mean_dmg_a, self.mean_dmg_b
+        );
+        println!(
+            "  AvgSpellLen A/B  : {:.2} / {:.2}",
+            self.avg_spell_len_a, self.avg_spell_len_b
+        );
+        println!(
+            "  ActiveRunes A/B  : {}/{} / {}/{}",
+            self.active_runes_a,
+            Rune::COUNT,
+            self.active_runes_b,
+            Rune::COUNT
+        );
+        println!(
+            "  By Biome (A/6)   : Spire {} | Magma {} | Temple {} | Sky {} | Vault {} | Glacier {} | Sanctum {}",
+            self.biome_a_wins[0],
+            self.biome_a_wins[1],
+            self.biome_a_wins[2],
+            self.biome_a_wins[3],
+            self.biome_a_wins[4],
+            self.biome_a_wins[5],
+            self.biome_a_wins[6],
+        );
+    }
+}
+
+/// Trait abstracting deterministic evaluation-time inference (`act_eval`) for `--arena` sparring,
+/// allowing seamless cross-version duels (e.g. v49 vs legacy v48 checkpoints).
+pub trait ArenaEvalPolicy: Sync {
+    fn arena_act_eval<R: Rng>(
+        &self,
+        obs: &SpatialObservation,
+        h_prev: &[f32; GRU_DIM_V2],
+        mask: &LiveActionMask,
+        rng: &mut R,
+    ) -> (SingleHandAction, [f32; GRU_DIM_V2]);
+}
+
+impl ArenaEvalPolicy for SpatialGRUActorCritic {
+    fn arena_act_eval<R: Rng>(
+        &self,
+        obs: &SpatialObservation,
+        h_prev: &[f32; GRU_DIM_V2],
+        mask: &LiveActionMask,
+        rng: &mut R,
+    ) -> (SingleHandAction, [f32; GRU_DIM_V2]) {
+        self.act_eval(obs, h_prev, mask, rng)
+    }
+}
+
+/// Runs 42 deterministic 1v1 matches (7 biomes x 6 matches: 3 Left + 3 Right for A, seed=42).
+pub fn evaluate_arena_1v1<A: ArenaEvalPolicy, B: ArenaEvalPolicy>(
+    policy_a: &A,
+    name_a: &str,
+    policy_b: &B,
+    name_b: &str,
+    max_runes: usize,
+) -> ArenaReport {
+    let mut tasks: Vec<(usize, usize, Biome, bool)> = Vec::with_capacity(42);
+    for (bi, &biome) in Biome::ALL.iter().enumerate() {
+        for m in 0..6 {
+            let idx = bi * 6 + m;
+            tasks.push((idx, bi, biome, m >= 3));
+        }
+    }
+
+    struct ArenaMatchRes {
+        bi: usize,
+        a_right: bool,
+        a_won: bool,
+        dmg_a: f32,
+        dmg_b: f32,
+        sl_a: u64,
+        sc_a: u64,
+        sl_b: u64,
+        sc_b: u64,
+        ru_a: [u32; Rune::COUNT],
+        ru_b: [u32; Rune::COUNT],
+    }
+
+    let results: Vec<ArenaMatchRes> = tasks
+        .into_par_iter()
+        .map(|(idx, bi, biome, a_right)| {
+            let pair_idx = bi * 3 + (idx % 3);
+            let seed = 42_u64.wrapping_add((pair_idx as u64).wrapping_mul(7919));
+            let mut sim = SimState::new(seed, ArenaMode::Duel1v1, biome);
+            sim.max_live_buffer_len = max_runes;
+            if a_right {
+                LeagueManager::swap_spawn_sides(&mut sim);
+            }
+            let mut rng_a = Xoshiro256PlusPlus::seed_from_u64(seed ^ if a_right { 0xB0B_5EED } else { 0xA11CE_5EED });
+            let mut rng_b = Xoshiro256PlusPlus::seed_from_u64(seed ^ if a_right { 0xA11CE_5EED } else { 0xB0B_5EED });
+            let mut h_a = [0.0_f32; GRU_DIM_V2];
+            let mut h_b = [0.0_f32; GRU_DIM_V2];
+            let mut obs_a = SpatialObservation::default();
+            let mut obs_b = SpatialObservation::default();
+            let mut inputs = [MageInput::default(); 2];
+            let mut ru_a = [0u32; Rune::COUNT];
+            let mut ru_b = [0u32; Rune::COUNT];
+            let (mut sl_a, mut sc_a, mut sl_b, mut sc_b) = (0u64, 0u64, 0u64, 0u64);
+
+            for tick in 0..1500 {
+                if sim.round_over {
+                    break;
+                }
+                if tick % ACTION_REPEAT == 0 {
+                    build_spatial_observation_into(&sim, 0, false, 0, 0, &mut obs_a);
+                    let mask_a = compute_live_action_mask(&sim, 0);
+                    let (act_a, h_an) = policy_a.arena_act_eval(&obs_a, &h_a, &mask_a, &mut rng_a);
+                    h_a = h_an;
+                    if act_a.rune_act == 1 && mask_a.rune[1] {
+                        let buf = &sim.mages[0].rune_buf.runes;
+                        sl_a += buf.len() as u64;
+                        sc_a += 1;
+                        for &r in buf {
+                            ru_a[r as usize] += 1;
+                        }
+                    }
+                    inputs[0] = act_a.to_mage_input(sim.mages[0].x, sim.mages[0].y);
+
+                    build_spatial_observation_into(&sim, 1, false, 0, 0, &mut obs_b);
+                    let mask_b = compute_live_action_mask(&sim, 1);
+                    let (act_b, h_bn) = policy_b.arena_act_eval(&obs_b, &h_b, &mask_b, &mut rng_b);
+                    h_b = h_bn;
+                    if act_b.rune_act == 1 && mask_b.rune[1] {
+                        let buf = &sim.mages[1].rune_buf.runes;
+                        sl_b += buf.len() as u64;
+                        sc_b += 1;
+                        for &r in buf {
+                            ru_b[r as usize] += 1;
+                        }
+                    }
+                    inputs[1] = act_b.to_mage_input(sim.mages[1].x, sim.mages[1].y);
+                } else {
+                    for s in 0..2 {
+                        inputs[s].rune_action = 0;
+                        inputs[s].jump = false;
+                    }
+                }
+                sim.step_with_inputs(&inputs);
+            }
+
+            let a_won = if let Some(wt) = sim.winner_team {
+                wt == sim.mages[0].team
+            } else {
+                sim.mages[0].hp > sim.mages[1].hp + 1.0
+                    || ((sim.mages[0].hp - sim.mages[1].hp).abs() <= 1.0
+                        && sim.mages[0].damage_dealt > sim.mages[1].damage_dealt)
+            };
+
+            ArenaMatchRes {
+                bi,
+                a_right,
+                a_won,
+                dmg_a: sim.mages[0].damage_dealt,
+                dmg_b: sim.mages[1].damage_dealt,
+                sl_a,
+                sc_a,
+                sl_b,
+                sc_b,
+                ru_a,
+                ru_b,
+            }
+        })
+        .collect();
+
+    let (mut a_l, mut a_r) = (0usize, 0usize);
+    let mut biome_a_wins = [0usize; 7];
+    let (mut dmg_a, mut dmg_b) = (0.0_f32, 0.0_f32);
+    let (mut sl_a, mut sc_a, mut sl_b, mut sc_b) = (0u64, 0u64, 0u64, 0u64);
+    let mut ru_a = [0u32; Rune::COUNT];
+    let mut ru_b = [0u32; Rune::COUNT];
+    for r in results {
+        if r.a_won {
+            biome_a_wins[r.bi] += 1;
+            if r.a_right { a_r += 1; } else { a_l += 1; }
+        }
+        dmg_a += r.dmg_a;
+        dmg_b += r.dmg_b;
+        sl_a += r.sl_a;
+        sc_a += r.sc_a;
+        sl_b += r.sl_b;
+        sc_b += r.sc_b;
+        for k in 0..Rune::COUNT {
+            ru_a[k] += r.ru_a[k];
+            ru_b[k] += r.ru_b[k];
+        }
+    }
+    let count_active = |counts: &[u32; Rune::COUNT]| -> usize {
+        let tot: u32 = counts.iter().sum();
+        if tot == 0 { return 0; }
+        counts.iter().filter(|&&c| (c as f32 / tot as f32) >= 0.01).count()
+    };
+    let a_wins = a_l + a_r;
+    ArenaReport {
+        name_a: name_a.to_string(),
+        name_b: name_b.to_string(),
+        matches: 42,
+        a_wins,
+        b_wins: 42 - a_wins,
+        a_left_wins: a_l,
+        a_right_wins: a_r,
+        a_wr: a_wins as f32 / 42.0,
+        a_left_wr: a_l as f32 / 21.0,
+        a_right_wr: a_r as f32 / 21.0,
+        mean_dmg_a: dmg_a / 42.0,
+        mean_dmg_b: dmg_b / 42.0,
+        avg_spell_len_a: if sc_a > 0 { sl_a as f32 / sc_a as f32 } else { 0.0 },
+        avg_spell_len_b: if sc_b > 0 { sl_b as f32 / sc_b as f32 } else { 0.0 },
+        active_runes_a: count_active(&ru_a),
+        active_runes_b: count_active(&ru_b),
+        biome_a_wins,
     }
 }
 

@@ -460,3 +460,21 @@ Measured on the target workstation (`RUSTFLAGS="-C target-cpu=native" cargo buil
 | **PPO_Update_v2** (8,192 transitions, `v48`, 92 actions) | **281.33 ms** | 289.73 ms | **281.33 ms/update** |
 
 - **1-Min Fresh Headless Training (`--train --fresh --bc-steps 2000 --bc-epochs 3 --minutes 1`)**: **39,044 agent_steps/s** (**12,013 arena_steps/s**), `126` PPO updates (`726,967` env steps, `524` rounds across all 7 interactive biomes & 4 modes `1v1 38% | 2v2 25% | FFA 16% | 3v1 21%`), `AvgSpellLen = 4.07`, `AgentActiveRunes = 21/88`, `SenseiWR_50 = 30.0%` after 60 s from scratch, `0` NaN.
+
+---
+
+## RuneForge v4.1.0 (`v49`, AlphaStar PFSP + Resonance-Aware `RuneBufSeq` + `--arena`)
+
+Measured on the target workstation (`RUSTFLAGS="-C target-cpu=native" cargo build --release`, `./target/release/runeforge --bench --runs 5`, `seed = 42`, `113/113` tests passing in `3.38 s`, `0` warnings, `0` `unsafe`, GUI smoke test `GUI_EXIT = 124`):
+
+| Scenario | Median | p95 | Throughput |
+| :--- | ---: | ---: | ---: |
+| **Arena_Chaos_4M** (4,000 ticks) | **97.45 ms** | 101.18 ms | **41,048 steps/s** (`0.0244 ms/step`) |
+| **Elemental_Stress** (3,000 ticks) | **167.78 ms** | 169.39 ms | **17,881 steps/s** (`0.0559 ms/step`) |
+| **Parallel_Rollout_Bo3** (2,000 steps) | **113.82 ms** | 120.38 ms | **17,572 steps/s** (`0.0569 ms/step`) |
+| **PPO_Update_v2** (8,192 transitions, `v49`, 92 actions) | **304.17 ms** | 310.37 ms | **304.17 ms/update** |
+
+- **Per-phase profile (`400` ticks, `4` mages)**: `gru_and_heads_fwd` `0.0875 ms` (`36.5%`), `particles_physics` `0.0659 ms` (`27.5%`), `spatial_grid_build` `0.0541 ms` (`22.6%`), `terrain_grid` `0.0126 ms` (`5.2%`), `spatial_encoder_fwd` `0.0110 ms` (`4.6%`), `fluid_wind_fields` `0.0081 ms` (`3.4%`), `grammar_masking` `0.0003 ms` (`0.1%`).
+- **4-Min Wall-Clock A/B (`v4.1.0` `v49` vs `v4.0.0` `v48`, `--fresh --bc-steps 6000 --bc-epochs 8 --minutes 4 --mode all`)**:
+  - **Baseline `v4.0.0` (`Exp 0`):** `SenseiWR_50 = 28.0%` (`T6–T10 = 16.0%`), `Mean Dmg = 152.9 / 220.0` (`0.70×`), `36,595 agent_steps/s` (`470` upd).
+  - **`v4.1.0` (`PFSP + Resonance-Aware RuneBufSeq`):** `SenseiWR_50 = 48.0%` (**+20.0 pp**, `T6–T10 = 52.0%`), `Mean Dmg = 250.4 / 148.8` (**1.68×**), `37,100 agent_steps/s` (`472` upd), **`--arena` = `64.3%` (27/42) vs `v4.0.0`** (`Mean Dmg 193.8 vs 115.2`).

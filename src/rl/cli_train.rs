@@ -50,7 +50,7 @@ pub fn save_cli_periodic_checkpoint(league: &LeagueManager, save_path: &Path) ->
             .unwrap_or("cli_trained");
         league.save_full_league_rfv2(
             save_name,
-            &format!("Periodic CLI v4.0.0 autosave ({} upd)", league.ppo_updates),
+            &format!("Periodic CLI v4.1.0 autosave ({} upd)", league.ppo_updates),
             save_path,
         )
             .map(|_| ())
@@ -164,6 +164,30 @@ pub fn run_cli_eval(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+
+pub fn run_cli_arena(path_a: &Path, path_b: &Path) -> Result<(), String> {
+    let snap_a = crate::rl::checkpoint::load_playable_snapshot_any_version(path_a)?;
+    let snap_b = crate::rl::checkpoint::load_playable_snapshot_any_version(path_b)?;
+    let label_a = path_a
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&snap_a.name);
+    let label_b = path_b
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&snap_b.name);
+    let t0 = Instant::now();
+    let report = crate::rl::league::evaluate_arena_1v1(
+        &snap_a.policy,
+        label_a,
+        &snap_b.policy,
+        label_b,
+        16,
+    );
+    report.print_report(t0.elapsed().as_secs_f64());
+    Ok(())
+}
+
 pub fn run_cli_training(cfg: CliTrainConfig) -> Result<(), String> {
     let mut league = LeagueManager::new(LEAGUE_SIZE, cfg.seed);
     league.train_mode = cfg.mode;
@@ -188,7 +212,7 @@ pub fn run_cli_training(cfg: CliTrainConfig) -> Result<(), String> {
             league.sensei_tier = t as u8;
         }
         println!(
-            "[CLI] Resumed RuneForge v4.0.0 '{}' ({:?}) | Gen {} | {} steps | {} updates | Elo {:.0} | Mode: {} | Biomes: All 7 | reset_opt={}",
+            "[CLI] Resumed RuneForge v4.1.0 '{}' ({:?}) | Gen {} | {} steps | {} updates | Elo {:.0} | Mode: {} | Biomes: All 7 | reset_opt={}",
             meta.name,
             meta.kind,
             league.generation,
@@ -207,7 +231,7 @@ pub fn run_cli_training(cfg: CliTrainConfig) -> Result<(), String> {
             format!("{} updates", cfg.updates.unwrap_or(0))
         };
         println!(
-            "[CLI] Starting fresh RuneForge v4.0.0 training | pop={} | Mode: {} | Biomes: All 7 | envs={} | {} | bc_steps={} | save={}",
+            "[CLI] Starting fresh RuneForge v4.1.0 training | pop={} | Mode: {} | Biomes: All 7 | envs={} | {} | bc_steps={} | save={}",
             LEAGUE_SIZE,
             mode_banner,
             cfg.envs,
@@ -339,7 +363,7 @@ pub fn run_cli_training(cfg: CliTrainConfig) -> Result<(), String> {
     league.save_full_league_rfv2(
         &save_name,
         &format!(
-            "CLI v4.0.0 ({:?}, {} upd, WR50 {:.0}%)",
+            "CLI v4.1.0 ({:?}, {} upd, WR50 {:.0}%)",
             cfg.mode,
             league.ppo_updates,
             report.sensei_wr_50 * 100.0
@@ -358,7 +382,7 @@ pub fn run_cli_training(cfg: CliTrainConfig) -> Result<(), String> {
     };
     let heal_casts = league.rune_usage_totals[crate::runes::Rune::Heal as usize];
 
-    println!("\n=== RuneForge v4.0.0 CLI Training Summary ===");
+    println!("\n=== RuneForge v4.1.0 CLI Training Summary ===");
     println!("  Saved checkpoint : {}", cfg.save_path.display());
     println!("  Train Elapsed    : {:.2} s ({} updates)", train_elapsed, done_updates);
     println!(

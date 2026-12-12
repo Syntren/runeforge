@@ -4935,7 +4935,7 @@ impl ApplicationHandler for RuneForgeApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gpu.is_none() {
             let attrs = Window::default_attributes()
-                .with_title("RuneForge v4.0.0 — 88 Runes (1x–4x Resonance), Interactive Biomes & Deep Reactions (v48)")
+                .with_title("RuneForge v4.1.0 — PFSP + Resonance-Aware Brain, 88 Runes & Interactive Biomes (v49)")
                 .with_inner_size(LogicalSize::new(1440.0, 860.0));
             let window = Arc::new(
                 event_loop

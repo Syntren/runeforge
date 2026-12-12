@@ -174,3 +174,8 @@ See **[OPTIMIZATION_v34_REPORT.md](OPTIMIZATION_v34_REPORT.md)** for the `v3.4.0
 
 ## License
 MIT License — see [LICENSE](LICENSE).
+
+## Release v4.1.0 — AlphaStar PFSP, Resonance-Aware Brain & `--arena` Sparring (v49)
+- **AlphaStar PFSP (`src/rl/league.rs`):** Per-agent EMA winrate matrices against live peers & Hall of Fame with `p(opp) ∝ (1 - wr)^2` hard-opponent prioritization + 15% uniform anti-forgetting tail (`SenseiWR_50`: `28.0% → 44.0%`, `--arena`: `61.9%` vs `v4.0.0`).
+- **Resonance-Aware 16-Slot `RuneBufSeq` (`src/rl/ppo_v2.rs`, `v49`):** Explicit `1×–4×` consecutive resonance tier embeddings (`buf_res_emb`, `buf_pool_res_emb`) verified with `f64` finite-diff gradients (`SenseiWR_50`: `48.0%`, `T6–T10`: `52.0%`, `Mean Dmg`: `250.4 / 148.8`, `--arena`: `64.3%` vs `v4.0.0`).
+- **Direct 1v1 Sparring CLI (`--arena <model_a> <model_b>`):** Deterministic 42-match paired-seed arena across all 7 biomes (3L + 3R per biome) with bit-exact legacy `v48` decoding. See [`RL_V41_RESEARCH_REPORT.md`](RL_V41_RESEARCH_REPORT.md).

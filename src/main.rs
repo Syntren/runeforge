@@ -5,7 +5,7 @@ use clap::Parser;
 use runeforge::bench::{run_benchmarks, BenchConfig};
 use runeforge::render::run_app;
 use runeforge::rl::{
-    find_best_checkpoint_in_dir, resolve_model_path, run_cli_eval, run_cli_migrate_v44, run_cli_migrate_v45, run_cli_migrate_v46, run_cli_training,
+    find_best_checkpoint_in_dir, resolve_model_path, run_cli_arena, run_cli_eval, run_cli_migrate_v44, run_cli_migrate_v45, run_cli_migrate_v46, run_cli_training,
     CliTrainConfig, SenseiSetting, SenseiTier, TrainMode,
 };
 use std::path::PathBuf;
@@ -14,7 +14,7 @@ use std::path::PathBuf;
 #[command(
     name = "runeforge",
     version,
-    about = "RuneForge v4.0.0: 88 Runes (1x-4x Resonance), Interactive Biomes, Deep Elemental Reactions & Void-Suicide Fix (v48)"
+    about = "RuneForge v4.1.0: AlphaStar PFSP + Resonance-Aware 16-Slot Brain, 88 Runes (1x-4x Resonance) & --arena Sparring (v49)"
 )]
 struct Cli {
     /// Migrate a v46 checkpoint to v47 (POP/Unweave + 4 perception channels) preserving all weights, AdamW & SimTime
@@ -36,6 +36,10 @@ struct Cli {
     /// Number of measured runs per benchmark scenario
     #[arg(long, default_value_t = 5)]
     runs: usize,
+
+    /// Direct 42-match 1v1 sparring arena between two checkpoints (7 biomes x 6: 3L + 3R, seed=42)
+    #[arg(long, num_args = 2, value_names = ["MODEL_A", "MODEL_B"])]
+    arena: Option<Vec<String>>,
 
     /// Run 50-Match Gauntlet Eval Suite (T1–T10). Optional model name (e.g. `--eval pro1` or bare `--eval` for latest/best)
     #[arg(long, alias = "eval-model", num_args = 0..=1, default_missing_value = "")]
@@ -134,6 +138,13 @@ fn main() {
             runs: cli.runs.max(1),
             seed: cli.seed,
         });
+    } else if let Some(ref paths) = cli.arena {
+        let path_a = resolve_model_path(&paths[0]);
+        let path_b = resolve_model_path(&paths[1]);
+        if let Err(err) = run_cli_arena(&path_a, &path_b) {
+            eprintln!("RuneForge arena error: {err}");
+            std::process::exit(1);
+        }
     } else if let Some(eval_arg) = cli.eval {
         let eval_path = if eval_arg.trim().is_empty() {
             let auto = PathBuf::from("models/autosave_latest.rfv2");

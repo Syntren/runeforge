@@ -979,3 +979,132 @@ pub fn migrate_checkpoint_v46_to_v47<P: AsRef<Path>, Q: AsRef<Path>>(
     save_checkpoint_rfv2(dst, &meta_out, &payload)?;
     Ok(report)
 }
+
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Deserialize)]
+struct V48LeagueAgent {
+    pub id: usize,
+    pub name: String,
+    pub color: [f32; 3],
+    pub generation: u32,
+    pub elo: f32,
+    pub wins: u32,
+    pub matches: u32,
+    pub total_weaves: u32,
+    pub grimoire: crate::runes::Grimoire,
+    pub rl_cfg: crate::rl::ppo::RlConfig,
+    pub policy: crate::rl::ppo_v2::V48SpatialGRUActorCritic,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Deserialize)]
+struct V48HallOfFameEntry {
+    pub generation: u32,
+    pub name: String,
+    pub elo: f32,
+    pub grimoire: crate::runes::Grimoire,
+    pub policy: Option<crate::rl::ppo_v2::V48SpatialGRUActorCritic>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Deserialize)]
+struct V48SingleModelPayload {
+    pub meta: CheckpointMeta,
+    pub agent: V48LeagueAgent,
+    pub adam: AdamStateData,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Deserialize)]
+struct V48FullLeaguePayload {
+    pub meta: CheckpointMeta,
+    pub agents: Vec<V48LeagueAgent>,
+    pub adam_states: Vec<AdamStateData>,
+    pub hall_of_fame: Vec<V48HallOfFameEntry>,
+    pub elo_history: Vec<(u32, f32, f32)>,
+    pub weave_totals: [u32; 6],
+    pub rune_usage_totals: Vec<u32>,
+    pub total_live_spell_len: u64,
+    pub total_live_casts: u64,
+    pub bo3_r1_wins: u32,
+    pub bo3_r1_games: u32,
+    pub bo3_adapt_wins: u32,
+    pub bo3_adapt_games: u32,
+    pub train_history: Vec<TrainMetricPoint>,
+    pub train_mode: TrainMode,
+    pub curriculum_override: CurriculumOverride,
+    pub global_lr: f32,
+    pub global_entropy_coef: f32,
+    pub last_sensei_winrate: f32,
+    #[serde(default = "default_sensei_tier")]
+    pub sensei_tier: u8,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+enum V48CheckpointPayload {
+    SingleModel(V48SingleModelPayload),
+    FullLeague(V48FullLeaguePayload),
+}
+
+/// Loads a v48 (v4.0.0) checkpoint directly as a playable snapshot (bit-exact inference for `--arena`).
+pub fn load_playable_snapshot_any_version<P: AsRef<Path>>(path: P) -> Result<ModelSnapshot, String> {
+    let path = path.as_ref();
+    if let Ok(snap) = load_playable_snapshot(path) {
+        return Ok(snap);
+    }
+    let data = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    if data.len() < 8 || (&data[0..4] != RFV3_LZ4_MAGIC && &data[0..4] != RFV2_MAGIC) {
+        return Err(format!("Unsupported checkpoint format: {}", path.display()));
+    }
+    let is_lz4 = &data[0..4] == RFV3_LZ4_MAGIC;
+    let meta_len = u32::from_le_bytes([data[4], data[5], data[6], data[7]]) as usize;
+    if 8 + meta_len > data.len() {
+        return Err("Truncated .rfv2 file".to_string());
+    }
+    let raw = if is_lz4 {
+        lz4_flex::decompress_size_prepended(&data[8 + meta_len..])
+            .map_err(|e| format!("lz4 decompress {}: {e}", path.display()))?
+    } else {
+        let mut dec = ZlibDecoder::new(&data[8 + meta_len..]);
+        let mut tmp = Vec::new();
+        dec.read_to_end(&mut tmp)
+            .map_err(|e| format!("zlib decompress {}: {e}", path.display()))?;
+        tmp
+    };
+    let v48: V48CheckpointPayload =
+        bincode::deserialize(&raw).map_err(|e| format!("v48 decode {}: {e}", path.display()))?;
+    match v48 {
+        V48CheckpointPayload::SingleModel(sp) => Ok(ModelSnapshot {
+            format_version: sp.meta.format_version,
+            name: sp.meta.name,
+            saved_at: sp.meta.saved_at,
+            generation: sp.meta.generation,
+            total_steps: sp.meta.total_env_steps,
+            elo: sp.agent.elo,
+            sensei_pretrained: sp.meta.sensei_pretrained,
+            grimoire: sp.agent.grimoire,
+            policy: sp.agent.policy.into(),
+            file_path: Some(path.to_path_buf()),
+        }),
+        V48CheckpointPayload::FullLeague(lp) => {
+            let best = lp
+                .agents
+                .into_iter()
+                .max_by(|a, b| a.elo.total_cmp(&b.elo))
+                .ok_or_else(|| "Empty v48 league checkpoint".to_string())?;
+            Ok(ModelSnapshot {
+                format_version: lp.meta.format_version,
+                name: lp.meta.name,
+                saved_at: lp.meta.saved_at,
+                generation: lp.meta.generation,
+                total_steps: lp.meta.total_env_steps,
+                elo: best.elo,
+                sensei_pretrained: lp.meta.sensei_pretrained,
+                grimoire: best.grimoire,
+                policy: best.policy.into(),
+                file_path: Some(path.to_path_buf()),
+            })
+        }
+    }
+}

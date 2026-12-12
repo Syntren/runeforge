@@ -2682,6 +2682,10 @@ pub struct LeagueManager {
     pub last_profile: TrainStepProfile,
     pub persistent_envs: Vec<PersistentTrainEnv>,
     pub persistent_train_mode: TrainMode,
+    /// AlphaStar PFSP EMA winrate matrix: pfsp_wr_agents[agent][opp_agent] in [0, 1]
+    pub pfsp_wr_agents: Vec<Vec<f32>>,
+    /// AlphaStar PFSP EMA winrate matrix vs Hall of Fame: pfsp_wr_hof[agent][hof_idx] in [0, 1]
+    pub pfsp_wr_hof: Vec<Vec<f32>>,
     pub name_gen: UniqueNameGen,
     pub rng: Xoshiro256PlusPlus,
 }
@@ -2765,6 +2769,8 @@ impl LeagueManager {
             last_profile: TrainStepProfile::default(),
             persistent_envs: Vec::new(),
             persistent_train_mode: TrainMode::All,
+            pfsp_wr_agents: vec![vec![0.5_f32; pop]; pop],
+            pfsp_wr_hof: vec![Vec::new(); pop],
             name_gen,
             rng,
         }
@@ -3833,6 +3839,109 @@ impl LeagueManager {
         }
     }
 
+    /// AlphaStar PFSP opponent sampler: 15% uniform anti-forgetting tail,
+    /// 85% hard-opponent squared loss priority `p(i) ∝ (1 - wr_i)^2`.
+    pub fn pfsp_sample_idx(
+        wrs: &[f32],
+        exclude: Option<usize>,
+        rng: &mut Xoshiro256PlusPlus,
+    ) -> usize {
+        let n = wrs.len();
+        if n == 0 {
+            return 0;
+        }
+        let mut eligible_cnt = 0usize;
+        for i in 0..n {
+            if Some(i) != exclude {
+                eligible_cnt += 1;
+            }
+        }
+        if eligible_cnt == 0 {
+            return 0;
+        }
+        // 15% uniform anti-forgetting tail across all eligible opponents
+        if rng.gen_bool(0.15) {
+            let pick = rng.gen_range(0..eligible_cnt);
+            let mut seen = 0usize;
+            for i in 0..n {
+                if Some(i) != exclude {
+                    if seen == pick {
+                        return i;
+                    }
+                    seen += 1;
+                }
+            }
+        }
+        let mut total_w = 0.0_f32;
+        for (i, &wr) in wrs.iter().enumerate() {
+            if Some(i) != exclude {
+                let d = 1.0 - wr.clamp(0.05, 0.95);
+                total_w += d * d;
+            }
+        }
+        if total_w <= 1e-8 {
+            return (0..n).find(|&i| Some(i) != exclude).unwrap_or(0);
+        }
+        let mut r = rng.gen::<f32>() * total_w;
+        let mut last = 0usize;
+        for (i, &wr) in wrs.iter().enumerate() {
+            if Some(i) != exclude {
+                last = i;
+                let d = 1.0 - wr.clamp(0.05, 0.95);
+                r -= d * d;
+                if r <= 0.0 {
+                    return i;
+                }
+            }
+        }
+        last
+    }
+
+    fn pfsp_pick_fighter_ids(
+        pop: usize,
+        pfsp_agents: &[Vec<f32>],
+        rng: &mut Xoshiro256PlusPlus,
+    ) -> [usize; 4] {
+        let a0 = rng.gen_range(0..pop);
+        let a1 = if a0 < pfsp_agents.len() && pfsp_agents[a0].len() == pop {
+            Self::pfsp_sample_idx(&pfsp_agents[a0], Some(a0), rng)
+        } else {
+            (a0 + 1) % pop
+        };
+        let mut rest: Vec<usize> = (0..pop).filter(|&i| i != a0 && i != a1).collect();
+        for i in (1..rest.len()).rev() {
+            let j = rng.gen_range(0..=i);
+            rest.swap(i, j);
+        }
+        let a2 = rest.first().copied().unwrap_or(a0);
+        let a3 = rest.get(1).copied().unwrap_or(a1);
+        [a0, a1, a2, a3]
+    }
+
+    pub fn pfsp_record_result(
+        &mut self,
+        a_id: usize,
+        opp_agent: Option<usize>,
+        opp_hof: Option<usize>,
+        a_won: bool,
+    ) {
+        const ALPHA: f32 = 0.15;
+        let s = if a_won { 1.0_f32 } else { 0.0_f32 };
+        if let Some(b_id) = opp_agent {
+            if a_id < self.pfsp_wr_agents.len() && b_id < self.pfsp_wr_agents[a_id].len() {
+                self.pfsp_wr_agents[a_id][b_id] = (1.0 - ALPHA) * self.pfsp_wr_agents[a_id][b_id] + ALPHA * s;
+            }
+            if b_id < self.pfsp_wr_agents.len() && a_id < self.pfsp_wr_agents[b_id].len() {
+                self.pfsp_wr_agents[b_id][a_id] = (1.0 - ALPHA) * self.pfsp_wr_agents[b_id][a_id] + ALPHA * (1.0 - s);
+            }
+        } else if let Some(hi) = opp_hof {
+            if a_id < self.pfsp_wr_hof.len() && hi < self.pfsp_wr_hof[a_id].len() {
+                self.pfsp_wr_hof[a_id][hi] = (1.0 - ALPHA) * self.pfsp_wr_hof[a_id][hi] + ALPHA * s;
+            }
+        }
+    }
+
+    #[allow(dead_code)]
     fn shuffle_fighter_ids(pop: usize, rng: &mut Xoshiro256PlusPlus) -> [usize; 4] {
         let mut perm: Vec<usize> = (0..pop).collect();
         for i in (1..perm.len()).rev() {
@@ -3859,6 +3968,18 @@ impl LeagueManager {
             .filter_map(|e| e.policy.as_ref().map(|p| (e.elo, p.clone())))
             .collect();
         let has_hof = !hof_policies.is_empty();
+        if self.pfsp_wr_agents.len() != pop {
+            self.pfsp_wr_agents = vec![vec![0.5_f32; pop]; pop];
+        }
+        if self.pfsp_wr_hof.len() != pop {
+            self.pfsp_wr_hof = vec![vec![0.5_f32; hof_policies.len()]; pop];
+        } else {
+            for row in &mut self.pfsp_wr_hof {
+                row.resize(hof_policies.len(), 0.5_f32);
+            }
+        }
+        let pfsp_agents_snap = self.pfsp_wr_agents.clone();
+        let pfsp_hof_snap = self.pfsp_wr_hof.clone();
 
         // Initialize persistent training arenas once per session/mode; across updates they continue seamlessly!
         if self.persistent_envs.len() != num_arenas || self.persistent_train_mode != tmode {
@@ -3869,9 +3990,9 @@ impl LeagueManager {
             for a in 0..num_arenas {
                 let seed: u64 = self.rng.gen();
                 let mut local_rng = Xoshiro256PlusPlus::seed_from_u64(seed ^ 0x9E37_79B9);
-                let ids = Self::shuffle_fighter_ids(pop, &mut local_rng);
+                let ids = Self::pfsp_pick_fighter_ids(pop, &pfsp_agents_snap, &mut local_rng);
                 let biome = Biome::ALL[a % Biome::ALL.len()];
-                let (mode, opp) = Self::pick_opp_pool(
+                let (mode, mut opp) = Self::pick_opp_pool(
                     tmode,
                     a,
                     has_hof,
@@ -3880,6 +4001,10 @@ impl LeagueManager {
                     sensei_tier,
                     &mut local_rng,
                 );
+                if matches!(opp, OppPool::HallOfFame(_)) && has_hof {
+                    let hi = Self::pfsp_sample_idx(&pfsp_hof_snap[ids[0]], None, &mut local_rng);
+                    opp = OppPool::HallOfFame(hi);
+                }
                 let mut sim = SimState::new(seed, mode, biome);
                 sim.time_of_day = ALL_TIMES[a % ALL_TIMES.len()];
                 sim.weather = ALL_WEATHERS[(a / 2) % ALL_WEATHERS.len()];
@@ -3934,7 +4059,7 @@ impl LeagueManager {
             sampled: [Option<SampledStepV2>; 4],
             was_alive: [bool; 4],
             is_live_pol: [bool; 4],
-            elo_events: Vec<(usize, Option<usize>, f32, bool, f32, f32)>,
+            elo_events: Vec<(usize, Option<usize>, Option<usize>, f32, bool, f32, f32)>,
             weave_counts: [u32; 6],
             rune_usage: [u32; Rune::COUNT],
             spell_len_sum: u64,
@@ -3994,7 +4119,7 @@ impl LeagueManager {
             opp: OppPool,
             ids: [usize; 4],
             transitions: Vec<(usize, TransitionV2)>,
-            elo_events: Vec<(usize, Option<usize>, f32, bool, f32, f32)>,
+            elo_events: Vec<(usize, Option<usize>, Option<usize>, f32, bool, f32, f32)>,
             weave_counts: [u32; 6],
             rune_usage: [u32; Rune::COUNT],
             spell_len_sum: u64,
@@ -4381,13 +4506,13 @@ impl LeagueManager {
                                             st.sensei_wins += 1;
                                         }
                                     }
-                                    st.elo_events.push((env.ids[0], None, tier.ref_elo(), team0_won, handicap, k_fac));
+                                    st.elo_events.push((env.ids[0], None, None, tier.ref_elo(), team0_won, handicap, k_fac));
                                 }
                                 OppPool::HallOfFame(hi) => {
-                                    st.elo_events.push((env.ids[0], None, hof_policies[hi].0, team0_won, handicap, k_fac));
+                                    st.elo_events.push((env.ids[0], None, Some(hi), hof_policies[hi].0, team0_won, handicap, k_fac));
                                 }
                                 OppPool::LiveSelfPlay => {
-                                    st.elo_events.push((env.ids[0], Some(env.ids[1]), 0.0, team0_won, handicap, k_fac));
+                                    st.elo_events.push((env.ids[0], Some(env.ids[1]), None, 0.0, team0_won, handicap, k_fac));
                                 }
                             }
                         }
@@ -4406,7 +4531,8 @@ impl LeagueManager {
                         let cur_b = env.sim.biome.index();
                         let next_b = (cur_b + 1 + env.rng.gen_range(0..(Biome::ALL.len() - 1))) % Biome::ALL.len();
                         let next_biome = Biome::ALL[next_b];
-                        let (next_mode, next_opp) = Self::pick_opp_pool(
+                        let next_ids = Self::pfsp_pick_fighter_ids(pop, &pfsp_agents_snap, &mut env.rng);
+                        let (next_mode, mut next_opp) = Self::pick_opp_pool(
                             tmode,
                             arena_idx,
                             has_hof,
@@ -4415,9 +4541,13 @@ impl LeagueManager {
                             sensei_tier,
                             &mut env.rng,
                         );
+                        if matches!(next_opp, OppPool::HallOfFame(_)) && has_hof {
+                            let hi = Self::pfsp_sample_idx(&pfsp_hof_snap[next_ids[0]], None, &mut env.rng);
+                            next_opp = OppPool::HallOfFame(hi);
+                        }
                         env.mode = next_mode;
                         env.opp = next_opp;
-                        env.ids = Self::shuffle_fighter_ids(pop, &mut env.rng);
+                        env.ids = next_ids;
                         env.sim = SimState::new(next_seed, env.mode, next_biome);
                         const ALL_TIMES: [TimeOfDay; 3] = [TimeOfDay::Day, TimeOfDay::Dusk, TimeOfDay::Night];
                         const ALL_WEATHERS: [Weather; 4] = [Weather::Clear, Weather::Rain, Weather::Windstorm, Weather::Ashfall];
@@ -4532,8 +4662,9 @@ impl LeagueManager {
                 self.agents[res.ids[s]].total_weaves += res.mage_weaves[s];
             }
 
-            // Apply all real match Elo updates (Live Self-Play, vs Sensei, vs Hall of Fame!)
-            for (a_id, opt_b, ext_elo, a_won, handicap, k_fac) in res.elo_events {
+            // Apply all real match Elo & PFSP winrate matrix updates (Live Self-Play, vs Sensei, vs Hall of Fame!)
+            for (a_id, opt_b, opt_hof, ext_elo, a_won, handicap, k_fac) in res.elo_events {
+                self.pfsp_record_result(a_id, opt_b, opt_hof, a_won);
                 self.agents[a_id].matches += 1;
                 if a_won {
                     self.agents[a_id].wins += 1;
@@ -4752,8 +4883,16 @@ impl LeagueManager {
             grimoire: best.grimoire.clone(),
             policy: Some(best.policy.clone()),
         });
+        for row in &mut self.pfsp_wr_hof {
+            row.push(0.5_f32);
+        }
         if self.hall_of_fame.len() > 24 {
             self.hall_of_fame.remove(0);
+            for row in &mut self.pfsp_wr_hof {
+                if !row.is_empty() {
+                    row.remove(0);
+                }
+            }
         }
 
         // Hyperparameters-ONLY PBT (v2.2.1): NEVER copy neural weights or overwrite agent names!

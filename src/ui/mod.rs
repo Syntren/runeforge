@@ -467,13 +467,24 @@ fn draw_runic_glyph(
     }
 }
 
-fn measure_runic_chip_width(ui: &egui::Ui, r: Rune) -> f32 {
-    let font_id = egui::FontId::proportional(10.5);
-    let text_w = ui.fonts(|f| f.layout_no_wrap(r.name().to_owned(), font_id, egui::Color32::WHITE).size().x);
-    6.0 + 13.0 + 4.5 + text_w + 7.5
+fn resonance_tier_accent(tier: u8) -> egui::Color32 {
+    match tier {
+        2 => egui::Color32::from_rgb(80, 185, 255),   // Sapphire (Empowered ×2)
+        3 => egui::Color32::from_rgb(198, 108, 255),  // Amethyst (Awakened ×3)
+        4.. => egui::Color32::from_rgb(255, 212, 78), // Ascended Gold (×4)
+        _ => egui::Color32::from_rgb(160, 160, 180),
+    }
 }
 
-fn draw_runic_chip(ui: &mut egui::Ui, r: Rune, is_latest: bool, pulse_t: f32) -> egui::Response {
+fn measure_runic_chip_width(ui: &egui::Ui, r: Rune, tier: u8) -> f32 {
+    let font_id = egui::FontId::proportional(10.5);
+    let text_w = ui.fonts(|f| f.layout_no_wrap(r.name().to_owned(), font_id, egui::Color32::WHITE).size().x);
+    let badge_w = if tier >= 2 { 19.0 } else { 0.0 };
+    6.0 + 13.0 + 4.5 + text_w + badge_w + 7.5
+}
+
+fn draw_runic_chip(ui: &mut egui::Ui, r: Rune, tier: u8, is_latest: bool, pulse_t: f32) -> egui::Response {
+    let tier = tier.clamp(1, crate::runes::MAX_RESONANCE_TIER);
     let mythic = r.is_mythic();
     let rc = r.color();
     let rune_col = egui::Color32::from_rgb(
@@ -483,13 +494,16 @@ fn draw_runic_chip(ui: &mut egui::Ui, r: Rune, is_latest: bool, pulse_t: f32) ->
     );
     let cat_col = rune_cat_border(r.category());
     let font_id = egui::FontId::proportional(10.5);
-    let text_col = if mythic {
+    let text_col = if tier >= 4 {
+        egui::Color32::from_rgb(255, 244, 200)
+    } else if mythic {
         egui::Color32::from_rgb(252, 236, 192)
     } else {
         rune_col
     };
     let galley = ui.fonts(|f| f.layout_no_wrap(r.name().to_owned(), font_id, text_col));
-    let chip_w = (6.0 + 13.0 + 4.5 + galley.size().x + 7.5).ceil();
+    let badge_w = if tier >= 2 { 19.0 } else { 0.0 };
+    let chip_w = (6.0 + 13.0 + 4.5 + galley.size().x + badge_w + 7.5).ceil();
     let chip_h = 21.0_f32;
 
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(chip_w, chip_h), egui::Sense::hover());
@@ -502,12 +516,16 @@ fn draw_runic_chip(ui: &mut egui::Ui, r: Rune, is_latest: bool, pulse_t: f32) ->
             0.0
         };
 
-        let outer_accent = if mythic {
+        let outer_accent = if tier >= 2 {
+            resonance_tier_accent(tier)
+        } else if mythic {
             egui::Color32::from_rgb(176, 96, 255)
         } else {
             cat_col
         };
-        let inner_accent = if mythic {
+        let inner_accent = if tier >= 2 {
+            resonance_tier_accent(tier)
+        } else if mythic {
             egui::Color32::from_rgb(246, 202, 92)
         } else {
             egui::Color32::from_rgba_unmultiplied(
@@ -581,26 +599,53 @@ fn draw_runic_chip(ui: &mut egui::Ui, r: Rune, is_latest: bool, pulse_t: f32) ->
             rect.left() + 6.0 + 13.0 + 4.5,
             rect.center().y - galley.size().y * 0.5,
         );
+        let name_end_x = text_pos.x + galley.size().x;
         painter.galley(text_pos, galley, text_col);
+
+        // 7. Resonance tier badge (×2 / ×3 / ×4)
+        if tier >= 2 {
+            let badge_col = resonance_tier_accent(tier);
+            let badge_str = format!("×{}", tier);
+            let b_galley = ui.fonts(|f| {
+                f.layout_no_wrap(badge_str, egui::FontId::proportional(9.5), egui::Color32::from_rgb(18, 14, 28))
+            });
+            let brect = egui::Rect::from_center_size(
+                egui::pos2(name_end_x + 11.0, rect.center().y),
+                egui::vec2(16.0, 13.5),
+            );
+            painter.rect_filled(brect, 3.0, badge_col);
+            painter.galley(
+                egui::pos2(brect.center().x - b_galley.size().x * 0.5, brect.center().y - b_galley.size().y * 0.5),
+                b_galley,
+                egui::Color32::from_rgb(18, 14, 28),
+            );
+        }
     }
 
     let meta = r.meta();
     let (cat_lbl, _) = rune_cat_badge(r.category());
     let mythic_tag = if mythic { " · MYTHIC" } else { "" };
+    let res_tag = if tier >= 2 {
+        format!(" · {} ×{}", crate::runes::resonance_tier_name(tier), tier)
+    } else {
+        String::new()
+    };
     let cd_part = if meta.cooldown != "-" {
         format!(" · CD {}", meta.cooldown)
     } else {
         String::new()
     };
     resp.on_hover_text(format!(
-        "{} [{}]{} · MP {:.0}{}\n{}\nSynergy: {}",
+        "{} [{}]{}{} · MP {:.0}{}\n{}\nSynergy: {}\nResonance: {}",
         r.name(),
         cat_lbl,
         mythic_tag,
-        r.base_mana(),
+        res_tag,
+        r.base_mana() * (tier as f32),
         cd_part,
         meta.description,
-        meta.synergy
+        meta.synergy,
+        r.resonance_desc()
     ))
 }
 
@@ -619,12 +664,13 @@ fn draw_runic_chain(
     let gap_x = 3.0_f32;
     let conn_w = if show_connectors { 7.0_f32 } else { 0.0 };
 
-    // Precompute exact rows so chips NEVER squish vertically even with 16 runes!
+    // Collapse consecutive identical runes into Resonance chips (×2 / ×3 / ×4)!
+    let collapsed = crate::runes::collapse_consecutive_runes(runes);
     let mut rows: Vec<Vec<usize>> = Vec::new();
     let mut cur_row: Vec<usize> = Vec::new();
     let mut cur_w = 0.0_f32;
-    for (idx, &r) in runes.iter().enumerate() {
-        let cw = measure_runic_chip_width(ui, r);
+    for (idx, &(r, tier)) in collapsed.iter().enumerate() {
+        let cw = measure_runic_chip_width(ui, r, tier);
         let extra = if cur_row.is_empty() {
             cw
         } else {
@@ -643,7 +689,7 @@ fn draw_runic_chain(
         rows.push(cur_row);
     }
 
-    let last_idx = runes.len().saturating_sub(1);
+    let last_idx = collapsed.len().saturating_sub(1);
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 3.0;
         for row in rows {
@@ -665,7 +711,8 @@ fn draw_runic_chain(
                         );
                     }
                     let is_latest = highlight_last && idx == last_idx;
-                    draw_runic_chip(ui, runes[idx], is_latest, pulse_t);
+                    let (r, tier) = collapsed[idx];
+                    draw_runic_chip(ui, r, tier, is_latest, pulse_t);
                 }
             });
         }
@@ -785,7 +832,7 @@ pub fn draw_ui(
     egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
         // ROW 1: Navigation tabs + always-visible Save/Load buttons + Active Trainer Badge
         ui.horizontal_wrapped(|ui| {
-            ui.strong(egui::RichText::new("RuneForge v3.8.4").color(egui::Color32::from_rgb(235, 224, 255)));
+            ui.strong(egui::RichText::new("RuneForge v3.9.0").color(egui::Color32::from_rgb(235, 224, 255)));
             ui.separator();
 
             for (tab, label) in [
@@ -1182,7 +1229,7 @@ pub fn draw_ui(
                                 .color(egui::Color32::from_rgb(200, 185, 255)),
                             );
                             for &r in sim.round_best_combo_runes.iter().take(12) {
-                                draw_runic_chip(ui, r, false, 0.0);
+                                draw_runic_chip(ui, r, 1, false, 0.0);
                             }
                         });
                     }
@@ -2718,6 +2765,7 @@ fn draw_grimoire_tab(ctx: &egui::Context, league: &LeagueManager, ui_state: &mut
                                 && !r.name().to_lowercase().contains(&query)
                                 && !meta.description.to_lowercase().contains(&query)
                                 && !meta.synergy.to_lowercase().contains(&query)
+                                && !r.resonance_desc().to_lowercase().contains(&query)
                             {
                                 continue;
                             }
@@ -2747,7 +2795,7 @@ fn draw_grimoire_tab(ctx: &egui::Context, league: &LeagueManager, ui_state: &mut
                                 ui.set_width(left_w - 18.0);
                                 ui.horizontal_wrapped(|ui| {
                                     let _ = rc32;
-                                    draw_runic_chip(ui, r, false, 0.0);
+                                    draw_runic_chip(ui, r, 1, false, 0.0);
                                     ui.colored_label(cat_col, format!("[{cat_lbl}]"));
                                     ui.small(format!("MP: {:.0}", r.base_mana()));
                                     if meta.cooldown != "-" {
@@ -2772,6 +2820,10 @@ fn draw_grimoire_tab(ctx: &egui::Context, league: &LeagueManager, ui_state: &mut
                                 ui.colored_label(
                                     egui::Color32::from_rgb(165, 210, 235),
                                     format!("Synergy: {}", meta.synergy),
+                                );
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(255, 215, 115),
+                                    format!("Resonance (×2→×4): {}", r.resonance_desc()),
                                 );
                             });
                         }

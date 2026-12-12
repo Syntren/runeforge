@@ -249,6 +249,18 @@ impl ElementalFields {
     }
 
     #[inline]
+    pub fn spawn_burst(&mut self, x: f32, y: f32, count: usize, kind: ParticleKind, speed: f32) {
+        if count == 0 {
+            return;
+        }
+        let n = count.min(32);
+        for k in 0..n {
+            let a = (k as f32) * std::f32::consts::TAU / (n as f32);
+            let spd = speed * (0.65 + 0.35 * ((k % 3) as f32 / 2.0));
+            self.spawn_particle(x, y, a.cos() * spd, a.sin() * spd, 0.55, kind, -1);
+        }
+    }
+
     pub fn spawn_particle(
         &mut self,
         x: f32,

@@ -720,58 +720,275 @@ pub enum GrammarError {
     TooManyTriggers,
 }
 
+#[inline]
+const fn default_tier_one() -> u8 {
+    1
+}
+
+/// Maximum consecutive Resonance tier (`1x..=4x`) for all 84 runes (v3.9.0).
+pub const MAX_RESONANCE_TIER: u8 = 4;
+
+/// Unified diminishing Resonance power multiplier (`1x: 1.00x | 2x: 1.75x | 3x: 2.35x | 4x: 2.85x`).
+#[inline]
+pub const fn resonance_power_mult(tier: u8) -> f32 {
+    match tier {
+        0 | 1 => 1.00,
+        2 => 1.75,
+        3 => 2.35,
+        _ => 2.85,
+    }
+}
+
+/// Unified Resonance scale/radius multiplier (`1x: 1.00x | 2x: 1.18x | 3x: 1.36x | 4x: 1.55x`).
+#[inline]
+pub const fn resonance_scale_mult(tier: u8) -> f32 {
+    match tier {
+        0 | 1 => 1.00,
+        2 => 1.18,
+        3 => 1.36,
+        _ => 1.55,
+    }
+}
+
+/// Human-readable Resonance tier label (`1 = Base`, `2 = Empowered`, `3 = Awakened`, `4 = Ascended`).
+#[inline]
+pub const fn resonance_tier_name(tier: u8) -> &'static str {
+    match tier {
+        0 | 1 => "Base",
+        2 => "Empowered",
+        3 => "Awakened",
+        _ => "Ascended",
+    }
+}
+
+/// Collapses consecutive identical runes into `(Rune, tier)` runs (capped at `MAX_RESONANCE_TIER = 4`).
+pub fn collapse_consecutive_runes(runes: &[Rune]) -> Vec<(Rune, u8)> {
+    let mut out: Vec<(Rune, u8)> = Vec::with_capacity(runes.len());
+    for &r in runes {
+        if let Some((last_r, tier)) = out.last_mut() {
+            if *last_r == r && *tier < MAX_RESONANCE_TIER {
+                *tier += 1;
+                continue;
+            }
+        }
+        out.push((r, 1));
+    }
+    out
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SpellSegment {
     pub trigger: Option<Rune>,
+    #[serde(default = "default_tier_one")]
+    pub trigger_tier: u8,
     pub delivery: Option<Rune>,
+    #[serde(default = "default_tier_one")]
+    pub delivery_tier: u8,
     pub amplify_count: u8,
     pub aoe_count: u8,
     pub split_count: u8,
     pub accelerate_count: u8,
     pub homing: bool,
+    #[serde(default)]
+    pub homing_tier: u8,
     pub bounce_count: u8,
     pub pierce_count: u8,
     pub heavy_arc: bool,
+    #[serde(default)]
+    pub heavy_arc_tier: u8,
     pub duration_count: u8,
     #[serde(default)]
     pub warp_origin: bool,
     #[serde(default)]
+    pub warp_origin_tier: u8,
+    #[serde(default)]
     pub sticky: bool,
+    #[serde(default)]
+    pub sticky_tier: u8,
     #[serde(default)]
     pub proximity: bool,
     #[serde(default)]
+    pub proximity_tier: u8,
+    #[serde(default)]
     pub phase: bool,
+    #[serde(default)]
+    pub phase_tier: u8,
     #[serde(default)]
     pub cluster: bool,
     #[serde(default)]
+    pub cluster_tier: u8,
+    #[serde(default)]
     pub sacrifice: bool,
+    #[serde(default)]
+    pub sacrifice_tier: u8,
     #[serde(default)]
     pub astral_echo: bool,
     #[serde(default)]
+    pub astral_echo_tier: u8,
+    #[serde(default)]
     pub seg_idx: u8,
     pub effects: Vec<Rune>,
+    #[serde(default)]
+    pub effect_tiers: Vec<u8>,
 }
 
 impl SpellSegment {
+    #[inline]
+    pub fn effect_tier(&self, idx: usize) -> u8 {
+        self.effect_tiers
+            .get(idx)
+            .copied()
+            .unwrap_or(1)
+            .clamp(1, MAX_RESONANCE_TIER)
+    }
+
+    #[inline]
+    pub fn tier_of_effect(&self, r: Rune) -> u8 {
+        let mut best = 0u8;
+        for (i, &ef) in self.effects.iter().enumerate() {
+            if ef == r {
+                best = best.max(self.effect_tier(i));
+            }
+        }
+        best
+    }
+
+    #[inline]
+    pub fn has_any_modifier(&self) -> bool {
+        self.amplify_count > 0
+            || self.aoe_count > 0
+            || self.split_count > 0
+            || self.accelerate_count > 0
+            || self.homing
+            || self.bounce_count > 0
+            || self.pierce_count > 0
+            || self.heavy_arc
+            || self.duration_count > 0
+            || self.warp_origin
+            || self.sticky
+            || self.proximity
+            || self.phase
+            || self.cluster
+            || self.sacrifice
+            || self.astral_echo
+    }
+
+    #[inline]
+    pub fn max_tier(&self) -> u8 {
+        let mut mt = self.delivery_tier.max(if self.trigger.is_some() { self.trigger_tier } else { 1 });
+        for t in [
+            self.amplify_count,
+            self.aoe_count,
+            self.split_count,
+            self.accelerate_count,
+            self.homing_tier,
+            self.bounce_count,
+            self.pierce_count,
+            self.heavy_arc_tier,
+            self.duration_count,
+            self.warp_origin_tier,
+            self.sticky_tier,
+            self.proximity_tier,
+            self.phase_tier,
+            self.cluster_tier,
+            self.sacrifice_tier,
+            self.astral_echo_tier,
+        ] {
+            mt = mt.max(t);
+        }
+        for (i, _) in self.effects.iter().enumerate() {
+            mt = mt.max(self.effect_tier(i));
+        }
+        mt.clamp(1, MAX_RESONANCE_TIER)
+    }
+
+    #[inline]
+    pub fn sacrifice_hp_cost(&self) -> f32 {
+        let t = if self.sacrifice_tier > 0 {
+            self.sacrifice_tier
+        } else if self.sacrifice {
+            1
+        } else {
+            0
+        };
+        match t {
+            0 => 0.0,
+            1 => 15.0,
+            2 => 28.0,
+            3 => 40.0,
+            _ => 50.0,
+        }
+    }
+
     pub fn power_mult(&self) -> f32 {
-        1.55_f32.powi(self.amplify_count as i32) * if self.sacrifice { 1.35 } else { 1.0 }
+        let amp_mult = if self.amplify_count == 0 {
+            1.0
+        } else {
+            1.0 + 0.55 * resonance_power_mult(self.amplify_count)
+        };
+        let sac_t = if self.sacrifice_tier > 0 {
+            self.sacrifice_tier
+        } else if self.sacrifice {
+            1
+        } else {
+            0
+        };
+        let sac_mult = match sac_t {
+            0 => 1.0,
+            1 => 1.35,
+            2 => 1.55,
+            3 => 1.75,
+            _ => 1.95,
+        };
+        amp_mult * sac_mult
     }
 
     pub fn aoe_mult(&self) -> f32 {
-        1.60_f32.powi(self.aoe_count as i32)
+        let base = match self.aoe_count {
+            0 => 1.0,
+            1 => 1.60,
+            2 => 2.00,
+            3 => 2.40,
+            _ => 2.80,
+        };
+        let amp_rad = match self.amplify_count {
+            3 => 1.08,
+            4.. => 1.15,
+            _ => 1.0,
+        };
+        base * amp_rad
     }
 
     pub fn speed_mult(&self) -> f32 {
-        1.70_f32.powi(self.accelerate_count as i32)
+        let base = match self.accelerate_count {
+            0 => 1.0,
+            1 => 1.30,
+            2 => 1.45,
+            3 => 1.80,
+            _ => 2.20,
+        };
+        let amp_spd = match self.amplify_count {
+            3 => 1.06,
+            4.. => 1.12,
+            _ => 1.0,
+        };
+        base * amp_spd
     }
 
     pub fn duration_mult(&self) -> f32 {
-        1.80_f32.powi(self.duration_count as i32)
+        match self.duration_count {
+            0 => 1.0,
+            1 => 1.25,
+            2 => 1.45,
+            3 => 1.85,
+            _ => 2.25,
+        }
     }
 
     pub fn is_blue_fire(&self) -> bool {
-        self.effects.contains(&Rune::Fire)
-            && (self.amplify_count > 0 || self.effects.contains(&Rune::Wind))
+        self.tier_of_effect(Rune::Fire) >= 3
+            || (self.effects.contains(&Rune::Fire)
+                && (self.amplify_count > 0 || self.effects.contains(&Rune::Wind)))
     }
 
     /// Anti-oneshot diminishing damage multiplier for chained multi-segment spells (v3.4.1).
@@ -796,6 +1013,8 @@ pub struct CompiledSpell {
     pub recoil: f32,
     pub primary_effect: Rune,
     pub primary_delivery: Rune,
+    #[serde(default = "default_tier_one")]
+    pub max_resonance_tier: u8,
     pub embedding: [f32; SPELL_EMBED_DIM],
 }
 
@@ -816,38 +1035,54 @@ pub const fn segment_mana_mult(seg_idx: usize) -> f32 {
 }
 
 #[inline]
+const fn sacrifice_discount_for_tier(tier: u8) -> f32 {
+    match tier {
+        0 => 0.0,
+        1 => 0.45,
+        2 => 0.55,
+        3 => 0.65,
+        _ => 0.72,
+    }
+}
+
+#[inline]
 pub fn estimate_mana_with_extra(runes: &[Rune], extra: Option<Rune>) -> f32 {
     if runes.is_empty() && extra.is_none() {
         return 0.0;
     }
     let mut base_mana = 0.0_f32;
-    let mut amps = 0i32;
+    let mut amps = 0u8;
     let mut warp_mod_count = 0i32;
     let mut seg_idx = 0usize;
     let mut seg_has_effect = false;
     let mut has_warp_mod = false;
     let mut seg_raw_mana = 0.0_f32;
-    let mut seg_sacrifice = false;
+    let mut seg_sacrifice_tier = 0u8;
+    let mut prev_rune: Option<Rune> = None;
 
     let step = |r: Rune,
                 base_mana: &mut f32,
-                amps: &mut i32,
+                amps: &mut u8,
                 warp_mod_count: &mut i32,
                 seg_idx: &mut usize,
                 seg_has_effect: &mut bool,
                 has_warp_mod: &mut bool,
                 seg_raw_mana: &mut f32,
-                seg_sacrifice: &mut bool| {
+                seg_sacrifice_tier: &mut u8,
+                prev_rune: &mut Option<Rune>| {
+        let is_consec = *prev_rune == Some(r);
         match r.category() {
             RuneCategory::Trigger => {
-                if *seg_sacrifice {
-                    *base_mana -= 0.45 * *seg_raw_mana;
+                if !is_consec {
+                    if *seg_sacrifice_tier > 0 {
+                        *base_mana -= sacrifice_discount_for_tier(*seg_sacrifice_tier) * *seg_raw_mana;
+                    }
+                    *seg_raw_mana = 0.0;
+                    *seg_sacrifice_tier = 0;
+                    *has_warp_mod = false;
+                    *seg_idx += 1;
+                    *seg_has_effect = false;
                 }
-                *seg_raw_mana = 0.0;
-                *seg_sacrifice = false;
-                *has_warp_mod = false;
-                *seg_idx += 1;
-                *seg_has_effect = false;
                 let mult = segment_mana_mult(*seg_idx);
                 let cost = r.base_mana() * mult;
                 *base_mana += cost;
@@ -856,9 +1091,9 @@ pub fn estimate_mana_with_extra(runes: &[Rune], extra: Option<Rune>) -> f32 {
             RuneCategory::Modifier => {
                 let mult = segment_mana_mult(*seg_idx);
                 if r == Rune::Amplify {
-                    *amps += 1;
+                    *amps = (*amps + 1).min(MAX_RESONANCE_TIER);
                 } else if r == Rune::Sacrifice {
-                    *seg_sacrifice = true;
+                    *seg_sacrifice_tier = (*seg_sacrifice_tier + 1).min(MAX_RESONANCE_TIER);
                 } else {
                     let cost = r.base_mana() * mult;
                     *base_mana += cost;
@@ -887,6 +1122,7 @@ pub fn estimate_mana_with_extra(runes: &[Rune], extra: Option<Rune>) -> f32 {
                 *seg_raw_mana += cost;
             }
         }
+        *prev_rune = Some(r);
     };
 
     for &r in runes {
@@ -899,7 +1135,8 @@ pub fn estimate_mana_with_extra(runes: &[Rune], extra: Option<Rune>) -> f32 {
             &mut seg_has_effect,
             &mut has_warp_mod,
             &mut seg_raw_mana,
-            &mut seg_sacrifice,
+            &mut seg_sacrifice_tier,
+            &mut prev_rune,
         );
     }
     if let Some(r) = extra {
@@ -912,11 +1149,12 @@ pub fn estimate_mana_with_extra(runes: &[Rune], extra: Option<Rune>) -> f32 {
             &mut seg_has_effect,
             &mut has_warp_mod,
             &mut seg_raw_mana,
-            &mut seg_sacrifice,
+            &mut seg_sacrifice_tier,
+            &mut prev_rune,
         );
     }
-    if seg_sacrifice {
-        base_mana -= 0.45 * seg_raw_mana;
+    if seg_sacrifice_tier > 0 {
+        base_mana -= sacrifice_discount_for_tier(seg_sacrifice_tier) * seg_raw_mana;
     }
 
     let warp_mult = if warp_mod_count > 0 {
@@ -924,11 +1162,53 @@ pub fn estimate_mana_with_extra(runes: &[Rune], extra: Option<Rune>) -> f32 {
     } else {
         1.0
     };
-    (base_mana * 1.60_f32.powi(amps) * warp_mult).clamp(0.0, 240.0)
+    let amp_mult = if amps == 0 {
+        1.0
+    } else {
+        1.0 + 0.60 * resonance_power_mult(amps)
+    };
+    (base_mana * amp_mult * warp_mult).clamp(0.0, 240.0)
+}
+
+fn new_empty_segment(trigger: Option<Rune>, delivery: Option<Rune>, seg_idx: u8) -> SpellSegment {
+    SpellSegment {
+        trigger,
+        trigger_tier: 1,
+        delivery,
+        delivery_tier: 1,
+        amplify_count: 0,
+        aoe_count: 0,
+        split_count: 0,
+        accelerate_count: 0,
+        homing: false,
+        homing_tier: 0,
+        bounce_count: 0,
+        pierce_count: 0,
+        heavy_arc: false,
+        heavy_arc_tier: 0,
+        duration_count: 0,
+        warp_origin: false,
+        warp_origin_tier: 0,
+        sticky: false,
+        sticky_tier: 0,
+        proximity: false,
+        proximity_tier: 0,
+        phase: false,
+        phase_tier: 0,
+        cluster: false,
+        cluster_tier: 0,
+        sacrifice: false,
+        sacrifice_tier: 0,
+        astral_echo: false,
+        astral_echo_tier: 0,
+        seg_idx,
+        effects: Vec::new(),
+        effect_tiers: Vec::new(),
+    }
 }
 
 /// Parses and compiles a 2..=16 rune sequence according to the strict RuneForge grammar:
-/// `[Delivery] -> [Modifiers*] -> [Effect+] -> ([Trigger] -> [Delivery? -> Modifiers* -> Effect+])*`
+/// `[Delivery{1..4}] -> [Modifiers*{1..4}] -> [Effect+{1..4}] -> ([Trigger{1..4}] -> [Delivery?{1..4} -> Modifiers*{1..4} -> Effect+{1..4}])*`
 pub fn compile_spell(runes: &[Rune]) -> Result<CompiledSpell, GrammarError> {
     if runes.len() < MIN_SPELL_RUNES {
         return Err(GrammarError::TooShort);
@@ -941,107 +1221,121 @@ pub fn compile_spell(runes: &[Rune]) -> Result<CompiledSpell, GrammarError> {
     }
 
     let mut segments: Vec<SpellSegment> = Vec::new();
-    let mut cur = SpellSegment {
-        trigger: None,
-        delivery: Some(runes[0]),
-        amplify_count: 0,
-        aoe_count: 0,
-        split_count: 0,
-        accelerate_count: 0,
-        homing: false,
-        bounce_count: 0,
-        pierce_count: 0,
-        heavy_arc: false,
-        duration_count: 0,
-        warp_origin: false,
-        sticky: false,
-        proximity: false,
-        phase: false,
-        cluster: false,
-        sacrifice: false,
-        astral_echo: false,
-        seg_idx: 0,
-        effects: Vec::new(),
-    };
+    let mut cur = new_empty_segment(None, Some(runes[0]), 0);
     let mut has_warp_mod = false;
+    let mut warp_mod_tier: u8 = 0;
+    let mut prev_rune = runes[0];
 
     for &r in &runes[1..] {
+        let is_consec = prev_rune == r;
         match r.category() {
             RuneCategory::Delivery => {
                 if !cur.effects.is_empty() || has_warp_mod {
                     return Err(GrammarError::UnexpectedDeliveryAfterEffect);
                 }
-                cur.delivery = Some(r);
+                if is_consec && cur.delivery == Some(r) {
+                    cur.delivery_tier = (cur.delivery_tier + 1).min(MAX_RESONANCE_TIER);
+                } else {
+                    cur.delivery = Some(r);
+                    cur.delivery_tier = 1;
+                }
             }
             RuneCategory::Modifier => match r {
-                Rune::Amplify => cur.amplify_count += 1,
-                Rune::Aoe => cur.aoe_count += 1,
-                Rune::Split => cur.split_count += 1,
-                Rune::Accelerate => cur.accelerate_count += 1,
-                Rune::Homing => cur.homing = true,
-                Rune::Bounce => cur.bounce_count += 1,
-                Rune::Pierce => cur.pierce_count += 1,
-                Rune::HeavyArc => cur.heavy_arc = true,
-                Rune::Duration => cur.duration_count += 1,
-                Rune::Sticky => cur.sticky = true,
-                Rune::Proximity => cur.proximity = true,
-                Rune::Phase => cur.phase = true,
-                Rune::Cluster => cur.cluster = true,
-                Rune::Sacrifice => cur.sacrifice = true,
-                Rune::AstralEcho => cur.astral_echo = true,
+                Rune::Amplify => cur.amplify_count = (cur.amplify_count + 1).min(MAX_RESONANCE_TIER),
+                Rune::Aoe => cur.aoe_count = (cur.aoe_count + 1).min(MAX_RESONANCE_TIER),
+                Rune::Split => cur.split_count = (cur.split_count + 1).min(MAX_RESONANCE_TIER),
+                Rune::Accelerate => cur.accelerate_count = (cur.accelerate_count + 1).min(MAX_RESONANCE_TIER),
+                Rune::Homing => {
+                    cur.homing = true;
+                    cur.homing_tier = (cur.homing_tier + 1).min(MAX_RESONANCE_TIER);
+                }
+                Rune::Bounce => cur.bounce_count = (cur.bounce_count + 1).min(MAX_RESONANCE_TIER),
+                Rune::Pierce => cur.pierce_count = (cur.pierce_count + 1).min(MAX_RESONANCE_TIER),
+                Rune::HeavyArc => {
+                    cur.heavy_arc = true;
+                    cur.heavy_arc_tier = (cur.heavy_arc_tier + 1).min(MAX_RESONANCE_TIER);
+                }
+                Rune::Duration => cur.duration_count = (cur.duration_count + 1).min(MAX_RESONANCE_TIER),
+                Rune::Sticky => {
+                    cur.sticky = true;
+                    cur.sticky_tier = (cur.sticky_tier + 1).min(MAX_RESONANCE_TIER);
+                }
+                Rune::Proximity => {
+                    cur.proximity = true;
+                    cur.proximity_tier = (cur.proximity_tier + 1).min(MAX_RESONANCE_TIER);
+                }
+                Rune::Phase => {
+                    cur.phase = true;
+                    cur.phase_tier = (cur.phase_tier + 1).min(MAX_RESONANCE_TIER);
+                }
+                Rune::Cluster => {
+                    cur.cluster = true;
+                    cur.cluster_tier = (cur.cluster_tier + 1).min(MAX_RESONANCE_TIER);
+                }
+                Rune::Sacrifice => {
+                    cur.sacrifice = true;
+                    cur.sacrifice_tier = (cur.sacrifice_tier + 1).min(MAX_RESONANCE_TIER);
+                }
+                Rune::AstralEcho => {
+                    cur.astral_echo = true;
+                    cur.astral_echo_tier = (cur.astral_echo_tier + 1).min(MAX_RESONANCE_TIER);
+                }
                 _ => {}
             },
             RuneCategory::Elemental | RuneCategory::Arcane | RuneCategory::Manipulation => {
                 if r == Rune::Warp && cur.effects.is_empty() {
                     has_warp_mod = true;
+                    warp_mod_tier = (warp_mod_tier + 1).min(MAX_RESONANCE_TIER);
                 } else {
                     if has_warp_mod {
                         cur.warp_origin = true;
+                        cur.warp_origin_tier = warp_mod_tier.max(1);
                         has_warp_mod = false;
+                        warp_mod_tier = 0;
                     }
-                    cur.effects.push(r);
+                    if is_consec && cur.effects.last() == Some(&r) {
+                        if let Some(last_t) = cur.effect_tiers.last_mut() {
+                            *last_t = (*last_t + 1).min(MAX_RESONANCE_TIER);
+                        }
+                    } else {
+                        cur.effects.push(r);
+                        cur.effect_tiers.push(1);
+                    }
                 }
             }
             RuneCategory::Trigger => {
-                if has_warp_mod {
-                    cur.effects.push(Rune::Warp);
-                    has_warp_mod = false;
+                if is_consec
+                    && cur.trigger == Some(r)
+                    && cur.delivery.is_none()
+                    && cur.effects.is_empty()
+                    && !has_warp_mod
+                    && !cur.has_any_modifier()
+                {
+                    cur.trigger_tier = (cur.trigger_tier + 1).min(MAX_RESONANCE_TIER);
+                } else {
+                    if has_warp_mod {
+                        cur.effects.push(Rune::Warp);
+                        cur.effect_tiers.push(warp_mod_tier.max(1));
+                        has_warp_mod = false;
+                        warp_mod_tier = 0;
+                    }
+                    if cur.effects.is_empty() {
+                        return Err(GrammarError::MissingEffectInSegment);
+                    }
+                    segments.push(cur);
+                    if segments.len() > 5 {
+                        return Err(GrammarError::TooManyTriggers);
+                    }
+                    cur = new_empty_segment(Some(r), None, segments.len() as u8);
                 }
-                if cur.effects.is_empty() {
-                    return Err(GrammarError::MissingEffectInSegment);
-                }
-                segments.push(cur);
-                if segments.len() > 5 {
-                    return Err(GrammarError::TooManyTriggers);
-                }
-                cur = SpellSegment {
-                    trigger: Some(r),
-                    delivery: None,
-                    amplify_count: 0,
-                    aoe_count: 0,
-                    split_count: 0,
-                    accelerate_count: 0,
-                    homing: false,
-                    bounce_count: 0,
-                    pierce_count: 0,
-                    heavy_arc: false,
-                    duration_count: 0,
-                    warp_origin: false,
-                    sticky: false,
-                    proximity: false,
-                    phase: false,
-                    cluster: false,
-                    sacrifice: false,
-                    astral_echo: false,
-                    seg_idx: segments.len() as u8,
-                    effects: Vec::new(),
-                };
             }
         }
+        prev_rune = r;
     }
 
     if has_warp_mod {
         cur.effects.push(Rune::Warp);
+        cur.effect_tiers.push(warp_mod_tier.max(1));
     }
     if cur.effects.is_empty() {
         return Err(if cur.trigger.is_some() {
@@ -1060,6 +1354,12 @@ pub fn compile_spell(runes: &[Rune]) -> Result<CompiledSpell, GrammarError> {
     let cooldown = total_cd.clamp(0.25, 3.8);
     let primary_effect = segments[0].effects[0];
     let primary_delivery = segments[0].delivery.unwrap_or(Rune::SelfCast);
+    let max_resonance_tier = segments
+        .iter()
+        .map(|s| s.max_tier())
+        .max()
+        .unwrap_or(1)
+        .clamp(1, MAX_RESONANCE_TIER);
 
     let mut recoil = match primary_delivery {
         Rune::SelfCast => 0.0,
@@ -1090,6 +1390,7 @@ pub fn compile_spell(runes: &[Rune]) -> Result<CompiledSpell, GrammarError> {
         recoil,
         primary_effect,
         primary_delivery,
+        max_resonance_tier,
         embedding,
     })
 }
@@ -1526,15 +1827,10 @@ pub fn unique_mage_color(index: usize) -> [f32; 3] {
 pub const RUNE_ACTION_COUNT: usize = 88; // 0=Idle, 1=CAST, 2=CLEAR, 3..87 = 84 Runes, 87=POP
 pub const RUNE_ACTION_POP: u8 = 87;
 
-/// Diminishing stack multiplier for 1x..=4x Shield or Heal runes woven into a single spell (v3.8.4).
+/// Diminishing stack multiplier for 1x..=4x runes (alias of `resonance_power_mult`, v3.9.0).
 #[inline]
 pub const fn stack_power_mult(stack: usize) -> f32 {
-    match stack {
-        0 | 1 => 1.00,
-        2 => 1.75,
-        3 => 2.35,
-        _ => 2.85,
-    }
+    resonance_power_mult(stack as u8)
 }
 
 /// Returns true iff `Rune::Heal` is present and is the ONLY Effect/Manipulation rune in the spell.
@@ -1698,10 +1994,19 @@ pub fn valid_rune_mask(
     let mut trigger_count = 0usize;
     let mut total_shield_count = 0usize;
     let mut total_heal_count = 0usize;
+    let mut last_rune = buf.runes[0];
+    let mut consecutive_run_len = 1usize;
 
     let rune_bit = |r: Rune| -> u128 { 1u128 << (r as u32) };
 
     for &r in &buf.runes[1..] {
+        let is_consec = last_rune == r;
+        if is_consec {
+            consecutive_run_len += 1;
+        } else {
+            last_rune = r;
+            consecutive_run_len = 1;
+        }
         match r.category() {
             RuneCategory::Delivery => seg_has_delivery = true,
             RuneCategory::Elemental | RuneCategory::Arcane => {
@@ -1709,45 +2014,53 @@ pub fn valid_rune_mask(
                 if r == Rune::Shield {
                     total_shield_count += 1;
                     seg_has_non_warp_effect = true;
-                    if (seg_used_bits & rune_bit(Rune::Shield)) == 0 {
+                    if !is_consec && (seg_used_bits & rune_bit(Rune::Shield)) == 0 {
                         seg_effect_count += 1;
                     }
                 } else if r == Rune::Heal {
                     total_heal_count += 1;
                     seg_has_non_warp_effect = true;
-                    if (seg_used_bits & rune_bit(Rune::Heal)) == 0 {
+                    if !is_consec && (seg_used_bits & rune_bit(Rune::Heal)) == 0 {
                         seg_effect_count += 1;
                     }
                 } else if r == Rune::Warp {
                     seg_has_warp = true;
-                    if seg_has_non_warp_effect {
+                    if seg_has_non_warp_effect && !is_consec {
                         seg_effect_count += 1;
                     }
                 } else {
                     seg_has_non_warp_effect = true;
-                    seg_effect_count += 1;
+                    if !is_consec {
+                        seg_effect_count += 1;
+                    }
                 }
                 seg_used_bits |= rune_bit(r);
             }
             RuneCategory::Manipulation => {
                 seg_has_effect = true;
                 seg_has_non_warp_effect = true;
-                seg_manip_count += 1;
+                if !is_consec {
+                    seg_manip_count += 1;
+                }
                 seg_used_bits |= rune_bit(r);
             }
             RuneCategory::Trigger => {
-                trigger_count += 1;
-                seg_has_delivery = false;
-                seg_has_effect = false;
-                seg_has_non_warp_effect = false;
-                seg_has_warp = false;
-                seg_effect_count = 0;
-                seg_manip_count = 0;
-                seg_used_bits = 0;
-                seg_mod_count = 0;
+                if !is_consec {
+                    trigger_count += 1;
+                    seg_has_delivery = false;
+                    seg_has_effect = false;
+                    seg_has_non_warp_effect = false;
+                    seg_has_warp = false;
+                    seg_effect_count = 0;
+                    seg_manip_count = 0;
+                    seg_used_bits = 0;
+                    seg_mod_count = 0;
+                }
             }
             RuneCategory::Modifier => {
-                seg_mod_count += 1;
+                if !is_consec {
+                    seg_mod_count += 1;
+                }
                 seg_used_bits |= rune_bit(r);
             }
         }
@@ -1766,40 +2079,70 @@ pub fn valid_rune_mask(
         let mana_cap = max_mana * 0.95;
 
         for (i, &r) in Rune::ALL.iter().enumerate() {
-            let allowed_cat = match r.category() {
-                RuneCategory::Delivery => {
-                    !seg_has_delivery && !seg_has_effect && remaining_after >= 1
-                }
-                RuneCategory::Modifier => {
-                    seg_mod_count < 2
-                        && (seg_used_bits & rune_bit(r)) == 0
-                        && (seg_has_effect || remaining_after >= 1)
-                }
-                RuneCategory::Elemental | RuneCategory::Arcane => {
-                    if r == Rune::Warp {
-                        !seg_has_warp && seg_effect_count < 2
-                    } else if r == Rune::Shield {
-                        seg_manip_count == 0
-                            && total_shield_count < 4
-                            && ((seg_used_bits & rune_bit(Rune::Shield)) != 0 || seg_effect_count < 2)
-                    } else if r == Rune::Heal {
-                        seg_manip_count == 0
-                            && total_heal_count < 4
-                            && ((seg_used_bits & rune_bit(Rune::Heal)) != 0 || seg_effect_count < 2)
-                    } else {
-                        seg_manip_count == 0
-                            && seg_effect_count < 2
-                            && (seg_used_bits & rune_bit(r)) == 0
+            let is_consec = last_rune == r;
+            let allowed_cat = if is_consec {
+                if consecutive_run_len >= MAX_RESONANCE_TIER as usize {
+                    false
+                } else {
+                    match r.category() {
+                        RuneCategory::Delivery => !seg_has_effect && remaining_after >= 1,
+                        RuneCategory::Trigger => {
+                            !seg_has_delivery
+                                && !seg_has_effect
+                                && seg_mod_count == 0
+                                && remaining_after >= 1
+                        }
+                        RuneCategory::Modifier => seg_has_effect || remaining_after >= 1,
+                        RuneCategory::Elemental | RuneCategory::Arcane => {
+                            if r == Rune::Shield {
+                                seg_manip_count == 0 && total_shield_count < 4
+                            } else if r == Rune::Heal {
+                                seg_manip_count == 0 && total_heal_count < 4
+                            } else {
+                                seg_manip_count == 0
+                            }
+                        }
+                        RuneCategory::Manipulation => seg_effect_count == 0,
                     }
                 }
-                RuneCategory::Manipulation => {
-                    seg_manip_count < 3
-                        && seg_effect_count == 0
-                        && (seg_used_bits & rune_bit(r)) == 0
-                }
-                RuneCategory::Trigger => {
-                    // Forbid starting a new Trigger on the last 2 slots (len >= max_len - 2) since Trigger -> Effect needs >= 2 slots
-                    seg_has_effect && trigger_count < 5 && remaining_after >= 2
+            } else {
+                match r.category() {
+                    RuneCategory::Delivery => {
+                        !seg_has_delivery && !seg_has_effect && remaining_after >= 1
+                    }
+                    RuneCategory::Modifier => {
+                        seg_mod_count < 2
+                            && (seg_used_bits & rune_bit(r)) == 0
+                            && (seg_has_effect || remaining_after >= 1)
+                    }
+                    RuneCategory::Elemental | RuneCategory::Arcane => {
+                        if r == Rune::Warp {
+                            !seg_has_warp && seg_effect_count < 2
+                        } else if r == Rune::Shield {
+                            seg_manip_count == 0
+                                && total_shield_count < 4
+                                && (seg_used_bits & rune_bit(Rune::Shield)) == 0
+                                && seg_effect_count < 2
+                        } else if r == Rune::Heal {
+                            seg_manip_count == 0
+                                && total_heal_count < 4
+                                && (seg_used_bits & rune_bit(Rune::Heal)) == 0
+                                && seg_effect_count < 2
+                        } else {
+                            seg_manip_count == 0
+                                && seg_effect_count < 2
+                                && (seg_used_bits & rune_bit(r)) == 0
+                        }
+                    }
+                    RuneCategory::Manipulation => {
+                        seg_manip_count < 3
+                            && seg_effect_count == 0
+                            && (seg_used_bits & rune_bit(r)) == 0
+                    }
+                    RuneCategory::Trigger => {
+                        // Forbid starting a new Trigger on the last 2 slots (len >= max_len - 2) since Trigger -> Effect needs >= 2 slots
+                        seg_has_effect && trigger_count < 5 && remaining_after >= 2
+                    }
                 }
             };
             if !allowed_cat {
@@ -1824,6 +2167,104 @@ pub fn valid_rune_mask(
     mask
 }
 
+
+impl Rune {
+    /// Concise T2 -> T4 Resonance evolution summary for the GUI Grimoire tab (0% headless overhead).
+    pub const fn resonance_desc(self) -> &'static str {
+        match self {
+            // 1. Delivery (14)
+            Rune::SelfCast => "T2: +15% aura/radius & push | T3: clears 1 close projectile (<42px) | T4: 0.15s cast barrier + 1.25x aura",
+            Rune::Touch => "T2: 1.3x melee reach | T3: piercing shock-cone | T4: 1.65x wave destroying enemy projectiles in cone",
+            Rune::Bolt => "T2: 1.2x fast dart | T3: rail lance (+1 pierce, low gravity) | T4: hyper-lance with impact shockwave",
+            Rune::Beam => "T2: wider +25% Beam Clash | T3: burns/cuts surface terrain | T4: Astral Hyperbeam (1.6x width, clash dominance, end blast)",
+            Rune::Orb => "T2: larger sphere pulling particles | T3: plasma orb pulsing sparks | T4: Star Core with enemy gravity & expire blast",
+            Rune::Zone => "T2: larger & longer | T3: -20% tick interval + Dispel resist | T4: Fortress Zone with double cast pulse",
+            Rune::Orbit => "T2: 2 orbiting spheres | T3: 3 fast spheres | T4: 4 interceptor spheres (each blocks 1 small projectile)",
+            Rune::RuneTrap => "T2: wider trigger & fast arm | T3: stealth mine + stronger blast | T4: Cataclysm Seal (double blast +0.25s)",
+            Rune::Meteor => "T2: 2 spread meteors | T3: 3 meteors, wider crater | T4: Meteor Shower (4 cascading meteors, heavy core finale)",
+            Rune::Tether => "T2: longer, stronger pull | T3: +35% Fire/Lightning conduction | T4: Astral Harpoon (yanks target + snap micro-stun)",
+            Rune::Nova => "T2: wider wave & knockback | T3: blows away light projectiles | T4: Double Super-Nova (second imploding ring +0.20s)",
+            Rune::Boomerang => "T2: wider arc & longer hover | T3: +35% return dmg & Gather | T4: Cyclone Boomerang (spark ring + pierces 1 thin wall)",
+            Rune::Prism => "T2: +20% refracted power | T3: splits into 4 aimed rays | T4: Crystal Prism (longer life + 5-ray refraction)",
+            Rune::Obelisk => "T2: 95 HP, 0.85s fire | T3: 125 HP, 0.72s, spawn shield-flash | T4: Citadel Obelisk (155 HP, 0.60s, explodes on death)",
+            // 2. Triggers (6)
+            Rune::OnHit => "T2: +25% next segment power | T3: triggers on shield/golem (+40%) | T4: Resonant Strike (+55% power + local splash)",
+            Rune::OnExpire => "T2: +25% expire blast | T3: +45% power & +25% radius | T4: Final Detonation (+65% power + knockback flash)",
+            Rune::Delay => "T2: +25% charged blast | T3: +45% + pull pulse 0.15s prior | T4: Chrono-Bomb (+70% power & wider radius)",
+            Rune::Pulse => "T2: +1 extra pulse | T3: +2 pulses with expanding radius | T4: Pulsar (+3 accelerated pulses)",
+            Rune::Chain => "T2: up to 3 hops, +25% range | T3: 4 hops, less falloff | T4: Storm Chain (5 hops incl. golems/obelisks/metal)",
+            Rune::OnShieldBreak => "T2: +35% shield dmg + bonus | T3: 0.6s shield lockout on break | T4: Bastion Breaker (1.8x shield dmg + shockwave)",
+            // 3. Modifiers (15)
+            Rune::Amplify => "T2-T4: Resonance power curve (1.96x/2.29x/2.57x) + T3/T4 radius & speed boost",
+            Rune::Aoe => "T2-T4: expanded blast radius (2.00x/2.40x/2.80x) + T4 outer shock-ripple",
+            Rune::Split => "T2: 3 projectiles | T3: 4 projectiles | T4: 5 focused fan projectiles",
+            Rune::Accelerate => "T2: 1.45x speed | T3: 1.80x + kinetic knockback | T4: 2.20x hyper-boost + sonic boom",
+            Rune::Homing => "T2: tighter turn rate | T3: longer lock & wider angle | T4: Absolute Guidance (evades small cover)",
+            Rune::Bounce => "T2: +2 bounces (+10%/hit) | T3: +4 bounces (+15%/hit) | T4: Ricochet Storm (+6 bounces, enemy auto-lead)",
+            Rune::Pierce => "T2: pierces 2 targets | T3: pierces 3 + ignores debris drag | T4: Piercing Lance (4 targets + thin terrain)",
+            Rune::HeavyArc => "T2: heavier mass & crater | T3: stronger knockback & chunks | T4: Siege Shell (seismic landing shock)",
+            Rune::Duration => "T2-T4: extended lifetime (1.45x/1.85x/2.25x, Shield anti-turtle cap preserved)",
+            Rune::Sticky => "T2: stronger hold + micro-slow | T3: longer stick + blast bonus | T4: Parasite Seal (pulses once before blast)",
+            Rune::Proximity => "T2: 75px sensor, faster arm | T3: 95px + dash toward target | T4: 115px + focused directional blast",
+            Rune::Phase => "T2: 0.88x wall dmg | T3: 1.00x full wall dmg | T4: Phantom Pierce (1.12x dmg after passing solid wall)",
+            Rune::Cluster => "T2: 5 bomblets | T3: 6 wider bomblets | T4: 8 double-bouncing bomblets",
+            Rune::Sacrifice => "T2: -26 HP/-55% MP/+55% pwr | T3: -36 HP/-65% MP/+75% pwr | T4: Blood Pact (-45 HP/-72% MP/+95% pwr + haste)",
+            Rune::AstralEcho => "T2: 0.85s echo (+20% pwr) | T3: 1.0x full power + aim adjust | T4: Twin Astral Echo (0.65s & 1.15s)",
+            // 4. Elemental & Force (18)
+            Rune::Fire => "T2: intense Burn | T3: Blue Fire (fast melt/ignite) | T4: White-Violet Starfire Plasma (flash steam & melt)",
+            Rune::Water => "T2: stronger jet & volume | T3: High-Pressure Geyser (extinguishes lava/acid) | T4: Abyssal Flood (heavy Wet & void wash)",
+            Rune::Ice => "T2: stronger slow & freeze | T3: Diamond Frost (crystal shards) | T4: Absolute Zero (mass freeze + shard burst)",
+            Rune::Lightning => "T2: faster bolt, wider conduct | T3: High-Voltage Arc (hops target/metal) | T4: Crimson-Gold Ball Lightning (hovering zaps)",
+            Rune::Earth => "T2: denser stone & chunk | T3: Ironstone Monolith (high HP/force) | T4: Obsidian Colossus (massive fortified chunk)",
+            Rune::Wind => "T2: stronger gust | T3: Storm Gale (deflects projectiles/chunks) | T4: Hurricane Vortex (sweeps foes to void)",
+            Rune::GravityWell => "T2: wider pull & force | T3: pulls debris & enemy projectiles | T4: Singularity Well (implosion burst on expire)",
+            Rune::Acid => "T2: faster corrosion & burn | T3: Neon Acid (eats cover/obelisks/golems) | T4: Corrosive Flood (dissolves platforms)",
+            Rune::Shatter => "T2: stronger chunk/ice break | T3: turns broken blocks into aimed shards | T4: Shatter Cataclysm (mass brittle shatter)",
+            Rune::ForcePush => "T2: stronger push & arc | T3: reflects projectiles/chunks at 1.35x | T4: Tectonic Push (high Wall Slam / Void KO)",
+            Rune::Oil => "T2: larger sticky slick | T3: Napalm Pitch (high OIL BLAST dmg) | T4: Black Deluge (wide chain-ignition)",
+            Rune::Smoke => "T2: denser wider veil | T3: wind-resistant + caster haste inside | T4: Shadow Mist (hides arcs & slows enemies)",
+            Rune::Magnet => "T2: stronger metal/bolt pull | T3: hijacks enemy metal chunks | T4: Electromagnetic Storm (sparks on impact)",
+            Rune::Quake => "T2: longer stronger tremor | T3: launches chunks & breaks ice bridges | T4: Earth Rift (double quake, deep rupture)",
+            Rune::FrostSpike => "T2: taller tougher spikes | T3: 3 cascading spikes along aim | T4: Ice Bastille (5 spikes shattering into shards)",
+            Rune::BlackHole => "T2: wider devour vortex | T3: stronger Supernova end-blast | T4: Event Horizon (gold-violet max devour singularity)",
+            Rune::Maelstrom => "T2: faster wider funnel | T3: sucks small projectiles into vortex | T4: Primal Cyclone (giant elemental tornado)",
+            Rune::WorldSlash => "T2: 480px wider cut | T3: -15% telegraph, deep collapse | T4: Dimension Slash (540px crimson-gold cross/wide rift)",
+            // 5. Arcane & Sustain (21)
+            Rune::Heal => "T2: 1.75x heal | T3: 2.35x + Wet/Burn/Acid cleanse | T4: 2.85x Ascended restoration + cleanse",
+            Rune::Siphon => "T2: +15% lifesteal & radius | T3: +30% lifesteal | T4: +45% lifesteal & wide crimson drain",
+            Rune::Shield => "T2: 1.75x sapphire aegis | T3: 2.35x amethyst ward | T4: 2.85x Imperial Bastion (gold-violet + 50% fluid KB damp)",
+            Rune::Reflect => "T2: longer window, +20% speed | T3: +35% power + auto-aim | T4: Absolute Mirror (360° aura, +50% power)",
+            Rune::Cleanse => "T2: 1.2s debuff immunity | T3: +12 MP per debuff cleansed | T4: Astral Cleanse (2.0s immunity + radial push)",
+            Rune::Warp => "T2: Phase Blink (longer, 0.20s i-frames) | T3: Rift Dash (damaging line) | T4: Astral Singularity (dual shockwave, clears shots)",
+            Rune::Swap => "T2: longer range + 0.20s enemy slow | T3: caster landing mini-shield | T4: Spatial Inversion (arcane blast at old spot)",
+            Rune::ManaDrain => "T2: 1.5x mana steal | T3: 2.0x + 1.5s regen slow | T4: 2.5x mana siphon + 1.5s regen suppression",
+            Rune::ManaFont => "T2: 175 MP Overcharge | T3: 190 MP +1.5s duration | T4: Font of Eternity (205 MP, rapid regen, gold halo)",
+            Rune::Dispel => "T2: wider radius, strong vs Zones/Obelisks | T3: strips Overcharge/Haste (+15 MP) | T4: Total Dispel (shatters T4 Shield & Domain)",
+            Rune::Stasis => "T2: larger time dome | T3: 6x slow on projectiles/chunks | T4: Chrono-Singularity (8x freeze + caster exit haste)",
+            Rune::Jinx => "T2: 0.95s weave lock | T3: burns 15 MP on interrupt | T4: Curse of Silence (1.25s lock + steals 20 MP)",
+            Rune::Decoy => "T2: smarter longer clone | T3: blinding smoke+spark burst on death | T4: Phantom Twin (2 hits + counter-pulse)",
+            Rune::Anchor => "T2: longer mark + 0.25s i-frames | T3: +20 HP & +15 MP on recall | T4: Anchor of Fate (arrival shockwave + cleanse)",
+            Rune::Portal => "T2: Flux Gate (wider, 1.35x speed) | T3: Supercharged Rift (+25% pwr, 1.55x, pull) | T4: Dimensional Nexus (splits shots x2)",
+            Rune::Rewind => "T2: 75% HP restore / 2.4s push | T3: self-rewind cleanses debuffs | T4: Time Loop (85% HP + 30% spent mana)",
+            Rune::Mimic => "T2: -45% MP, +15% power | T3: -55% MP, +30% power | T4: Archmage Mirror (+45% power & +1 Resonance tier)",
+            Rune::SpiritWalk => "T2: 2.1s phase & faster | T3: stronger exit shockwave & crater | T4: Phantom Lord (2.5s, fluid immunity, explosive exit)",
+            Rune::Domain => "T2: 390px, stronger elem | T3: longer + owner haste/regen | T4: Supreme Domain (440px, +20% own spell power inside)",
+            Rune::Devour => "T2: 140° cone, more MP/HP | T3: devours chunks & fluids | T4: Insatiable Abyss (200° vortex + scaled counter-pulse)",
+            Rune::ChronoHaste => "T2: 1.65x move, 2.2x CD | T3: 1.75x move + mana regen | T4: Time Leap (1.85x move, 2.6x CD, gold afterimages)",
+            // 6. Physical Manipulation (10)
+            Rune::Gather => "T2: wider pull radius | T3: faster dense core collapse | T4: Elemental Convergence (pulls small projectiles)",
+            Rune::Hurl => "T2: faster throw & bigger chunk | T3: hurls up to 2 chunks | T4: Titanic Throw (fortified monolith + sparks)",
+            Rune::Transmute => "T2: wider conversion radius | T3: sharper ice / conductive metal | T4: Grand Alchemy (mass hostile fluid conversion)",
+            Rune::Redirect => "T2: wider hijack, +20% speed | T3: redirects chunks (+30% pwr) | T4: Absolute Control (snaps whole group to cursor)",
+            Rune::Levitator => "T2: wider stronger lift | T3: lifts enemies (anti-ground) | T4: Zero-G Vortex (lifts then slams down)",
+            Rune::Pulverize => "T2: 24 Debris / denser chunk | T3: aimed cone of shards | T4: Atomic Shatter (turns walls/chunks into shard storm)",
+            Rune::Multiply => "T2: 2.3x clone (cap +110) | T3: 2.7x (+140, boost) | T4: Elemental Avalanche (3.0x, cap +170)",
+            Rune::Golem => "T2: 135 HP, stronger ram | T3: 175 HP, blocks heavy shots | T4: Titanic Golem (220 HP, gold runes, ram shockwave)",
+            Rune::Architect => "T2: wider tougher wall/bridge | T3: reinforced metal/ice HP | T4: Architect Citadel (multi-layer fortified arch)",
+            Rune::Solidify => "T2: wider crystallization | T3: created chunks launch at foe | T4: Crystallize Being (mass fluid->chunk launch)",
+        }
+    }
+}
 
 /// Static encyclopedia metadata for the GUI Grimoire tab (0% headless overhead).
 #[derive(Debug, Clone, Copy)]
@@ -2316,19 +2757,27 @@ mod tests {
 
     #[test]
     fn test_grammar_mask_no_modifier_spam_or_dangling_tail() {
-        // 1. No repeated identical modifier in the same segment
+        // 1. v3.9.0: Consecutive Resonance up to 4x allowed; 5th consecutive & non-consecutive duplicate blocked
         let mut buf = LiveRuneBuffer::default();
         buf.runes = vec![Rune::Bolt, Rune::Bounce];
         let mask = valid_rune_mask(&buf, 150.0, 150.0, false, 8);
-        assert!(!mask[3 + Rune::Bounce as usize], "Duplicate Bounce in same segment must be masked out");
+        assert!(mask[3 + Rune::Bounce as usize], "Consecutive 2x Bounce Resonance must be allowed");
         assert!(mask[3 + Rune::Split as usize], "Different second modifier must still be allowed");
+        buf.runes = vec![Rune::Bolt, Rune::Bounce, Rune::Split];
+        let mask_nonconsec = valid_rune_mask(&buf, 150.0, 150.0, false, 8);
+        assert!(!mask_nonconsec[3 + Rune::Bounce as usize], "Non-consecutive duplicate Bounce must be masked out");
+        buf.runes = vec![Rune::Bolt, Rune::Bounce, Rune::Bounce, Rune::Bounce, Rune::Bounce];
+        let mask_5x = valid_rune_mask(&buf, 150.0, 150.0, false, 8);
+        assert!(!mask_5x[3 + Rune::Bounce as usize], "5th consecutive Bounce must be masked out");
         assert!(!mask[1], "CAST must be forbidden before an Effect is chosen");
 
         // 2. Max 2 modifiers per segment -> 3rd modifier forbidden, Effects allowed
         buf.runes = vec![Rune::Bolt, Rune::Bounce, Rune::Split];
         let mask2 = valid_rune_mask(&buf, 150.0, 150.0, false, 8);
         for m in Rune::MODIFIERS {
-            assert!(!mask2[3 + m as usize], "3rd modifier {:?} in same segment must be forbidden", m);
+            if m != Rune::Split {
+                assert!(!mask2[3 + m as usize], "3rd modifier {:?} in same segment must be forbidden", m);
+            }
         }
         assert!(mask2[3 + Rune::Fire as usize], "Effect must be allowed after 2 modifiers");
         assert!(!mask2[1], "CAST must still be forbidden without Effect");
@@ -2410,8 +2859,10 @@ mod tests {
                         assert!(heal_total <= 4, "More than 4 Heal stacks in spell: {:?}", buf.runes);
                     }
                     let already_in_seg = seg_effs.contains(&r);
-                    if !is_stackable {
-                        assert!(!already_in_seg, "Duplicate effect {:?} in same segment: {:?}", r, buf.runes);
+                    // v3.9.0: consecutive Resonance up to 4x is valid; only non-consecutive duplicates are forbidden
+                    let is_consecutive = seg_effs.last() == Some(&r);
+                    if !is_stackable && !is_consecutive {
+                        assert!(!already_in_seg, "Non-consecutive duplicate effect {:?} in same segment: {:?}", r, buf.runes);
                     }
                     if !already_in_seg {
                         seg_effs.push(r);

@@ -114,6 +114,7 @@ pub enum VisualEvent {
         y: f32,
         rune: crate::runes::Rune,
         buf_len: u8,
+        tier: u8,
         color: [f32; 3],
         life: f32,
         max_life: f32,
@@ -480,6 +481,11 @@ impl SimState {
             }
         }
 
+        // Self T4 mini cast-barrier absorption (0.15s on cast)
+        if target.statuses.cast_barrier_timer > 0.0 && dmg > 0.0 {
+            dmg *= 0.45;
+        }
+
         // Physical Shield absorption + Shield-Gating (prevents oneshots when shield_hp >= 15 before hit)
         let mut shield_broken = false;
         if target.statuses.shield_hp > 0.0 {
@@ -754,7 +760,12 @@ impl SimState {
             let dx = x - sf.x;
             let dy = y - sf.y;
             if dx * dx + dy * dy <= sf.radius * sf.radius {
-                return 0.25;
+                return match sf.tier {
+                    1 => 0.25,
+                    2 => 0.20,
+                    3 => 0.1667,
+                    _ => 0.125,
+                };
             }
         }
         1.0
@@ -1078,7 +1089,8 @@ impl SimState {
                         is_ice: ch.is_ice,
                         is_hurled: false,
                         portal_tp_cd: 0.0,
-                    });
+                    tier: 1,
+                });
                     for k in 0..10 {
                         let ang = (k as f32) * std::f32::consts::TAU / 10.0;
                         self.fields.spawn_particle(
@@ -1211,10 +1223,51 @@ impl SimState {
         while i < self.gravity_wells.len() {
             self.gravity_wells[i].life -= FIXED_DT;
             if self.gravity_wells[i].life <= 0.0 {
-                self.gravity_wells.swap_remove(i);
+                let expired = self.gravity_wells.swap_remove(i);
+                if expired.tier >= 4 {
+                    // T4 Singularity Well: short implosion pull + burst on expire
+                    let imp_r2 = (expired.radius * 0.95).powi(2);
+                    let mut imp_hits = Vec::new();
+                    for m in &mut self.mages {
+                        if !m.alive || m.id == expired.owner {
+                            continue;
+                        }
+                        let dx = expired.x - m.x;
+                        let dy = expired.y - m.y;
+                        let d2 = dx * dx + dy * dy;
+                        if d2 < imp_r2 {
+                            let d = d2.sqrt().max(1.0);
+                            m.vx += (dx / d) * 260.0;
+                            m.vy += (dy / d) * 220.0 - 90.0;
+                            imp_hits.push(m.id);
+                        }
+                    }
+                    for mid in imp_hits {
+                        self.apply_damage(mid, Some(expired.owner), 14.0);
+                    }
+                    self.fields.spawn_burst(expired.x, expired.y, 16, ParticleKind::Spark, 140.0);
+                }
                 continue;
             }
             let gw = self.gravity_wells[i].clone();
+            if gw.tier >= 3 {
+                // T3+: pulls enemy projectiles toward well center
+                let pr2 = gw.radius * gw.radius;
+                for p in &mut self.projectiles {
+                    if p.owner == gw.owner {
+                        continue;
+                    }
+                    let dx = gw.x - p.x;
+                    let dy = gw.y - p.y;
+                    let d2 = dx * dx + dy * dy;
+                    if d2 < pr2 {
+                        let d = d2.sqrt().max(1.0);
+                        let f = (gw.strength * 2600.0) / (d2 + 625.0);
+                        p.vx += (dx / d) * f * FIXED_DT;
+                        p.vy += (dy / d) * f * FIXED_DT;
+                    }
+                }
+            }
             let eps = 625.0_f32;
 
             let r2 = gw.radius * gw.radius;
@@ -1462,7 +1515,8 @@ impl SimState {
                                     is_ice: b.is_ice,
                                     is_hurled: false,
                                     portal_tp_cd: 0.0,
-                                });
+                    tier: 1,
+                });
                             }
                             b.hp = 0.0;
                         }
@@ -1882,7 +1936,16 @@ impl SimState {
                 speed_mult *= 0.48;
             }
             if hasted {
-                speed_mult *= 1.55;
+                let ch_mult = match m.statuses.chrono_haste_tier {
+                    4.. => 1.85,
+                    3 => 1.75,
+                    2 => 1.65,
+                    _ => 1.55,
+                };
+                speed_mult *= ch_mult;
+            }
+            if m.statuses.sacrifice_haste > 0.0 {
+                speed_mult *= 1.25;
             }
             speed_mult *= m_stasis;
             let in_ice_dom = dom_info.map(|d| d.2 == 2).unwrap_or(false);
@@ -2048,15 +2111,28 @@ impl SimState {
                 MANA_REGEN_AIR
             };
             if m.statuses.overcharge_timer > 0.0 {
-                regen += 22.0;
+                let oc_bonus = if m.statuses.overcharge_max_bonus >= 55.0 {
+                    30.0
+                } else if m.statuses.overcharge_max_bonus >= 38.0 {
+                    26.0
+                } else {
+                    22.0
+                };
+                regen += oc_bonus;
             }
             if in_leyline {
                 regen += 26.0;
+            }
+            if m.statuses.chrono_haste_timer > 0.0 && m.statuses.chrono_haste_tier >= 3 {
+                regen *= 1.25;
             }
             if let Some((_, d_team, 0)) = dom_info {
                 if d_team == m.team {
                     regen *= 1.18;
                 }
+            }
+            if m.statuses.mana_regen_slow > 0.0 {
+                regen *= 0.50;
             }
             m.mana = (m.mana + regen * FIXED_DT).min(m.max_mana());
             m.step_cape(wx, wy, FIXED_DT);
@@ -2880,7 +2956,8 @@ x: 1000.0, y: 700.0, vx: 200.0, vy: 0.0, radius: 18.0, mass: 2.0,
             angle: 0.0, ang_vel: 1.0, hp: 75.0, life: 4.0, owner: 0, is_magma: false, is_ice: false,
             half_w: 20.0, half_h: 16.0, material: Material::Stone, max_hp: 100.0, on_ground_time: 0.0, is_hurled: false,
             portal_tp_cd: 0.0,
-        });
+                    tier: 1,
+                });
         sim.mages[1].x = 1020.0;
         sim.mages[1].y = 700.0;
         sim.mages[1].aim_x = 900.0;
@@ -3164,7 +3241,8 @@ x: 1000.0, y: 700.0, vx: 200.0, vy: 0.0, radius: 18.0, mass: 2.0,
             is_ice: false,
             is_hurled: true,
             portal_tp_cd: 0.0,
-        });
+                    tier: 1,
+                });
         sim.step();
         assert!(!sim.boulders.is_empty());
         assert!(
@@ -3258,7 +3336,8 @@ x: 1000.0, y: 700.0, vx: 200.0, vy: 0.0, radius: 18.0, mass: 2.0,
             is_ice: false,
             is_hurled: true,
             portal_tp_cd: 0.0,
-        });
+                    tier: 1,
+                });
         for _ in 0..4 {
             sim.step();
         }
@@ -4431,6 +4510,7 @@ x: 1000.0, y: 700.0, vx: 200.0, vy: 0.0, radius: 18.0, mass: 2.0,
                 radius: 30.0,
                 life: 4.0,
                 max_life: 4.0,
+                tier: 1,
             });
             sim.mages[0].statuses.portal_tp_cd = 0.0;
             sim.step();
@@ -4512,6 +4592,7 @@ x: 1000.0, y: 700.0, vx: 200.0, vy: 0.0, radius: 18.0, mass: 2.0,
                 grounded: false,
                 attack_cd: 0.0,
                 cast_seq: 0,
+            tier: 1,
             });
             sim.boulders.push(TerrainChunk {
                 x: 160.0,
@@ -4534,7 +4615,8 @@ x: 1000.0, y: 700.0, vx: 200.0, vy: 0.0, radius: 18.0, mass: 2.0,
                 is_ice: false,
                 is_hurled: false,
                 portal_tp_cd: 0.0,
-            });
+                    tier: 1,
+                });
 
             let mut passed_playable_max_y = false;
             for _ in 0..120 {
@@ -4744,7 +4826,8 @@ x: 1000.0, y: 700.0, vx: 200.0, vy: 0.0, radius: 18.0, mass: 2.0,
             is_ice: false,
             is_hurled: true,
             portal_tp_cd: 0.0,
-        });
+                    tier: 1,
+                });
         let hp_c = sim_c.mages[1].hp;
         for _ in 0..8 {
             sim_c.step();

@@ -634,6 +634,59 @@ pub const SENSEI_SPELLBOOK: &[SenseiSpellEntry] = &[
             Rune::Delay, Rune::Aoe, Rune::Bounce, Rune::Shatter, Rune::ForcePush,
         ],
     },
+
+    // --- v3.9.0 Progressive Rune Resonance (`2×` T3–T5, `3×` T6–T8, `4×` T9–T10) ---
+    // T3–T5: Empowered 2× Resonance (fast, lethal, mana-efficient)
+    SenseiSpellEntry { name: "Empowered Flame 2x", category: SpellCategory::FastPoke, min_tier: 3, requires_overcharge: false, runes: &[Rune::Bolt, Rune::Fire, Rune::Fire] },
+    SenseiSpellEntry { name: "Empowered Frost 2x", category: SpellCategory::FastPoke, min_tier: 4, requires_overcharge: false, runes: &[Rune::Bolt, Rune::Ice, Rune::Ice] },
+    SenseiSpellEntry { name: "Empowered Homing Flame 2x", category: SpellCategory::FastPoke, min_tier: 4, requires_overcharge: false, runes: &[Rune::Bolt, Rune::Homing, Rune::Fire, Rune::Fire] },
+    SenseiSpellEntry { name: "Empowered Swift Lightning 2x", category: SpellCategory::FastPoke, min_tier: 5, requires_overcharge: false, runes: &[Rune::Bolt, Rune::Accelerate, Rune::Lightning, Rune::Lightning] },
+    SenseiSpellEntry { name: "Empowered Arc Beam 2x", category: SpellCategory::FastPoke, min_tier: 6, requires_overcharge: false, runes: &[Rune::Beam, Rune::Beam, Rune::Lightning] },
+    SenseiSpellEntry { name: "Phase Blink 2x", category: SpellCategory::CounterDefense, min_tier: 6, requires_overcharge: false, runes: &[Rune::SelfCast, Rune::Warp, Rune::Warp] },
+    SenseiSpellEntry { name: "Twin Dispel 2x", category: SpellCategory::CounterTurret, min_tier: 6, requires_overcharge: false, runes: &[Rune::Bolt, Rune::Dispel, Rune::Dispel] },
+    SenseiSpellEntry { name: "Twin Meteor 2x", category: SpellCategory::ArenaControl, min_tier: 6, requires_overcharge: false, runes: &[Rune::Meteor, Rune::Meteor, Rune::Fire] },
+    SenseiSpellEntry { name: "Twin Split Arc 2x", category: SpellCategory::FastPoke, min_tier: 6, requires_overcharge: false, runes: &[Rune::Bolt, Rune::Split, Rune::Split, Rune::Lightning] },
+    SenseiSpellEntry { name: "Empowered Acid Orb 2x", category: SpellCategory::FastPoke, min_tier: 6, requires_overcharge: false, runes: &[Rune::Orb, Rune::Orb, Rune::Acid] },
+
+    // T6–T8: Awakened 3× Resonance
+    SenseiSpellEntry { name: "Blue Fire Lance 3x", category: SpellCategory::FastPoke, min_tier: 6, requires_overcharge: false, runes: &[Rune::Bolt, Rune::Fire, Rune::Fire, Rune::Fire] },
+    SenseiSpellEntry { name: "Diamond Frost Spear 3x", category: SpellCategory::FastPoke, min_tier: 6, requires_overcharge: false, runes: &[Rune::Bolt, Rune::Ice, Rune::Ice, Rune::Ice] },
+    SenseiSpellEntry { name: "Rift Dash 3x", category: SpellCategory::CounterDefense, min_tier: 6, requires_overcharge: false, runes: &[Rune::SelfCast, Rune::Warp, Rune::Warp, Rune::Warp] },
+    SenseiSpellEntry { name: "Hyper Beam 3x", category: SpellCategory::FastPoke, min_tier: 7, requires_overcharge: false, runes: &[Rune::Beam, Rune::Beam, Rune::Beam, Rune::Lightning] },
+    SenseiSpellEntry { name: "Shatter Dispel 3x", category: SpellCategory::CounterTurret, min_tier: 7, requires_overcharge: false, runes: &[Rune::Bolt, Rune::Dispel, Rune::Dispel, Rune::Dispel] },
+    SenseiSpellEntry { name: "Awakened Portal 3x", category: SpellCategory::ArenaControl, min_tier: 8, requires_overcharge: false, runes: &[Rune::SelfCast, Rune::Portal, Rune::Portal, Rune::Portal] },
+    SenseiSpellEntry { name: "Titan Golem 3x", category: SpellCategory::ArenaControl, min_tier: 8, requires_overcharge: false, runes: &[Rune::SelfCast, Rune::Golem, Rune::Golem, Rune::Golem] },
+
+    // T9–T10: Ascended 4× Resonance & 14–16 Rune Resonance Grandmaster Ultimates
+    SenseiSpellEntry { name: "Starfire Lance 4x", category: SpellCategory::FastPoke, min_tier: 9, requires_overcharge: false, runes: &[Rune::Bolt, Rune::Fire, Rune::Fire, Rune::Fire, Rune::Fire] },
+    SenseiSpellEntry { name: "Astral Singularity Warp 4x", category: SpellCategory::CounterDefense, min_tier: 9, requires_overcharge: false, runes: &[Rune::SelfCast, Rune::Warp, Rune::Warp, Rune::Warp, Rune::Warp] },
+    SenseiSpellEntry { name: "Storm God Bolt 4x", category: SpellCategory::FastPoke, min_tier: 9, requires_overcharge: false, runes: &[Rune::Bolt, Rune::Lightning, Rune::Lightning, Rune::Lightning, Rune::Lightning] },
+    SenseiSpellEntry { name: "Astral Hyperbeam 4x", category: SpellCategory::FastPoke, min_tier: 10, requires_overcharge: false, runes: &[Rune::Beam, Rune::Beam, Rune::Beam, Rune::Beam, Rune::Lightning, Rune::Lightning] },
+    SenseiSpellEntry { name: "Colossus Golem 4x", category: SpellCategory::ArenaControl, min_tier: 10, requires_overcharge: false, runes: &[Rune::SelfCast, Rune::Golem, Rune::Golem, Rune::Golem, Rune::Golem] },
+    SenseiSpellEntry {
+        name: "16R Ascended Starfire Cataclysm",
+        category: SpellCategory::EfficientUlt,
+        min_tier: 9,
+        requires_overcharge: false,
+        runes: &[
+            Rune::Bolt, Rune::Sacrifice, Rune::Fire, Rune::Fire, Rune::Fire,
+            Rune::OnHit, Rune::Sacrifice, Rune::Ice, Rune::Ice,
+            Rune::Delay, Rune::Wind, Rune::Wind,
+            Rune::Chain, Rune::Lightning, Rune::Lightning, Rune::ForcePush,
+        ],
+    },
+    SenseiSpellEntry {
+        name: "16R Sovereign Resonance Apocalypse",
+        category: SpellCategory::OverchargeUlt,
+        min_tier: 10,
+        requires_overcharge: true,
+        runes: &[
+            Rune::Bolt, Rune::Bolt, Rune::Bolt, Rune::Fire, Rune::Fire, Rune::Fire,
+            Rune::OnHit, Rune::Lightning, Rune::Lightning, Rune::Lightning,
+            Rune::Delay, Rune::Wind, Rune::Ice,
+            Rune::OnExpire, Rune::Shatter, Rune::ForcePush,
+        ],
+    },
 ];
 
 /// Mask-aware recipe stepper checking `compute_live_action_mask` (cooldowns, Sacrifice HP cap, Jinx, POP).
@@ -2071,9 +2124,11 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
                     aim_dy = instant_aim_dy;
                     Some(&[Rune::Zone, Rune::Water, Rune::Amplify, Rune::Lightning])
                 }
+                1 if t >= 9 && tier_max_len >= 5 && me.mana >= 58.0 => Some(&[Rune::Bolt, Rune::Lightning, Rune::Lightning, Rune::Lightning, Rune::Lightning]),
                 1 if tier_max_len >= 3 && me.mana >= 28.0 => Some(&[Rune::Bolt, Rune::Accelerate, Rune::Lightning]),
-                2 if tier_max_len >= 3 && me.mana >= 28.0 => Some(&[Rune::Bolt, Rune::Homing, Rune::Fire]),
-                3 if tier_max_len >= 3 && me.mana >= 28.0 => Some(&[Rune::Bolt, Rune::Pierce, Rune::Lightning]),
+                2 if t >= 9 && tier_max_len >= 5 && me.mana >= 56.0 => Some(&[Rune::Bolt, Rune::Fire, Rune::Fire, Rune::Fire, Rune::Fire]),
+                2 if tier_max_len >= 4 && me.mana >= 44.0 => Some(&[Rune::Bolt, Rune::Fire, Rune::Fire, Rune::Fire]),
+                3 if tier_max_len >= 4 && me.mana >= 42.0 => Some(&[Rune::Bolt, Rune::Ice, Rune::Ice, Rune::Ice]),
                 4 if use_zone && tier_max_len >= 3 && me.mana >= 40.0 => {
                     aim_dx = instant_aim_dx;
                     aim_dy = instant_aim_dy;
@@ -2097,10 +2152,11 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
             }
         } else {
             match poke_idx {
+                1 if t >= 5 && tier_max_len >= 3 && me.mana >= 34.0 => Some(&[Rune::Bolt, Rune::Lightning, Rune::Lightning]),
                 1 if tier_max_len >= 3 && me.mana >= 28.0 => Some(&[Rune::Bolt, Rune::Accelerate, Rune::Lightning]),
-                2 if tier_max_len >= 3 && me.mana >= 26.0 => Some(&[Rune::Bolt, Rune::Homing, Rune::Fire]),
-                3 if tier_max_len >= 3 && me.mana >= 28.0 => Some(&[Rune::Bolt, Rune::Pierce, Rune::Lightning]),
-                4 if t >= 5 && tier_max_len >= 3 && me.mana >= 32.0 => Some(&[Rune::Bolt, Rune::Cluster, Rune::Fire]),
+                2 if tier_max_len >= 4 && me.mana >= 38.0 => Some(&[Rune::Bolt, Rune::Homing, Rune::Fire, Rune::Fire]),
+                3 if tier_max_len >= 3 && me.mana >= 32.0 => Some(&[Rune::Bolt, Rune::Fire, Rune::Fire]),
+                4 if t >= 5 && tier_max_len >= 3 && me.mana >= 32.0 => Some(&[Rune::Bolt, Rune::Ice, Rune::Ice]),
                 5 if t >= 5 && tier_max_len >= 3 && me.mana >= 30.0 => Some(&[Rune::Bolt, Rune::Water, Rune::Lightning]),
                 6 if t >= 5 && tier_max_len >= 3 && me.mana >= 30.0 => Some(&[Rune::Bolt, Rune::Oil, Rune::Fire]),
                 8 if tier_max_len >= 3 && me.mana >= 28.0 => Some(&[Rune::Bolt, Rune::Split, Rune::Fire]),
@@ -4625,5 +4681,279 @@ impl LeagueManager {
             self.agents[weak_id].rl_cfg.lr = (blended_lr * lr_mult).clamp(5e-5, 4.5e-4);
             self.agents[weak_id].rl_cfg.entropy_coef = (blended_ent * ent_mult).clamp(0.004, 0.012);
         }
+    }
+}
+
+#[cfg(test)]
+mod v390_resonance_tests {
+    use super::*;
+    use crate::runes::{
+        compile_spell, valid_rune_mask, LiveRuneBuffer, Rune, RuneCategory, MAX_RESONANCE_TIER,
+    };
+    use crate::sim::{ArenaMode, Biome, SimState, MAX_CHUNKS};
+    use crate::sim::fields::MAX_PARTICLES;
+
+    #[test]
+    fn test_v390_all_84_runes_resonance_1x_to_4x_mask_compile_and_exec() {
+        assert_eq!(Rune::ALL.len(), 84);
+        assert_eq!(Rune::COUNT, 84);
+        assert_eq!(MAX_RESONANCE_TIER, 4);
+
+        for &r in &Rune::ALL {
+            let mut prev_cost = -1.0_f32;
+            for tier in 1..=4usize {
+                let mut seq: Vec<Rune> = Vec::new();
+                match r.category() {
+                    RuneCategory::Delivery => {
+                        for _ in 0..tier {
+                            seq.push(r);
+                        }
+                        seq.push(Rune::Fire);
+                    }
+                    RuneCategory::Modifier => {
+                        seq.push(Rune::Bolt);
+                        for _ in 0..tier {
+                            seq.push(r);
+                        }
+                        seq.push(Rune::Fire);
+                    }
+                    RuneCategory::Trigger => {
+                        seq.push(Rune::Bolt);
+                        seq.push(Rune::Fire);
+                        for _ in 0..tier {
+                            seq.push(r);
+                        }
+                        seq.push(Rune::Ice);
+                    }
+                    RuneCategory::Elemental | RuneCategory::Arcane | RuneCategory::Manipulation => {
+                        let deliv = if matches!(
+                            r,
+                            Rune::Warp
+                                | Rune::Heal
+                                | Rune::Shield
+                                | Rune::Reflect
+                                | Rune::Cleanse
+                                | Rune::Rewind
+                                | Rune::Mimic
+                                | Rune::SpiritWalk
+                                | Rune::Domain
+                                | Rune::Devour
+                                | Rune::ChronoHaste
+                                | Rune::Golem
+                                | Rune::Portal
+                                | Rune::Anchor
+                                | Rune::Decoy
+                                | Rune::ManaFont
+                        ) {
+                            Rune::SelfCast
+                        } else {
+                            Rune::Bolt
+                        };
+                        seq.push(deliv);
+                        for _ in 0..tier {
+                            seq.push(r);
+                        }
+                    }
+                }
+
+                // 1. Verify valid_rune_mask allows weaving each step of seq
+                let mut buf = LiveRuneBuffer::default();
+                for &step_r in &seq {
+                    let mask = valid_rune_mask(&buf, 150.0, 150.0, false, 16);
+                    assert!(
+                        mask[3 + step_r as usize],
+                        "valid_rune_mask blocked {:?} at tier {} in seq {:?}",
+                        step_r,
+                        tier,
+                        seq
+                    );
+                    buf.runes.push(step_r);
+                }
+
+                // 2. At tier == 4, verify a 5th consecutive copy of `r` is blocked by valid_rune_mask
+                if tier == 4 && matches!(
+                    r.category(),
+                    RuneCategory::Elemental | RuneCategory::Arcane | RuneCategory::Manipulation
+                ) {
+                    let mask5 = valid_rune_mask(&buf, 150.0, 150.0, false, 16);
+                    assert!(
+                        !mask5[3 + r as usize],
+                        "5th consecutive copy of {:?} must be blocked by valid_rune_mask",
+                        r
+                    );
+                }
+
+                // 3. Verify compile_spell succeeds with max_resonance_tier == tier
+                let compiled = compile_spell(&seq).unwrap_or_else(|e| {
+                    panic!("compile_spell failed for {:?} x{}: {:?}", r, tier, e)
+                });
+                assert_eq!(
+                    compiled.max_resonance_tier, tier as u8,
+                    "Expected max_resonance_tier={} for {:?}, got {}",
+                    tier, r, compiled.max_resonance_tier
+                );
+                if tier > 1 && r != Rune::Sacrifice {
+                    assert!(
+                        compiled.mana_cost >= prev_cost,
+                        "Mana cost must not decrease with tier for {:?}: {} < {}",
+                        r,
+                        compiled.mana_cost,
+                        prev_cost
+                    );
+                }
+                prev_cost = compiled.mana_cost;
+
+                // 4. Execute live in SimState and verify stability & hard physics limits
+                let mut sim = SimState::new(39000 + (r as u64) * 10 + tier as u64, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+                sim.mages[0].mana = 150.0;
+                sim.mages[0].hp = 425.0;
+                sim.mages[0].aim_x = sim.mages[1].x;
+                sim.mages[0].aim_y = sim.mages[1].y;
+                sim.mages[0].rune_buf.runes = seq.clone();
+                let _ = sim.apply_live_rune_action(0, 1, 16);
+                for _ in 0..8 {
+                    sim.step();
+                }
+                assert!(sim.fields.px.len() <= MAX_PARTICLES);
+                assert!(sim.boulders.len() <= MAX_CHUNKS);
+                for m in &sim.mages {
+                    assert!(m.x.is_finite() && m.y.is_finite() && m.hp.is_finite());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_v390_key_resonance_mutations_warp_portal_fire_beam_golem_dispel() {
+        // 1. Fire T3 triggers Blue Fire!
+        let f1 = compile_spell(&[Rune::Bolt, Rune::Fire]).unwrap();
+        let f3 = compile_spell(&[Rune::Bolt, Rune::Fire, Rune::Fire, Rune::Fire]).unwrap();
+        let f4 = compile_spell(&[Rune::Bolt, Rune::Fire, Rune::Fire, Rune::Fire, Rune::Fire]).unwrap();
+        assert!(!f1.segments[0].is_blue_fire());
+        assert!(f3.segments[0].is_blue_fire());
+        assert!(f4.segments[0].is_blue_fire());
+        assert_eq!(f4.max_resonance_tier, 4);
+
+        // 2. Golem HP scales T1(95) < T2(135) < T3(175) < T4(220)
+        let mut golem_hps = Vec::new();
+        for tier in 1..=4usize {
+            let mut sim = SimState::new(39100 + tier as u64, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+            sim.mages[0].mana = 150.0;
+            let mut seq = vec![Rune::SelfCast];
+            seq.extend(std::iter::repeat(Rune::Golem).take(tier));
+            sim.mages[0].rune_buf.runes = seq;
+            assert!(sim.apply_live_rune_action(0, 1, 16));
+            assert_eq!(sim.golems.len(), 1);
+            assert_eq!(sim.golems[0].tier, tier as u8);
+            golem_hps.push(sim.golems[0].max_hp);
+        }
+        assert!(golem_hps[0] < golem_hps[1] && golem_hps[1] < golem_hps[2] && golem_hps[2] < golem_hps[3]);
+
+        // 3. Portal T1 vs T4 radius, life & tier
+        let mut sim_p1 = SimState::new(39201, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+        sim_p1.mages[0].mana = 150.0;
+        sim_p1.mages[0].rune_buf.runes = vec![Rune::SelfCast, Rune::Portal];
+        assert!(sim_p1.apply_live_rune_action(0, 1, 16));
+        let mut sim_p4 = SimState::new(39204, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+        sim_p4.mages[0].mana = 150.0;
+        sim_p4.mages[0].rune_buf.runes = vec![Rune::SelfCast, Rune::Portal, Rune::Portal, Rune::Portal, Rune::Portal];
+        assert!(sim_p4.apply_live_rune_action(0, 1, 16));
+        assert_eq!(sim_p1.portals[0].tier, 1);
+        assert_eq!(sim_p4.portals[0].tier, 4);
+        assert!(sim_p4.portals[0].radius > sim_p1.portals[0].radius);
+        assert!(sim_p4.portals[0].max_life > sim_p1.portals[0].max_life);
+
+        // 4. Warp T1 vs T4 dodge timer & range
+        let mut sim_w1 = SimState::new(39301, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+        sim_w1.mages[0].mana = 150.0;
+        sim_w1.mages[0].aim_x = sim_w1.mages[0].x + 600.0;
+        sim_w1.mages[0].aim_y = sim_w1.mages[0].y;
+        let w1_x0 = sim_w1.mages[0].x;
+        sim_w1.mages[0].rune_buf.runes = vec![Rune::SelfCast, Rune::Warp];
+        assert!(sim_w1.apply_live_rune_action(0, 1, 16));
+        let w1_dist = (sim_w1.mages[0].x - w1_x0).abs();
+
+        let mut sim_w4 = SimState::new(39304, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+        sim_w4.mages[0].mana = 150.0;
+        sim_w4.mages[0].aim_x = sim_w4.mages[0].x + 600.0;
+        sim_w4.mages[0].aim_y = sim_w4.mages[0].y;
+        let w4_x0 = sim_w4.mages[0].x;
+        sim_w4.mages[0].rune_buf.runes = vec![Rune::SelfCast, Rune::Warp, Rune::Warp, Rune::Warp, Rune::Warp];
+        assert!(sim_w4.apply_live_rune_action(0, 1, 16));
+        let w4_dist = (sim_w4.mages[0].x - w4_x0).abs();
+        assert!(w4_dist >= w1_dist, "T4 Warp dist {} should be >= T1 {}", w4_dist, w1_dist);
+        assert!(sim_w4.mages[0].statuses.dodge_timer > sim_w1.mages[0].statuses.dodge_timer);
+
+        // 5. Beam T1 vs T4 clash power
+        let mut sim_b = SimState::new(39401, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+        sim_b.mages[0].mana = 150.0;
+        sim_b.mages[0].rune_buf.runes = vec![Rune::Beam, Rune::Beam, Rune::Beam, Rune::Beam, Rune::Lightning];
+        assert!(sim_b.apply_live_rune_action(0, 1, 16));
+        assert_eq!(sim_b.active_beams.len(), 1);
+        assert_eq!(sim_b.active_beams[0].tier, 4);
+
+        // 6. Dispel T3 applies shield_lockout when breaking enemy shield
+        let mut sim_d = SimState::new(39501, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+        sim_d.mages[0].mana = 150.0;
+        sim_d.mages[1].x = sim_d.mages[0].x + 60.0;
+        sim_d.mages[1].y = sim_d.mages[0].y;
+        sim_d.mages[1].statuses.shield_hp = 50.0;
+        sim_d.mages[1].statuses.shield_timer = 3.0;
+        sim_d.mages[0].rune_buf.runes = vec![Rune::SelfCast, Rune::Dispel, Rune::Dispel, Rune::Dispel];
+        assert!(sim_d.apply_live_rune_action(0, 1, 16));
+        assert_eq!(sim_d.mages[1].statuses.shield_hp, 0.0);
+        assert!(sim_d.mages[1].statuses.shield_lockout > 0.0);
+    }
+
+    #[test]
+    fn test_v390_sensei_resonance_tiers_and_84_rune_coverage() {
+        let mut seen = [false; Rune::COUNT];
+        let mut has_t2 = false;
+        let mut has_t3 = false;
+        let mut has_t4 = false;
+        let mut has_15plus_res_ult = false;
+
+        for entry in SENSEI_SPELLBOOK {
+            let compiled = compile_spell(entry.runes).unwrap_or_else(|e| {
+                panic!("SENSEI_SPELLBOOK entry '{}' failed to compile: {:?}", entry.name, e)
+            });
+            for &r in entry.runes {
+                seen[r as usize] = true;
+            }
+            if entry.min_tier <= 2 {
+                assert_eq!(
+                    compiled.max_resonance_tier, 1,
+                    "T1-T2 Sensei spell '{}' must be 1x Base, got {}x",
+                    entry.name, compiled.max_resonance_tier
+                );
+            }
+            if entry.min_tier >= 3 && entry.min_tier <= 5 && compiled.max_resonance_tier == 2 {
+                has_t2 = true;
+            }
+            if entry.min_tier >= 6 && entry.min_tier <= 8 && compiled.max_resonance_tier == 3 {
+                has_t3 = true;
+            }
+            if entry.min_tier >= 9 && compiled.max_resonance_tier == 4 {
+                has_t4 = true;
+            }
+            if entry.min_tier >= 9 && entry.runes.len() >= 15 && compiled.max_resonance_tier >= 3 {
+                has_15plus_res_ult = true;
+            }
+        }
+
+        let missing: Vec<Rune> = Rune::ALL
+            .iter()
+            .copied()
+            .filter(|&r| !seen[r as usize])
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "SENSEI_SPELLBOOK must cover all 84/84 runes; missing: {:?}",
+            missing
+        );
+        assert!(has_t2, "T3-T5 Sensei must include 2x Resonance spells");
+        assert!(has_t3, "T6-T8 Sensei must include 3x Resonance spells");
+        assert!(has_t4, "T9-T10 Sensei must include 4x Resonance spells");
+        assert!(has_15plus_res_ult, "T9-T10 Sensei must include 15-16 rune Resonance ultimates");
     }
 }

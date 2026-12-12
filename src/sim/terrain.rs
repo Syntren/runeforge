@@ -22,6 +22,7 @@ pub enum Material {
     Metal = 5,
     Wood = 6,
     CorrodedStone = 7,
+    Briar = 8,
 }
 
 impl Material {
@@ -46,6 +47,7 @@ impl Material {
             Material::Metal => 95,
             Material::Wood => 28,
             Material::CorrodedStone => 18,
+            Material::Briar => 24,
         }
     }
 
@@ -54,6 +56,7 @@ impl Material {
         match self {
             Material::Ice => 0.14,
             Material::Metal => 0.72,
+            Material::Briar => 0.92,
             _ => 0.88,
         }
     }
@@ -855,7 +858,7 @@ impl TerrainGrid {
             let mut min_mx = MACRO_W;
             let mut max_mx = 0usize;
             let mut ice_cnt = 0usize;
-            let mut mat_counts = [0usize; 8];
+            let mut mat_counts = [0usize; 9];
             let mut min_my = MACRO_H;
             let mut max_my = 0usize;
 
@@ -918,7 +921,7 @@ impl TerrainGrid {
             }
             let cx = sum_x / count as f32;
             let cy = sum_y / count as f32;
-            let dom_id = (1..8usize).max_by_key(|&k| mat_counts[k]).unwrap_or(2);
+            let dom_id = (1..9usize).max_by_key(|&k| mat_counts[k]).unwrap_or(2);
             let dom_mat = match dom_id {
                 1 => Material::Soil,
                 2 => Material::Stone,
@@ -927,6 +930,7 @@ impl TerrainGrid {
                 5 => Material::Metal,
                 6 => Material::Wood,
                 7 => Material::CorrodedStone,
+                8 => Material::Briar,
                 _ => Material::Stone,
             };
             let is_ice = dom_mat == Material::Ice || ice_cnt > count * 4;
@@ -1057,6 +1061,9 @@ impl TerrainGrid {
                 self.fill_rect(170, 250, 330, 264, Material::Stone);
                 self.fill_rect(470, 250, 630, 264, Material::Stone);
                 self.fill_rect(330, 252, 470, 260, Material::Wood);
+                // Symmetric load-bearing wooden support struts under side bridges (v4.0.0)
+                self.fill_rect(244, 264, 256, 330, Material::Wood);
+                self.fill_rect(544, 264, 556, 330, Material::Wood);
                 // Central high spire: destructible Stone column (16 cells = 64px) supporting upper platform
                 self.fill_rect(350, 155, 450, 172, Material::Stone);
                 self.fill_rect(392, 172, 408, 252, Material::Stone);
@@ -1251,6 +1258,76 @@ impl TerrainGrid {
         self.global_cache_dirty = true;
         self.refresh_global_cache();
         spawns
+    }
+
+    /// Accelerated corrosion specifically when Acid contacts Material::Metal (v4.0.0).
+    /// Returns true if any Metal cell was corroded.
+    pub fn corrode_metal_area(&mut self, wx: f32, wy: f32, radius: f32) -> bool {
+        let cx = (wx / CELL_SIZE) as i32;
+        let cy = (wy / CELL_SIZE) as i32;
+        let r = (radius / CELL_SIZE).ceil() as i32;
+        let r2 = r * r;
+        let mut hit_metal = false;
+        for dy in -r..=r {
+            let gy = cy + dy;
+            if gy < 0 || gy >= GRID_H as i32 { continue; }
+            let row = (gy as usize) * GRID_W;
+            for dx in -r..=r {
+                if dx * dx + dy * dy > r2 { continue; }
+                let gx = cx + dx;
+                if gx < 0 || gx >= GRID_W as i32 { continue; }
+                let idx = row + (gx as usize);
+                if self.cells[idx] == Material::Metal {
+                    hit_metal = true;
+                    let dmg = 26u8;
+                    if self.hp[idx] <= dmg {
+                        self.cells[idx] = Material::CorrodedStone;
+                        self.hp[idx] = Material::CorrodedStone.base_hp();
+                    } else {
+                        self.hp[idx] -= dmg;
+                    }
+                    self.mark_dirty(gx as usize, gy as usize);
+                }
+            }
+        }
+        if hit_metal {
+            self.visual_dirty = true;
+            self.structure_dirty = true;
+            self.global_cache_dirty = true;
+        }
+        hit_metal
+    }
+
+    /// Burns/clears Material::Briar cells within world radius and returns how many cells burned.
+    pub fn burn_briar_in_radius(&mut self, wx: f32, wy: f32, radius: f32) -> usize {
+        let cx = (wx / CELL_SIZE) as i32;
+        let cy = (wy / CELL_SIZE) as i32;
+        let r = (radius / CELL_SIZE).ceil() as i32;
+        let r2 = r * r;
+        let mut burned = 0usize;
+        for dy in -r..=r {
+            let gy = cy + dy;
+            if gy < 0 || gy >= GRID_H as i32 { continue; }
+            let row = (gy as usize) * GRID_W;
+            for dx in -r..=r {
+                if dx * dx + dy * dy > r2 { continue; }
+                let gx = cx + dx;
+                if gx < 0 || gx >= GRID_W as i32 { continue; }
+                let idx = row + (gx as usize);
+                if self.cells[idx] == Material::Briar {
+                    self.cells[idx] = Material::Empty;
+                    self.hp[idx] = 0;
+                    self.mark_dirty(gx as usize, gy as usize);
+                    burned += 1;
+                }
+            }
+        }
+        if burned > 0 {
+            self.visual_dirty = true;
+            self.structure_dirty = true;
+            self.global_cache_dirty = true;
+        }
+        burned
     }
 }
 

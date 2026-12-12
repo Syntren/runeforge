@@ -136,18 +136,27 @@ pub enum Rune {
     Golem = 81,
     Architect = 82,
     Solidify = 83,
+
+    // 9. v4.0.0 World Runes & Reactions Expansion (4 new physical runes: 84..=87)
+    // Elemental & Force (+1 -> 19)
+    Briar = 84,
+    // Arcane & Sustain (+3 -> 24)
+    SoulLink = 85,
+    NullField = 86,
+    Catalyst = 87,
 }
 
 impl Rune {
-    pub const COUNT: usize = 84;
+    pub const COUNT: usize = 88;
 
     /// Returns true for the 15 v3.7.0 Mythic runes (indices 69..=83).
     #[inline]
     pub const fn is_mythic(self) -> bool {
-        (self as u8) >= 69
+        let id = self as u8;
+        id >= 69 && id <= 83
     }
 
-    pub const ALL: [Rune; 84] = [
+    pub const ALL: [Rune; 88] = [
         Rune::SelfCast,
         Rune::Touch,
         Rune::Bolt,
@@ -232,6 +241,10 @@ impl Rune {
         Rune::Golem,
         Rune::Architect,
         Rune::Solidify,
+        Rune::Briar,
+        Rune::SoulLink,
+        Rune::NullField,
+        Rune::Catalyst,
     ];
 
     pub const DELIVERIES: [Rune; 14] = [
@@ -278,7 +291,7 @@ impl Rune {
         Rune::AstralEcho,
     ];
 
-    pub const EFFECTS: [Rune; 39] = [
+    pub const EFFECTS: [Rune; 43] = [
         Rune::Fire,
         Rune::Water,
         Rune::Ice,
@@ -318,6 +331,10 @@ impl Rune {
         Rune::Domain,
         Rune::Devour,
         Rune::ChronoHaste,
+        Rune::Briar,
+        Rune::SoulLink,
+        Rune::NullField,
+        Rune::Catalyst,
     ];
 
     pub const MANIPULATORS: [Rune; 10] = [
@@ -339,8 +356,8 @@ impl Rune {
             0..=7 | 45..=49 | 69 => RuneCategory::Delivery,
             8..=12 | 55 => RuneCategory::Trigger,
             13..=21 | 50..=54 | 70 => RuneCategory::Modifier,
-            22..=31 | 56..=60 | 71..=73 => RuneCategory::Elemental,
-            32..=39 | 44 | 61..=65 | 74..=80 => RuneCategory::Arcane,
+            22..=31 | 56..=60 | 71..=73 | 84 => RuneCategory::Elemental,
+            32..=39 | 44 | 61..=65 | 74..=80 | 85..=87 => RuneCategory::Arcane,
             _ => RuneCategory::Manipulation,
         }
     }
@@ -439,6 +456,10 @@ impl Rune {
             Rune::Golem => "Golem",
             Rune::Architect => "Architect",
             Rune::Solidify => "Solidify",
+            Rune::Briar => "Briar",
+            Rune::SoulLink => "SoulLink",
+            Rune::NullField => "NullField",
+            Rune::Catalyst => "Catalyst",
         }
     }
 
@@ -528,6 +549,10 @@ impl Rune {
             Rune::Golem => 18.0,
             Rune::Architect => 10.0,
             Rune::Solidify => 11.0,
+            Rune::Briar => 12.0,
+            Rune::SoulLink => 14.0,
+            Rune::NullField => 16.0,
+            Rune::Catalyst => 11.0,
         }
     }
 
@@ -580,6 +605,10 @@ impl Rune {
             Rune::Golem => 1.00,
             Rune::Architect => 0.40,
             Rune::Solidify => 0.45,
+            Rune::Briar => 0.45,
+            Rune::SoulLink => 0.85,
+            Rune::NullField => 1.00,
+            Rune::Catalyst => 0.40,
             Rune::Gather | Rune::Hurl | Rune::Transmute | Rune::Redirect => 0.18,
             _ => 0.12,
         }
@@ -649,6 +678,10 @@ impl Rune {
             Rune::Golem => [0.76, 0.60, 0.40],
             Rune::Architect => [0.74, 0.78, 0.86],
             Rune::Solidify => [0.64, 0.84, 0.94],
+            Rune::Briar => [0.24, 0.78, 0.32],
+            Rune::SoulLink => [0.92, 0.24, 0.56],
+            Rune::NullField => [0.76, 0.62, 1.00],
+            Rune::Catalyst => [1.00, 0.64, 0.22],
             _ => [0.75, 0.75, 0.85],
         }
     }
@@ -1417,11 +1450,11 @@ fn compute_embedding(
                 Rune::Fire | Rune::Oil => e[4] += 1.0,
                 Rune::Water | Rune::Ice | Rune::FrostSpike => e[5] += 1.0,
                 Rune::Lightning | Rune::Magnet => e[6] += 1.0,
-                Rune::Earth | Rune::Shatter | Rune::Quake | Rune::WorldSlash => e[7] += 1.0,
+                Rune::Earth | Rune::Shatter | Rune::Quake | Rune::WorldSlash | Rune::Briar => e[7] += 1.0,
                 Rune::Wind | Rune::ForcePush | Rune::GravityWell | Rune::Levitator | Rune::BlackHole | Rune::Maelstrom => e[8] += 1.0,
-                Rune::Acid | Rune::ManaDrain | Rune::Jinx | Rune::Dispel | Rune::Mimic | Rune::Domain => e[9] += 1.0,
+                Rune::Acid | Rune::ManaDrain | Rune::Jinx | Rune::Dispel | Rune::Mimic | Rune::Domain | Rune::SoulLink | Rune::Catalyst => e[9] += 1.0,
                 Rune::Heal | Rune::Siphon | Rune::Cleanse | Rune::ManaFont | Rune::Smoke | Rune::Rewind | Rune::Devour => e[10] += 1.0,
-                Rune::Shield | Rune::Reflect | Rune::Stasis | Rune::Decoy | Rune::SpiritWalk | Rune::ChronoHaste => e[11] += 1.0,
+                Rune::Shield | Rune::Reflect | Rune::Stasis | Rune::Decoy | Rune::SpiritWalk | Rune::ChronoHaste | Rune::NullField => e[11] += 1.0,
                 Rune::Warp | Rune::Swap | Rune::Anchor | Rune::Portal => e[12] += 1.0,
                 Rune::Gather | Rune::Hurl | Rune::Transmute | Rune::Redirect | Rune::Pulverize | Rune::Multiply | Rune::Golem | Rune::Architect | Rune::Solidify => e[11] += 0.5,
                 _ => {}
@@ -1824,8 +1857,8 @@ pub fn unique_mage_color(index: usize) -> [f32; 3] {
 }
 
 
-pub const RUNE_ACTION_COUNT: usize = 88; // 0=Idle, 1=CAST, 2=CLEAR, 3..87 = 84 Runes, 87=POP
-pub const RUNE_ACTION_POP: u8 = 87;
+pub const RUNE_ACTION_COUNT: usize = 92; // 0=Idle, 1=CAST, 2=CLEAR, 3..91 = 88 Runes, 91=POP
+pub const RUNE_ACTION_POP: u8 = 91;
 
 /// Diminishing stack multiplier for 1x..=4x runes (alias of `resonance_power_mult`, v3.9.0).
 #[inline]
@@ -1932,10 +1965,10 @@ impl LiveRuneBuffer {
             match r {
                 Rune::Beam | Rune::Prism => t[2] = 1.0,
                 Rune::Bolt | Rune::Orb | Rune::Zone | Rune::RuneTrap | Rune::Meteor | Rune::Boomerang | Rune::Nova | Rune::Tether | Rune::Obelisk => t[3] = 1.0,
-                Rune::Fire | Rune::Lightning | Rune::Acid | Rune::ManaDrain | Rune::Oil | Rune::Jinx | Rune::Dispel | Rune::WorldSlash | Rune::Mimic | Rune::Domain => t[4] = 1.0,
+                Rune::Fire | Rune::Lightning | Rune::Acid | Rune::ManaDrain | Rune::Oil | Rune::Jinx | Rune::Dispel | Rune::WorldSlash | Rune::Mimic | Rune::Domain | Rune::SoulLink | Rune::Catalyst => t[4] = 1.0,
                 Rune::Water | Rune::Ice | Rune::FrostSpike | Rune::Stasis => t[5] = 1.0,
-                Rune::Earth | Rune::Shatter | Rune::GravityWell | Rune::Wind | Rune::ForcePush | Rune::Gather | Rune::Hurl | Rune::Transmute | Rune::Redirect | Rune::Magnet | Rune::Quake | Rune::Levitator | Rune::Pulverize | Rune::Multiply | Rune::BlackHole | Rune::Maelstrom | Rune::Golem | Rune::Architect | Rune::Solidify => t[6] = 1.0,
-                Rune::Shield | Rune::Reflect | Rune::Heal | Rune::Siphon | Rune::Cleanse | Rune::Warp | Rune::Swap | Rune::ManaFont | Rune::Smoke | Rune::Decoy | Rune::Anchor | Rune::Portal | Rune::Rewind | Rune::SpiritWalk | Rune::Devour | Rune::ChronoHaste => t[7] = 1.0,
+                Rune::Earth | Rune::Shatter | Rune::GravityWell | Rune::Wind | Rune::ForcePush | Rune::Gather | Rune::Hurl | Rune::Transmute | Rune::Redirect | Rune::Magnet | Rune::Quake | Rune::Levitator | Rune::Pulverize | Rune::Multiply | Rune::BlackHole | Rune::Maelstrom | Rune::Golem | Rune::Architect | Rune::Solidify | Rune::Briar => t[6] = 1.0,
+                Rune::Shield | Rune::Reflect | Rune::Heal | Rune::Siphon | Rune::Cleanse | Rune::Warp | Rune::Swap | Rune::ManaFont | Rune::Smoke | Rune::Decoy | Rune::Anchor | Rune::Portal | Rune::Rewind | Rune::SpiritWalk | Rune::Devour | Rune::ChronoHaste | Rune::NullField => t[7] = 1.0,
                 _ => {}
             }
         }
@@ -2262,6 +2295,11 @@ impl Rune {
             Rune::Golem => "T2: 135 HP, stronger ram | T3: 175 HP, blocks heavy shots | T4: Titanic Golem (220 HP, gold runes, ram shockwave)",
             Rune::Architect => "T2: wider tougher wall/bridge | T3: reinforced metal/ice HP | T4: Architect Citadel (multi-layer fortified arch)",
             Rune::Solidify => "T2: wider crystallization | T3: created chunks launch at foe | T4: Crystallize Being (mass fluid->chunk launch)",
+            // 7. v4.0.0 World Runes & Reactions (4)
+            Rune::Briar => "T2: sturdy vine bridge/barrier intercepting light shots + Root 1.0s | T3: creeping thorn tendrils dealing bleed | T4: Ancient Bramble fortress erupting in blue hellfire when ignited",
+            Rune::SoulLink => "T2: 45% dmg transfer, 5.5s, 420px | T3: 55% + mirrors Burn/Slow/Acid debuffs | T4: Karmic Chain linking up to 3 targets (60% transfer, 6.5s)",
+            Rune::NullField => "T2: erases light enemy shots & dampens enemy Zones | T3: 0.3x enemy mana regen + blocks new Shields | T4: Absolute Null severing enemy Beams & disabling Obelisks",
+            Rune::Catalyst => "T2: detonates ALL active statuses (+35% power, 110px) | T3: chain detonation spreading element to neighbors (140px) | T4: Resonant Cataclysm double wave (+0.18s) & shield shred (170px)",
         }
     }
 }
@@ -2709,6 +2747,26 @@ impl Rune {
                 description: "Hardens up to 24 fluid particles and enemy projectiles within 160 px into real falling Ice/Magma/Stone TerrainChunks.",
                 synergy: "Neutralizes incoming volleys and floods while feeding Hurl and Golem.",
             },
+            Rune::Briar => RuneMeta {
+                cooldown: "2.5s",
+                description: "Grows living thorny Material::Briar vines across terrain or gaps, rooting enemies (0.7s–1.5s) and dealing thorn ticks.",
+                synergy: "Ignites in a chain wildfire from Fire, Lava, or Lightning (BRIAR IGNITED!), or detonates via Catalyst.",
+            },
+            Rune::SoulLink => RuneMeta {
+                cooldown: "5.0s",
+                description: "Tethers enemies with a crimson soul thread (2–3 foes in team/FFA/3v1, or karmic link in 1v1), transferring 35%–60% damage non-recursively.",
+                synergy: "Devastating in 2v2/FFA/3v1 focus fire; T3+ mirrors Burn, Slow, and Acid across linked foes.",
+            },
+            Rune::NullField => RuneMeta {
+                cooldown: "5.5s",
+                description: "Raises a silver-violet anti-magic dome (110–175 px) that dampens/erases enemy shots, suppresses regen/shields, and at T4 severs enemy Beams & Obelisks.",
+                synergy: "Hard counter to Beam spam, Obelisk turrets, and Zone/Trap setups.",
+            },
+            Rune::Catalyst => RuneMeta {
+                cooldown: "-",
+                description: "Low base damage (6–8 HP) on clean foes, but detonates Wet, Burn/Oil, Acid, Slow/Ice, and Root/Briar into explosive elemental reactions.",
+                synergy: "Premier combo finisher after Water, Fire/Oil, Acid, Ice, or Briar setups.",
+            },
         }
     }
 }
@@ -2888,12 +2946,12 @@ mod tests {
 
     #[test]
     fn all_40_runes_have_valid_categories() {
-        assert_eq!(Rune::ALL.len(), 84);
-        assert_eq!(Rune::COUNT, 84);
+        assert_eq!(Rune::ALL.len(), 88);
+        assert_eq!(Rune::COUNT, 88);
         assert_eq!(Rune::DELIVERIES.len(), 14);
         assert_eq!(Rune::TRIGGERS.len(), 6);
         assert_eq!(Rune::MODIFIERS.len(), 15);
-        assert_eq!(Rune::EFFECTS.len(), 39);
+        assert_eq!(Rune::EFFECTS.len(), 43);
         assert_eq!(Rune::MANIPULATORS.len(), 10);
         let delivery = Rune::ALL
             .iter()
@@ -2919,7 +2977,7 @@ mod tests {
             .iter()
             .filter(|r| r.category() == RuneCategory::Manipulation)
             .count();
-        assert_eq!((delivery, triggers, modifiers, elemental, arcane, manip), (14, 6, 15, 18, 21, 10));
+        assert_eq!((delivery, triggers, modifiers, elemental, arcane, manip), (14, 6, 15, 19, 24, 10));
     }
 
     #[test]
@@ -2973,7 +3031,7 @@ mod tests {
 
     #[test]
     fn test_grimoire_metadata_covers_all_84_runes() {
-        assert_eq!(Rune::ALL.len(), 84);
+        assert_eq!(Rune::ALL.len(), 88);
         for &r in &Rune::ALL {
             let m = r.meta();
             assert!(!m.description.trim().is_empty(), "Empty description for {:?}", r);

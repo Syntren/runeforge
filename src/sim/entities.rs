@@ -136,6 +136,17 @@ pub struct StatusEffects {
     pub chrono_haste_tier: u8,
     #[serde(default)]
     pub spirit_walk_tier: u8,
+    // v4.0.0 World Runes statuses & cooldowns
+    #[serde(default)]
+    pub rooted: f32,
+    #[serde(default)]
+    pub rooted_by: i32,
+    #[serde(default)]
+    pub briar_cd: f32,
+    #[serde(default)]
+    pub soul_link_cd: f32,
+    #[serde(default)]
+    pub null_field_cd: f32,
 }
 
 impl StatusEffects {
@@ -209,6 +220,13 @@ impl StatusEffects {
         if self.spirit_walk_timer <= 0.0 {
             self.spirit_walk_tier = 0;
         }
+        self.rooted = (self.rooted - dt).max(0.0);
+        if self.rooted <= 0.0 {
+            self.rooted_by = -1;
+        }
+        self.briar_cd = (self.briar_cd - cd_dt).max(0.0);
+        self.soul_link_cd = (self.soul_link_cd - cd_dt).max(0.0);
+        self.null_field_cd = (self.null_field_cd - cd_dt).max(0.0);
         self.overcharge_timer = (self.overcharge_timer - dt).max(0.0);
         if self.overcharge_timer <= 0.0 {
             self.overcharge_max_bonus = 0.0;
@@ -226,6 +244,7 @@ impl StatusEffects {
             || self.oiled > 0.0
             || self.jinx_timer > 0.0
             || self.magnetized_timer > 0.0
+            || self.rooted > 0.0
     }
 
     pub fn cleanse(&mut self) {
@@ -238,6 +257,8 @@ impl StatusEffects {
         self.oiled = 0.0;
         self.jinx_timer = 0.0;
         self.magnetized_timer = 0.0;
+        self.rooted = 0.0;
+        self.rooted_by = -1;
         self.cleanse_immunity = 1.5;
     }
 }
@@ -302,9 +323,17 @@ impl OpponentStyleCounters {
                         self.heal_casts += 1;
                         self.defensive_casts += 1;
                     }
-                    Rune::Architect | Rune::Solidify => {
+                    Rune::Architect | Rune::Solidify | Rune::Briar => {
                         self.defensive_casts += 1;
                         self.elem_counts[2] += 1;
+                    }
+                    Rune::SoulLink | Rune::Catalyst => {
+                        self.offensive_casts += 1;
+                        self.elem_counts[4] += 1;
+                    }
+                    Rune::NullField => {
+                        self.defensive_casts += 1;
+                        self.elem_counts[4] += 1;
                     }
                     _ => {}
                 }
@@ -389,6 +418,12 @@ pub struct MageState {
     pub counted_hit_seq: u32,
     pub last_hit_by: Option<usize>,
     pub last_knockback_time: f32,
+    // v4.0.0 Void-suicide prevention & Ring-Out credit tracking
+    pub last_enemy_hit_time: f32,
+    pub last_enemy_hit_by: i32,
+    pub void_ko_remaining_hp: f32,
+    pub void_self_suicide: bool,
+    pub ringout_kills: u32,
     // Anti-oneshot per-cast / short-window burst compression (v3.4.1)
     pub burst_cast_seq: u32,
     pub burst_attacker: Option<usize>,
@@ -468,6 +503,11 @@ impl MageState {
             counted_hit_seq: 0,
             last_hit_by: None,
             last_knockback_time: -10.0,
+            last_enemy_hit_time: -100.0,
+            last_enemy_hit_by: -1,
+            void_ko_remaining_hp: 0.0,
+            void_self_suicide: false,
+            ringout_kills: 0,
             burst_cast_seq: 0,
             burst_attacker: None,
             burst_window_dmg: 0.0,

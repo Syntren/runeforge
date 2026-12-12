@@ -164,7 +164,7 @@ impl Default for UiState {
                 FighterController::NeuralNet(3),
             ],
             save_model_name: String::new(),
-            save_model_desc: "Live 84-rune mage".to_string(),
+            save_model_desc: "Live 88-rune mage".to_string(),
             save_agent_idx: 0,
             manual_load_path: String::new(),
             reset_optimizer_on_load: false,
@@ -854,7 +854,7 @@ pub fn draw_ui(
     egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
         // ROW 1: Navigation tabs + always-visible Save/Load buttons + Active Trainer Badge
         ui.horizontal_wrapped(|ui| {
-            ui.strong(egui::RichText::new("RuneForge v3.9.1").color(egui::Color32::from_rgb(235, 224, 255)));
+            ui.strong(egui::RichText::new("RuneForge v4.0.0").color(egui::Color32::from_rgb(235, 224, 255)));
             ui.separator();
 
             for (tab, label) in [
@@ -1692,7 +1692,7 @@ fn draw_arena_overlay(
         egui::TopBottomPanel::bottom("live_weave_bar").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.strong(
-                    egui::RichText::new("Live 84-Rune Weaving (LMB=CAST · Backspace/X=POP · RMB/R=CLEAR)")
+                    egui::RichText::new("Live 88-Rune Weaving (LMB=CAST · Backspace/X=POP · RMB/R=CLEAR)")
                         .color(egui::Color32::from_rgb(255, 200, 110)),
                 );
                 if ui.small_button("CAST (LMB)").clicked() {
@@ -2052,6 +2052,7 @@ fn draw_arena_overlay(
                         Material::Metal => egui::Color32::from_rgb(175, 185, 200),
                         Material::Wood => egui::Color32::from_rgb(135, 88, 45),
                         Material::CorrodedStone => egui::Color32::from_rgb(88, 138, 68),
+                        Material::Briar => egui::Color32::from_rgb(46, 132, 54),
                         Material::Empty => continue,
                     };
                     painter.rect_filled(
@@ -2918,7 +2919,7 @@ fn rune_cat_badge(cat: RuneCategory) -> (&'static str, egui::Color32) {
 fn draw_grimoire_tab(ctx: &egui::Context, league: &LeagueManager, ui_state: &mut UiState) {
     egui::CentralPanel::default().show(ctx, |ui| {
         ui.horizontal_wrapped(|ui| {
-            ui.heading("Grimoire — 84-Rune Encyclopedia & Hall of Deadly Combos");
+            ui.heading("Grimoire — 88-Rune Encyclopedia & Hall of Deadly Combos");
             ui.separator();
             ui.label("Search:");
             ui.add(
@@ -2932,16 +2933,16 @@ fn draw_grimoire_tab(ctx: &egui::Context, league: &LeagueManager, ui_state: &mut
         });
 
         ui.horizontal_wrapped(|ui| {
-            if ui.selectable_label(ui_state.grimoire_cat_filter.is_none(), "All (84)").clicked() {
+            if ui.selectable_label(ui_state.grimoire_cat_filter.is_none(), "All (88)").clicked() {
                 ui_state.grimoire_cat_filter = None;
             }
             for (cat, label) in [
-                (RuneCategory::Delivery, "Delivery (13)"),
+                (RuneCategory::Delivery, "Delivery (14)"),
                 (RuneCategory::Trigger, "Triggers (6)"),
-                (RuneCategory::Modifier, "Modifiers (14)"),
-                (RuneCategory::Elemental, "Elemental (15)"),
-                (RuneCategory::Arcane, "Arcane (14)"),
-                (RuneCategory::Manipulation, "Manipulation (7)"),
+                (RuneCategory::Modifier, "Modifiers (15)"),
+                (RuneCategory::Elemental, "Elemental (19)"),
+                (RuneCategory::Arcane, "Arcane (24)"),
+                (RuneCategory::Manipulation, "Manipulation (10)"),
             ] {
                 let sel = ui_state.grimoire_cat_filter == Some(cat);
                 if ui.selectable_label(sel, label).clicked() {

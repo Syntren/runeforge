@@ -383,7 +383,7 @@ impl FighterController {
     }
 }
 
-/// Tactical categories for the 84/84-rune `SENSEI_SPELLBOOK`.
+/// Tactical categories for the 88/88-rune `SENSEI_SPELLBOOK`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpellCategory {
     FastPoke,
@@ -634,6 +634,22 @@ pub const SENSEI_SPELLBOOK: &[SenseiSpellEntry] = &[
             Rune::Delay, Rune::Aoe, Rune::Bounce, Rune::Shatter, Rune::ForcePush,
         ],
     },
+
+    // --- v4.0.0 New Physical Runes (85..88: Briar, SoulLink, NullField, Catalyst, 1x–4x Resonance) ---
+    SenseiSpellEntry { name: "Briar Snare", category: SpellCategory::ArenaControl, min_tier: 2, requires_overcharge: false, runes: &[Rune::Bolt, Rune::Briar] },
+    SenseiSpellEntry { name: "Briar Wildfire", category: SpellCategory::ArenaControl, min_tier: 4, requires_overcharge: false, runes: &[Rune::Bolt, Rune::Briar, Rune::OnHit, Rune::Fire] },
+    SenseiSpellEntry { name: "Briar Barrier 2x", category: SpellCategory::ArenaControl, min_tier: 5, requires_overcharge: false, runes: &[Rune::Bolt, Rune::Briar, Rune::Briar] },
+    SenseiSpellEntry { name: "Ancient Bramble 4x", category: SpellCategory::ArenaControl, min_tier: 9, requires_overcharge: false, runes: &[Rune::Bolt, Rune::Briar, Rune::Briar, Rune::Briar, Rune::Briar] },
+    SenseiSpellEntry { name: "Soul Link Tether", category: SpellCategory::FastPoke, min_tier: 3, requires_overcharge: false, runes: &[Rune::Bolt, Rune::SoulLink] },
+    SenseiSpellEntry { name: "Karmic Bind 2x", category: SpellCategory::FastPoke, min_tier: 5, requires_overcharge: false, runes: &[Rune::Bolt, Rune::SoulLink, Rune::SoulLink] },
+    SenseiSpellEntry { name: "Karmic Chain 4x", category: SpellCategory::ArenaControl, min_tier: 9, requires_overcharge: false, runes: &[Rune::Bolt, Rune::SoulLink, Rune::SoulLink, Rune::SoulLink, Rune::SoulLink] },
+    SenseiSpellEntry { name: "Null Field Dome", category: SpellCategory::CounterDefense, min_tier: 4, requires_overcharge: false, runes: &[Rune::SelfCast, Rune::NullField] },
+    SenseiSpellEntry { name: "Null Silence 2x", category: SpellCategory::CounterDefense, min_tier: 6, requires_overcharge: false, runes: &[Rune::SelfCast, Rune::NullField, Rune::NullField] },
+    SenseiSpellEntry { name: "Absolute Null 4x", category: SpellCategory::CounterDefense, min_tier: 9, requires_overcharge: false, runes: &[Rune::SelfCast, Rune::NullField, Rune::NullField, Rune::NullField, Rune::NullField] },
+    SenseiSpellEntry { name: "Catalyst Detonate", category: SpellCategory::FastPoke, min_tier: 3, requires_overcharge: false, runes: &[Rune::Bolt, Rune::Catalyst] },
+    SenseiSpellEntry { name: "Flame Catalyst", category: SpellCategory::FastPoke, min_tier: 5, requires_overcharge: false, runes: &[Rune::Bolt, Rune::Fire, Rune::OnHit, Rune::Catalyst] },
+    SenseiSpellEntry { name: "Chain Catalyst 3x", category: SpellCategory::FastPoke, min_tier: 7, requires_overcharge: false, runes: &[Rune::Bolt, Rune::Catalyst, Rune::Catalyst, Rune::Catalyst] },
+    SenseiSpellEntry { name: "Resonant Cataclysm 4x", category: SpellCategory::FastPoke, min_tier: 9, requires_overcharge: false, runes: &[Rune::Bolt, Rune::Catalyst, Rune::Catalyst, Rune::Catalyst, Rune::Catalyst] },
 
     // --- v3.9.0 Progressive Rune Resonance (`2×` T3–T5, `3×` T6–T8, `4×` T9–T10) ---
     // T3–T5: Empowered 2× Resonance (fast, lethal, mana-efficient)
@@ -2053,7 +2069,29 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
             Some(&[Rune::Bolt, Rune::Lightning])
         }
     } else if enemy_frozen && t >= 5 && me.mana >= 22.0 {
-        Some(&[Rune::Bolt, Rune::Shatter])
+        if t >= 6 && phase % 2 == 1 { Some(&[Rune::Bolt, Rune::Catalyst]) } else { Some(&[Rune::Bolt, Rune::Shatter]) }
+    } else if t >= 5 && has_los && dist < 520.0 && me.mana >= 24.0
+        && sim.mages.iter().any(|e| e.alive && e.id != mage_id && !(sim.mode.is_team_mode() && e.team == me.team) && (e.statuses.burning > 0.6 || e.statuses.rooted > 0.3) && (e.x - raw_tx).abs() < 48.0)
+    {
+        if t >= 7 && tier_max_len >= 3 && me.mana >= 34.0 {
+            Some(&[Rune::Bolt, Rune::Catalyst, Rune::Catalyst])
+        } else {
+            Some(&[Rune::Bolt, Rune::Catalyst])
+        }
+    } else if t >= 4 && active_beam_threat && me.statuses.null_field_cd <= 0.0 && me.mana >= 28.0 && phase % 2 == 0 {
+        if t >= 7 && tier_max_len >= 3 && me.mana >= 38.0 {
+            Some(&[Rune::SelfCast, Rune::NullField, Rune::NullField])
+        } else {
+            Some(&[Rune::SelfCast, Rune::NullField])
+        }
+    } else if t >= 6 && has_los && dist < 360.0 && me.statuses.soul_link_cd <= 0.0 && me.mana >= 28.0 && phase == 5 {
+        Some(&[Rune::Bolt, Rune::SoulLink])
+    } else if t >= 6 && has_los && dist < 400.0 && me.statuses.briar_cd <= 0.0 && me.mana >= 28.0 && phase == 6 {
+        if tier_max_len >= 4 && me.mana >= 34.0 {
+            Some(&[Rune::Bolt, Rune::Briar, Rune::OnHit, Rune::Fire])
+        } else {
+            Some(&[Rune::Bolt, Rune::Briar])
+        }
     } else if t >= 8 && can_world_slash && dist < 410.0 && me.mana >= 26.0 && phase % 3 == 0 {
         Some(&[Rune::SelfCast, Rune::WorldSlash])
     } else if t >= 8 && can_black_hole && dist < 480.0 && me.mana >= 42.0 && phase == 2 {
@@ -4749,8 +4787,8 @@ mod v390_resonance_tests {
 
     #[test]
     fn test_v390_all_84_runes_resonance_1x_to_4x_mask_compile_and_exec() {
-        assert_eq!(Rune::ALL.len(), 84);
-        assert_eq!(Rune::COUNT, 84);
+        assert_eq!(Rune::ALL.len(), 88);
+        assert_eq!(Rune::COUNT, 88);
         assert_eq!(MAX_RESONANCE_TIER, 4);
 
         for &r in &Rune::ALL {
@@ -5002,7 +5040,7 @@ mod v390_resonance_tests {
             .collect();
         assert!(
             missing.is_empty(),
-            "SENSEI_SPELLBOOK must cover all 84/84 runes; missing: {:?}",
+            "SENSEI_SPELLBOOK must cover all 88/88 runes; missing: {:?}",
             missing
         );
         assert!(has_t2, "T3-T5 Sensei must include 2x Resonance spells");

@@ -18,7 +18,7 @@ use std::cell::RefCell;
 use std::path::Path;
 use wide::{f32x8, CmpEq};
 
-pub const CHECKPOINT_VERSION_V2: u32 = 47; // v3.8.0: POP/Unweave (act 88), +4 self-awareness scalars (72..76), 7 biomes
+pub const CHECKPOINT_VERSION_V2: u32 = 48; // v4.0.0: 88 runes (Briar, SoulLink, NullField, Catalyst), 92 actions (POP=91), interactive 7 biomes & deep reactions
 pub const AUX_DIM: usize = 5; // [Δopp_x, Δopp_y, next_opp_vx, next_opp_vy, net_step_dmg_signal]
 pub const LOCAL_POOL_H: usize = 6;
 pub const LOCAL_POOL_W: usize = 8;
@@ -5762,20 +5762,21 @@ fn migrate_actor_adam_vec_v46_to_v47(
     ));
     // 3. fc_fused.b through head_jump.b (unchanged)
     out.extend_from_slice(&old_vec[fc_w_end..old_offs.head_rune]);
-    // 4. head_rune.w: 87x128 -> 88x128 (append 128 zeros for POP)
+    // 4. head_rune.w: 87x128 -> RUNE_ACTION_COUNT x 128
+    let extra_acts = RUNE_ACTION_COUNT - OLD_V46_ACTION_COUNT;
     let hr_w_end = old_offs.head_rune + OLD_V46_ACTION_COUNT * ACTOR_GRU_DIM;
     out.extend_from_slice(&old_vec[old_offs.head_rune..hr_w_end]);
-    out.resize(out.len() + ACTOR_GRU_DIM, 0.0);
-    // 5. head_rune.b: 87 -> 88 (append 1 zero for POP)
+    out.resize(out.len() + extra_acts * ACTOR_GRU_DIM, 0.0);
+    // 5. head_rune.b: 87 -> RUNE_ACTION_COUNT
     let hr_b_end = hr_w_end + OLD_V46_ACTION_COUNT;
     out.extend_from_slice(&old_vec[hr_w_end..hr_b_end]);
-    out.push(0.0);
+    out.resize(out.len() + extra_acts, 0.0);
     // 6. aim_ctx.w & aim_ctx.b (unchanged)
     out.extend_from_slice(&old_vec[hr_b_end..old_offs.aim_rune_emb]);
-    // 7. aim_rune_emb: 87x64 -> 88x64 (append 64 zeros for POP)
+    // 7. aim_rune_emb: 87x64 -> RUNE_ACTION_COUNT x 64
     let emb_end = old_offs.aim_rune_emb + OLD_V46_ACTION_COUNT * AIM_HIDDEN_DIM;
     out.extend_from_slice(&old_vec[old_offs.aim_rune_emb..emb_end]);
-    out.resize(out.len() + AIM_HIDDEN_DIM, 0.0);
+    out.resize(out.len() + extra_acts * AIM_HIDDEN_DIM, 0.0);
     // 8. head_aim_mode .. head_aux (unchanged)
     out.extend_from_slice(&old_vec[emb_end..old_offs.total]);
     out

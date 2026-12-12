@@ -246,6 +246,9 @@ pub struct RewardSnapshot {
     pub buf_over_max_mana: bool,
     pub is_boss3v1: bool,
     pub is_boss_solo: bool,
+    pub void_ko_remaining_hp: f32,
+    pub void_self_suicide: bool,
+    pub ringout_kills: u32,
 }
 
 impl RewardSnapshot {
@@ -294,6 +297,9 @@ impl RewardSnapshot {
             buf_over_max_mana: !m.rune_buf.runes.is_empty() && m.rune_buf.estimated_mana() > m.max_mana(),
             is_boss3v1: sim.mode == ArenaMode::Boss3v1,
             is_boss_solo: sim.mode == ArenaMode::Boss3v1 && m.team == 0,
+            void_ko_remaining_hp: m.void_ko_remaining_hp,
+            void_self_suicide: m.void_self_suicide,
+            ringout_kills: m.ringout_kills,
         }
     }
 }
@@ -317,12 +323,14 @@ pub fn compute_step_reward(
     let d_reflects = curr.reflects.saturating_sub(prev.reflects);
     let d_weaves = curr.weaves.saturating_sub(prev.weaves);
     let d_manip = curr.manip_hits.saturating_sub(prev.manip_hits);
+    let d_ringouts = curr.ringout_kills.saturating_sub(prev.ringout_kills);
 
     // Primary combat outcomes scaled for v3.7.4 1.7x HP (425 HP): ~32.3 full-KO dmg reward, kill = +5.0, win = +5.0
     r += d_dealt * 0.076;
     r -= d_taken * 0.025;
     let kill_bonus = if curr.is_boss_solo { 6.5 } else { 5.0 };
     r += (d_kills as f32) * kill_bonus;
+    r += (d_ringouts as f32) * 2.5;
     r += (d_reflects as f32) * 0.35;
     r += (d_weaves as f32) * 0.025;
     r += (d_manip as f32) * 0.05;
@@ -363,6 +371,14 @@ pub fn compute_step_reward(
 
     if prev.alive && !curr.alive {
         r -= 2.5;
+        // v4.0.0 Void-Suicide Fix: always charge remaining HP lost to the void at 0.025/HP,
+        // and apply a harsh -4.5 self-suicide penalty if the mage fell without enemy knockback (>2.5s).
+        if curr.void_ko_remaining_hp > 0.0 {
+            r -= curr.void_ko_remaining_hp * 0.025;
+            if curr.void_self_suicide {
+                r -= 4.5;
+            }
+        }
     }
     if round_over {
         if won {

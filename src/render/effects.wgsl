@@ -310,6 +310,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 col = mix(col * 0.55, vec3<f32>(1.0, 0.42, 0.06) * 2.4, crack);
             } else if (mat_id == 7u) {
                 col = mix(col, vec3<f32>(0.32, 0.92, 0.26) * 1.4, crack * 0.75);
+            } else if (mat_id == 8u) {
+                let thorn = smoothstep(0.55, 0.92, sin((in.uv.x * 7.0 - in.uv.y * 6.0)));
+                col = mix(vec3<f32>(0.16, 0.46, 0.18), vec3<f32>(0.54, 0.44, 0.22), thorn * 0.55) * light_dot;
             } else {
                 col = mix(col, col * 0.35, crack * 0.70);
             }
@@ -745,7 +748,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let p1 = sd_seg(p, vec2<f32>(-0.34, -0.22), vec2<f32>(-0.34, 0.48));
             let p2 = sd_seg(p, vec2<f32>(0.34, -0.22), vec2<f32>(0.34, 0.48));
             gd = min(beam, min(p1, p2));
-        } else {
+        } else if (gid == 53u) {
             // Solidify (gid == 53u): crystalline cube with inner facet
             let b1 = sd_seg(p, vec2<f32>(-0.40, -0.40), vec2<f32>(0.40, -0.40));
             let b2 = sd_seg(p, vec2<f32>(0.40, -0.40), vec2<f32>(0.40, 0.40));
@@ -753,6 +756,35 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let b4 = sd_seg(p, vec2<f32>(-0.40, 0.40), vec2<f32>(-0.40, -0.40));
             let diag = sd_seg(p, vec2<f32>(-0.40, -0.40), vec2<f32>(0.40, 0.40));
             gd = min(min(min(b1, b2), min(b3, b4)), diag);
+        } else if (gid == 54u) {
+            // Briar (gid == 54u): S-curve thorny vine with opposing barbs
+            let s1 = sd_seg(p, vec2<f32>(-0.44, 0.46), vec2<f32>(0.02, 0.08));
+            let s2 = sd_seg(p, vec2<f32>(0.02, 0.08), vec2<f32>(-0.08, -0.18));
+            let s3 = sd_seg(p, vec2<f32>(-0.08, -0.18), vec2<f32>(0.42, -0.48));
+            let t1 = sd_seg(p, vec2<f32>(-0.18, 0.26), vec2<f32>(-0.48, 0.06));
+            let t2 = sd_seg(p, vec2<f32>(0.16, -0.32), vec2<f32>(0.46, -0.10));
+            gd = min(min(s1, s2), min(s3, min(t1, t2)));
+        } else if (gid == 55u) {
+            // SoulLink (gid == 55u): twin linked soul rings + karmic bridge
+            let c1 = abs(length(p - vec2<f32>(-0.28, 0.0)) - 0.24);
+            let c2 = abs(length(p - vec2<f32>(0.28, 0.0)) - 0.24);
+            let br = sd_seg(p, vec2<f32>(-0.12, 0.0), vec2<f32>(0.12, 0.0));
+            gd = min(min(c1, c2), br);
+        } else if (gid == 56u) {
+            // NullField (gid == 56u): anti-magic circle with diagonal slash
+            let ring_n = abs(length(p) - 0.42);
+            let slash = sd_seg(p, vec2<f32>(-0.34, 0.34), vec2<f32>(0.34, -0.34));
+            let dot_c = length(p) - 0.09;
+            gd = min(min(ring_n, slash), max(dot_c, 0.0));
+        } else {
+            // Catalyst (gid == 57u): 4-point detonation diamond + radial burst spokes
+            let d1 = sd_seg(p, vec2<f32>(0.0, -0.48), vec2<f32>(0.34, 0.0));
+            let d2 = sd_seg(p, vec2<f32>(0.34, 0.0), vec2<f32>(0.0, 0.48));
+            let d3 = sd_seg(p, vec2<f32>(0.0, 0.48), vec2<f32>(-0.34, 0.0));
+            let d4 = sd_seg(p, vec2<f32>(-0.34, 0.0), vec2<f32>(0.0, -0.48));
+            let sp1 = sd_seg(p, vec2<f32>(-0.48, -0.44), vec2<f32>(-0.24, -0.22));
+            let sp2 = sd_seg(p, vec2<f32>(0.48, 0.44), vec2<f32>(0.24, 0.22));
+            gd = min(min(min(d1, d2), min(d3, d4)), min(sp1, sp2));
         }
 
         let glyph = smoothstep(0.115, 0.025, gd);

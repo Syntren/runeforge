@@ -35,10 +35,16 @@ pub enum SfxKind {
     RunePop = 23,
     SpellClear = 24,
     HealMajor = 25,
+    Briar = 26,
+    SoulLink = 27,
+    NullField = 28,
+    Catalyst = 29,
+    TeslaArc = 30,
+    StormCloud = 31,
 }
 
 impl SfxKind {
-    pub const COUNT: usize = 26;
+    pub const COUNT: usize = 32;
     pub const ALL: [SfxKind; Self::COUNT] = [
         SfxKind::Fire,
         SfxKind::Water,
@@ -66,6 +72,12 @@ impl SfxKind {
         SfxKind::RunePop,
         SfxKind::SpellClear,
         SfxKind::HealMajor,
+        SfxKind::Briar,
+        SfxKind::SoulLink,
+        SfxKind::NullField,
+        SfxKind::Catalyst,
+        SfxKind::TeslaArc,
+        SfxKind::StormCloud,
     ];
 }
 
@@ -112,6 +124,12 @@ pub fn synthesize_sfx(kind: SfxKind, pitch_scale: f32) -> Vec<f32> {
         SfxKind::RunePop => 0.11,
         SfxKind::SpellClear => 0.18,
         SfxKind::HealMajor => 0.52,
+        SfxKind::Briar => 0.30,
+        SfxKind::SoulLink => 0.36,
+        SfxKind::NullField => 0.44,
+        SfxKind::Catalyst => 0.38,
+        SfxKind::TeslaArc => 0.26,
+        SfxKind::StormCloud => 0.48,
     } / pitch.min(1.0).max(0.55);
 
     let n = ((dur_s * SAMPLE_RATE as f32) as usize).clamp(512, 44_100);
@@ -358,6 +376,59 @@ pub fn synthesize_sfx(kind: SfxKind, pitch_scale: f32) -> Vec<f32> {
                 let f = (960.0 * (1.0 - 0.55 * u)) * pitch;
                 phase += TAU * f * dt;
                 (hp * 0.42 + phase.sin() * 0.24) * env * 0.50
+            }
+            SfxKind::Briar => {
+                // Organic vine rustle + thorny snap
+                let env = (u * 26.0).min(1.0) * (-u * 4.4).exp();
+                let hp = noise - lp;
+                lp += (noise - lp) * 0.18;
+                let f = (195.0 + 140.0 * (-u * 6.0).exp()) * pitch;
+                phase += TAU * f * dt;
+                let snap = (t * TAU * 860.0 * pitch).sin() * (-u * 14.0).exp() * 0.28;
+                (hp * 0.46 + phase.sin() * 0.34 + snap) * env * 0.72
+            }
+            SfxKind::SoulLink => {
+                // Ethereal dual-harmonic resonance chord
+                let env = (u * 18.0).min(1.0) * (-u * 3.4).exp();
+                let f1 = 330.0 * pitch;
+                let f2 = 495.0 * pitch;
+                phase += TAU * f1 * dt;
+                phase2 += TAU * f2 * dt;
+                let vib = 1.0 + 0.08 * (t * TAU * 7.0).sin();
+                (phase.sin() * 0.42 + phase2.sin() * 0.34 * vib) * env * 0.74
+            }
+            SfxKind::NullField => {
+                // Anti-magic vacuum drop + silvery silence shimmer
+                let env = (u * 22.0).min(1.0) * (-u * 3.2).exp();
+                let f = (420.0 * (-u * 3.6).exp() + 68.0) * pitch;
+                phase += TAU * f * dt;
+                phase2 += TAU * (1120.0 * pitch) * dt;
+                (phase.sin() * 0.55 + phase2.sin() * 0.16 * (-u * 5.0).exp()) * env * 0.80
+            }
+            SfxKind::Catalyst => {
+                // Sharp crystalline snap into thermobaric shockwave punch
+                let env = (u * 55.0).min(1.0) * (-u * 4.0).exp();
+                let sub = (280.0 * (-u * 6.0).exp() + 58.0) * pitch;
+                phase += TAU * sub * dt;
+                phase2 += TAU * (1040.0 * (1.0 - 0.5 * u) * pitch) * dt;
+                lp += (noise - lp) * 0.25;
+                (phase.sin() * 0.58 + phase2.sin() * 0.26 * (-u * 9.0).exp() + lp * 0.32) * env * 0.92
+            }
+            SfxKind::TeslaArc => {
+                // High-voltage Tesla coil crackle & whip
+                let env = (u * 60.0).min(1.0) * (-u * 5.2).exp();
+                let f = (780.0 + 520.0 * (u * 28.0).sin()) * pitch;
+                phase += TAU * f * dt;
+                let buzz = (phase * 1.9 + noise * 0.95).sin() * 0.45;
+                (buzz + noise * 0.25) * env * 0.84
+            }
+            SfxKind::StormCloud => {
+                // Deep thunder roll + electric rain sizzle
+                let env = (u * 14.0).min(1.0) * (-u * 2.5).exp();
+                let f = (96.0 * (-u * 2.4).exp() + 44.0) * pitch;
+                phase += TAU * f * dt;
+                lp += (noise - lp) * 0.10;
+                (phase.sin() * 0.50 + lp * 0.58) * env * 0.88
             }
         };
 

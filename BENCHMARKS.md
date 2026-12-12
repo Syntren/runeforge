@@ -445,3 +445,18 @@ Measured on the target workstation (`RUSTFLAGS="-C target-cpu=native" cargo buil
   - Reloaded `--eval /tmp/v390_verify.rfv2` (`0.74 s`, bit-identical): `SenseiWR_50 = 14.0%`, `Elo = 828.8`, `AvgSpellLen = 5.10`, `AgentActiveRunes = 23/84`.
 - **`v47` Checkpoint Compatibility (`--eval models/best_champion.rfv2`, `0.76 s`)**: Loaded `Gen 60280` (`346,721,018` steps, `Sim 66d 21h`) cleanly — `SenseiWR_50 = 80.0%` (`T1 40% T2 60% T3 100% T4 80% T5 80% | T6 100% T7 80% T8 80% T9 80% T10 100%`, `Left 76.0% | Right 84.0%`, `Elo 1709.4`, `Mean Dmg Dealt/Tk = 412.1 / 119.7`).
 - **Verification**: `104/104` unit, Golden-Trace & GPU WGSL validation tests passed (`2.91 s`), `0` compiler warnings, `0` `unsafe` blocks in `src/`, GUI smoke test (`timeout 4 ./target/release/runeforge`, `GUI_EXIT = 124`).
+
+---
+
+## RuneForge v4.0.0 (`v48`, 88 Runes, 7 Interactive Biomes & Deep Elemental Reactions)
+
+Measured on the target workstation (`RUSTFLAGS="-C target-cpu=native" cargo build --release`, `./target/release/runeforge --bench --runs 5`, `seed = 42`, `110/110` tests passing in `2.86 s`, `0` warnings, `0` `unsafe`):
+
+| Scenario | Median | p95 | Throughput |
+| :--- | ---: | ---: | ---: |
+| **Arena_Chaos_4M** (4,000 ticks) | **86.65 ms** | 101.09 ms | **46,163 steps/s** (`0.0217 ms/step`) |
+| **Elemental_Stress** (3,000 ticks) | **141.76 ms** | 143.83 ms | **21,162 steps/s** (`0.0473 ms/step`) |
+| **Parallel_Rollout_Bo3** (2,000 steps) | **73.67 ms** | 252.65 ms | **27,147 steps/s** (`0.0368 ms/step`) |
+| **PPO_Update_v2** (8,192 transitions, `v48`, 92 actions) | **281.33 ms** | 289.73 ms | **281.33 ms/update** |
+
+- **1-Min Fresh Headless Training (`--train --fresh --bc-steps 2000 --bc-epochs 3 --minutes 1`)**: **39,044 agent_steps/s** (**12,013 arena_steps/s**), `126` PPO updates (`726,967` env steps, `524` rounds across all 7 interactive biomes & 4 modes `1v1 38% | 2v2 25% | FFA 16% | 3v1 21%`), `AvgSpellLen = 4.07`, `AgentActiveRunes = 21/88`, `SenseiWR_50 = 30.0%` after 60 s from scratch, `0` NaN.

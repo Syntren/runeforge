@@ -744,6 +744,17 @@ impl SimState {
             if comp.runes.contains(&Rune::Solidify) && m.statuses.solidify_cd > 0.0 {
                 return false;
             }
+            if comp.runes.contains(&Rune::Briar) && m.statuses.briar_cd > 0.0 {
+                return false;
+            }
+            if comp.runes.contains(&Rune::SoulLink) && m.statuses.soul_link_cd > 0.0 {
+                return false;
+            }
+            if comp.runes.contains(&Rune::NullField)
+                && (m.statuses.null_field_cd > 0.0 || self.null_fields.iter().any(|nf| nf.owner == mage_id))
+            {
+                return false;
+            }
             let mut dx = m.aim_x - m.x;
             let mut dy = m.aim_y - m.y;
             let len = (dx * dx + dy * dy).sqrt().max(1.0);
@@ -929,6 +940,15 @@ impl SimState {
             }
             if compiled.runes.contains(&Rune::Solidify) {
                 m.statuses.solidify_cd = 5.5;
+            }
+            if compiled.runes.contains(&Rune::Briar) {
+                m.statuses.briar_cd = 2.5;
+            }
+            if compiled.runes.contains(&Rune::SoulLink) {
+                m.statuses.soul_link_cd = 5.0;
+            }
+            if compiled.runes.contains(&Rune::NullField) {
+                m.statuses.null_field_cd = 5.5;
             }
             m.rune_buf.clear();
             m.rune_buf.global_cd = gcd;
@@ -2121,7 +2141,18 @@ x: ox + dx * 32.0,
                     self.active_beams[i].dy,
                     self.active_beams[i].segment.phase,
                 );
-                let (x1, y1) = self.raycast_beam_terrain(x0, y0, dx, dy, 860.0, phase);
+                let (mut x1, mut y1) = self.raycast_beam_terrain(x0, y0, dx, dy, 860.0, phase);
+                let owner_b = self.active_beams[i].owner;
+                let (nf_tier, nf_clip) = self.check_beam_vs_null_fields(owner_b, x0, y0, x1, y1);
+                if let Some((cx, cy)) = nf_clip {
+                    x1 = cx;
+                    y1 = cy;
+                    self.active_beams[i].annihilated = true;
+                    self.active_beams[i].clash_x = cx;
+                    self.active_beams[i].clash_y = cy;
+                } else if nf_tier >= 1 {
+                    self.active_beams[i].base_power = self.active_beams[i].base_power.min(0.65);
+                }
                 self.active_beams[i].x1 = x1;
                 self.active_beams[i].y1 = y1;
             }
@@ -3322,6 +3353,7 @@ x: ox + dx * 32.0,
             match ef {
                 Rune::Fire => {
                     let blue_fire = is_blue || ef_tier >= 3;
+                    self.ignite_briar_near(x, y, e_rad, Some(owner));
                     let starfire = ef_tier >= 4;
                     let kind = if blue_fire { ParticleKind::BlueFire } else { ParticleKind::Fire };
                     let temp = if starfire { 1600.0 } else if blue_fire { 1100.0 } else if ef_tier == 2 { 720.0 } else { 480.0 };
@@ -3639,6 +3671,8 @@ x: ox + dx * 32.0,
                 }
                 Rune::Shatter => {
                     let sh_r2 = (e_rad * 1.55).max(95.0).powi(2);
+                    let mut ice_shattered = self.terrain.material_at_world(x, y) == Material::Ice;
+                    self.trigger_stalactite_near(x, y, e_rad * 1.45, Some(owner));
                     let mut bi = 0usize;
                     while bi < self.boulders.len() {
                         if self.boulders[bi].owner != owner
@@ -3646,6 +3680,9 @@ x: ox + dx * 32.0,
                         {
                             let bx = self.boulders[bi].x;
                             let by = self.boulders[bi].y;
+                            if self.boulders[bi].is_ice {
+                                ice_shattered = true;
+                            }
                             self.remove_boulder_swap(bi);
                             for k in 0..10 {
                                 let a = (k as f32) * std::f32::consts::TAU / 10.0;
@@ -3660,6 +3697,9 @@ x: ox + dx * 32.0,
                     }
                     let crater_dmg = (85.0 * pwr * ef_pwr * if seg.heavy_arc { 1.25 } else { 1.0 }).min(250.0) as u8;
                     let destroyed = self.terrain.carve_crater(x, y, e_rad, crater_dmg, &mut debris);
+                    if ice_shattered || debris.iter().any(|d| d.mat == Material::Ice) {
+                        self.spawn_cryo_shrapnel(x, y, dx, dy, owner, 5);
+                    }
                     self.fields.add_wind_impulse(x, y, e_rad * 1.6, 0.0, 0.0, 240.0 * pwr * ef_pwr);
                     let shrapnel_n = (if destroyed > 0 { 18 } else { 14 }) + ((ef_tier - 1) as usize) * 5;
                     for k in 0..shrapnel_n {
@@ -3698,6 +3738,8 @@ x: ox + dx * 32.0,
                                 m.vy += dy * 620.0 * pwr * ef_scl * kb - 180.0 * ef_scl * kb;
                                 m.last_knockback_time = self.time;
                                 m.last_hit_by = Some(owner);
+                                m.last_enemy_hit_time = self.time;
+                                m.last_enemy_hit_by = owner as i32;
                             }
                         }
                         for p in &mut self.projectiles {
@@ -3810,6 +3852,10 @@ x: ox + dx * 32.0,
                         continue;
                     }
                     shield_applied = true;
+                    // v4.0.0 NullField T3+ blocks raising a new Shield inside enemy anti-magic dome
+                    if self.enemy_null_field_tier(owner, x, y) >= 3 {
+                        continue;
+                    }
                     let stack = (ef_tier as usize).clamp(1, 4);
                     let sm = crate::runes::stack_power_mult(stack);
                     let stack_cd = 2.5 + 0.4 * (stack - 1) as f32;
@@ -5685,7 +5731,48 @@ x: ox + dx * 32.0,
                         m.statuses.solidify_cd = m.statuses.solidify_cd.max(5.5);
                     }
                 }
+                Rune::Briar => {
+                    self.cast_briar(owner, x, y, dx, dy, ef_tier, pwr);
+                }
+                Rune::SoulLink => {
+                    self.cast_soul_link(owner, x, y, ef_tier);
+                }
+                Rune::NullField => {
+                    self.cast_null_field(owner, x, y, ef_tier);
+                }
+                Rune::Catalyst => {
+                    self.cast_catalyst(owner, x, y, ef_tier, pwr, false);
+                }
                 _ => {}
+            }
+        }
+
+        // v4.0.0 Interactive Biomes & Bridge-Destruction Ring-Out attribution
+        let has_impact_eff = seg.effects.iter().any(|r| {
+            matches!(
+                r,
+                Rune::Fire | Rune::Lightning | Rune::Earth | Rune::Shatter | Rune::Quake | Rune::ForcePush | Rune::Ice | Rune::Acid | Rune::WorldSlash | Rune::Catalyst | Rune::Briar
+            )
+        });
+        if has_impact_eff {
+            self.trigger_stalactite_near(x, y, rad, Some(owner));
+            self.damage_relay_pylon_near(x, y, rad, 24.0 * pwr, Some(owner));
+            if seg.heavy_arc && self.terrain.material_at_world(x, y) == Material::Ice {
+                self.spawn_cryo_shrapnel(x, y, dx, dy, owner, 4);
+            }
+            self.credit_bridge_destruction(x, y, rad, owner);
+        }
+        // T3+ SoulLink debuff mirroring for Burn / Slow / Acid applied in this segment
+        if !self.soul_links.is_empty() {
+            let has_burn = seg.effects.contains(&Rune::Fire);
+            let has_slow = seg.effects.contains(&Rune::Ice) || seg.effects.contains(&Rune::FrostSpike);
+            let has_acid = seg.effects.contains(&Rune::Acid);
+            if has_burn || has_slow || has_acid {
+                for tid in self.targets_in_radius(x, y, rad, owner, direct_target) {
+                    if has_burn { self.mirror_soul_link_debuff(tid, 0, 2.5); }
+                    if has_slow { self.mirror_soul_link_debuff(tid, 1, 2.2); }
+                    if has_acid { self.mirror_soul_link_debuff(tid, 2, 2.5); }
+                }
             }
         }
 
@@ -5971,8 +6058,10 @@ x: ox + dx * 32.0,
                 }
             }
             for z in zone_ticks {
+                let nf_t = self.enemy_null_field_tier(z.owner, z.x, z.y);
+                let z_pwr = if nf_t >= 2 { 0.20 } else { 0.45 };
                 self.active_cast_seq = z.cast_seq;
-                self.apply_segment_effects_inner(z.owner, &z.segment, z.x, z.y, 0.0, -1.0, None, 0.45, false);
+                self.apply_segment_effects_inner(z.owner, &z.segment, z.x, z.y, 0.0, -1.0, None, z_pwr, false);
                 self.active_cast_seq = 0;
             }
             for z in zone_expires {
@@ -6002,6 +6091,35 @@ x: ox + dx * 32.0,
         let mut pi = 0;
         while pi < self.projectiles.len() {
             let mut p = self.projectiles[pi].clone();
+            // v4.0.0 NullField projectile dampening / T2+ light-shot erasure & Briar T2+ light-shot interception
+            let nf_t = self.enemy_null_field_tier(p.owner, p.x, p.y);
+            if nf_t >= 2 && p.radius <= 11.0 {
+                self.projectiles.swap_remove(pi);
+                continue;
+            }
+            if nf_t >= 1 {
+                p.vx *= 0.96;
+                p.vy *= 0.96;
+                p.power_bonus = p.power_bonus.min(0.65);
+            }
+            if p.radius <= 11.0 && !self.briar_patches.is_empty() {
+                let p_owner = p.owner;
+                let p_team = self.mages.get(p_owner).map(|m| m.team);
+                let is_team = self.mode.is_team_mode();
+                let blocked_by_briar = self.briar_patches.iter().any(|bp| {
+                    bp.tier >= 2
+                        && bp.owner != p_owner
+                        && !(is_team && self.mages.get(bp.owner).map(|m| m.team) == p_team)
+                        && (p.x - bp.x).powi(2) + (p.y - bp.y).powi(2) <= bp.radius * bp.radius
+                });
+                if blocked_by_briar {
+                    if p.segment.effects.contains(&Rune::Fire) || p.segment.effects.contains(&Rune::Lightning) {
+                        self.ignite_briar_near(p.x, p.y, 48.0, Some(p_owner));
+                    }
+                    self.projectiles.swap_remove(pi);
+                    continue;
+                }
+            }
             let dt_p = FIXED_DT * self.stasis_scale(p.x, p.y);
             p.life -= dt_p;
             if p.life <= 0.0 || p.x < -40.0 || p.x > WORLD_W + 40.0 || p.y < -40.0 || p.y > WORLD_H + 60.0 {

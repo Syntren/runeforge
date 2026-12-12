@@ -92,6 +92,8 @@ pub struct ElementalFields {
     pub fluid_vx: Vec<[f32; 4]>,
     pub fluid_vy: Vec<[f32; 4]>,
     pub oil_explosions: Vec<(f32, f32, i8)>,
+    pub acid_metal_fumes: Vec<(f32, f32, i8)>,
+    pub briar_ignitions: Vec<(f32, f32, i8)>,
     pub ring_cursor: usize,
     pub px: Vec<f32>,
     pub py: Vec<f32>,
@@ -130,6 +132,8 @@ impl ElementalFields {
             fluid_vx: vec![[0.0; 4]; n],
             fluid_vy: vec![[0.0; 4]; n],
             oil_explosions: Vec::with_capacity(16),
+            acid_metal_fumes: Vec::with_capacity(16),
+            briar_ignitions: Vec::with_capacity(16),
             ring_cursor: 0,
             px: Vec::with_capacity(MAX_PARTICLES),
             py: Vec::with_capacity(MAX_PARTICLES),
@@ -497,6 +501,8 @@ impl ElementalFields {
         }
         self.spawn_scratch.clear();
         self.oil_explosions.clear();
+        self.acid_metal_fumes.clear();
+        self.briar_ignitions.clear();
 
         let n = self.px.len();
         if n == 0 {
@@ -1044,7 +1050,25 @@ impl ElementalFields {
             if terrain.is_solid_world(nx, ny) {
                 match kind {
                     ParticleKind::Acid => {
-                        if vx * vx + vy * vy > 9000.0 || ((i + self.step_seq as usize) & 3) == 0 {
+                        let hit_mat = terrain.material_at_world(nx, ny);
+                        if hit_mat == Material::Metal {
+                            // v4.0.0 Acid + Metal -> Accelerated Toxic Corrosion + caustic green fume cloud
+                            if terrain.corrode_metal_area(nx, ny, 14.0) && self.acid_metal_fumes.len() < 12 {
+                                self.acid_metal_fumes.push((nx, ny, owner));
+                            }
+                            if ((i + self.step_seq as usize) & 1) == 0 {
+                                self.spawn_scratch.push(Particle {
+                                    x: nx,
+                                    y: (ny - 6.0).max(4.0),
+                                    vx: if (i & 1) == 0 { 26.0 } else { -26.0 },
+                                    vy: -62.0,
+                                    life: 1.5,
+                                    max_life: 1.5,
+                                    kind: ParticleKind::Smoke,
+                                    owner,
+                                });
+                            }
+                        } else if vx * vx + vy * vy > 9000.0 || ((i + self.step_seq as usize) & 3) == 0 {
                             terrain.corrode_area(nx, ny, 8.0);
                         }
                         if !terrain.is_solid_world(nx, y) {
@@ -1059,11 +1083,17 @@ impl ElementalFields {
                         }
                     }
                     ParticleKind::Fire | ParticleKind::BlueFire => {
+                        if terrain.material_at_world(nx, ny) == Material::Briar && self.briar_ignitions.len() < 12 {
+                            self.briar_ignitions.push((nx, ny, owner));
+                        }
                         terrain.apply_heat(nx, ny, 10.0, kind == ParticleKind::BlueFire);
                         vx *= 0.5;
                         vy = -vy.abs() * 0.3;
                     }
                     ParticleKind::Water | ParticleKind::Lava | ParticleKind::Oil => {
+                        if kind == ParticleKind::Lava && terrain.material_at_world(nx, ny) == Material::Briar && self.briar_ignitions.len() < 12 {
+                            self.briar_ignitions.push((nx, ny, owner));
+                        }
                         if !terrain.is_solid_world(nx, y) {
                             x = nx;
                             vy = 0.0;

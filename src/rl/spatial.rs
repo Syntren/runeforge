@@ -21,7 +21,7 @@ pub const GLOBAL_FLAT: usize = GLOBAL_CH * GLOBAL_H * GLOBAL_W; // 768
 pub const SPATIAL_POOL_DIM: usize = 624;
 
 pub const RUNE_BUF_SLOTS: usize = 16;
-pub const RUNE_VOCAB_SIZE: usize = 85; // 0 = Empty, 1..84 = Rune as u8 + 1
+pub const RUNE_VOCAB_SIZE: usize = 89; // 0 = Empty, 1..88 = Rune as u8 + 1
 
 pub const MAX_OBS_PROJ: usize = 8;
 pub const PROJ_STRIDE: usize = 8;
@@ -194,6 +194,18 @@ pub fn compute_live_action_mask(sim: &SimState, mage_id: usize) -> LiveActionMas
     }
     if m.statuses.solidify_cd > 0.0 {
         block_rune(Rune::Solidify);
+    }
+    if m.statuses.briar_cd > 0.0 {
+        block_rune(Rune::Briar);
+    }
+    if m.statuses.soul_link_cd > 0.0 {
+        block_rune(Rune::SoulLink);
+    }
+    if m.statuses.null_field_cd > 0.0 || sim.null_fields.iter().any(|nf| nf.owner == mage_id) {
+        block_rune(Rune::NullField);
+    }
+    if sim.enemy_null_field_tier(mage_id, m.x, m.y) >= 3 {
+        block_rune(Rune::Shield);
     }
     drop(block_rune);
     if block_heal {
@@ -652,6 +664,58 @@ fn build_spatial_observation_inner(
             out.local_grid[local_idx(5, ly, lx)] = 0.70;
         }
     }
+    // v4.0.0 New Runes & Interactive Biome Objects in LocalGrid (exact Left <-> Right mirrorable)
+    for nf in &sim.null_fields {
+        if let Some((lx, ly)) = local_cell_xy(nf.x, nf.y, origin_x, origin_y, inv_local) {
+            let is_ally = nf.owner == mage_id
+                || (sim.mode.is_team_mode() && sim.mages.get(nf.owner).map(|o| o.team) == Some(me.team));
+            out.local_grid[local_idx(4, ly, lx)] = if is_ally { -0.75 } else { 0.92 };
+        }
+    }
+    for bp in &sim.briar_patches {
+        if let Some((lx, ly)) = local_cell_xy(bp.x, bp.y, origin_x, origin_y, inv_local) {
+            if bp.burning_timer > 0.0 {
+                out.local_grid[local_idx(2, ly, lx)] = 1.0;
+            } else {
+                out.local_grid[local_idx(5, ly, lx)] = 0.78;
+            }
+        }
+    }
+    for sc in &sim.storm_clouds {
+        if let Some((lx, ly)) = local_cell_xy(sc.x, sc.y, origin_x, origin_y, inv_local) {
+            out.local_grid[local_idx(4, ly, lx)] = 0.95;
+        }
+    }
+    for st in &sim.stalactites {
+        if st.intact {
+            if let Some((lx, ly)) = local_cell_xy(st.x, st.y, origin_x, origin_y, inv_local) {
+                out.local_grid[local_idx(5, ly, lx)] = 0.72;
+            }
+        }
+    }
+    for tc in &sim.tesla_coils {
+        if let Some((lx, ly)) = local_cell_xy(tc.x, tc.y, origin_x, origin_y, inv_local) {
+            out.local_grid[local_idx(1, ly, lx)] = 1.0;
+            if tc.charge_timer > 0.0 {
+                out.local_grid[local_idx(4, ly, lx)] = 0.90;
+            }
+        }
+    }
+    for bv in &sim.biome_vents {
+        if bv.is_telegraphing() || bv.is_erupting() {
+            if let Some((lx, ly)) = local_cell_xy(bv.x, bv.y, origin_x, origin_y, inv_local) {
+                let ch = if bv.kind == 0 { 3 } else { 8 };
+                out.local_grid[local_idx(ch, ly, lx)] = if bv.is_erupting() { 1.0 } else { 0.55 };
+            }
+        }
+    }
+    for py in &sim.relay_pylons {
+        if py.intact {
+            if let Some((lx, ly)) = local_cell_xy(py.x, py.y, origin_x, origin_y, inv_local) {
+                out.local_grid[local_idx(5, ly, lx)] = 0.82;
+            }
+        }
+    }
 
     // Ch7: Living mages & active Decoys (masked for enemies behind dense Smoke!) + GlobalGrid Ch3
     for m in &sim.mages {
@@ -1058,6 +1122,68 @@ fn build_spatial_observation_inner(
             (ae.delay / 1.1).clamp(0.0, 1.0),
             0.0,
             (ae.delay / 1.1).clamp(0.0, 1.0),
+        ]);
+    }
+    // v4.0.0 New Runes & Interactive Biomes in FieldEnc 10x10 (with team_sign)
+    for nf in &sim.null_fields {
+        let d2 = (nf.x - me.x).powi(2) + (nf.y - me.y).powi(2);
+        push_ent(0, d2, [
+            ((nf.x - me.x) / 800.0).clamp(-2.0, 2.0),
+            ((nf.y - me.y) / 800.0).clamp(-2.0, 2.0),
+            0.0,
+            0.0,
+            (nf.radius / 200.0).clamp(0.0, 2.0),
+            -0.64, // NullField
+            team_sign_of(nf.owner),
+            (nf.tier as f32) * 0.25,
+            0.0,
+            (nf.life / nf.max_life.max(0.1)).clamp(0.0, 1.0),
+        ]);
+    }
+    for bp in &sim.briar_patches {
+        let d2 = (bp.x - me.x).powi(2) + (bp.y - me.y).powi(2);
+        push_ent(1, d2, [
+            ((bp.x - me.x) / 800.0).clamp(-2.0, 2.0),
+            ((bp.y - me.y) / 800.0).clamp(-2.0, 2.0),
+            0.0,
+            0.0,
+            (bp.radius / 200.0).clamp(0.0, 2.0),
+            -0.52, // BriarPatch
+            team_sign_of(bp.owner),
+            if bp.burning_timer > 0.0 { 1.0 } else { 0.0 },
+            (bp.tier as f32) * 0.25,
+            (bp.life / bp.max_life.max(0.1)).clamp(0.0, 1.0),
+        ]);
+    }
+    for sc in &sim.storm_clouds {
+        let d2 = (sc.x - me.x).powi(2) + (sc.y - me.y).powi(2);
+        push_ent(0, d2, [
+            ((sc.x - me.x) / 800.0).clamp(-2.0, 2.0),
+            ((sc.y - me.y) / 800.0).clamp(-2.0, 2.0),
+            0.0,
+            0.0,
+            (sc.radius / 200.0).clamp(0.0, 2.0),
+            -0.46, // StormCloud
+            team_sign_of(sc.owner),
+            1.0,
+            0.0,
+            (sc.life / sc.max_life.max(0.1)).clamp(0.0, 1.0),
+        ]);
+    }
+    for py in &sim.relay_pylons {
+        if !py.intact { continue; }
+        let d2 = (py.x - me.x).powi(2) + (py.y - me.y).powi(2);
+        push_ent(1, d2, [
+            ((py.x - me.x) / 800.0).clamp(-2.0, 2.0),
+            ((py.y - me.y) / 800.0).clamp(-2.0, 2.0),
+            0.0,
+            0.0,
+            0.18,
+            0.30, // RelayPylon
+            0.0,
+            (py.hp / py.max_hp.max(1.0)).clamp(0.0, 1.0),
+            0.0,
+            1.0,
         ]);
     }
 

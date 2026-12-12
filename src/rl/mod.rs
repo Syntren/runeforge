@@ -1931,9 +1931,9 @@ mod tests {
         use crate::runes::{Rune, RUNE_ACTION_COUNT};
         use crate::sim::{ArenaMode, Biome, SimState, WORLD_W};
 
-        assert_eq!(Rune::COUNT, 84);
-        assert_eq!(RUNE_VOCAB_SIZE, 85);
-        assert_eq!(RUNE_ACTION_COUNT, 88);
+        assert_eq!(Rune::COUNT, 88);
+        assert_eq!(RUNE_VOCAB_SIZE, 89);
+        assert_eq!(RUNE_ACTION_COUNT, 92);
 
         // 1. Complete Left <-> Right mirror symmetry with new v3.5 entities & 69-rune buffers!
         let mut sim_l = SimState::new(35201, ArenaMode::Duel1v1, Biome::GrandMageSpire);
@@ -3381,7 +3381,7 @@ mod tests {
         use crate::runes::{compile_spell, Rune};
         use crate::sim::{ArenaMode, Biome, SimState};
 
-        let mut covered = [false; 84];
+        let mut covered = [false; Rune::COUNT];
         let mut efficient_ult_count = 0usize;
         let mut overcharge_ult_count = 0usize;
         let mut sixteen_rune_count = 0usize;
@@ -3472,7 +3472,7 @@ mod tests {
         let missing: Vec<Rune> = Rune::ALL.iter().copied().filter(|&r| !covered[r as usize]).collect();
         assert!(
             missing.is_empty(),
-            "SENSEI_SPELLBOOK must cover ALL 84/84 runes! Missing ({}): {:?}",
+            "SENSEI_SPELLBOOK must cover ALL 88/88 runes! Missing ({}): {:?}",
             missing.len(),
             missing
         );
@@ -4225,13 +4225,247 @@ mod tests {
 
         let meta = read_checkpoint_meta(&path).expect("meta read must succeed");
         assert_eq!(meta.format_version, CHECKPOINT_VERSION_V3);
-        assert_eq!(meta.format_version, 47);
+        assert_eq!(meta.format_version, 48);
 
         let loaded = load_checkpoint_any(&path).expect("reload must succeed");
         match loaded {
             crate::rl::checkpoint::CheckpointPayload::FullLeague(fl) => {
                 assert_eq!(fl.train_mode, TrainMode::Boss3v1);
                 assert_eq!(fl.agents.len(), LEAGUE_SIZE);
+            }
+            _ => panic!("Expected FullLeague payload"),
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_v400_all_88_runes_resonance_and_new_mechanics() {
+        use crate::runes::{collapse_consecutive_runes, compile_spell, Rune, RUNE_ACTION_COUNT, RUNE_ACTION_POP};
+        use crate::sim::{ArenaMode, Biome, Material, SimState};
+
+        assert_eq!(Rune::COUNT, 88);
+        assert_eq!(RUNE_ACTION_COUNT, 92);
+        assert_eq!(RUNE_ACTION_POP, 91);
+
+        // 1. All 4 new runes compile and collapse properly across 1x..=4x resonance tiers
+        for &r in &[Rune::Briar, Rune::SoulLink, Rune::NullField, Rune::Catalyst] {
+            let meta = r.meta();
+            assert!(!meta.description.is_empty());
+            assert!(!meta.synergy.is_empty());
+            assert!(!r.resonance_desc().is_empty());
+            for tier in 1u8..=4 {
+                let mut seq = vec![Rune::Bolt];
+                for _ in 0..tier {
+                    seq.push(r);
+                }
+                let collapsed = collapse_consecutive_runes(&seq);
+                assert_eq!(collapsed.len(), 2);
+                assert_eq!(collapsed[1], (r, tier));
+                let compiled = compile_spell(&seq).expect("v4.0.0 rune resonance must compile");
+                assert_eq!(compiled.max_resonance_tier, tier);
+            }
+        }
+
+        // 2. Briar spawns Material::Briar + BriarPatch and roots enemy; Fire ignites Briar!
+        let mut sim = SimState::new(40001, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+        let ex = sim.mages[1].x;
+        let ey = sim.mages[1].y;
+        sim.cast_briar(0, ex, ey, 1.0, 0.0, 2, 1.0);
+        assert!(!sim.briar_patches.is_empty(), "Briar must spawn BriarPatch");
+        assert!(sim.mages[1].statuses.rooted > 0.0, "Briar must apply Root status");
+        assert!(sim.ignite_briar_near(ex, ey, 60.0, Some(0)), "Fire must ignite Briar");
+        assert!(sim.briar_patches[0].burning_timer > 0.0, "BriarPatch must become ignited");
+
+        // 3. SoulLink transfers damage with HARD recursion lock (no infinite loop, <= 125 HP burst cap)
+        let mut sim_sl = SimState::new(40002, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+        sim_sl.mages[1].x = sim_sl.mages[0].x + 120.0;
+        sim_sl.mages[1].y = sim_sl.mages[0].y;
+        let x1 = sim_sl.mages[1].x;
+        let y1 = sim_sl.mages[1].y;
+        sim_sl.cast_soul_link(0, x1, y1, 2);
+        assert!(!sim_sl.soul_links.is_empty(), "SoulLink must create active tether");
+        let hp0_before = sim_sl.mages[0].hp;
+        let hp1_before = sim_sl.mages[1].hp;
+        sim_sl.apply_damage(1, Some(0), 20.0);
+        assert!(sim_sl.mages[1].hp < hp1_before, "Target must take damage");
+        // In 1v1 karmic link, hitting mage 0 transfers part to mage 1 without recursing back to mage 0
+        let hp1_mid = sim_sl.mages[1].hp;
+        sim_sl.apply_damage(0, Some(1), 20.0);
+        assert!(sim_sl.mages[0].hp < hp0_before);
+        assert!(sim_sl.mages[1].hp < hp1_mid, "Karmic SoulLink must propagate damage once");
+        assert!(!sim_sl.in_soul_link_transfer, "Recursion lock must be cleanly released");
+
+        // 4. NullField T3 blocks enemy Shield, T4 severs enemy beams
+        let mut sim_nf = SimState::new(40003, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+        let nx = sim_nf.mages[1].x;
+        let ny = sim_nf.mages[1].y;
+        sim_nf.cast_null_field(0, nx, ny, 4);
+        assert_eq!(sim_nf.enemy_null_field_tier(1, nx, ny), 4);
+        let mask1 = compute_live_action_mask(&sim_nf, 1);
+        assert!(!mask1.rune[3 + Rune::Shield as usize], "NullField T3+ must mask enemy Shield");
+        assert!(sim_nf.check_beam_vs_null_fields(1, nx - 120.0, ny, nx + 120.0, ny).1.is_some(), "NullField T4 must sever enemy beam");
+
+        // 5. Catalyst detonates active elemental statuses (Burn / Wet / Acid / Slow / Root)
+        let mut sim_cat = SimState::new(40004, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+        let cx = sim_cat.mages[1].x;
+        let cy = sim_cat.mages[1].y;
+        sim_cat.mages[1].statuses.burning = 3.0;
+        sim_cat.mages[1].statuses.wet = 2.5;
+        let hp_before = sim_cat.mages[1].hp;
+        sim_cat.cast_catalyst(0, cx, cy, 2, 1.0, false);
+        assert!(sim_cat.mages[1].hp < hp_before - 15.0, "Catalyst T2 must detonate active statuses for bonus damage");
+        assert_eq!(sim_cat.mages[1].statuses.wet, 0.0, "Catalyst hydro-detonation must consume Wet");
+        let _ = Material::Briar;
+    }
+
+    #[test]
+    fn test_v400_interactive_biomes_symmetry_and_deep_reactions() {
+        use crate::sim::{ArenaMode, Biome, Material, ParticleKind, SimState, WORLD_W};
+
+        // 1. All 7 biomes have strictly Left <-> Right symmetric interactive structures
+        for &biome in &Biome::ALL {
+            let sim = SimState::new(40010, ArenaMode::Duel1v1, biome);
+            match biome {
+                Biome::FrozenGlacierCitadel => {
+                    assert_eq!(sim.stalactites.len(), 4);
+                    assert!(((sim.stalactites[0].x + sim.stalactites[3].x) - WORLD_W).abs() < 1e-3);
+                    assert!(((sim.stalactites[1].x + sim.stalactites[2].x) - WORLD_W).abs() < 1e-3);
+                }
+                Biome::ObsidianPrismSanctum => {
+                    assert_eq!(sim.tesla_coils.len(), 4);
+                    assert!(((sim.tesla_coils[0].x + sim.tesla_coils[1].x) - WORLD_W).abs() < 1e-3);
+                    assert!(((sim.tesla_coils[2].x + sim.tesla_coils[3].x) - WORLD_W).abs() < 1e-3);
+                }
+                Biome::ObsidianMagmaRift | Biome::SunkenFloodedTemple => {
+                    assert_eq!(sim.biome_vents.len(), 2);
+                    assert!(((sim.biome_vents[0].x + sim.biome_vents[1].x) - WORLD_W).abs() < 1e-3);
+                    assert!((sim.biome_vents[0].y - sim.biome_vents[1].y).abs() < 1e-3);
+                }
+                Biome::GrandMageSpire => {
+                    assert_eq!(sim.support_beams.len(), 2);
+                    assert!(((sim.support_beams[0].x + sim.support_beams[1].x) - WORLD_W).abs() < 1e-3);
+                    assert!((sim.support_beams[0].y - sim.support_beams[1].y).abs() < 1e-3);
+                }
+                Biome::ShatteredSkyIslands => {
+                    assert_eq!(sim.updrafts.len(), 4);
+                    assert!(((sim.updrafts[0].x + sim.updrafts[3].x) - WORLD_W).abs() < 1e-3);
+                    assert!(((sim.updrafts[1].x + sim.updrafts[2].x) - WORLD_W).abs() < 1e-3);
+                }
+                Biome::AlchemicalVault => {
+                    assert_eq!(sim.relay_pylons.len(), 2);
+                    assert!(((sim.relay_pylons[0].x + sim.relay_pylons[1].x) - WORLD_W).abs() < 1e-3);
+                    assert!((sim.relay_pylons[0].y - sim.relay_pylons[1].y).abs() < 1e-3);
+                }
+            }
+        }
+
+        // 2. Deep Reactions:
+        // (a) FrozenGlacierCitadel Stalactite drop
+        let mut s_ice = SimState::new(40011, ArenaMode::Duel1v1, Biome::FrozenGlacierCitadel);
+        let (sx, sy) = (s_ice.stalactites[0].x, s_ice.stalactites[0].y);
+        s_ice.trigger_stalactite_near(sx, sy, 40.0, Some(0));
+        assert!(!s_ice.stalactites[0].intact);
+        assert!(!s_ice.boulders.is_empty(), "Dropped stalactite must spawn heavy Ice TerrainChunk");
+
+        // (b) Steam + Lightning -> StormCloud
+        let mut s_storm = SimState::new(40012, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+        for k in 0..8 {
+            s_storm.fields.spawn_particle(1200.0 + k as f32 * 4.0, 600.0, 0.0, 0.0, 6.0, ParticleKind::Steam, 0);
+        }
+        assert!(s_storm.try_spawn_storm_cloud(1210.0, 600.0, 0));
+        assert_eq!(s_storm.storm_clouds.len(), 1);
+
+        // (c) Acid + Metal -> Toxic Corrosion
+        let mut s_acid = SimState::new(40013, ArenaMode::Duel1v1, Biome::ObsidianPrismSanctum);
+        s_acid.terrain.fill_rect(200, 200, 210, 210, Material::Metal);
+        let corroded = s_acid.terrain.corrode_metal_area(205.0 * 4.0, 205.0 * 4.0, 16.0);
+        assert!(corroded, "Acid must corrode Material::Metal");
+
+        // (d) Ice + Shatter -> Cryo-Shrapnel
+        let mut s_shat = SimState::new(40014, ArenaMode::Duel1v1, Biome::FrozenGlacierCitadel);
+        let before_p = s_shat.fields.particle_count();
+        s_shat.spawn_cryo_shrapnel(1400.0, 700.0, 1.0, 0.0, 0, 4);
+        assert!(s_shat.fields.particle_count() >= before_p + 4, "Cryo-Shrapnel must spawn IceShard particles");
+    }
+
+    #[test]
+    fn test_v400_void_suicide_penalty_and_ringout_credit() {
+        use crate::rl::obs::{compute_step_reward, RewardSnapshot};
+        use crate::sim::{ArenaMode, Biome, MageInput, SimState, WORLD_H};
+
+        // 1. Self-suicide (> 2.5s since any enemy hit) incurs proportional HP loss + -4.5 penalty
+        let mut sim = SimState::new(40020, ArenaMode::Duel1v1, Biome::ShatteredSkyIslands);
+        sim.time = 10.0;
+        sim.mages[0].hp = 120.0;
+        sim.mages[0].last_enemy_hit_time = -10.0;
+        sim.mages[0].last_enemy_hit_by = -1;
+        let prev = RewardSnapshot::from_sim(&sim, 0);
+
+        sim.mages[0].y = WORLD_H + 100.0;
+        sim.step_with_inputs(&[MageInput::default(); 4]);
+
+        assert!(!sim.mages[0].alive, "Falling into void must kill mage");
+        assert!(sim.mages[0].void_self_suicide, "Unprovoked void fall must set void_self_suicide");
+        assert!(sim.mages[0].void_ko_remaining_hp >= 119.0);
+        let curr = RewardSnapshot::from_sim(&sim, 0);
+        let rew_suicide = compute_step_reward(&prev, &curr, false, false, false);
+        assert!(
+            rew_suicide < -6.5,
+            "Void self-suicide with 120 HP must have heavy penalty (got {rew_suicide:.2})"
+        );
+
+        // 2. Ring-Out (enemy hit within 2.5s) gives attacker +2.5 Ring-Out credit & no self-suicide flag
+        let mut sim2 = SimState::new(40021, ArenaMode::Duel1v1, Biome::ShatteredSkyIslands);
+        sim2.time = 10.0;
+        sim2.mages[0].hp = 100.0;
+        sim2.mark_enemy_hit(0, 1);
+        let prev_att = RewardSnapshot::from_sim(&sim2, 1);
+
+        sim2.mages[0].y = WORLD_H + 100.0;
+        sim2.step_with_inputs(&[MageInput::default(); 4]);
+
+        assert!(!sim2.mages[0].alive);
+        assert!(!sim2.mages[0].void_self_suicide, "Ring-out within 2.5s must NOT be marked self-suicide");
+        assert_eq!(sim2.mages[1].ringout_kills, 1, "Attacker must earn ringout_kills credit");
+        let curr_att = RewardSnapshot::from_sim(&sim2, 1);
+        let rew_att = compute_step_reward(&prev_att, &curr_att, false, false, false);
+        assert!(rew_att >= 2.5, "Attacker must receive >= +2.5 Ring-Out reward (got {rew_att:.2})");
+    }
+
+    #[test]
+    fn test_v400_sensei_88_runes_and_v48_atomic_roundtrip() {
+        use crate::rl::checkpoint::{load_checkpoint_any, read_checkpoint_meta, CheckpointPayload};
+        use crate::rl::league::{LeagueManager, SENSEI_SPELLBOOK};
+        use crate::rl::ppo_v2::CHECKPOINT_VERSION_V2;
+        use crate::runes::{compile_spell, Rune, RUNE_ACTION_COUNT, RUNE_ACTION_POP};
+
+        assert_eq!(CHECKPOINT_VERSION_V2, 48);
+        assert_eq!(Rune::COUNT, 88);
+        assert_eq!(RUNE_ACTION_COUNT, 92);
+        assert_eq!(RUNE_ACTION_POP, 91);
+
+        // 1. All 88/88 runes covered in SENSEI_SPELLBOOK and every entry compiles
+        let mut seen = [false; Rune::COUNT];
+        for entry in SENSEI_SPELLBOOK {
+            let _ = compile_spell(entry.runes).expect("SENSEI_SPELLBOOK entry must compile");
+            for &r in entry.runes {
+                seen[r as usize] = true;
+            }
+        }
+        assert!(seen.iter().all(|&x| x), "All 88/88 runes must be covered in SENSEI_SPELLBOOK");
+
+        // 2. v48 atomic .rfv2 save/load roundtrip
+        let league = LeagueManager::new(2, 40030);
+        let path = std::env::temp_dir().join("runeforge_v48_roundtrip_test.rfv2");
+        league
+            .save_full_league_rfv2("v48_test", "RuneForge v4.0.0 v48 roundtrip", &path)
+            .expect("v48 atomic save must succeed");
+        let meta = read_checkpoint_meta(&path).expect("v48 metadata read must succeed");
+        assert_eq!(meta.format_version, 48);
+        let loaded = load_checkpoint_any(&path).expect("v48 atomic load must succeed");
+        match loaded {
+            CheckpointPayload::FullLeague(fl) => {
+                assert_eq!(fl.agents.len(), league.agents.len());
             }
             _ => panic!("Expected FullLeague payload"),
         }

@@ -395,6 +395,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 let fissure = smoothstep(0.08, 0.02, pores);
                 mat_col = vec3<f32>(0.28, 0.36, 0.24) * (0.78 + n_fine * 0.34);
                 emissive = emissive + vec3<f32>(0.24, 0.88, 0.22) * (fissure * 0.45);
+            } else if (mat_id == 8u) {
+                // Briar (v4.0.0): tangled thorny emerald-forest vine mass with dark bark fibers & thorn highlights
+                let vine = sin(world_xy.x * 0.24 + world_xy.y * 0.19 + n_fine * 4.5);
+                let thorn = smoothstep(0.68, 0.94, sin(world_xy.x * 0.55 - world_xy.y * 0.48));
+                mat_col = mix(vec3<f32>(0.12, 0.34, 0.14), vec3<f32>(0.26, 0.58, 0.22), 0.5 + 0.5 * vine);
+                mat_col = mix(mat_col, vec3<f32>(0.58, 0.46, 0.24), thorn * 0.45);
+                emissive = emissive + vec3<f32>(0.10, 0.34, 0.12) * (0.20 + 0.18 * thorn);
             }
 
             // Crisp architectural bevels & drop-shadows from air_mask

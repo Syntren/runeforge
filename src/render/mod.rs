@@ -95,6 +95,10 @@ fn rune_glyph_id(r: Rune) -> u32 {
         Rune::Golem => 51,
         Rune::Architect => 52,
         Rune::Solidify => 53,
+        Rune::Briar => 54,
+        Rune::SoulLink => 55,
+        Rune::NullField => 56,
+        Rune::Catalyst => 57,
         _ => match r.category() {
             RuneCategory::Delivery => 12,
             RuneCategory::Trigger => 13,
@@ -1817,6 +1821,209 @@ impl GpuState {
             push_light(an.x, an.y, 150.0, 0.75 * fade, [0.38, 0.96, 0.82]);
         }
 
+        // --- v4.0.0: Briar Patches, SoulLink Tethers, NullField Domes & Interactive Biomes ---
+        for bp in &sim.briar_patches {
+            let fade = (bp.life / bp.max_life.max(0.01)).clamp(0.25, 1.0);
+            let ignited = bp.burning_timer > 0.0;
+            let col_a = if ignited {
+                if bp.blue_hellfire || bp.tier >= 4 { [0.28, 0.72, 1.0, 0.88 * fade] } else { [1.0, 0.46, 0.12, 0.86 * fade] }
+            } else {
+                [0.24, 0.68, 0.24, 0.72 * fade]
+            };
+            self.instances.push(InstanceGpu {
+                pos: [bp.x, bp.y],
+                size: [bp.radius * 2.05, bp.radius * 2.05],
+                color_a: col_a,
+                color_b: [0.65, 0.92, 0.42, 0.65 * fade],
+                rot: sim.time * 0.8,
+                kind: 4,
+                aux: 0.08,
+                _pad: 0.0,
+            });
+            self.instances.push(InstanceGpu {
+                pos: [bp.x, bp.y],
+                size: [22.0, 22.0],
+                color_a: col_a,
+                color_b: [1.0; 4],
+                rot: 0.0,
+                kind: 17,
+                aux: rune_glyph_id(Rune::Briar) as f32,
+                _pad: 0.0,
+            });
+            if ignited {
+                push_light(bp.x, bp.y, bp.radius * 2.4, 1.15 * fade, [col_a[0], col_a[1], col_a[2]]);
+            }
+        }
+
+        for sl in &sim.soul_links {
+            let n = (sl.target_count as usize).min(3);
+            if n < 2 { continue; }
+            let fade = (sl.life / sl.max_life.max(0.01)).clamp(0.25, 1.0);
+            let col_a = if sl.tier >= 4 { [1.0, 0.76, 0.26, 0.92 * fade] } else { [0.92, 0.26, 0.56, 0.88 * fade] };
+            let col_b = [1.0, 0.88, 0.95, 0.95 * fade];
+            for k in 0..(n - 1) {
+                let ia = sl.targets[k];
+                let ib = sl.targets[k + 1];
+                if ia >= sim.mages.len() || ib >= sim.mages.len() { continue; }
+                let ma = &sim.mages[ia];
+                let mb = &sim.mages[ib];
+                if !ma.alive || !mb.alive { continue; }
+                let dx = mb.x - ma.x;
+                let dy = mb.y - ma.y;
+                let len = dx.hypot(dy).max(1.0);
+                let ang = dy.atan2(dx);
+                self.instances.push(InstanceGpu {
+                    pos: [(ma.x + mb.x) * 0.5, (ma.y + mb.y) * 0.5],
+                    size: [len, 8.0 + sl.tier as f32 * 2.2],
+                    color_a: col_a,
+                    color_b: col_b,
+                    rot: ang,
+                    kind: 2,
+                    aux: 0.55,
+                    _pad: 0.0,
+                });
+                self.instances.push(InstanceGpu {
+                    pos: [(ma.x + mb.x) * 0.5, (ma.y + mb.y) * 0.5],
+                    size: [22.0, 22.0],
+                    color_a: col_a,
+                    color_b: col_b,
+                    rot: 0.0,
+                    kind: 17,
+                    aux: rune_glyph_id(Rune::SoulLink) as f32,
+                    _pad: 0.0,
+                });
+            }
+        }
+
+        for nf in &sim.null_fields {
+            let fade = (nf.life / nf.max_life.max(0.01)).clamp(0.22, 1.0);
+            let col_a = if nf.tier >= 4 { [0.76, 0.62, 1.0, 0.86 * fade] } else { [0.64, 0.72, 0.94, 0.78 * fade] };
+            self.instances.push(InstanceGpu {
+                pos: [nf.x, nf.y],
+                size: [nf.radius * 2.0, nf.radius * 2.0],
+                color_a: col_a,
+                color_b: [0.92, 0.86, 1.0, 0.45 * fade],
+                rot: -sim.time * 1.4,
+                kind: 4,
+                aux: 0.055,
+                _pad: 0.0,
+            });
+            self.instances.push(InstanceGpu {
+                pos: [nf.x, nf.y],
+                size: [26.0, 26.0],
+                color_a: col_a,
+                color_b: [1.0; 4],
+                rot: 0.0,
+                kind: 17,
+                aux: rune_glyph_id(Rune::NullField) as f32,
+                _pad: 0.0,
+            });
+            push_light(nf.x, nf.y, nf.radius * 1.6, 0.65 * fade, [0.72, 0.64, 1.0]);
+        }
+
+        for st in &sim.stalactites {
+            if !st.intact { continue; }
+            self.instances.push(InstanceGpu {
+                pos: [st.x, st.y],
+                size: [22.0, 42.0],
+                color_a: [0.68, 0.92, 1.0, 0.92],
+                color_b: [0.95, 0.99, 1.0, 0.95],
+                rot: std::f32::consts::FRAC_PI_2,
+                kind: 9,
+                aux: 0.0,
+                _pad: 0.0,
+            });
+        }
+
+        for tc in &sim.tesla_coils {
+            let charged = tc.charge_timer > 0.05;
+            let col = if charged { [0.46, 0.94, 1.0, 0.96] } else { [0.44, 0.56, 0.74, 0.78] };
+            self.instances.push(InstanceGpu {
+                pos: [tc.x, tc.y],
+                size: [36.0, 36.0],
+                color_a: col,
+                color_b: [0.92, 0.98, 1.0, 1.0],
+                rot: sim.time * if charged { 5.0 } else { 1.2 },
+                kind: 4,
+                aux: 0.12,
+                _pad: 0.0,
+            });
+            if charged {
+                push_light(tc.x, tc.y, 175.0, 0.95, [0.46, 0.94, 1.0]);
+            }
+        }
+
+        for v in &sim.biome_vents {
+            let erupting = v.is_erupting();
+            let tele = v.is_telegraphing();
+            let active_a = if erupting { 0.92 } else if tele { 0.65 } else { 0.28 };
+            let col = if v.kind == 0 { [1.0, 0.36, 0.08, active_a] } else { [0.22, 0.76, 1.0, active_a] };
+            let h = if erupting { 160.0 } else if tele { 44.0 } else { 18.0 };
+            self.instances.push(InstanceGpu {
+                pos: [v.x, v.y - h * 0.45],
+                size: [84.0, h],
+                color_a: col,
+                color_b: [1.0, 0.92, 0.80, active_a * 0.7],
+                rot: 0.0,
+                kind: 0,
+                aux: 0.0,
+                _pad: 0.0,
+            });
+            if erupting || tele {
+                push_light(v.x, v.y - 40.0, 190.0, active_a, [col[0], col[1], col[2]]);
+            }
+        }
+
+        for up in &sim.updrafts {
+            let pulse = 0.22 + 0.12 * (sim.time * 4.0 + up.x * 0.02).sin();
+            self.instances.push(InstanceGpu {
+                pos: [up.x, (up.y_top + up.y_bot) * 0.5],
+                size: [up.half_w * 1.8, (up.y_bot - up.y_top).max(40.0)],
+                color_a: [0.68, 0.94, 1.0, pulse],
+                color_b: [0.92, 0.99, 1.0, pulse * 0.6],
+                rot: 0.0,
+                kind: 0,
+                aux: 0.0,
+                _pad: 0.0,
+            });
+        }
+
+        for rp in &sim.relay_pylons {
+            let col = if !rp.intact {
+                [0.35, 0.38, 0.48, 0.38]
+            } else {
+                [0.86, 0.52, 1.0, 0.94]
+            };
+            self.instances.push(InstanceGpu {
+                pos: [rp.x, rp.y],
+                size: [34.0, 34.0],
+                color_a: col,
+                color_b: [1.0, 0.92, 1.0, 0.95],
+                rot: sim.time * 1.8,
+                kind: 18,
+                aux: 0.0,
+                _pad: 0.0,
+            });
+            if rp.intact {
+                push_light(rp.x, rp.y, 165.0, 0.82, [0.86, 0.52, 1.0]);
+            }
+        }
+
+        for sc in &sim.storm_clouds {
+            let fade = (sc.life / sc.max_life.max(0.01)).clamp(0.25, 1.0);
+            self.instances.push(InstanceGpu {
+                pos: [sc.x, sc.y],
+                size: [sc.radius * 2.1, sc.radius * 1.15],
+                color_a: [0.36, 0.48, 0.72, 0.68 * fade],
+                color_b: [0.68, 0.92, 1.0, 0.85 * fade],
+                rot: 0.0,
+                kind: 0,
+                aux: 0.0,
+                _pad: 0.0,
+            });
+            push_light(sc.x, sc.y, sc.radius * 1.9, 0.78 * fade, [0.52, 0.84, 1.0]);
+        }
+
         // Active Magnet Nodes (rune glyph + pulse ring)
         for mp in &sim.magnets {
             let fade = (mp.life / mp.max_life.max(0.01)).clamp(0.2, 1.0);
@@ -2058,6 +2265,7 @@ impl GpuState {
                 Material::Metal => [0.60, 0.66, 0.76, 1.0],
                 Material::Wood => [0.56, 0.36, 0.18, 1.0],
                 Material::CorrodedStone => [0.36, 0.48, 0.30, 1.0],
+                Material::Briar => [0.22, 0.52, 0.20, 1.0],
                 _ => [0.52, 0.52, 0.56, 1.0],
             };
             let mat_code = (b.material as u8 as f32) + if b.is_magma { 10.0 } else { 0.0 };
@@ -4177,7 +4385,15 @@ impl RuneForgeApp {
                         ));
                     }
                     if sfx_active {
-                        let sfx = if buf_runes.contains(&Rune::BlackHole) {
+                        let sfx = if buf_runes.contains(&Rune::Catalyst) {
+                            Some(audio::SfxKind::Catalyst)
+                        } else if buf_runes.contains(&Rune::NullField) {
+                            Some(audio::SfxKind::NullField)
+                        } else if buf_runes.contains(&Rune::SoulLink) {
+                            Some(audio::SfxKind::SoulLink)
+                        } else if buf_runes.contains(&Rune::Briar) {
+                            Some(audio::SfxKind::Briar)
+                        } else if buf_runes.contains(&Rune::BlackHole) {
                             Some(audio::SfxKind::BlackHole)
                         } else if buf_runes.contains(&Rune::WorldSlash) {
                             Some(audio::SfxKind::WorldSlash)
@@ -4719,7 +4935,7 @@ impl ApplicationHandler for RuneForgeApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gpu.is_none() {
             let attrs = Window::default_attributes()
-                .with_title("RuneForge v3.9.1 — Full 1x–4x Rune Resonance (84 Runes), WGSL Evolution & Sensei T1–T10")
+                .with_title("RuneForge v4.0.0 — 88 Runes (1x–4x Resonance), Interactive Biomes & Deep Reactions (v48)")
                 .with_inner_size(LogicalSize::new(1440.0, 860.0));
             let window = Arc::new(
                 event_loop

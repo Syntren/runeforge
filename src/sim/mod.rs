@@ -2,6 +2,8 @@ pub mod entities;
 pub mod fields;
 pub mod spells;
 pub mod terrain;
+pub mod world_v4;
+pub use world_v4::*;
 
 pub use entities::{
     ArcaneCrystal, TerrainChunk, CURSOR_MAX_RADIUS, MAX_CHUNKS, RewindSample, REWIND_HIST_LEN,
@@ -227,6 +229,19 @@ pub struct SimState {
     pub portals: Vec<PortalPair>,
     pub domains: Vec<DomainField>,
     pub golems: Vec<GolemEntity>,
+    // v4.0.0 World Runes, Interactive Biomes & Deep Reactions
+    pub briar_patches: Vec<BriarPatch>,
+    pub soul_links: Vec<SoulLinkEntity>,
+    pub null_fields: Vec<NullFieldEntity>,
+    pub catalyst_waves: Vec<CatalystWave>,
+    pub stalactites: Vec<IceStalactite>,
+    pub tesla_coils: Vec<TeslaCoil>,
+    pub biome_vents: Vec<BiomeVent>,
+    pub support_beams: Vec<SupportBeam>,
+    pub updrafts: Vec<AirUpdraft>,
+    pub relay_pylons: Vec<RelayPylon>,
+    pub storm_clouds: Vec<StormCloud>,
+    pub in_soul_link_transfer: bool,
     pub last_cast_by_mage: [(u64, Vec<crate::runes::Rune>, f32); 4],
     pub arcane_crystal: Option<ArcaneCrystal>,
     pub crystal_spawned: bool,
@@ -292,6 +307,18 @@ impl SimState {
             portals: Vec::with_capacity(4),
             domains: Vec::with_capacity(4),
             golems: Vec::with_capacity(4),
+            briar_patches: Vec::with_capacity(8),
+            soul_links: Vec::with_capacity(4),
+            null_fields: Vec::with_capacity(4),
+            catalyst_waves: Vec::with_capacity(4),
+            stalactites: Vec::with_capacity(4),
+            tesla_coils: Vec::with_capacity(4),
+            biome_vents: Vec::with_capacity(4),
+            support_beams: Vec::with_capacity(2),
+            updrafts: Vec::with_capacity(4),
+            relay_pylons: Vec::with_capacity(2),
+            storm_clouds: Vec::with_capacity(4),
+            in_soul_link_transfer: false,
             last_cast_by_mage: [
                 (0, Vec::new(), 0.0),
                 (0, Vec::new(), 0.0),
@@ -321,6 +348,7 @@ impl SimState {
         };
         let spawns = sim.terrain.build_biome(biome);
         sim.populate_biome_fluids();
+        sim.init_biome_interactives();
         sim.spawn_mages(&spawns);
         sim
     }
@@ -467,6 +495,16 @@ impl SimState {
         target_id: usize,
         attacker_id: Option<usize>,
         raw_damage: f32,
+    ) -> f32 {
+        self.apply_damage_ext(target_id, attacker_id, raw_damage, false)
+    }
+
+    pub fn apply_damage_ext(
+        &mut self,
+        target_id: usize,
+        attacker_id: Option<usize>,
+        raw_damage: f32,
+        from_soul_link: bool,
     ) -> f32 {
         let mult = self.damage_multiplier();
         let active_seq = self.active_cast_seq;
@@ -628,6 +666,62 @@ impl SimState {
                         );
                     }
                 }
+            }
+        }
+        if let Some(att) = attacker_id {
+            if att != target_id && dmg > 0.0 {
+                self.mark_enemy_hit(target_id, att);
+            }
+        }
+        // v4.0.0 SoulLink non-recursive damage transfer (hard recursion lock: from_soul_link && in_soul_link_transfer)
+        if !from_soul_link && !self.in_soul_link_transfer && dmg > 0.0 && !self.soul_links.is_empty() {
+            let mut transfers: [(usize, usize, f32); 6] = [(0, 0, 0.0); 6];
+            let mut t_cnt = 0usize;
+            for sl in &self.soul_links {
+                let n = (sl.target_count as usize).min(3);
+                let mut contains_target = false;
+                let mut contains_owner = false;
+                for i in 0..n {
+                    if sl.targets[i] == target_id {
+                        contains_target = true;
+                    }
+                    if sl.targets[i] == sl.owner {
+                        contains_owner = true;
+                    }
+                }
+                if !contains_target {
+                    continue;
+                }
+                if contains_owner && n == 2 {
+                    let other = if sl.targets[0] == target_id { sl.targets[1] } else { sl.targets[0] };
+                    if target_id == sl.owner {
+                        if t_cnt < 6 {
+                            transfers[t_cnt] = (other, sl.owner, dmg * sl.share_frac);
+                            t_cnt += 1;
+                        }
+                    } else if t_cnt < 6 {
+                        transfers[t_cnt] = (target_id, sl.owner, dmg * sl.share_frac * 0.35);
+                        t_cnt += 1;
+                    }
+                } else {
+                    for i in 0..n {
+                        let other = sl.targets[i];
+                        if other != target_id && t_cnt < 6 {
+                            transfers[t_cnt] = (other, sl.owner, dmg * sl.share_frac);
+                            t_cnt += 1;
+                        }
+                    }
+                }
+            }
+            if t_cnt > 0 {
+                self.in_soul_link_transfer = true;
+                for i in 0..t_cnt {
+                    let (dst, own, tdmg) = transfers[i];
+                    if tdmg > 0.25 {
+                        self.apply_damage_ext(dst, Some(own), tdmg, true);
+                    }
+                }
+                self.in_soul_link_transfer = false;
             }
         }
         dmg
@@ -953,6 +1047,11 @@ impl SimState {
             self.fields.ignite_oil_at(nx, ny, owner_i8);
         }
         self.process_oil_explosions();
+        if let Some(att) = attacker_id {
+            self.charge_tesla_coil_near(x, y, 75.0, att);
+            self.try_spawn_storm_cloud(x, y, att);
+            self.ignite_briar_near(x, y, 48.0, Some(att));
+        }
         let mut hit_count = 0;
         let mut hits: Vec<(usize, f32)> = Vec::new();
 
@@ -1241,6 +1340,7 @@ impl SimState {
         self.step_hurled_particles();
         self.step_v35_entities();
         self.step_v37_entities();
+        self.step_v4_world_and_runes(FIXED_DT);
         self.step_spells();
         self.enforce_mage_arena_bounds();
         self.check_round_end();
@@ -1817,7 +1917,7 @@ impl SimState {
     fn step_mages(&mut self, inputs: &[MageInput], mage_dome_hits: &[u8; 4]) {
         let mut dot_damage: Vec<(usize, Option<usize>, f32)> = Vec::new();
         let mut wall_slams: Vec<(usize, Option<usize>, f32, f32, f32)> = Vec::new();
-        let mut void_kos: Vec<(usize, String, f32)> = Vec::new();
+        let mut void_kos: Vec<(usize, String, f32, Option<usize>)> = Vec::new();
         let now = self.time;
         let max_cursor_y = self.terrain.playable_max_y();
         for idx in 0..self.mages.len() {
@@ -1978,6 +2078,11 @@ impl SimState {
             if m.statuses.sacrifice_haste > 0.0 {
                 speed_mult *= 1.25;
             }
+            if m.statuses.rooted > 0.0 {
+                speed_mult *= 0.32;
+                let rb = if m.statuses.rooted_by >= 0 { Some(m.statuses.rooted_by as usize) } else { None };
+                dot_damage.push((idx, rb, 4.5 * FIXED_DT));
+            }
             speed_mult *= m_stasis;
             let in_ice_dom = dom_info.map(|d| d.2 == 2).unwrap_or(false);
             let in_wind_dom = dom_info.map(|d| d.2 == 1).unwrap_or(false);
@@ -2005,7 +2110,9 @@ impl SimState {
             }
 
             if inp.jump && m.jumps_left > 0 && m.statuses.frozen <= 0.0 {
-                let jump_mult = (if in_oil { 0.60 } else { 1.0 }) * if m_stasis < 1.0 { 0.50 } else { 1.0 };
+                let jump_mult = (if in_oil { 0.60 } else { 1.0 })
+                    * (if m_stasis < 1.0 { 0.50 } else { 1.0 })
+                    * (if m.statuses.rooted > 0.0 { 0.42 } else { 1.0 });
                 m.vy = -490.0 * jump_mult;
                 m.grounded = false;
                 m.jumps_left -= 1;
@@ -2019,6 +2126,8 @@ impl SimState {
                     m.grounded = false;
                     m.last_hit_by = Some(la);
                     m.last_knockback_time = now;
+                    m.last_enemy_hit_time = now;
+                    m.last_enemy_hit_by = la as i32;
                 } else {
                     m.vy += (880.0 + wy * wind_k) * m_dt;
                 }
@@ -2118,11 +2227,14 @@ impl SimState {
             }
 
             if m.y > WORLD_H + 24.0 {
+                let rem_hp = m.hp;
+                m.void_ko_remaining_hp = rem_hp;
+                let ringout = (now - m.last_enemy_hit_time) <= 2.5 && m.last_enemy_hit_by >= 0;
+                m.void_self_suicide = !ringout;
+                let killer_opt = if ringout { Some(m.last_enemy_hit_by as usize) } else { None };
                 m.hp = 0.0;
                 m.alive = false;
-                if self.record_visual_events {
-                    void_kos.push((m.id, m.name.clone(), m.x));
-                }
+                void_kos.push((m.id, m.name.clone(), m.x, killer_opt));
                 continue;
             }
 
@@ -2164,6 +2276,14 @@ impl SimState {
             }
             if m.statuses.mana_regen_slow > 0.0 {
                 regen *= 0.50;
+            }
+            if self.null_fields.iter().any(|nf| {
+                nf.tier >= 3
+                    && nf.owner != m.id
+                    && !(self.mode.is_team_mode() && (nf.owner as u8 % 2) == m.team)
+                    && (m.x - nf.x).powi(2) + (m.y - nf.y).powi(2) <= nf.radius * nf.radius
+            }) {
+                regen *= 0.30;
             }
             regen *= m.mana_regen_mult;
             m.mana = (m.mana + regen * FIXED_DT).min(m.max_mana());
@@ -2271,16 +2391,25 @@ impl SimState {
                 self.add_shake(10.0);
             }
         }
-        for (_id, name, vx_pos) in void_kos {
+        for (_id, name, vx_pos, killer_opt) in void_kos {
             self.void_kos += 1;
-            self.push_event(format!("{name} VOID KO!"), [0.72, 0.45, 1.0]);
-            self.push_popup(
-                vx_pos.clamp(BORDER_MARGIN, WORLD_W - BORDER_MARGIN),
-                WORLD_H - 64.0,
-                "VOID KO!",
-                [0.78, 0.48, 1.0],
-                1.35,
-            );
+            if let Some(kid) = killer_opt {
+                if let Some(k) = self.mages.get_mut(kid) {
+                    k.kills += 1;
+                    k.ringout_kills += 1;
+                }
+            }
+            if self.record_visual_events {
+                let lbl = if killer_opt.is_some() { "RING-OUT!" } else { "VOID KO!" };
+                self.push_event(format!("{name} {lbl}"), [0.72, 0.45, 1.0]);
+                self.push_popup(
+                    vx_pos.clamp(BORDER_MARGIN, WORLD_W - BORDER_MARGIN),
+                    WORLD_H - 64.0,
+                    lbl,
+                    [0.78, 0.48, 1.0],
+                    1.35,
+                );
+            }
         }
     }
 
@@ -2369,7 +2498,7 @@ impl SimState {
     /// End-of-tick safety clamp ensuring no alive mage can ever stay outside invisible side walls/ceiling,
     /// remain embedded inside solid Material::Bedrock, or survive below the universal abyss (WORLD_H + 24).
     pub fn enforce_mage_arena_bounds(&mut self) {
-        let mut void_kos: Vec<(usize, String, f32)> = Vec::new();
+        let mut void_kos: Vec<(usize, String, f32, Option<usize>)> = Vec::new();
         for m in &mut self.mages {
             if !m.alive {
                 continue;
@@ -2410,19 +2539,31 @@ impl SimState {
                     }
                 }
             }
-            // Universal Void KO across ALL 5 biomes (including SpiritWalk)
+            // Universal Void KO across ALL 7 biomes (including SpiritWalk)
             if m.y > WORLD_H + 24.0 {
+                let rem_hp = m.hp;
+                m.void_ko_remaining_hp = rem_hp;
+                let ringout = (self.time - m.last_enemy_hit_time) <= 2.5 && m.last_enemy_hit_by >= 0;
+                m.void_self_suicide = !ringout;
+                let killer_opt = if ringout { Some(m.last_enemy_hit_by as usize) } else { None };
                 m.hp = 0.0;
                 m.alive = false;
-                if self.record_visual_events {
-                    void_kos.push((m.id, m.name.clone(), m.x));
-                }
+                void_kos.push((m.id, m.name.clone(), m.x, killer_opt));
             }
         }
-        for (_id, name, vx_pos) in void_kos {
+        for (_id, name, vx_pos, killer_opt) in void_kos {
             self.void_kos += 1;
-            self.push_event(format!("{name} VOID KO!"), [0.72, 0.45, 1.0]);
-            self.push_popup(vx_pos.clamp(BORDER_MARGIN, WORLD_W - BORDER_MARGIN), WORLD_H - 64.0, "VOID KO!", [0.78, 0.48, 1.0], 1.35);
+            if let Some(kid) = killer_opt {
+                if let Some(k) = self.mages.get_mut(kid) {
+                    k.kills += 1;
+                    k.ringout_kills += 1;
+                }
+            }
+            if self.record_visual_events {
+                let lbl = if killer_opt.is_some() { "RING-OUT!" } else { "VOID KO!" };
+                self.push_event(format!("{name} {lbl}"), [0.72, 0.45, 1.0]);
+                self.push_popup(vx_pos.clamp(BORDER_MARGIN, WORLD_W - BORDER_MARGIN), WORLD_H - 64.0, lbl, [0.78, 0.48, 1.0], 1.35);
+            }
         }
     }
 

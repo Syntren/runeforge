@@ -826,14 +826,56 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(in.color_a.rgb * 2.2, m * in.color_a.a);
     }
     if (sub == 4u) {
-        // HexShield: hexagonal arcane dome with bright rim
+        // HexShield v3.8.4: 4 distinct visual tiers decoded from in.color_b.a (1.0..=4.0)
         if (r > 1.0) { discard; }
-        let rim = smoothstep(0.10, 0.0, abs(r - 0.90));
-        let gp = in.uv * 4.2;
-        let hex_line = smoothstep(0.42, 0.49, hex_dist(fract(gp) - vec2<f32>(0.5, 0.5)));
-        let fill = (0.14 + hex_line * 0.28) * smoothstep(1.0, 0.65, r);
-        let a = clamp(rim * 0.92 + fill, 0.0, 1.0) * in.color_a.a;
-        return vec4<f32>(in.color_a.rgb * (1.2 + rim * 1.1), a);
+        let tier = clamp(round(in.color_b.a), 1.0, 4.0);
+        if (tier < 1.5) {
+            // Tier 1 (1x): classic thin translucent cyan-blue arcane sphere
+            let rim = smoothstep(0.085, 0.0, abs(r - 0.90));
+            let fill = 0.11 * smoothstep(1.0, 0.58, r);
+            let a = clamp(rim * 0.88 + fill, 0.0, 1.0) * in.color_a.a;
+            return vec4<f32>(in.color_a.rgb * (1.15 + rim * 0.95), a);
+        } else if (tier < 2.5) {
+            // Tier 2 (2x): double sapphire-turquoise ring with crisp hexagonal pattern
+            let rim1 = smoothstep(0.085, 0.0, abs(r - 0.92));
+            let rim2 = smoothstep(0.065, 0.0, abs(r - 0.78)) * 0.72;
+            let gp = in.uv * 4.6;
+            let hex_line = smoothstep(0.40, 0.48, hex_dist(fract(gp) - vec2<f32>(0.5, 0.5)));
+            let fill = (0.14 + hex_line * 0.34) * smoothstep(1.0, 0.50, r);
+            let a = clamp(rim1 * 0.95 + rim2 + fill, 0.0, 1.0) * in.color_a.a;
+            let col = mix(in.color_a.rgb, in.color_b.rgb, clamp(rim2 * 0.7 + hex_line * 0.45, 0.0, 1.0));
+            return vec4<f32>(col * (1.25 + rim1 * 1.05), a);
+        } else if (tier < 3.5) {
+            // Tier 3 (3x): bright cyan-violet runic aegis with rotating runic arcs & crystal facets
+            let rim1 = smoothstep(0.085, 0.0, abs(r - 0.93));
+            let rim2 = smoothstep(0.055, 0.0, abs(r - 0.79)) * 0.75;
+            let a_rot = ang + cam.time * 2.2;
+            let arcs = step(0.18, sin(a_rot * 6.0)) * smoothstep(0.075, 0.0, abs(r - 0.86)) * 0.85;
+            let facet = smoothstep(0.06, 0.0, abs(hex_dist(in.uv) - 0.72)) * 0.55;
+            let gp = in.uv * 5.2;
+            let hex_line = smoothstep(0.39, 0.48, hex_dist(fract(gp) - vec2<f32>(0.5, 0.5)));
+            let fill = (0.15 + hex_line * 0.34) * smoothstep(1.0, 0.42, r);
+            let a = clamp(rim1 + rim2 + arcs + facet + fill, 0.0, 1.0) * in.color_a.a;
+            let col = mix(in.color_a.rgb, in.color_b.rgb, clamp(arcs * 0.85 + facet * 0.7 + 0.25 * sin(a_rot * 3.0), 0.0, 1.0));
+            return vec4<f32>(col * (1.35 + (rim1 + arcs) * 1.05), a);
+        } else {
+            // Tier 4 (4x): Imperial Bastion — multi-layered violet-gold hex dome with counter-rotating runic seals
+            let rim1 = smoothstep(0.09, 0.0, abs(r - 0.94));
+            let rim2 = smoothstep(0.055, 0.0, abs(r - 0.80)) * 0.82;
+            let a_cw = ang + cam.time * 2.4;
+            let a_ccw = ang - cam.time * 3.1;
+            let seal_outer = step(0.22, sin(a_cw * 12.0)) * smoothstep(0.075, 0.0, abs(r - 0.87)) * 0.95;
+            let seal_inner = step(0.26, cos(a_ccw * 8.0)) * smoothstep(0.065, 0.0, abs(r - 0.67)) * 0.75;
+            let hex_crest = smoothstep(0.055, 0.0, abs(hex_dist(in.uv) - 0.78)) * 0.65;
+            let gp = in.uv * 5.8;
+            let hex_line = smoothstep(0.38, 0.48, hex_dist(fract(gp) - vec2<f32>(0.5, 0.5)));
+            let pulse = 0.90 + 0.10 * sin(cam.time * 5.5 + r * 7.0);
+            let fill = (0.18 + hex_line * 0.38) * smoothstep(1.0, 0.35, r) * pulse;
+            let gold_w = clamp(seal_outer + seal_inner * 0.85 + hex_crest * 0.9 + rim1 * 0.55, 0.0, 1.0);
+            let col = mix(in.color_a.rgb, in.color_b.rgb, gold_w);
+            let a = clamp(rim1 + rim2 + seal_outer + seal_inner + hex_crest + fill, 0.0, 1.0) * in.color_a.a;
+            return vec4<f32>(col * (1.45 + gold_w * 1.15), a);
+        }
     }
     if (sub == 5u) {
         // ReflectArc: prismatic mirror shield ahead of mage (+x)

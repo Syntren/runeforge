@@ -1,10 +1,16 @@
-# RuneForge (v3.8.3)
+# RuneForge (v3.8.4)
 
 **RuneForge** is a high-performance 2D Deep RL elemental mage combat arena built from scratch in **100% stable Rust**. Mages weave custom **2–16 rune** spells **live during combat from all 84 physical runes** in a single focused weaving buffer, aim with **direct bounded 2D cursor control**, cancel spells instantaneously with tactical `CLEAR`, pour continuous PIC/FLIP-lite fluids rendered via **Screen-Space Metaball Iso-Surfaces**, hide behind stealth `Smoke` screens, shatter platforms into **real material `TerrainChunk`s**, fight across a **10-Tier Sensei Ladder (`T1 Novice` → `T10 Sovereign`)**, and render inside a **Dark Arcane** custom `wgpu` WGSL pipeline with ornate SDF crystal staves and 54 procedural rune glyphs.
 
 ---
 
-## Highlights (v2.0.0 – v3.8.3)
+## Highlights (v2.0.0 – v3.8.4)
+
+- **v3.8.4 Full Physical/Fluid `Shield` Protection, `1×–4×` `Shield`/`Heal` Stacking with Visual Tiers & Sensei Progression (`100% v47` Compatible, `101/101` Tests, `0` Warnings, `0` `unsafe`)**:
+  - **Physical & Elemental `Shield` Protection (`src/sim/mod.rs`, `src/sim/entities.rs`, `src/sim/spells.rs`)**: Active `Shield` (and `BarrierDome`) absorbs `Wall Slam`, `TerrainChunk` impacts, `Water`/`Acid`/`Lava`/`Fire`/`Oil` contact, and `Water + Lightning` conduction with Shield-Gating, blocks `Wet`/`Oiled`/`Acid` debuffs while intact, and damps fluid/impact knockback by `35%–50%` across shield tiers `1..=4` (while `Sacrifice`, `Void KO`, and `Dispel` + `OnShieldBreak` remain intact).
+  - **`1×–4×` Stacking for `Shield` & `Heal` (`src/runes/mod.rs`, `src/sim/spells.rs`)**: Live grammar mask allows weaving up to `4` copies of `Rune::Shield` or `Rune::Heal` per spell (`5th` blocked), scaling strength/healing **`1.00× / 1.75× / 2.35× / 2.85×`** (`Shield` `+12%` duration/stack capped at `5.2s`, CD `2.5–3.7s`; `Heal` CD `1.5–2.55s`, `3×–4×` cleansing pulse removing `Wet`/`Burn`/`Acid`, anti-exploit reward inequality `0.016 < 0.025` preserved), with updated `Grimoire` metadata.
+  - **4 Visual Shield Tiers, Ripples & Harmonic Heal Audio (`src/render/`, GUI-Only, `0%` Headless Overhead)**: WGSL shield evolution from `1×` azure sphere → `2×` sapphire-teal hex ring → `3×` rotating runic aegis → `4×` violet-gold **Imperial Bastion** with orbiting gold sparks, `ShieldRipple` on `Wall Slam`/`Water+Lightning`/`TerrainChunk` absorption, tiered `HealBurst` emerald-gold waves, and `SfxKind::HealMajor` harmonic chord.
+  - **Progressive `T1–T10` Sensei Shield/Heal Stacking (`src/rl/league.rs`)**: `T1–T2` use `1×`, `T3–T5` use `2×`, `T6–T8` use `3×` (with cleanse), and `T9–T10` adaptively weave `2×–4×` Imperial Bastion and `3×–4×` Heal (covered in `--bc-steps` BC pretrain). Verified `101/101` tests in `2.38 s`, `36,014 agent_steps/s` e2e (`12,005 arena_steps/s`), `0` warnings, `0` `unsafe`, and clean GUI launch.
 
 - **v3.8.3 `Warp` Fizzle/Loop Fix, Targeted `T6–T10` Combat Strengthening & Docs Cleanup (`100% v47` Compatible, `99/99` Tests, `0` Warnings, `0` `unsafe`)**:
   - **Physics & Aiming Fix for `Rune::Warp` (`src/sim/spells.rs`, `src/sim/entities.rs`, `src/rl/league.rs`)**: `Self -> Warp` now teleports toward the mage's 2D cursor `(aim_x, aim_y)` with upward-biased spiral clearance in `find_safe_blink_pos` (escaping pits, corners, and thin walls). Senseis verify a safe open-air landing spot (no solid terrain, `Lava`/`Acid`, or abyss below), wait until the cursor travels `>= 90 px` before pressing `CAST`, and enforce a `1.2s` Warp CD (`2.5s` lockout + fallback if displacement `< 40 px`) — eliminating the "5× `Warp` on the spot" loop (`0/19` zero-displacement Warps in diagnostics, avg `213–272 px`).

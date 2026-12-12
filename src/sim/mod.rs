@@ -136,6 +136,21 @@ pub enum VisualEvent {
         life: f32,
         max_life: f32,
     },
+    ShieldRipple {
+        x: f32,
+        y: f32,
+        tier: u8,
+        color: [f32; 3],
+        life: f32,
+        max_life: f32,
+    },
+    HealBurst {
+        x: f32,
+        y: f32,
+        tier: u8,
+        life: f32,
+        max_life: f32,
+    },
 }
 
 impl VisualEvent {
@@ -152,7 +167,9 @@ impl VisualEvent {
             | VisualEvent::ManipVfx { life, .. }
             | VisualEvent::RuneWeave { life, .. }
             | VisualEvent::RunePop { life, .. }
-            | VisualEvent::SpellClear { life, .. } => {
+            | VisualEvent::SpellClear { life, .. }
+            | VisualEvent::ShieldRipple { life, .. }
+            | VisualEvent::HealBurst { life, .. } => {
                 *life -= dt;
                 *life > 0.0
             }
@@ -470,12 +487,15 @@ impl SimState {
             let absorbed = prev_shield.min(dmg);
             target.statuses.shield_hp -= absorbed;
             dmg -= absorbed;
-            if target.statuses.shield_hp <= 0.0 && prev_shield >= 15.0 {
+            if target.statuses.shield_hp <= 0.0 {
                 target.statuses.shield_hp = 0.0;
                 target.statuses.shield_timer = 0.0;
-                dmg *= 0.15;
-                target.statuses.shield_break_iframe = 0.20;
-                shield_broken = true;
+                target.shield_tier = 0;
+                if prev_shield >= 15.0 {
+                    dmg *= 0.15;
+                    target.statuses.shield_break_iframe = 0.20;
+                    shield_broken = true;
+                }
             }
         }
 
@@ -911,8 +931,44 @@ impl SimState {
                 hits.push((m.id, base_damage * crit));
             }
         }
-        for (tid, dmg) in hits {
-            self.apply_damage(tid, attacker_id, dmg);
+        for (tid, mut dmg) in hits {
+            // BarrierDome protects mages standing inside from conducted Water+Lightning discharges (v3.8.4)
+            if let Some((mx, my)) = self.mages.get(tid).map(|m| (m.x, m.y)) {
+                for z in &mut self.zones {
+                    if z.is_barrier && z.barrier_hp > 0.0 && dmg > 0.0 {
+                        let dx = mx - z.x;
+                        let dy = my - z.y;
+                        if dx * dx + dy * dy <= z.radius * z.radius {
+                            let absorbed = z.barrier_hp.min(dmg);
+                            z.barrier_hp -= absorbed;
+                            dmg -= absorbed;
+                            if z.barrier_hp <= 0.0 {
+                                z.life = 0.0;
+                            }
+                        }
+                    }
+                }
+            }
+            if dmg > 0.0 {
+                let shield_info = self
+                    .mages
+                    .get(tid)
+                    .filter(|m| m.statuses.shield_hp > 0.0)
+                    .map(|m| (m.x, m.y, m.shield_tier.max(1)));
+                self.apply_damage(tid, attacker_id, dmg);
+                if let Some((sx, sy, stier)) = shield_info {
+                    if self.record_visual_events {
+                        self.push_vfx(VisualEvent::ShieldRipple {
+                            x: sx,
+                            y: sy,
+                            tier: stier,
+                            color: [0.45, 0.90, 1.0],
+                            life: 0.26,
+                            max_life: 0.26,
+                        });
+                    }
+                }
+            }
             hit_count += 1;
         }
         hit_count
@@ -1610,9 +1666,21 @@ impl SimState {
                             b.vx = nx_b * 180.0;
                             b.vy = ny_b * 180.0 - 60.0;
                         }
-                        m.vx += -nx_b * 65.0;
-                        m.vy += -ny_b * 40.0 - 35.0;
+                        let kb_m = m.shield_fluid_kb_mult();
+                        m.vx += -nx_b * 65.0 * kb_m;
+                        m.vy += (-ny_b * 40.0 - 35.0) * kb_m;
                         m.last_knockback_time = self.time;
+                        let (rx, ry, rtier) = (m.x, m.y, m.shield_tier.max(1));
+                        if self.record_visual_events {
+                            self.push_vfx(VisualEvent::ShieldRipple {
+                                x: rx,
+                                y: ry,
+                                tier: rtier,
+                                color: [0.55, 0.90, 1.0],
+                                life: 0.24,
+                                max_life: 0.24,
+                            });
+                        }
                     }
                     for k in 0..7 {
                         let a = (k as f32) * std::f32::consts::TAU / 7.0;
@@ -1694,6 +1762,9 @@ impl SimState {
             let hasted = m.statuses.chrono_haste_timer > 0.0;
             let cd_dt = if hasted { FIXED_DT * 2.0 } else { FIXED_DT };
             m.statuses.tick(FIXED_DT);
+            if m.statuses.shield_hp <= 0.0 {
+                m.shield_tier = 0;
+            }
             m.heal_cd = (m.heal_cd - cd_dt).max(0.0);
             m.pop_cd = (m.pop_cd - cd_dt).max(0.0);
             if m.burst_window_timer > 0.0 {
@@ -1729,7 +1800,8 @@ impl SimState {
                 // Astral body ignores fluids, fire, acid, and lava
             } else if m.statuses.shield_hp > 0.0 {
                 // Physical Shield blocks Wet/Burning/Frozen/Corroded/Oiled and absorbs environmental hazards first:
-                // 0.0x for Water/Oil, 0.6x for Fire/BlueFire/Lava, 1.4x for Acid (shield counter).
+                // 0.0x for Water/Oil, 0.6x for Fire/BlueFire/Lava, 1.4x for Acid (shield counter), with Shield-Gating on break.
+                let prev_sh = m.statuses.shield_hp;
                 if acid_d > 0 || (dome_hit & DOME_HIT_ACID) != 0 {
                     m.statuses.shield_hp = (m.statuses.shield_hp - (18.0 * 1.4) * FIXED_DT).max(0.0);
                 }
@@ -1740,6 +1812,14 @@ impl SimState {
                     m.statuses.shield_hp = (m.statuses.shield_hp - (34.0 * 0.6) * FIXED_DT).max(0.0);
                 } else if fire_d > 0 || (dome_hit & DOME_HIT_FIRE) != 0 {
                     m.statuses.shield_hp = (m.statuses.shield_hp - (16.0 * 0.6) * FIXED_DT).max(0.0);
+                }
+                if m.statuses.shield_hp <= 0.0 {
+                    m.statuses.shield_hp = 0.0;
+                    m.statuses.shield_timer = 0.0;
+                    m.shield_tier = 0;
+                    if prev_sh >= 15.0 {
+                        m.statuses.shield_break_iframe = m.statuses.shield_break_iframe.max(0.20);
+                    }
                 }
             } else {
                 if wet_here && m.statuses.cleanse_immunity <= 0.0 {
@@ -1797,7 +1877,7 @@ impl SimState {
             if water_d >= 3 {
                 speed_mult *= 0.82;
             }
-            let in_oil = oil_d > 0 || m.statuses.oiled > 0.0;
+            let in_oil = (m.statuses.shield_hp <= 0.0 && oil_d > 0) || m.statuses.oiled > 0.0;
             if in_oil {
                 speed_mult *= 0.48;
             }
@@ -2033,7 +2113,24 @@ impl SimState {
         }
         let mut slam_debris = Vec::new();
         for (tid, att, dmg, sx, sy) in wall_slams {
+            let shield_before = self
+                .mages
+                .get(tid)
+                .filter(|m| m.statuses.shield_hp > 0.0)
+                .map(|m| (m.x, m.y, m.shield_tier.max(1)));
             let dealt = self.apply_damage(tid, att, dmg);
+            if let Some((mx, my, stier)) = shield_before {
+                if self.record_visual_events {
+                    self.push_vfx(VisualEvent::ShieldRipple {
+                        x: mx,
+                        y: my,
+                        tier: stier,
+                        color: [0.60, 0.88, 1.0],
+                        life: 0.28,
+                        max_life: 0.28,
+                    });
+                }
+            }
             self.terrain.carve_crater(sx, sy, 20.0, 35, &mut slam_debris);
             for k in 0..8 {
                 let a = (k as f32) * std::f32::consts::TAU / 8.0;
@@ -2128,8 +2225,9 @@ impl SimState {
             }
             if let Some(m) = self.mages.get_mut(tid) {
                 let push = if kind == ParticleKind::Water { 0.24 } else { 0.16 };
-                m.vx += vx * push;
-                m.vy += vy * (push * 0.7) - 35.0;
+                let kb = m.shield_fluid_kb_mult();
+                m.vx += vx * push * kb;
+                m.vy += (vy * (push * 0.7) - 35.0) * kb;
                 m.last_knockback_time = self.time;
                 if m.statuses.shield_hp <= 0.0 && m.statuses.cleanse_immunity <= 0.0 {
                     match kind {
@@ -4597,6 +4695,123 @@ x: 1000.0, y: 700.0, vx: 200.0, vy: 0.0, radius: 18.0, mass: 2.0,
         let sanctum = SimState::new(3809, ArenaMode::Duel1v1, Biome::ObsidianPrismSanctum);
         let metal_cnt = sanctum.terrain.cells.iter().filter(|&&c| c == Material::Metal).count();
         assert!(metal_cnt > 150, "Obsidian Prism Sanctum must contain vertical Metal columns, found {metal_cnt}");
+    }
+
+    #[test]
+    fn test_v384_shield_protects_wall_slam_fluids_water_lightning_and_chunks() {
+        // 1. Wall Slam absorbed by Shield (HP untouched while shield absorbs, shield drops)
+        let mut sim = SimState::new(38401, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+        sim.mages[1].x = 640.0;
+        sim.mages[1].y = 940.0;
+        sim.mages[1].statuses.shield_hp = 90.0;
+        sim.mages[1].statuses.shield_timer = 4.0;
+        sim.mages[1].shield_tier = 2;
+        sim.mages[1].vx = -650.0;
+        sim.mages[1].last_knockback_time = sim.time;
+        sim.mages[1].last_hit_by = Some(0);
+        let hp_before = sim.mages[1].hp;
+        for _ in 0..5 {
+            sim.step();
+        }
+        assert_eq!(sim.mages[1].hp, hp_before, "Active Shield must absorb Wall Slam without HP loss");
+        assert!(sim.mages[1].statuses.shield_hp < 90.0, "Wall Slam must consume Shield HP");
+
+        // 2. TerrainChunk kinetic impact absorbed by Shield (HP untouched, chunk bounces)
+        let mut sim_c = SimState::new(38402, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+        sim_c.mages[1].x = 1200.0;
+        sim_c.mages[1].y = 900.0;
+        sim_c.mages[1].statuses.shield_hp = 100.0;
+        sim_c.mages[1].statuses.shield_timer = 4.0;
+        sim_c.mages[1].shield_tier = 2;
+        sim_c.boulders.push(TerrainChunk {
+            x: 1150.0,
+            y: 900.0,
+            vx: 520.0,
+            vy: 0.0,
+            half_w: 16.0,
+            half_h: 16.0,
+            radius: 16.0,
+            mass: 1.5,
+            material: Material::Stone,
+            angle: 0.0,
+            ang_vel: 0.0,
+            hp: 100.0,
+            max_hp: 100.0,
+            life: 4.0,
+            on_ground_time: 0.0,
+            owner: 0,
+            is_magma: false,
+            is_ice: false,
+            is_hurled: true,
+            portal_tp_cd: 0.0,
+        });
+        let hp_c = sim_c.mages[1].hp;
+        for _ in 0..8 {
+            sim_c.step();
+        }
+        assert_eq!(sim_c.mages[1].hp, hp_c, "Active Shield must protect HP from hurled TerrainChunk");
+        assert!(sim_c.mages[1].statuses.shield_hp < 100.0, "TerrainChunk must drain Shield HP");
+
+        // 3. Water / Acid / Lava / Oil fluids + status isolation + knockback damping
+        let mut sim_f = SimState::new(38403, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+        let (x1, y1) = (sim_f.mages[1].x, sim_f.mages[1].y);
+        sim_f.mages[1].statuses.shield_hp = 120.0;
+        sim_f.mages[1].statuses.shield_timer = 5.0;
+        sim_f.mages[1].shield_tier = 4;
+        for k in 0..18 {
+            let off = (k as f32 - 9.0) * 0.6;
+            sim_f.fields.spawn_particle(x1 + off, y1, 0.0, 0.0, 8.0, ParticleKind::Water, 0);
+            sim_f.fields.spawn_particle(x1 + off, y1, 0.0, 0.0, 8.0, ParticleKind::Oil, 0);
+            sim_f.fields.spawn_particle(x1 + off, y1, 0.0, 0.0, 8.0, ParticleKind::Acid, 0);
+            sim_f.fields.spawn_particle(x1 + off, y1, 0.0, 0.0, 8.0, ParticleKind::Lava, 0);
+        }
+        let hp_f = sim_f.mages[1].hp;
+        for _ in 0..20 {
+            sim_f.step();
+        }
+        assert_eq!(sim_f.mages[1].hp, hp_f, "Active Shield must absorb Water/Oil/Acid/Lava without HP loss");
+        assert!(sim_f.mages[1].statuses.shield_hp < 120.0, "Acid/Lava contact must drain Shield HP");
+        assert_eq!(sim_f.mages[1].statuses.wet, 0.0, "Intact Shield must block Wet");
+        assert_eq!(sim_f.mages[1].statuses.oiled, 0.0, "Intact Shield must block Oiled");
+        assert_eq!(sim_f.mages[1].statuses.corroded, 0.0, "Intact Shield must block Acid/Corroded");
+        assert!((sim_f.mages[1].shield_fluid_kb_mult() - 0.50).abs() < 1e-4, "4x Shield must cut fluid knockback by 50%");
+
+        // 4. Water + Lightning conduction absorbed by Shield (HP untouched!)
+        let mut sim_wl = SimState::new(38404, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+        let (wx, wy) = (sim_wl.mages[1].x, sim_wl.mages[1].y);
+        sim_wl.mages[1].statuses.shield_hp = 120.0;
+        sim_wl.mages[1].statuses.shield_timer = 5.0;
+        sim_wl.mages[1].shield_tier = 3;
+        for k in 0..16 {
+            sim_wl.fields.spawn_particle(wx - 40.0 + k as f32 * 4.0, wy, 0.0, 0.0, 8.0, ParticleKind::Water, 0);
+        }
+        sim_wl.step();
+        let hp_wl = sim_wl.mages[1].hp;
+        let sh_wl = sim_wl.mages[1].statuses.shield_hp;
+        let hits = sim_wl.trigger_lightning_strike(wx - 36.0, wy, 36.0, Some(0));
+        assert!(hits >= 1, "Water + Lightning must conduct to target mage");
+        assert_eq!(sim_wl.mages[1].hp, hp_wl, "Active Shield must absorb conducted Water+Lightning damage first");
+        assert!(sim_wl.mages[1].statuses.shield_hp < sh_wl, "Conducted Water+Lightning must drain Shield HP");
+
+        // 5. Honest bypasses: Sacrifice and Void KO still ignore Shield!
+        let mut sim_b = SimState::new(38405, ArenaMode::Duel1v1, Biome::ShatteredSkyIslands);
+        sim_b.mages[0].statuses.shield_hp = 150.0;
+        sim_b.mages[0].statuses.shield_timer = 5.0;
+        sim_b.mages[0].shield_tier = 4;
+        sim_b.mages[0].mana = 150.0;
+        let hp_sac_before = sim_b.mages[0].hp;
+        sim_b.mages[0].rune_buf.runes = vec![Rune::Bolt, Rune::Sacrifice, Rune::Fire];
+        assert!(sim_b.apply_live_rune_action(0, 1, crate::runes::MAX_SPELL_RUNES), "Sacrifice cast should succeed");
+        assert!((sim_b.mages[0].hp - (hp_sac_before - 15.0)).abs() < 1e-3, "Sacrifice must ignore Shield");
+        assert!((sim_b.mages[0].statuses.shield_hp - 150.0).abs() < 1e-3, "Sacrifice must not drain Shield");
+
+        // Void KO ignores Shield
+        sim_b.mages[1].statuses.shield_hp = 150.0;
+        sim_b.mages[1].statuses.shield_timer = 5.0;
+        sim_b.mages[1].shield_tier = 4;
+        sim_b.mages[1].y = WORLD_H + 30.0;
+        sim_b.step();
+        assert!(!sim_b.mages[1].alive && sim_b.mages[1].hp == 0.0, "Void KO must still kill through Shield");
     }
 
 }

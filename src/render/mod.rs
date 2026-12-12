@@ -2436,6 +2436,71 @@ impl GpuState {
                         });
                     }
                 }
+                VisualEvent::ShieldRipple { x, y, tier, color, life, max_life } => {
+                    let frac = (*life / max_life.max(0.01)).clamp(0.0, 1.0);
+                    let expand = 1.0 - frac;
+                    let base_sz = 72.0 + (*tier as f32) * 7.0;
+                    let sz = base_sz + expand * 34.0;
+                    self.instances.push(InstanceGpu {
+                        pos: [*x, *y - 2.0],
+                        size: [sz, sz],
+                        color_a: [color[0], color[1], color[2], 0.92 * frac],
+                        color_b: [1.0, 0.96, 0.85, frac],
+                        rot: expand * 1.4,
+                        kind: 4,
+                        aux: 0.11,
+                        _pad: 0.0,
+                    });
+                }
+                VisualEvent::HealBurst { x, y, tier, life, max_life } => {
+                    let frac = (*life / max_life.max(0.01)).clamp(0.0, 1.0);
+                    let prog = 1.0 - frac;
+                    let t_f = (*tier).clamp(1, 4) as f32;
+                    let spark_cnt = 4usize + (*tier as usize).clamp(1, 4) * 4;
+                    for si in 0..spark_cnt {
+                        let a = (si as f32) * std::f32::consts::TAU / (spark_cnt as f32) + prog * 2.2;
+                        let rad = 18.0 + t_f * 4.5 + prog * (16.0 + t_f * 5.0);
+                        let rise = prog * (34.0 + t_f * 10.0) + ((si % 3) as f32) * 7.0;
+                        let is_gold = (*tier >= 2) && (si % 2 == 1);
+                        let col = if is_gold { [1.0, 0.88, 0.36, 0.95 * frac] } else { [0.24, 0.98, 0.56, 0.95 * frac] };
+                        let ssz = 7.5 + t_f * 1.5;
+                        self.instances.push(InstanceGpu {
+                            pos: [*x + a.cos() * rad, *y + 10.0 - rise + a.sin() * 6.0],
+                            size: [ssz, ssz],
+                            color_a: col,
+                            color_b: [0.95, 1.0, 0.86, frac],
+                            rot: a,
+                            kind: 0,
+                            aux: 1.5,
+                            _pad: 0.0,
+                        });
+                    }
+                    // Rising renewal ring (and double emerald-gold wave for 3x-4x!)
+                    let r1 = 44.0 + prog * (42.0 + t_f * 12.0);
+                    self.instances.push(InstanceGpu {
+                        pos: [*x, *y - 4.0],
+                        size: [r1, r1],
+                        color_a: [0.22, 0.98, 0.54, 0.80 * frac],
+                        color_b: [0.98, 0.88, 0.38, frac],
+                        rot: prog * 2.0,
+                        kind: 4,
+                        aux: 0.09,
+                        _pad: 0.0,
+                    });
+                    if *tier >= 3 {
+                        let r2 = 30.0 + prog * (68.0 + t_f * 14.0);
+                        self.instances.push(InstanceGpu {
+                            pos: [*x, *y - 4.0],
+                            size: [r2, r2],
+                            color_a: [1.0, 0.86, 0.32, 0.88 * frac],
+                            color_b: [0.35, 1.0, 0.65, frac],
+                            rot: -prog * 2.6,
+                            kind: 4,
+                            aux: 0.075,
+                            _pad: 0.0,
+                        });
+                    }
+                }
                 VisualEvent::Popup { .. } => {}
             }
         }
@@ -2866,17 +2931,63 @@ impl GpuState {
                 });
             }
             if m.statuses.shield_hp > 0.0 {
-                let sh_alpha = 0.28 + (m.statuses.shield_hp / 130.0).clamp(0.0, 1.0) * 0.58;
+                let tier = m.shield_tier.clamp(1, 4);
+                let max_ref = match tier {
+                    1 => 70.0,
+                    2 => 115.0,
+                    3 => 155.0,
+                    _ => 200.0,
+                };
+                let sh_alpha = 0.32 + (m.statuses.shield_hp / max_ref).clamp(0.0, 1.0) * 0.58;
+                let (sz, col_a, col_b) = match tier {
+                    1 => (
+                        76.0,
+                        [0.36, 0.84, 1.0, sh_alpha],
+                        [0.72, 0.96, 1.0, 1.0],
+                    ),
+                    2 => (
+                        82.0,
+                        [0.14, 0.78, 0.98, sh_alpha],
+                        [0.24, 0.48, 1.0, 2.0],
+                    ),
+                    3 => (
+                        88.0,
+                        [0.44, 0.70, 1.0, sh_alpha],
+                        [0.76, 0.40, 1.0, 3.0],
+                    ),
+                    _ => (
+                        96.0,
+                        [0.64, 0.34, 1.0, sh_alpha],
+                        [1.0, 0.84, 0.30, 4.0],
+                    ),
+                };
                 self.instances.push(InstanceGpu {
                     pos: [m.x, m.y - 2.0],
-                    size: [78.0, 78.0],
-                    color_a: [0.96, 0.86, 0.42, sh_alpha],
-                    color_b: [1.0; 4],
+                    size: [sz, sz],
+                    color_a: col_a,
+                    color_b: col_b,
                     rot: 0.0,
                     kind: 14,
                     aux: 4.0,
                     _pad: 0.0,
                 });
+                if tier >= 4 {
+                    // Imperial Bastion orbiting contour sparks
+                    for si in 0..6 {
+                        let a = sim.time * 3.1 + (si as f32) * (std::f32::consts::TAU / 6.0);
+                        let r_orb = sz * 0.49;
+                        self.instances.push(InstanceGpu {
+                            pos: [m.x + a.cos() * r_orb, m.y - 2.0 + a.sin() * r_orb],
+                            size: [9.0, 9.0],
+                            color_a: [1.0, 0.86, 0.32, 0.92 * sh_alpha],
+                            color_b: [0.82, 0.55, 1.0, 1.0],
+                            rot: a,
+                            kind: 0,
+                            aux: 1.7,
+                            _pad: 0.0,
+                        });
+                    }
+                }
             }
             if m.statuses.reflect_timer > 0.0 {
                 self.instances.push(InstanceGpu {
@@ -4089,6 +4200,12 @@ impl RuneForgeApp {
                                 self.audio.play_scaled(audio::SfxKind::SpellClear, audio_pitch, 0.58);
                             }
                         }
+                        VisualEvent::HealBurst { tier, .. } => {
+                            if sfx_active && *tier >= 2 {
+                                let p_boost = 1.0 + ((*tier - 2) as f32) * 0.06;
+                                self.audio.play_scaled(audio::SfxKind::HealMajor, audio_pitch * p_boost, 0.85);
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -4480,7 +4597,7 @@ impl ApplicationHandler for RuneForgeApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gpu.is_none() {
             let attrs = Window::default_attributes()
-                .with_title("RuneForge v3.8.3 — Physical Counters, 84/84-Rune Sensei & 16-Rune T10 Sovereign")
+                .with_title("RuneForge v3.8.4 — Physical Shield, 1x–4x Shield/Heal Stacking & Sensei T1–T10")
                 .with_inner_size(LogicalSize::new(1440.0, 860.0));
             let window = Arc::new(
                 event_loop

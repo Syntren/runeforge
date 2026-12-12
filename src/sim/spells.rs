@@ -781,15 +781,27 @@ impl SimState {
                 m.statuses.reflect_cd = 2.5;
             }
             if has_shield {
+                let shield_stack = compiled
+                    .runes
+                    .iter()
+                    .filter(|&&r| r == Rune::Shield)
+                    .count()
+                    .clamp(1, 4);
                 gcd = gcd.max(2.0);
-                m.statuses.shield_cd = 2.5;
+                m.statuses.shield_cd = 2.5 + 0.4 * (shield_stack - 1) as f32;
             }
             if compiled.runes.contains(&Rune::Cleanse) {
                 m.statuses.cleanse_cd = 4.5;
             }
             if compiled.runes.contains(&Rune::Heal) {
                 if m.heal_cd <= 0.0 {
-                    m.heal_cd = 1.5;
+                    let heal_stack = compiled
+                        .runes
+                        .iter()
+                        .filter(|&&r| r == Rune::Heal)
+                        .count()
+                        .clamp(1, 4);
+                    m.heal_cd = 1.5 + 0.35 * (heal_stack - 1) as f32;
                     m.heal_casts = m.heal_casts.saturating_add(1);
                 } else {
                     // Mixed spell cast while Heal is on CD: strip Heal from executing segments so other effects still fire
@@ -1549,10 +1561,17 @@ x: ox + dx * 32.0,
             Rune::Zone => {
                 let is_leyline = seg.effects.contains(&Rune::ManaFont);
                 let is_barrier = seg.effects.contains(&Rune::Shield);
+                let barrier_stack = seg
+                    .effects
+                    .iter()
+                    .filter(|&&e| e == Rune::Shield)
+                    .count()
+                    .clamp(1, 4);
+                let barrier_sm = crate::runes::stack_power_mult(barrier_stack);
                 let life = if is_leyline {
                     (5.5 * (1.0 + 0.30 * seg.duration_count as f32)).min(10.0)
                 } else if is_barrier {
-                    3.8 * seg.duration_mult().min(1.35)
+                    (3.8 * seg.duration_mult().min(1.35) * (1.0 + 0.12 * (barrier_stack - 1) as f32)).min(5.2)
                 } else {
                     3.5 * seg.duration_mult()
                 };
@@ -1562,7 +1581,7 @@ x: ox + dx * 32.0,
                     72.0 * seg.aoe_mult()
                 };
                 let barrier_hp = if is_barrier {
-                    110.0 * seg.power_mult()
+                    110.0 * barrier_sm * seg.power_mult()
                 } else {
                     0.0
                 };
@@ -1594,7 +1613,7 @@ x: ox + dx * 32.0,
                 });
                 if is_barrier {
                     if let Some(m) = self.mages.get_mut(owner) {
-                        m.statuses.shield_cd = m.statuses.shield_cd.max(2.5);
+                        m.statuses.shield_cd = m.statuses.shield_cd.max(2.5 + 0.4 * (barrier_stack - 1) as f32);
                     }
                     self.push_popup(zx, zy - 44.0, "BARRIER DOME!", [0.42, 0.90, 1.0], 1.12);
                 } else {
@@ -2864,6 +2883,8 @@ x: ox + dx * 32.0,
             }
         }
         let mut debris = Vec::new();
+        let mut heal_applied = false;
+        let mut shield_applied = false;
 
         for &ef in &seg.effects {
             match ef {
@@ -2961,7 +2982,7 @@ x: ox + dx * 32.0,
                     for tid in self.targets_in_radius(x, y, rad, owner, direct_target) {
                         total_elem_dmg += self.apply_damage(tid, Some(owner), 16.0 * dmg_pwr);
                         if let Some(m) = self.mages.get_mut(tid) {
-                            let kb = if m.statuses.shield_hp > 0.0 { 0.35 } else { 1.0 };
+                            let kb = m.shield_fluid_kb_mult();
                             m.vx += dx * 220.0 * pwr * kb;
                             m.vy += dy * 140.0 * pwr * kb - 60.0 * kb;
                             m.last_knockback_time = self.time;
@@ -3122,6 +3143,10 @@ x,
                         total_elem_dmg += self.apply_damage(tid, Some(owner), 22.0 * dmg_pwr);
                         if let Some(m) = self.mages.get_mut(tid) {
                             m.statuses.shield_hp = (m.statuses.shield_hp - 50.0 * pwr).max(0.0);
+                            if m.statuses.shield_hp <= 0.0 {
+                                m.statuses.shield_timer = 0.0;
+                                m.shield_tier = 0;
+                            }
                             if m.statuses.cleanse_immunity <= 0.0 && m.statuses.shield_hp <= 0.0 {
                                 m.statuses.corroded = m.statuses.corroded.max(5.0 * dur);
                             }
@@ -3204,8 +3229,39 @@ x,
                     }
                 }
                 Rune::Heal => {
+                    if heal_applied {
+                        continue;
+                    }
+                    heal_applied = true;
+                    let stack = seg
+                        .effects
+                        .iter()
+                        .filter(|&&e| e == Rune::Heal)
+                        .count()
+                        .clamp(1, 4);
+                    let sm = crate::runes::stack_power_mult(stack);
+                    let purify = stack >= 3;
                     if direct_target == Some(owner) || seg.delivery == Some(Rune::SelfCast) {
-                        self.apply_heal(owner, 49.3 * pwr);
+                        self.apply_heal(owner, 49.3 * sm * pwr);
+                        if purify {
+                            if let Some(m) = self.mages.get_mut(owner) {
+                                m.statuses.wet = 0.0;
+                                m.statuses.burning = 0.0;
+                                m.statuses.corroded = 0.0;
+                            }
+                        }
+                        if self.record_visual_events {
+                            if let Some((mx, my)) = self.mages.get(owner).map(|m| (m.x, m.y)) {
+                                let life = 0.44 + 0.07 * (stack as f32);
+                                self.push_vfx(crate::sim::VisualEvent::HealBurst {
+                                    x: mx,
+                                    y: my,
+                                    tier: stack as u8,
+                                    life,
+                                    max_life: life,
+                                });
+                            }
+                        }
                     } else {
                         let owner_team = self.mages.get(owner).map(|m| m.team).unwrap_or(0);
                         let allies: Vec<usize> = self
@@ -3220,7 +3276,26 @@ x,
                             .collect();
                         let mut ally_healed_sum = 0.0_f32;
                         for aid in allies {
-                            let gained = self.apply_heal(aid, 40.6 * pwr);
+                            let gained = self.apply_heal(aid, 40.6 * sm * pwr);
+                            if purify {
+                                if let Some(m) = self.mages.get_mut(aid) {
+                                    m.statuses.wet = 0.0;
+                                    m.statuses.burning = 0.0;
+                                    m.statuses.corroded = 0.0;
+                                }
+                            }
+                            if self.record_visual_events {
+                                if let Some((mx, my)) = self.mages.get(aid).map(|m| (m.x, m.y)) {
+                                    let life = 0.44 + 0.07 * (stack as f32);
+                                    self.push_vfx(crate::sim::VisualEvent::HealBurst {
+                                        x: mx,
+                                        y: my,
+                                        tier: stack as u8,
+                                        life,
+                                        max_life: life,
+                                    });
+                                }
+                            }
                             if self.mode == ArenaMode::Team2v2 && aid != owner && gained > 0.0 {
                                 ally_healed_sum += gained;
                             }
@@ -3232,7 +3307,7 @@ x,
                         }
                     }
                     if let Some(caster) = self.mages.get_mut(owner) {
-                        caster.heal_cd = caster.heal_cd.max(1.5);
+                        caster.heal_cd = caster.heal_cd.max(1.5 + 0.35 * (stack - 1) as f32);
                     }
                 }
                 Rune::Siphon => {
@@ -3244,18 +3319,33 @@ x,
                     }
                 }
                 Rune::Shield => {
+                    if shield_applied {
+                        continue;
+                    }
+                    shield_applied = true;
+                    let stack = seg
+                        .effects
+                        .iter()
+                        .filter(|&&e| e == Rune::Shield)
+                        .count()
+                        .clamp(1, 4);
+                    let sm = crate::runes::stack_power_mult(stack);
+                    let stack_cd = 2.5 + 0.4 * (stack - 1) as f32;
                     if direct_target == Some(owner) || seg.delivery == Some(Rune::SelfCast) {
                         if let Some(m) = self.mages.get_mut(owner) {
-                            let cap = if seg.amplify_count > 0 { 130.0 } else { 105.0 };
-                            let gain = 55.0 * pwr;
-                            let dur_sec = if seg.duration_count > 0 { 4.4 } else { 3.4 };
+                            let base_cap = if seg.amplify_count > 0 { 130.0 } else { 105.0 };
+                            let gain = 55.0 * sm * pwr;
+                            let cap = (base_cap * sm).max(gain);
+                            let base_dur = if seg.duration_count > 0 { 4.4 } else { 3.4 };
+                            let dur_sec = (base_dur * (1.0 + 0.12 * (stack - 1) as f32)).min(5.2);
                             m.statuses.shield_hp = (m.statuses.shield_hp + gain).min(cap);
                             m.statuses.shield_timer = m.statuses.shield_timer.max(dur_sec);
-                            m.statuses.shield_cd = m.statuses.shield_cd.max(2.5);
+                            m.shield_tier = m.shield_tier.max(stack as u8);
+                            m.statuses.shield_cd = m.statuses.shield_cd.max(stack_cd);
                         }
                     } else if allow_leyline_spawn && seg.delivery != Some(Rune::Zone) {
-                        let life = 3.8 * dur.min(1.35);
-                        let barrier_hp = 110.0 * pwr;
+                        let life = (3.8 * dur.min(1.35) * (1.0 + 0.12 * (stack - 1) as f32)).min(5.2);
+                        let barrier_hp = 110.0 * sm * pwr;
                         let bx = x.clamp(40.0, WORLD_W - 40.0);
                         let by = y.clamp(40.0, WORLD_H - 40.0);
                         self.zones.push(SpellZone {
@@ -3276,7 +3366,7 @@ x,
                             barrier_max_hp: barrier_hp,
                         });
                         if let Some(m) = self.mages.get_mut(owner) {
-                            m.statuses.shield_cd = m.statuses.shield_cd.max(2.5);
+                            m.statuses.shield_cd = m.statuses.shield_cd.max(stack_cd);
                         }
                         self.push_popup(bx, by - 44.0, "BARRIER DOME!", [0.42, 0.90, 1.0], 1.12);
                     }
@@ -3996,6 +4086,7 @@ x,
                             m.statuses.shield_hp = (m.statuses.shield_hp - 70.0 * pwr).max(0.0);
                             if m.statuses.shield_hp <= 0.0 {
                                 m.statuses.shield_timer = 0.0;
+                                m.shield_tier = 0;
                             }
                             m.statuses.overcharge_timer = 0.0;
                             m.statuses.overcharge_max_bonus = 0.0;

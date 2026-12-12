@@ -34,10 +34,11 @@ pub enum SfxKind {
     RuneWeave = 22,
     RunePop = 23,
     SpellClear = 24,
+    HealMajor = 25,
 }
 
 impl SfxKind {
-    pub const COUNT: usize = 25;
+    pub const COUNT: usize = 26;
     pub const ALL: [SfxKind; Self::COUNT] = [
         SfxKind::Fire,
         SfxKind::Water,
@@ -64,6 +65,7 @@ impl SfxKind {
         SfxKind::RuneWeave,
         SfxKind::RunePop,
         SfxKind::SpellClear,
+        SfxKind::HealMajor,
     ];
 }
 
@@ -109,6 +111,7 @@ pub fn synthesize_sfx(kind: SfxKind, pitch_scale: f32) -> Vec<f32> {
         SfxKind::RuneWeave => 0.095,
         SfxKind::RunePop => 0.11,
         SfxKind::SpellClear => 0.18,
+        SfxKind::HealMajor => 0.52,
     } / pitch.min(1.0).max(0.55);
 
     let n = ((dur_s * SAMPLE_RATE as f32) as usize).clamp(512, 44_100);
@@ -236,6 +239,16 @@ pub fn synthesize_sfx(kind: SfxKind, pitch_scale: f32) -> Vec<f32> {
                 phase2 += TAU * (659.25 * pitch) * dt;
                 let h3 = (t * TAU * 783.99 * pitch).sin();
                 (phase.sin() * 0.42 + phase2.sin() * 0.32 + h3 * 0.24) * env * 0.62
+            }
+            SfxKind::HealMajor => {
+                // Rich stacked-Heal harmonic arpeggiated chord (C5 + E5 + G5 + B5 + D6)
+                let env = (u * 18.0).min(1.0) * (-u * 3.1).exp();
+                phase += TAU * (523.25 * pitch) * dt;
+                phase2 += TAU * (659.25 * pitch) * dt;
+                let h3 = (t * TAU * 783.99 * pitch).sin() * ((u - 0.05).max(0.0) * 16.0).min(1.0);
+                let h4 = (t * TAU * 987.77 * pitch).sin() * ((u - 0.12).max(0.0) * 14.0).min(1.0);
+                let h5 = (t * TAU * 1174.66 * pitch).sin() * ((u - 0.20).max(0.0) * 12.0).min(1.0);
+                (phase.sin() * 0.32 + phase2.sin() * 0.25 + h3 * 0.22 + h4 * 0.16 + h5 * 0.14) * env * 0.70
             }
             SfxKind::Ko => {
                 // Dramatic low arcane gong with shimmering overtones

@@ -3891,4 +3891,153 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_v384_shield_and_heal_stacking_mask_scaling_and_sensei_tiers() {
+        use crate::rl::league::{sensei_action_tier, SenseiTier};
+        use crate::rl::spatial::compute_live_action_mask;
+        use crate::runes::{Rune, MAX_SPELL_RUNES};
+        use crate::sim::{ArenaMode, Biome, SimState};
+
+        let shield_act = 3 + Rune::Shield as usize;
+        let heal_act = 3 + Rune::Heal as usize;
+
+        // 1. Live action mask allows up to 4x Shield & 4x Heal and blocks 5th copy
+        let mut sim = SimState::new(38410, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+        sim.max_live_buffer_len = MAX_SPELL_RUNES;
+        sim.mages[0].mana = 150.0;
+        sim.mages[0].hp = 120.0;
+        sim.mages[0].rune_buf.runes = vec![Rune::SelfCast];
+        for n in 1..=4 {
+            let m = compute_live_action_mask(&sim, 0);
+            assert!(m.rune[shield_act], "Shield stack #{n} must be allowed in live action mask");
+            sim.mages[0].rune_buf.runes.push(Rune::Shield);
+        }
+        let m5_sh = compute_live_action_mask(&sim, 0);
+        assert!(!m5_sh.rune[shield_act], "5th Shield copy must be blocked in live action mask");
+        assert!(m5_sh.rune[1], "4x Shield spell must be castable");
+
+        sim.mages[0].rune_buf.runes = vec![Rune::SelfCast];
+        for n in 1..=4 {
+            let m = compute_live_action_mask(&sim, 0);
+            assert!(m.rune[heal_act], "Heal stack #{n} must be allowed in live action mask");
+            sim.mages[0].rune_buf.runes.push(Rune::Heal);
+        }
+        let m5_hl = compute_live_action_mask(&sim, 0);
+        assert!(!m5_hl.rune[heal_act], "5th Heal copy must be blocked in live action mask");
+        assert!(m5_hl.rune[1], "4x Heal spell must be castable");
+
+        // 2. Exact scaling 1.00x / 1.75x / 2.35x / 2.85x, shield_tier, CDs, and 3x+ Heal cleanse
+        let mults = [1.00_f32, 1.75, 2.35, 2.85];
+        for (idx, &mult) in mults.iter().enumerate() {
+            let stack = idx + 1;
+            let mut s = SimState::new(38420 + idx as u64, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+            s.max_live_buffer_len = MAX_SPELL_RUNES;
+            s.mages[0].mana = 150.0;
+            let mut rec = vec![Rune::SelfCast];
+            rec.extend(std::iter::repeat(Rune::Shield).take(stack));
+            s.mages[0].rune_buf.runes = rec;
+            assert!(s.apply_live_rune_action(0, 1, MAX_SPELL_RUNES), "Shield {stack}x cast must succeed");
+            assert!(
+                (s.mages[0].statuses.shield_hp - 55.0 * mult).abs() < 0.05,
+                "Shield {stack}x HP mismatch: got {}, expected {}",
+                s.mages[0].statuses.shield_hp,
+                55.0 * mult
+            );
+            assert_eq!(s.mages[0].shield_tier, stack as u8, "shield_tier must equal stack {stack}");
+            let exp_cd = 2.5 + 0.4 * (stack - 1) as f32;
+            assert!(
+                (s.mages[0].statuses.shield_cd - exp_cd).abs() < 0.05,
+                "Shield {stack}x CD mismatch: got {}, expected {exp_cd}",
+                s.mages[0].statuses.shield_cd
+            );
+
+            // Heal scaling + 3x+ cleanse + anti-exploit reward inequality (0.016 < 0.025)
+            let mut sh = SimState::new(38430 + idx as u64, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+            sh.max_live_buffer_len = MAX_SPELL_RUNES;
+            sh.mages[0].mana = 150.0;
+            sh.mages[0].hp = 150.0;
+            sh.mages[0].statuses.wet = 4.0;
+            sh.mages[0].statuses.burning = 4.0;
+            sh.mages[0].statuses.corroded = 4.0;
+            let snap_before = RewardSnapshot::from_sim(&sh, 0);
+            let mut hrec = vec![Rune::SelfCast];
+            hrec.extend(std::iter::repeat(Rune::Heal).take(stack));
+            sh.mages[0].rune_buf.runes = hrec;
+            assert!(sh.apply_live_rune_action(0, 1, MAX_SPELL_RUNES), "Heal {stack}x cast must succeed");
+            let gained = sh.mages[0].hp - 150.0;
+            assert!(
+                (gained - 49.3 * mult).abs() < 0.1,
+                "Heal {stack}x HP gain mismatch: got {gained}, expected {}",
+                49.3 * mult
+            );
+            let exp_hcd = 1.5 + 0.35 * (stack - 1) as f32;
+            assert!(
+                (sh.mages[0].heal_cd - exp_hcd).abs() < 0.05,
+                "Heal {stack}x CD mismatch: got {}, expected {exp_hcd}",
+                sh.mages[0].heal_cd
+            );
+            if stack >= 3 {
+                assert_eq!(sh.mages[0].statuses.wet, 0.0, "Heal {stack}x must cleanse Wet");
+                assert_eq!(sh.mages[0].statuses.burning, 0.0, "Heal {stack}x must cleanse Burning");
+                assert_eq!(sh.mages[0].statuses.corroded, 0.0, "Heal {stack}x must cleanse Acid/Corroded");
+            }
+            let snap_after = RewardSnapshot::from_sim(&sh, 0);
+            let heal_r = compute_step_reward(&snap_before, &snap_after, false, false, false);
+            assert!(
+                heal_r < gained * 0.025,
+                "Anti-exploit heal reward ({heal_r:.3}) must remain strictly below damage taken penalty ({:.3})",
+                gained * 0.025
+            );
+        }
+
+        // 3. Sensei T3-T10 actually weave multi-stack Shield & Heal recipes
+        let drive_sensei_cast = |tier: SenseiTier, hp_frac: f32, wet: bool, overcharge: bool| -> Vec<Rune> {
+            let mut s = SimState::new(38440 + tier.as_u8() as u64, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+            s.max_live_buffer_len = tier.max_runes();
+            s.mages[0].hp = s.mages[0].max_hp() * hp_frac;
+            s.mages[0].mana = if overcharge { 180.0 } else { 145.0 };
+            if overcharge {
+                s.mages[0].statuses.overcharge_timer = 4.0;
+                s.mages[0].statuses.overcharge_max_bonus = 60.0;
+            }
+            if wet {
+                s.mages[0].statuses.wet = 4.0;
+                s.mages[0].statuses.cleanse_cd = 4.0;
+            }
+            let mut last_buf = Vec::new();
+            for _ in 0..80 {
+                let act = sensei_action_tier(&s, 0, tier);
+                if act.rune_act == 1 && !s.mages[0].rune_buf.runes.is_empty() {
+                    last_buf = s.mages[0].rune_buf.runes.clone();
+                    break;
+                }
+                let inp0 = act.to_mage_input(s.mages[0].x, s.mages[0].y);
+                let inp1 = crate::sim::MageInput::default();
+                s.step_with_inputs(&[inp0, inp1]);
+            }
+            last_buf
+        };
+
+        let t3_heal = drive_sensei_cast(SenseiTier::T3Adept, 0.45, false, false);
+        assert!(
+            t3_heal.iter().filter(|&&r| r == Rune::Heal).count() >= 2,
+            "T3 Sensei at 45% HP must cast >=2x Heal, got {t3_heal:?}"
+        );
+        let t6_sh = drive_sensei_cast(SenseiTier::T6Tactician, 0.42, true, false);
+        assert!(
+            t6_sh.iter().filter(|&&r| r == Rune::Shield).count() >= 3,
+            "T6 Sensei under Wet threat at 42% HP must cast >=3x Shield, got {t6_sh:?}"
+        );
+        let t10_sh = drive_sensei_cast(SenseiTier::T10Sovereign, 0.65, false, true);
+        assert!(
+            t10_sh.iter().filter(|&&r| r == Rune::Shield).count() == 4,
+            "T10 Sensei under Overcharge at 65% HP must raise 4x Imperial Bastion, got {t10_sh:?}"
+        );
+        let t10_heal = drive_sensei_cast(SenseiTier::T10Sovereign, 0.30, false, false);
+        assert!(
+            t10_heal.iter().filter(|&&r| r == Rune::Heal).count() == 4,
+            "T10 Sensei at 30% HP must cast 4x Sovereign Restoration Heal, got {t10_heal:?}"
+        );
+    }
+
 }

@@ -484,10 +484,16 @@ pub const SENSEI_SPELLBOOK: &[SenseiSpellEntry] = &[
     SenseiSpellEntry { name: "Turret WorldSlash", category: SpellCategory::CounterTurret, min_tier: 8, requires_overcharge: false, runes: &[Rune::SelfCast, Rune::WorldSlash] },
     SenseiSpellEntry { name: "Turret BlackHole", category: SpellCategory::CounterTurret, min_tier: 8, requires_overcharge: false, runes: &[Rune::Zone, Rune::BlackHole] },
 
-    // --- CounterDefense (sustain, beam clash, shield break, jinx, overcharge prep) ---
+    // --- CounterDefense (sustain, beam clash, shield break, jinx, overcharge prep, 1x-4x Shield/Heal stacks) ---
     SenseiSpellEntry { name: "Quick Heal", category: SpellCategory::CounterDefense, min_tier: 2, requires_overcharge: false, runes: &[Rune::SelfCast, Rune::Heal] },
+    SenseiSpellEntry { name: "Greater Heal 2x", category: SpellCategory::CounterDefense, min_tier: 3, requires_overcharge: false, runes: &[Rune::SelfCast, Rune::Heal, Rune::Heal] },
     SenseiSpellEntry { name: "Extended Heal", category: SpellCategory::CounterDefense, min_tier: 4, requires_overcharge: false, runes: &[Rune::SelfCast, Rune::Heal, Rune::Duration] },
+    SenseiSpellEntry { name: "Purifying Renewal 3x", category: SpellCategory::CounterDefense, min_tier: 6, requires_overcharge: false, runes: &[Rune::SelfCast, Rune::Heal, Rune::Heal, Rune::Heal] },
+    SenseiSpellEntry { name: "Sovereign Restoration 4x", category: SpellCategory::CounterDefense, min_tier: 9, requires_overcharge: false, runes: &[Rune::SelfCast, Rune::Heal, Rune::Heal, Rune::Heal, Rune::Heal] },
     SenseiSpellEntry { name: "Arcane Shield", category: SpellCategory::CounterDefense, min_tier: 2, requires_overcharge: false, runes: &[Rune::SelfCast, Rune::Shield] },
+    SenseiSpellEntry { name: "Reinforced Ward 2x", category: SpellCategory::CounterDefense, min_tier: 3, requires_overcharge: false, runes: &[Rune::SelfCast, Rune::Shield, Rune::Shield] },
+    SenseiSpellEntry { name: "Runic Aegis 3x", category: SpellCategory::CounterDefense, min_tier: 6, requires_overcharge: false, runes: &[Rune::SelfCast, Rune::Shield, Rune::Shield, Rune::Shield] },
+    SenseiSpellEntry { name: "Imperial Bastion 4x", category: SpellCategory::CounterDefense, min_tier: 9, requires_overcharge: false, runes: &[Rune::SelfCast, Rune::Shield, Rune::Shield, Rune::Shield, Rune::Shield] },
     SenseiSpellEntry { name: "Spell Reflect", category: SpellCategory::CounterDefense, min_tier: 4, requires_overcharge: false, runes: &[Rune::SelfCast, Rune::Reflect] },
     SenseiSpellEntry { name: "Spell Redirect", category: SpellCategory::CounterDefense, min_tier: 5, requires_overcharge: false, runes: &[Rune::SelfCast, Rune::Redirect] },
     SenseiSpellEntry { name: "Illusion Decoy", category: SpellCategory::CounterDefense, min_tier: 5, requires_overcharge: false, runes: &[Rune::SelfCast, Rune::Decoy] },
@@ -1501,6 +1507,112 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
 
     // --- COMMIT WINDOW (v3.8.3): NEVER interrupt an in-progress 14–16 rune Ult unless truly lethal or standing in hazard early! ---
     let has_overcharge = me.statuses.overcharge_timer > 0.25 && me.max_mana() >= 150.0;
+
+    // v3.8.4: Tier-progressive 1x-4x Shield & Heal recipe selectors for Sensei T3-T10
+    const SHIELD_1X: &[Rune] = &[Rune::SelfCast, Rune::Shield];
+    const SHIELD_2X: &[Rune] = &[Rune::SelfCast, Rune::Shield, Rune::Shield];
+    const SHIELD_3X: &[Rune] = &[Rune::SelfCast, Rune::Shield, Rune::Shield, Rune::Shield];
+    const SHIELD_4X: &[Rune] = &[Rune::SelfCast, Rune::Shield, Rune::Shield, Rune::Shield, Rune::Shield];
+    const HEAL_1X: &[Rune] = &[Rune::SelfCast, Rune::Heal];
+    const HEAL_2X: &[Rune] = &[Rune::SelfCast, Rune::Heal, Rune::Heal];
+    const HEAL_3X: &[Rune] = &[Rune::SelfCast, Rune::Heal, Rune::Heal, Rune::Heal];
+    const HEAL_4X: &[Rune] = &[Rune::SelfCast, Rune::Heal, Rune::Heal, Rune::Heal, Rune::Heal];
+
+    let pick_shield_stack = |heavy_burst: bool| -> Option<&'static [Rune]> {
+        if !can_shield || me.mana < 18.0 {
+            return None;
+        }
+        if t >= 9 {
+            let want_4x = has_overcharge
+                || (in_enemy_zone && (water_threat || incoming_chunk))
+                || (hp_frac < 0.45 && heavy_burst);
+            if want_4x && tier_max_len >= 5 && me.mana >= 60.0 {
+                return Some(SHIELD_4X);
+            }
+            if (heavy_burst || incoming_chunk || water_threat || in_enemy_zone || hp_frac < 0.55)
+                && tier_max_len >= 4
+                && me.mana >= 46.0
+            {
+                return Some(SHIELD_3X);
+            }
+            if tier_max_len >= 3 && me.mana >= 32.0 {
+                return Some(SHIELD_2X);
+            }
+            return Some(SHIELD_1X);
+        }
+        if t >= 6 {
+            if (heavy_burst || incoming_chunk || water_threat || in_enemy_zone || hp_frac < 0.45)
+                && tier_max_len >= 4
+                && me.mana >= 46.0
+            {
+                return Some(SHIELD_3X);
+            }
+            if tier_max_len >= 3 && me.mana >= 32.0 {
+                return Some(SHIELD_2X);
+            }
+            return Some(SHIELD_1X);
+        }
+        if t >= 3 {
+            if (heavy_burst || hp_frac < 0.55) && tier_max_len >= 3 && me.mana >= 32.0 {
+                return Some(SHIELD_2X);
+            }
+            return Some(SHIELD_1X);
+        }
+        Some(SHIELD_1X)
+    };
+
+    let pick_heal_stack = || -> Option<&'static [Rune]> {
+        if !can_heal || me.mana < 16.0 {
+            return None;
+        }
+        let has_cleanseable_debuff =
+            me.statuses.wet > 0.0 || me.statuses.burning > 0.0 || me.statuses.corroded > 0.0;
+        if t >= 9 {
+            if hp_frac < 0.35 && tier_max_len >= 5 && me.mana >= 52.0 {
+                return Some(HEAL_4X);
+            }
+            if (hp_frac < 0.52 || (hp_frac < 0.65 && has_cleanseable_debuff))
+                && tier_max_len >= 4
+                && me.mana >= 40.0
+            {
+                return Some(HEAL_3X);
+            }
+            if tier_max_len >= 3 && me.mana >= 28.0 {
+                return Some(HEAL_2X);
+            }
+            return Some(HEAL_1X);
+        }
+        if t >= 6 {
+            if (hp_frac < 0.45 || (hp_frac < 0.60 && has_cleanseable_debuff))
+                && tier_max_len >= 4
+                && me.mana >= 40.0
+            {
+                return Some(HEAL_3X);
+            }
+            if tier_max_len >= 3 && me.mana >= 28.0 {
+                return Some(HEAL_2X);
+            }
+            return Some(HEAL_1X);
+        }
+        if t >= 3 {
+            if hp_frac < 0.55 && tier_max_len >= 3 && me.mana >= 28.0 {
+                return Some(HEAL_2X);
+            }
+            return Some(HEAL_1X);
+        }
+        Some(HEAL_1X)
+    };
+    // T9–T10: Under ManaFont Overcharge with high mana, raise 4x Imperial Bastion before channeling 15–16R Ult!
+    let weaving_bastion = me.rune_buf.runes.is_empty()
+        || (me.rune_buf.runes.len() <= SHIELD_4X.len() && SHIELD_4X.starts_with(&me.rune_buf.runes));
+    if t >= 9 && has_overcharge && can_shield && me.mana >= 135.0 && hp_frac < 0.78 && weaving_bastion {
+        if let Some(bastion) = pick_shield_stack(true) {
+            let act = step_live_recipe_masked(&me.rune_buf, mask, bastion, false);
+            if act != 0 || me.rune_buf.channel_cd > 0 {
+                return SingleHandAction { aim_dx, aim_dy, move_dir, jump, rune_act: act, is_live_rune_act: true };
+            }
+        }
+    }
     let hazard_interrupt = (in_enemy_zone || in_lava_acid) && me.rune_buf.runes.len() < 11;
     if !me.rune_buf.runes.is_empty() && !lethal_threat && !hazard_interrupt {
         if let Some(committed) = find_committed_spell(
@@ -1562,15 +1674,13 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
 
     // --- Priority Decision Tree (Counters -> Sustains -> Ults -> Arena Control -> Relentless FastPoke) ---
     let mut urgent_switch = false;
-    let recipe: Option<&[Rune]> = if t >= 9 && hp_frac < 0.30 && ((can_rewind && rewind_hp_gain >= 45.0 && me.mana >= 24.0) || (can_heal && me.mana >= 16.0)) {
-        // True critical low HP (<30%): high-value Rewind (>=45 HP) or fast Heal (never self-trap in Stasis inside Zone!)
+    let recipe: Option<&[Rune]> = if t >= 9 && hp_frac < 0.35 && ((can_rewind && rewind_hp_gain >= 45.0 && me.mana >= 24.0) || (can_heal && me.mana >= 16.0)) {
+        // Critical low HP (<35%): high-value Rewind (>=45 HP) or 3x-4x Sovereign Restoration Heal!
         urgent_switch = !mask[1];
         if can_rewind && rewind_hp_gain >= 45.0 && me.mana >= 24.0 {
             Some(&[Rune::SelfCast, Rune::Rewind])
-        } else if can_heal && me.mana >= 16.0 {
-            Some(&[Rune::SelfCast, Rune::Heal])
         } else {
-            None
+            pick_heal_stack()
         }
     } else if t >= 4 && incoming_chunk && me.mana >= 16.0 {
         // PHYSICAL COUNTER: Flying enemy TerrainChunk -> ForcePush/Reflect/Wind deflect back, or Shatter/Pulverize/Devour!
@@ -1615,7 +1725,7 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
                 let (adx, ady, act) = step_warp_with_cursor_gate(wx, wy, true);
                 return SingleHandAction { aim_dx: adx, aim_dy: ady, move_dir, jump, rune_act: act, is_live_rune_act: true };
             }
-            if can_shield && me.mana >= 28.0 { Some(&[Rune::SelfCast, Rune::Shield]) } else { None }
+            pick_shield_stack(true)
         } else {
             None
         }
@@ -1643,9 +1753,9 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
                 let (adx, ady, act) = step_warp_with_cursor_gate(wx, wy, !mask[1]);
                 return SingleHandAction { aim_dx: adx, aim_dy: ady, move_dir, jump, rune_act: act, is_live_rune_act: true };
             }
-            if can_shield && me.mana >= 18.0 { Some(&[Rune::SelfCast, Rune::Shield]) } else { None }
+            pick_shield_stack(true)
         } else if can_shield && hp_frac < 0.68 && me.mana >= 18.0 {
-            Some(&[Rune::SelfCast, Rune::Shield])
+            pick_shield_stack(true)
         } else {
             None
         }
@@ -1667,9 +1777,9 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
                 let (adx, ady, act) = step_warp_with_cursor_gate(wx, wy, true);
                 return SingleHandAction { aim_dx: adx, aim_dy: ady, move_dir, jump, rune_act: act, is_live_rune_act: true };
             }
-            if can_shield && me.mana >= 28.0 { Some(&[Rune::SelfCast, Rune::Shield]) } else { None }
+            pick_shield_stack(true)
         } else if can_shield && me.mana >= 28.0 {
-            Some(&[Rune::SelfCast, Rune::Shield])
+            pick_shield_stack(true)
         } else {
             None
         }
@@ -1687,7 +1797,7 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
                 Some(&[Rune::Bolt, Rune::Water])
             }
         } else if can_shield && me.mana >= 28.0 {
-            Some(&[Rune::SelfCast, Rune::Shield])
+            pick_shield_stack(true)
         } else {
             Some(&[Rune::SelfCast, Rune::Water])
         }
@@ -1741,7 +1851,7 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
             let (adx, ady, act) = step_warp_with_cursor_gate(wx, wy, true);
             return SingleHandAction { aim_dx: adx, aim_dy: ady, move_dir, jump, rune_act: act, is_live_rune_act: true };
         }
-        if can_shield && me.mana >= 28.0 { Some(&[Rune::SelfCast, Rune::Shield]) } else { None }
+        pick_shield_stack(true)
     } else if t >= 5 && can_dispel && (enemy_shield_active || enemy_has_domain) && dist < 480.0 && me.mana >= 24.0 {
         if dist < 125.0 {
             Some(&[Rune::SelfCast, Rune::Dispel])
@@ -1758,17 +1868,14 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
         } else {
             Some(&[Rune::Bolt, Rune::Jinx])
         }
-    } else if t >= 5 && can_shield && me.mana >= 20.0 && (
-        (hp_frac < (if t >= 7 { 0.66 } else { 0.54 }) && (in_enemy_zone || urgent_proj || urgent_chunk || active_beam_threat || me.statuses.wet > 0.0))
-        || (hp_frac < 0.42 && (threatened || in_hazard))
+    } else if t >= 3 && can_shield && me.mana >= 20.0 && (
+        (hp_frac < (if t >= 7 { 0.66 } else { 0.55 }) && (in_enemy_zone || urgent_proj || urgent_chunk || active_beam_threat || me.statuses.wet > 0.0))
+        || (hp_frac < (if t >= 6 { 0.45 } else { 0.42 }) && (threatened || in_hazard))
     ) {
-        Some(&[Rune::SelfCast, Rune::Shield])
-    } else if can_heal && hp_frac < (if t >= 7 { 0.62 } else if t >= 6 { 0.52 } else { 0.46 }) && !urgent_proj && !urgent_chunk && !in_lava_acid && !in_enemy_zone && me.mana >= 16.0 {
-        if tier_max_len >= 3 && t >= 4 && me.mana >= 28.0 {
-            Some(&[Rune::SelfCast, Rune::Heal, Rune::Duration])
-        } else {
-            Some(&[Rune::SelfCast, Rune::Heal])
-        }
+        let heavy = in_enemy_zone || urgent_proj || urgent_chunk || active_beam_threat || water_threat || me.statuses.wet > 0.0;
+        pick_shield_stack(heavy)
+    } else if can_heal && hp_frac < (if t >= 7 { 0.62 } else if t >= 6 { 0.52 } else { 0.48 }) && !urgent_proj && !urgent_chunk && !in_lava_acid && !in_enemy_zone && me.mana >= 16.0 {
+        pick_heal_stack()
     } else if t >= 7 && tier_max_len >= 14 && can_mana_font && !in_enemy_zone && !in_lava_acid && !urgent_proj && !urgent_chunk && !active_beam_threat && (dist >= 230.0 || me.statuses.shield_hp >= 30.0) && me.mana >= 50.0 && hp_frac >= 0.55 && (sim.tick >= 40) && ((sim.tick / 280 + mage_id as u64) % 3 == 0) {
         // TWO-PHASE OVERCHARGE ULT — Phase A: Cast SelfCast -> Amplify -> ManaFont (only in a safe advantage window!)
         if tier_max_len >= 3 {

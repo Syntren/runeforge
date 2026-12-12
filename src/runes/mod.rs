@@ -1526,6 +1526,17 @@ pub fn unique_mage_color(index: usize) -> [f32; 3] {
 pub const RUNE_ACTION_COUNT: usize = 88; // 0=Idle, 1=CAST, 2=CLEAR, 3..87 = 84 Runes, 87=POP
 pub const RUNE_ACTION_POP: u8 = 87;
 
+/// Diminishing stack multiplier for 1x..=4x Shield or Heal runes woven into a single spell (v3.8.4).
+#[inline]
+pub const fn stack_power_mult(stack: usize) -> f32 {
+    match stack {
+        0 | 1 => 1.00,
+        2 => 1.75,
+        3 => 2.35,
+        _ => 2.85,
+    }
+}
+
 /// Returns true iff `Rune::Heal` is present and is the ONLY Effect/Manipulation rune in the spell.
 #[inline]
 pub fn is_pure_heal_spell(runes: &[Rune]) -> bool {
@@ -1685,6 +1696,8 @@ pub fn valid_rune_mask(
     let mut seg_used_bits: u128 = 0;
     let mut seg_mod_count = 0usize;
     let mut trigger_count = 0usize;
+    let mut total_shield_count = 0usize;
+    let mut total_heal_count = 0usize;
 
     let rune_bit = |r: Rune| -> u128 { 1u128 << (r as u32) };
 
@@ -1693,7 +1706,19 @@ pub fn valid_rune_mask(
             RuneCategory::Delivery => seg_has_delivery = true,
             RuneCategory::Elemental | RuneCategory::Arcane => {
                 seg_has_effect = true;
-                if r == Rune::Warp {
+                if r == Rune::Shield {
+                    total_shield_count += 1;
+                    seg_has_non_warp_effect = true;
+                    if (seg_used_bits & rune_bit(Rune::Shield)) == 0 {
+                        seg_effect_count += 1;
+                    }
+                } else if r == Rune::Heal {
+                    total_heal_count += 1;
+                    seg_has_non_warp_effect = true;
+                    if (seg_used_bits & rune_bit(Rune::Heal)) == 0 {
+                        seg_effect_count += 1;
+                    }
+                } else if r == Rune::Warp {
                     seg_has_warp = true;
                     if seg_has_non_warp_effect {
                         seg_effect_count += 1;
@@ -1753,6 +1778,14 @@ pub fn valid_rune_mask(
                 RuneCategory::Elemental | RuneCategory::Arcane => {
                     if r == Rune::Warp {
                         !seg_has_warp && seg_effect_count < 2
+                    } else if r == Rune::Shield {
+                        seg_manip_count == 0
+                            && total_shield_count < 4
+                            && ((seg_used_bits & rune_bit(Rune::Shield)) != 0 || seg_effect_count < 2)
+                    } else if r == Rune::Heal {
+                        seg_manip_count == 0
+                            && total_heal_count < 4
+                            && ((seg_used_bits & rune_bit(Rune::Heal)) != 0 || seg_effect_count < 2)
                     } else {
                         seg_manip_count == 0
                             && seg_effect_count < 2
@@ -2053,9 +2086,9 @@ impl Rune {
 
             // 5. Arcane, Sustain & Utility (14)
             Rune::Heal => RuneMeta {
-                cooldown: "1.5s",
-                description: "Restores real HP (49.3 Self / 40.6 AoE, 12 MP); masked when HP >= Max-10 or on cooldown.",
-                synergy: "In 2v2 Team, Zone/Bolt/Nova -> Heal restores wounded allies (+0.018 reward).",
+                cooldown: "1.5s–2.55s",
+                description: "Restores real HP (49.3 Self / 40.6 AoE, 12 MP) and stacks 1x–4x (1.00x / 1.75x / 2.35x / 2.85x); 3x–4x also cleanses Wet/Burn/Acid.",
+                synergy: "Stack Self -> Heal x2–x4 for big recovery (+0.35s CD/stack); Zone/AoE -> Heal restores 2v2 allies.",
             },
             Rune::Siphon => RuneMeta {
                 cooldown: "-",
@@ -2063,9 +2096,9 @@ impl Rune {
                 synergy: "Offensive sustain; pairs with Bolt -> Homing or Touch.",
             },
             Rune::Shield => RuneMeta {
-                cooldown: "2.5s",
-                description: "Self grants 55 HP physical barrier (blocks debuffs/oneshots; masked while >10 HP); Zone/Bolt deploys Barrier Dome.",
-                synergy: "Countered by Acid (1.4x), Dispel, and OnShieldBreak.",
+                cooldown: "2.5s–3.7s",
+                description: "Physical barrier (55 HP base) stacking 1x–4x (1.00x / 1.75x / 2.35x / 2.85x, +12% dur/stack); absorbs Wall Slam, TerrainChunks, fluids & Water+Lightning, blocks Wet/Oiled/Acid, and cuts fluid knockback 35%–50%.",
+                synergy: "Zone/Bolt deploys Barrier Dome; countered by Acid (1.4x), Dispel, OnShieldBreak, Sacrifice & Void KO.",
             },
             Rune::Reflect => RuneMeta {
                 cooldown: "2.5s",
@@ -2356,24 +2389,39 @@ mod tests {
                     assert!(buf.runes.len() <= max_len, "Buffer exceeded max_len {max_len}: {:?}", buf.runes);
                 }
             }
-            // Verify ZERO duplicate effects and <= 2 non-manip effects (or <= 3 manipulators) per segment
+            // Verify ZERO duplicate effects (except stackable 1x-4x Shield/Heal) and <= 2 distinct non-manip effects (or <= 3 manipulators) per segment
             let mut seg_effs: Vec<Rune> = Vec::new();
             let mut non_manip = 0usize;
             let mut manips = 0usize;
+            let mut shield_total = 0usize;
+            let mut heal_total = 0usize;
             for &r in &buf.runes {
                 if r.category() == RuneCategory::Trigger {
                     seg_effs.clear();
                     non_manip = 0;
                     manips = 0;
                 } else if r.is_effect() {
-                    assert!(!seg_effs.contains(&r), "Duplicate effect {:?} in same segment: {:?}", r, buf.runes);
-                    seg_effs.push(r);
-                    if r.category() == RuneCategory::Manipulation {
-                        manips += 1;
-                        assert!(manips <= 3, "More than 3 manipulators in same segment: {:?}", buf.runes);
-                    } else if r != Rune::Warp {
-                        non_manip += 1;
-                        assert!(non_manip <= 2, "More than 2 effects in same segment: {:?}", buf.runes);
+                    let is_stackable = r == Rune::Shield || r == Rune::Heal;
+                    if r == Rune::Shield {
+                        shield_total += 1;
+                        assert!(shield_total <= 4, "More than 4 Shield stacks in spell: {:?}", buf.runes);
+                    } else if r == Rune::Heal {
+                        heal_total += 1;
+                        assert!(heal_total <= 4, "More than 4 Heal stacks in spell: {:?}", buf.runes);
+                    }
+                    let already_in_seg = seg_effs.contains(&r);
+                    if !is_stackable {
+                        assert!(!already_in_seg, "Duplicate effect {:?} in same segment: {:?}", r, buf.runes);
+                    }
+                    if !already_in_seg {
+                        seg_effs.push(r);
+                        if r.category() == RuneCategory::Manipulation {
+                            manips += 1;
+                            assert!(manips <= 3, "More than 3 manipulators in same segment: {:?}", buf.runes);
+                        } else if r != Rune::Warp {
+                            non_manip += 1;
+                            assert!(non_manip <= 2, "More than 2 effects in same segment: {:?}", buf.runes);
+                        }
                     }
                 }
             }

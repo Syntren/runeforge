@@ -329,6 +329,7 @@ pub struct MageState {
     // Combat telemetry for honest PPO reward & analytics
     pub damage_dealt: f32,
     pub damage_taken: f32,
+    pub shield_tier: u8,
     pub heal_cd: f32,
     pub pop_cd: f32,
     pub pops_since_cast: u8,
@@ -405,6 +406,7 @@ impl MageState {
             cape_prev: cape,
             damage_dealt: 0.0,
             damage_taken: 0.0,
+            shield_tier: 0,
             heal_cd: 0.0,
             pop_cd: 0.0,
             pops_since_cast: 0,
@@ -445,7 +447,22 @@ impl MageState {
         MAGE_MAX_HP
     }
 
+    /// External fluid/impact knockback multiplier while physical Shield is intact (v3.8.4):
+    /// Tier 1 (1x): 0.65x (-35%), Tier 2: 0.60x (-40%), Tier 3: 0.55x (-45%), Tier 4: 0.50x (-50%).
     #[inline]
+    pub fn shield_fluid_kb_mult(&self) -> f32 {
+        if self.statuses.shield_hp <= 0.0 {
+            1.0
+        } else {
+            match self.shield_tier {
+                4 => 0.50,
+                3 => 0.55,
+                2 => 0.60,
+                _ => 0.65,
+            }
+        }
+    }
+
     pub fn max_mana(&self) -> f32 {
         MAGE_MAX_MANA + self.statuses.overcharge_max_bonus + self.statuses.leyline_max_bonus
     }

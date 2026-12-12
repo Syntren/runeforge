@@ -14,7 +14,7 @@ use std::path::PathBuf;
 #[command(
     name = "runeforge",
     version,
-    about = "RuneForge v3.8.1: 10-Tier Sensei (T1–T10), Advanced Movement, T10 Counter-Spell Matrix & Ceremonial Sensei Skin (v47)"
+    about = "RuneForge v3.8.2: Physical Counters (Water/Lava/Acid/Chunks/Zones), 84/84-Rune Sensei Spellbook & 16-Rune T10 Sovereign (v47)"
 )]
 struct Cli {
     /// Migrate a v46 checkpoint to v47 (POP/Unweave + 4 perception channels) preserving all weights, AdamW & SimTime

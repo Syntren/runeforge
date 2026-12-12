@@ -4480,7 +4480,7 @@ impl ApplicationHandler for RuneForgeApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gpu.is_none() {
             let attrs = Window::default_attributes()
-                .with_title("RuneForge v3.8.1 — 10-Tier Sensei (T1–T10), 84-Rune Mythic Combat & Multi-Map RL")
+                .with_title("RuneForge v3.8.2 — Physical Counters, 84/84-Rune Sensei & 16-Rune T10 Sovereign")
                 .with_inner_size(LogicalSize::new(1440.0, 860.0));
             let window = Arc::new(
                 event_loop

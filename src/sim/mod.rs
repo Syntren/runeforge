@@ -1522,8 +1522,46 @@ impl SimState {
                     }
                 }
             }
+            // v3.8.2: Active Reflect reflects flying enemy TerrainChunks back toward aim & switches owner!
+            let mut reflected_by_mage = false;
+            if !bounced_by_barrier && spd2 > 6400.0 {
+                let speed = spd2.sqrt();
+                for m in &self.mages {
+                    if !m.alive || m.id == b.owner || m.statuses.reflect_timer <= 0.0 {
+                        continue;
+                    }
+                    let dx = b.x - m.x;
+                    let dy = b.y - m.y;
+                    let rad = MAGE_RADIUS + 28.0 + b.radius;
+                    if dx * dx + dy * dy < rad * rad {
+                        let ax = m.aim_angle.cos();
+                        let ay = m.aim_angle.sin();
+                        let refl_spd = speed.max(540.0) * 1.18;
+                        b.owner = m.id;
+                        b.is_hurled = true;
+                        b.on_ground_time = 0.0;
+                        b.vx = ax * refl_spd;
+                        b.vy = ay * refl_spd - 75.0;
+                        b.x = (m.x + ax * (rad + 4.0)).clamp(b.radius, WORLD_W - b.radius);
+                        b.y = (m.y + ay * (rad + 4.0)).clamp(b.radius, WORLD_H - b.radius);
+                        reflected_by_mage = true;
+                        break;
+                    }
+                }
+            }
+            if reflected_by_mage {
+                for k in 0..8 {
+                    let a = (k as f32) * std::f32::consts::TAU / 8.0;
+                    self.fields.spawn_particle(
+                        b.x, b.y, a.cos() * 220.0, a.sin() * 220.0 - 40.0,
+                        0.42, ParticleKind::Spark, b.owner as i8,
+                    );
+                }
+                self.push_popup(b.x, b.y - 26.0, "REFLECT!", [0.55, 0.92, 1.0], 1.12);
+            }
+
             let mut hit_mage = None;
-            if !bounced_by_barrier && spd2 > 11025.0 {
+            if !bounced_by_barrier && !reflected_by_mage && spd2 > 11025.0 {
                 let speed = spd2.sqrt();
                 for m in &self.mages {
                     if !m.alive || m.id == b.owner || m.statuses.spirit_walk_timer > 0.0 {
@@ -1599,6 +1637,15 @@ impl SimState {
                             m.statuses.burning = m.statuses.burning.max(3.5);
                         }
                     }
+                    // Transfer momentum and separate chunk so one impact deals 1 honest hit (not 5x62 HP multi-tick phasing!)
+                    let sep_dx = b.x - m.x;
+                    let sep_dy = b.y - m.y;
+                    let sep_d = (sep_dx * sep_dx + sep_dy * sep_dy).sqrt().max(1.0);
+                    let push_r = MAGE_RADIUS + b.radius + 3.0;
+                    b.x = (m.x + (sep_dx / sep_d) * push_r).clamp(b.radius, WORLD_W - b.radius);
+                    b.y = (m.y + (sep_dy / sep_d) * push_r).clamp(b.radius, WORLD_H - b.radius);
+                    b.vx *= -0.22;
+                    b.vy = (b.vy * -0.22).min(-35.0);
                 }
                 b.hp -= 35.0;
                 b.is_hurled = false;

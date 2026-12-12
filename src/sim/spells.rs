@@ -2686,6 +2686,121 @@ x: ox + dx * 32.0,
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// v3.8.2: Immediately freeze Water particles -> Material::Ice and cool Lava particles -> Material::Stone in radius.
+    fn freeze_and_cool_fluids_in_radius(&mut self, x: f32, y: f32, rad: f32) {
+        let r2 = rad * rad;
+        for fpi in 0..self.fields.px.len() {
+            if self.fields.plife[fpi] <= 0.0 {
+                continue;
+            }
+            let px = self.fields.px[fpi];
+            let py = self.fields.py[fpi];
+            if (px - x).powi(2) + (py - y).powi(2) > r2 {
+                continue;
+            }
+            match self.fields.pkind[fpi] {
+                ParticleKind::Water => {
+                    let gx0 = (px / CELL_SIZE) as usize;
+                    let gy0 = (py / CELL_SIZE) as usize;
+                    for dy_i in 0..2 {
+                        for dx_i in 0..2 {
+                            let gx = gx0 + dx_i;
+                            let gy = gy0 + dy_i;
+                            if gx < crate::sim::GRID_W && gy < crate::sim::GRID_H && self.terrain.get(gx, gy) == Material::Empty {
+                                self.terrain.set(gx, gy, Material::Ice);
+                            }
+                        }
+                    }
+                    self.fields.plife[fpi] = 0.0;
+                }
+                ParticleKind::Lava => {
+                    let gx0 = (px / CELL_SIZE) as usize;
+                    let gy0 = (py / CELL_SIZE) as usize;
+                    for dy_i in 0..2 {
+                        for dx_i in 0..2 {
+                            let gx = gx0 + dx_i;
+                            let gy = gy0 + dy_i;
+                            if gx < crate::sim::GRID_W && gy < crate::sim::GRID_H && self.terrain.get(gx, gy) == Material::Empty {
+                                self.terrain.set(gx, gy, Material::Stone);
+                            }
+                        }
+                    }
+                    self.fields.pkind[fpi] = ParticleKind::Steam;
+                    self.fields.pvy[fpi] = -130.0;
+                    self.fields.plife[fpi] = 1.5;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// v3.8.2: Immediately evaporate Water particles into Steam in radius & optionally dry caster.
+    fn evaporate_water_in_radius(&mut self, x: f32, y: f32, rad: f32, clear_owner_wet: Option<usize>) {
+        let r2 = rad * rad;
+        for fpi in 0..self.fields.px.len() {
+            if self.fields.plife[fpi] <= 0.0 || self.fields.pkind[fpi] != ParticleKind::Water {
+                continue;
+            }
+            let px = self.fields.px[fpi];
+            let py = self.fields.py[fpi];
+            if (px - x).powi(2) + (py - y).powi(2) <= r2 {
+                self.fields.pkind[fpi] = ParticleKind::Steam;
+                self.fields.pvy[fpi] = -115.0;
+                self.fields.plife[fpi] = 1.6;
+                let (fx, fy) = crate::sim::ElementalFields::field_coords(px, py);
+                let fidx = fy * crate::sim::FIELD_W + fx;
+                self.fields.steam[fidx] = (self.fields.steam[fidx] + 0.6).min(3.0);
+            }
+        }
+        if let Some(oid) = clear_owner_wet {
+            if let Some(m) = self.mages.get_mut(oid) {
+                if (m.x - x).powi(2) + (m.y - y).powi(2) <= (rad * 1.25).powi(2) {
+                    m.statuses.wet = 0.0;
+                }
+            }
+        }
+    }
+
+    /// v3.8.2: Push hazardous liquid particles (Water, Lava, Acid) away along (dx, dy).
+    fn push_fluids_in_radius(&mut self, x: f32, y: f32, rad: f32, dx: f32, dy: f32, impulse: f32) {
+        let r2 = rad * rad;
+        for fpi in 0..self.fields.px.len() {
+            if self.fields.plife[fpi] <= 0.0 {
+                continue;
+            }
+            if !matches!(
+                self.fields.pkind[fpi],
+                ParticleKind::Water | ParticleKind::Lava | ParticleKind::Acid | ParticleKind::Oil
+            ) {
+                continue;
+            }
+            let px = self.fields.px[fpi];
+            let py = self.fields.py[fpi];
+            if (px - x).powi(2) + (py - y).powi(2) <= r2 {
+                self.fields.pvx[fpi] += dx * impulse;
+                self.fields.pvy[fpi] += dy * impulse * 0.78 - 95.0;
+            }
+        }
+    }
+
+    /// v3.8.2: Deflect enemy flying TerrainChunks back toward (dx, dy) and switch their owner!
+    fn deflect_enemy_chunks_in_radius(&mut self, owner: usize, x: f32, y: f32, rad: f32, dx: f32, dy: f32, min_spd: f32) {
+        let r2 = rad * rad;
+        for b in &mut self.boulders {
+            if b.owner == owner {
+                continue;
+            }
+            if (b.x - x).powi(2) + (b.y - y).powi(2) <= r2 {
+                let spd = (b.vx * b.vx + b.vy * b.vy).sqrt().max(min_spd) * 1.15;
+                b.owner = owner;
+                b.is_hurled = true;
+                b.on_ground_time = 0.0;
+                b.vx = dx * spd;
+                b.vy = dy * spd - 90.0;
+            }
+        }
+    }
+
     pub fn apply_segment_effects(
         &mut self,
         owner: usize,
@@ -2763,6 +2878,7 @@ x: ox + dx * 32.0,
                     let p_life = if is_blue { 1.7 } else { 1.4 };
                     self.fields.add_heat(x, y, rad, temp);
                     self.terrain.apply_heat(x, y, rad * 0.72, is_blue);
+                    self.evaporate_water_in_radius(x, y, (rad * 1.45).max(85.0), Some(owner));
                     for k in 0..p_cnt {
                         let a = (k as f32) * std::f32::consts::TAU / (p_cnt as f32);
                         let spd = 95.0 + (k % 3) as f32 * 45.0;
@@ -2788,6 +2904,47 @@ x: ox + dx * 32.0,
                     }
                 }
                 Rune::Water => {
+                    let wr2 = (rad * 1.45).max(85.0).powi(2);
+                    for fpi in 0..self.fields.px.len() {
+                        if self.fields.plife[fpi] <= 0.0 {
+                            continue;
+                        }
+                        let px = self.fields.px[fpi];
+                        let py = self.fields.py[fpi];
+                        if (px - x).powi(2) + (py - y).powi(2) > wr2 {
+                            continue;
+                        }
+                        match self.fields.pkind[fpi] {
+                            ParticleKind::Lava => {
+                                let gx0 = (px / CELL_SIZE) as usize;
+                                let gy0 = (py / CELL_SIZE) as usize;
+                                for dy_i in 0..2 {
+                                    for dx_i in 0..2 {
+                                        let gx = gx0 + dx_i;
+                                        let gy = gy0 + dy_i;
+                                        if gx < crate::sim::GRID_W && gy < crate::sim::GRID_H && self.terrain.get(gx, gy) == Material::Empty {
+                                            self.terrain.set(gx, gy, Material::Stone);
+                                        }
+                                    }
+                                }
+                                self.fields.pkind[fpi] = ParticleKind::Steam;
+                                self.fields.pvy[fpi] = -135.0;
+                                self.fields.plife[fpi] = 1.6;
+                            }
+                            ParticleKind::Acid => {
+                                self.fields.pkind[fpi] = ParticleKind::Steam;
+                                self.fields.pvy[fpi] = -85.0;
+                                self.fields.plife[fpi] = 1.2;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if direct_target == Some(owner) || seg.delivery == Some(Rune::SelfCast) {
+                        if let Some(m) = self.mages.get_mut(owner) {
+                            m.statuses.burning = 0.0;
+                            m.statuses.corroded = 0.0;
+                        }
+                    }
                     for k in 0..42 {
                         let a = (k as f32) * std::f32::consts::TAU / 42.0;
                         let spd = 65.0 + (k % 5) as f32 * 30.0;
@@ -2816,7 +2973,8 @@ x: ox + dx * 32.0,
                     }
                 }
                 Rune::Ice => {
-                    self.fields.add_heat(x, y, rad, -55.0);
+                    self.fields.add_heat(x, y, rad, -65.0);
+                    self.freeze_and_cool_fluids_in_radius(x, y, (rad * 1.45).max(85.0));
                     for k in 0..18 {
                         let a = (k as f32) * std::f32::consts::TAU / 18.0;
                         let spd = 110.0 + (k % 3) as f32 * 45.0;
@@ -2909,6 +3067,8 @@ x,
                 Rune::Wind => {
                     self.fields
                         .add_wind_impulse(x, y, rad * 2.5, dx * 900.0 * pwr, dy * 900.0 * pwr, 180.0 * pwr);
+                    self.push_fluids_in_radius(x, y, (rad * 2.2).max(125.0), dx, dy, 620.0 * pwr);
+                    self.deflect_enemy_chunks_in_radius(owner, x, y, (rad * 2.3).max(140.0), dx, dy, 520.0 * pwr);
                     // Strong deflection of enemy projectiles!
                     for p in &mut self.projectiles {
                         if p.owner == owner {
@@ -2969,6 +3129,26 @@ x,
                     }
                 }
                 Rune::Shatter => {
+                    let sh_r2 = (rad * 1.55).max(95.0).powi(2);
+                    let mut bi = 0usize;
+                    while bi < self.boulders.len() {
+                        if self.boulders[bi].owner != owner
+                            && (self.boulders[bi].x - x).powi(2) + (self.boulders[bi].y - y).powi(2) <= sh_r2
+                        {
+                            let bx = self.boulders[bi].x;
+                            let by = self.boulders[bi].y;
+                            self.remove_boulder_swap(bi);
+                            for k in 0..10 {
+                                let a = (k as f32) * std::f32::consts::TAU / 10.0;
+                                self.fields.spawn_particle(
+                                    bx, by, a.cos() * 220.0, a.sin() * 220.0 - 60.0,
+                                    1.2, ParticleKind::Debris, owner as i8,
+                                );
+                            }
+                            continue;
+                        }
+                        bi += 1;
+                    }
                     let crater_dmg = (85.0 * pwr * if seg.heavy_arc { 1.25 } else { 1.0 }).min(240.0) as u8;
                     let destroyed = self.terrain.carve_crater(x, y, rad, crater_dmg, &mut debris);
                     self.fields.add_wind_impulse(x, y, rad * 1.6, 0.0, 0.0, 240.0 * pwr);
@@ -2993,6 +3173,8 @@ x,
                     }
                 }
                 Rune::ForcePush => {
+                    self.push_fluids_in_radius(x, y, (rad * 1.85).max(125.0), dx, dy, 680.0 * pwr);
+                    self.deflect_enemy_chunks_in_radius(owner, x, y, (rad * 2.1).max(140.0), dx, dy, 560.0 * pwr);
                     if direct_target == Some(owner) {
                         if let Some(m) = self.mages.get_mut(owner) {
                             m.vx -= dx * 480.0 * pwr;
@@ -3103,6 +3285,7 @@ x,
                     if let Some(m) = self.mages.get_mut(owner) {
                         m.statuses.reflect_timer = m.statuses.reflect_timer.max(0.75 * dur);
                     }
+                    self.deflect_enemy_chunks_in_radius(owner, x, y, 105.0, dx, dy, 560.0);
                 }
                 Rune::Cleanse => {
                     if let Some(m) = self.mages.get_mut(owner) {
@@ -3695,6 +3878,8 @@ x,
                     self.add_shake(7.5);
                 }
                 Rune::FrostSpike => {
+                    self.fields.add_heat(x, y, rad.max(85.0), -65.0);
+                    self.freeze_and_cool_fluids_in_radius(x, y, (rad * 1.45).max(90.0));
                     let mat = if seg.effects.contains(&Rune::Earth) {
                         Material::Stone
                     } else {
@@ -3757,7 +3942,7 @@ x,
                 Rune::Dispel => {
                     let dr = 120.0 * seg.aoe_mult();
                     let dr2 = dr * dr;
-                    self.zones.retain(|z| z.owner == owner || (z.x - x).powi(2) + (z.y - y).powi(2) > dr2);
+                    self.zones.retain(|z| z.owner == owner || (z.x - x).powi(2) + (z.y - y).powi(2) > (dr + z.radius * 0.5).powi(2));
                     self.gravity_wells.retain(|g| g.owner == owner || (g.x - x).powi(2) + (g.y - y).powi(2) > dr2);
                     self.stasis_fields.retain(|s| s.owner == owner || (s.x - x).powi(2) + (s.y - y).powi(2) > dr2);
                     self.prisms.retain(|p| p.owner == owner || (p.x - x).powi(2) + (p.y - y).powi(2) > dr2);
@@ -3949,14 +4134,26 @@ x,
                             (base.0, base.1, m.aim_x, m.aim_y)
                         })
                         .unwrap_or((x, y, x + dx * 200.0, y + dy * 200.0));
-                    // 1) Try shattering nearest TerrainChunk within 160 px into 18 high-speed Debris toward cursor!
+                    // 1) Try shattering nearest enemy TerrainChunk (falling back to any chunk) within p_rad into 18 high-speed Debris!
                     let mut best_bi = None;
                     let mut best_d2 = p_rad2;
                     for (bi, b) in self.boulders.iter().enumerate() {
+                        if b.owner == owner {
+                            continue;
+                        }
                         let d2 = (b.x - cx).powi(2) + (b.y - cy).powi(2);
                         if d2 <= best_d2 {
                             best_d2 = d2;
                             best_bi = Some(bi);
+                        }
+                    }
+                    if best_bi.is_none() {
+                        for (bi, b) in self.boulders.iter().enumerate() {
+                            let d2 = (b.x - cx).powi(2) + (b.y - cy).powi(2);
+                            if d2 <= best_d2 {
+                                best_d2 = d2;
+                                best_bi = Some(bi);
+                            }
                         }
                     }
                     if let Some(bi) = best_bi {
@@ -6382,14 +6579,14 @@ x,
                     }
                     pi += 1;
                 }
-                // Consume TerrainChunks in cone
+                // Consume TerrainChunks in cone (88px so fast hurled chunks cannot tunnel)
                 let mut bi = 0usize;
                 while bi < self.boulders.len() {
                     if self.boulders[bi].owner != idx {
                         let fx = self.boulders[bi].x - mx;
                         let fy = self.boulders[bi].y - my;
                         let d2 = fx * fx + fy * fy;
-                        if d2 <= 68.0 * 68.0 {
+                        if d2 <= 88.0 * 88.0 {
                             let d = d2.sqrt().max(1e-4);
                             if (fx / d) * ax + (fy / d) * ay >= 0.5736 {
                                 let b = self.boulders[bi].clone();
@@ -6400,6 +6597,27 @@ x,
                         }
                     }
                     bi += 1;
+                }
+                // Consume / rapidly drain enemy Zones in cone
+                let mut zi = 0usize;
+                while zi < self.zones.len() {
+                    if self.zones[zi].owner != idx {
+                        let fx = self.zones[zi].x - mx;
+                        let fy = self.zones[zi].y - my;
+                        let d2 = fx * fx + fy * fy;
+                        if d2 <= (88.0 + self.zones[zi].radius * 0.5).powi(2) {
+                            let d = d2.sqrt().max(1e-4);
+                            if (fx / d) * ax + (fy / d) * ay >= 0.45 || d2 <= (self.zones[zi].radius + 24.0).powi(2) {
+                                self.zones[zi].life -= FIXED_DT * 10.0;
+                                gained_dmg += 2.5;
+                                if self.zones[zi].life <= 0.0 {
+                                    self.zones.swap_remove(zi);
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    zi += 1;
                 }
                 // Consume fluid particles in cone
                 for fpi in 0..self.fields.px.len() {
@@ -6715,10 +6933,41 @@ x,
                     }
                 }
 
+                // Drain / devour enemy Zones & damage enemy Obelisks inside BlackHole
+                let mut zi = 0usize;
+                while zi < self.zones.len() {
+                    if self.zones[zi].owner != bh.owner {
+                        let zd2 = (bh.x - self.zones[zi].x).powi(2) + (bh.y - self.zones[zi].y).powi(2);
+                        let eat_zr = eat_r + self.zones[zi].radius * 0.5;
+                        if zd2 <= eat_zr * eat_zr {
+                            bh.absorbed_mass = (bh.absorbed_mass + 8.0).min(100.0);
+                            self.zones.swap_remove(zi);
+                            continue;
+                        } else if zd2 <= pull_r2 {
+                            self.zones[zi].life -= FIXED_DT * 4.5;
+                        }
+                    }
+                    zi += 1;
+                }
+                for ob in &mut self.obelisks {
+                    if ob.owner != bh.owner {
+                        let od2 = (bh.x - ob.x).powi(2) + (bh.y - ob.y).powi(2);
+                        if od2 <= pull_r2 {
+                            ob.hp -= 35.0 * FIXED_DT;
+                        }
+                    }
+                }
+
                 if bh.life <= 0.0 {
-                    // Supernova detonation!
+                    // Supernova detonation! (also evaporates Water into Steam & dries mages)
                     self.black_holes.swap_remove(bhi);
                     let nova_r = 120.0 + bh.absorbed_mass * 1.4;
+                    self.evaporate_water_in_radius(bh.x, bh.y, nova_r, None);
+                    for m in &mut self.mages {
+                        if m.alive && (m.x - bh.x).powi(2) + (m.y - bh.y).powi(2) <= nova_r * nova_r {
+                            m.statuses.wet = 0.0;
+                        }
+                    }
                     let nova_dmg = 24.0 + bh.absorbed_mass * 0.65;
                     let mut hits = Vec::new();
                     for m in &mut self.mages {
@@ -6907,11 +7156,31 @@ x,
                             (px - cx).powi(2) + (py - cy).powi(2)
                         };
                         self.zones.retain(|z| {
-                            !(z.is_barrier && z.owner != ws.owner && seg_dist2(z.x, z.y) <= (z.radius + 10.0).powi(2))
+                            !(z.owner != ws.owner && seg_dist2(z.x, z.y) <= (z.radius + 14.0).powi(2))
                         });
                         self.projectiles.retain(|p| {
                             !(p.owner != ws.owner && seg_dist2(p.x, p.y) <= (p.radius + 14.0).powi(2))
                         });
+                        let mut bi_ws = 0usize;
+                        while bi_ws < self.boulders.len() {
+                            if self.boulders[bi_ws].owner != ws.owner
+                                && seg_dist2(self.boulders[bi_ws].x, self.boulders[bi_ws].y)
+                                    <= (self.boulders[bi_ws].radius + 18.0).powi(2)
+                            {
+                                let bx = self.boulders[bi_ws].x;
+                                let by = self.boulders[bi_ws].y;
+                                self.remove_boulder_swap(bi_ws);
+                                for k in 0..8 {
+                                    let a = (k as f32) * std::f32::consts::TAU / 8.0;
+                                    self.fields.spawn_particle(
+                                        bx, by, a.cos() * 210.0, a.sin() * 210.0 - 50.0,
+                                        1.0, ParticleKind::Debris, ws.owner as i8,
+                                    );
+                                }
+                                continue;
+                            }
+                            bi_ws += 1;
+                        }
                         for g in &mut self.golems {
                             if g.owner != ws.owner && seg_dist2(g.x, g.y) <= (g.radius + 14.0).powi(2) {
                                 g.hp -= 38.0 * ws.power;
@@ -6919,7 +7188,7 @@ x,
                         }
                         for ob in &mut self.obelisks {
                             if ob.owner != ws.owner && seg_dist2(ob.x, ob.y) <= (ob.radius + 14.0).powi(2) {
-                                ob.hp -= 38.0 * ws.power;
+                                ob.hp -= 65.0 * ws.power;
                             }
                         }
                         if let Some(ref cr) = self.arcane_crystal {

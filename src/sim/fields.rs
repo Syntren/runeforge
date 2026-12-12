@@ -796,7 +796,7 @@ impl ElementalFields {
                     }
                 }
                 ParticleKind::Water => {
-                    if (cflags & (F_FIRE | F_BLUE)) != 0 {
+                    if (cflags & (F_FIRE | F_BLUE)) != 0 || self.temp[fidx] >= 220.0 {
                         kind = ParticleKind::Steam;
                         vy = -95.0;
                         life = 1.8;
@@ -830,7 +830,7 @@ impl ElementalFields {
                 }
                 ParticleKind::Lava => {
                     if self.temp[fidx] < 900.0 { self.temp[fidx] = 900.0; }
-                    if (cflags & F_WATER) != 0 {
+                    if (cflags & (F_WATER | F_ICE)) != 0 || self.temp[fidx] < 0.0 {
                         let gx = (x / CELL_SIZE) as usize;
                         let gy = (y / CELL_SIZE) as usize;
                         if gx < GRID_W && gy < GRID_H && terrain.get(gx, gy) == Material::Empty {
@@ -850,6 +850,14 @@ impl ElementalFields {
                             kind: ParticleKind::Steam,
                             owner,
                         });
+                    }
+                }
+                ParticleKind::Acid => {
+                    if (cflags & F_WATER) != 0 {
+                        kind = ParticleKind::Steam;
+                        vy = -85.0;
+                        life = 1.2;
+                        self.steam[fidx] = (self.steam[fidx] + 0.5).min(3.0);
                     }
                 }
                 ParticleKind::Oil => {

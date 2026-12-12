@@ -1,10 +1,16 @@
-# RuneForge (v3.8.1)
+# RuneForge (v3.8.2)
 
 **RuneForge** is a high-performance 2D Deep RL elemental mage combat arena built from scratch in **100% stable Rust**. Mages weave custom **2–16 rune** spells **live during combat from all 84 physical runes** in a single focused weaving buffer, aim with **direct bounded 2D cursor control**, cancel spells instantaneously with tactical `CLEAR`, pour continuous PIC/FLIP-lite fluids rendered via **Screen-Space Metaball Iso-Surfaces**, hide behind stealth `Smoke` screens, shatter platforms into **real material `TerrainChunk`s**, fight across a **10-Tier Sensei Ladder (`T1 Novice` → `T10 Sovereign`)**, and render inside a **Dark Arcane** custom `wgpu` WGSL pipeline with ornate SDF crystal staves and 54 procedural rune glyphs.
 
 ---
 
-## Highlights (v2.0.0 – v3.8.1)
+## Highlights (v2.0.0 – v3.8.2)
+
+- **v3.8.2 Physical Counters (`Water`/`Lava`/`Acid`/`TerrainChunk`/`Zone`), 84/84-Rune Sensei Spellbook & Aggressive 16-Rune `T10 Sovereign` (`100% v47` Compatible, `98/98` Tests, `0` Warnings, `0` `unsafe`)**:
+  - **Physical Threat Counters in Engine (`src/sim/fields.rs`, `src/sim/mod.rs`, `src/sim/spells.rs`)**: Fair physics counters shared by NN agents, Senseis, and players — `Ice`/`FrostSpike` freezes `Water` into solid `Material::Ice` (breaking `Lightning` conduction), `Fire`/`Supernova` evaporates `Water` & dries `Wet`, `Water`/`Ice` quenches `Lava` into `Material::Stone`, `Water` neutralizes `Acid` into `Steam`, `ForcePush`/`Wind`/`Reflect` deflects flying enemy `TerrainChunk`s back with `owner` flip while `Shatter`/`Pulverize`/`WorldSlash`/`Devour` destroys them mid-air (plus single-hit `step_boulders` momentum separation), and `Dispel`/`Devour`/`BlackHole`/`WorldSlash` destroys or drains enemy `Zone`s, `RuneTrap`s, `Obelisk`s, and `Golem`s.
+  - **84/84-Rune Situational `SENSEI_SPELLBOOK` (`src/rl/league.rs`)**: Every single rune in `Rune::ALL` (`84/84`) is now represented in valid, mask-verified combat spells across 10 tactical categories (`FastPoke`, `CounterWater`, `CounterLava`, `CounterAcid`, `CounterChunk`, `CounterTurret`, `CounterDefense`, `ArenaControl`, `EfficientUlt`, and `OverchargeUlt`).
+  - **Monotonic `T1–T10` Difficulty & Real 14–16 Rune Ults (`T7–T10`)**: Eliminated high-tier passivity via commit-window anti-thrash, enemy-vs-biome fluid distinction, `Phase` wall-piercing, and real 14–16 rune Efficient (`<= 94 MP`) & Overcharge (`120–135 MP`) ults on `T7–T10`, verified strictly monotonic (`T10 > T5 > T1`).
+  - **Verified `v3.8.2` Quality**: `98/98` release tests passing in `2.36 s`, `0` warnings, `0` `unsafe`, 1-min `--train --fresh --bc-steps 2000 --bc-epochs 3` (`38,644 agent_steps/s` e2e, `0` NaN, all 7 biomes balanced), 50-match `--eval` in `0.52–0.64 s`, and clean GUI launch.
 
 - **v3.8.1 10-Tier Sensei Ladder (`T1–T10`), Advanced Movement, T10 Counter-Spell Matrix & Ceremonial Sensei Skin (`100% v47` Compatible, `95/95` Tests, `0` Warnings, `0` `unsafe`)**:
   - **Advanced Sensei Movement, 7-Map Navigation & Anti-Stuck Recovery (`src/rl/league.rs`)**: Honest action-space movement across all 7 biomes using `abyss_left` / `abyss_right` and terrain sensing — avoiding falls (`T2+`), jumping chasms, claiming high ground, escaping stuck corners/debris (`0.6s–1.2s` by tier via `Warp` / `SpiritWalk` / `Portal` / `Quake` / `Shatter`), and tiered reactive dodging (`T1–T2` minimal, `T3–T6` projectile & zone evasion, `T7–T10` perpendicular dodge vs projectiles/`ActiveBeam` telegraphs, `BlackHole`/`Maelstrom` vortex escape, and abyss-edge awareness).

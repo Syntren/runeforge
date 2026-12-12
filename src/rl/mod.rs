@@ -841,7 +841,8 @@ mod tests {
                 };
                 sim.step_with_inputs(&[i0, i1]);
             }
-            if sim.winner_team == Some(0) || sim.mages[0].hp > sim.mages[1].hp {
+            let w = sim.winner_team == Some(0) || sim.mages[0].hp > sim.mages[1].hp;
+            if w {
                 t4_wins += 1;
             }
         }
@@ -3213,6 +3214,462 @@ mod tests {
         assert!(
             t10_wins >= 6,
             "T10 Sovereign must convincingly defeat T1 Novice (won {t10_wins}/{series})"
+        );
+    }
+
+
+    #[test]
+    fn test_v382_physical_counters_water_lava_acid_chunks_and_zones() {
+        use crate::runes::{compile_spell, Rune};
+        use crate::sim::{ArenaMode, Biome, Material, ParticleKind, ProjectileKind, SimState, TerrainChunk};
+
+        // 1. Ice freezes Water particles into Material::Ice
+        {
+            let mut sim = SimState::new(38201, ArenaMode::Duel1v1, Biome::ALL[0]);
+            let cx = 600.0;
+            let cy = 620.0;
+            for k in 0..16 {
+                sim.fields.spawn_particle(cx + (k as f32 - 8.0) * 3.0, cy, 0.0, 0.0, 10.0, ParticleKind::Water, 1);
+            }
+            let water_before = sim.fields.pkind.iter().filter(|&&k| k == ParticleKind::Water).count();
+            assert!(water_before >= 16);
+            let sp = compile_spell(&[Rune::Bolt, Rune::Aoe, Rune::Ice]).unwrap();
+            sim.apply_segment_effects(0, &sp.segments[0], cx, cy, 1.0, 0.0, None, 1.0);
+            let water_after = sim.fields.pkind.iter().zip(sim.fields.plife.iter()).filter(|(&k, &l)| k == ParticleKind::Water && l > 0.0).count();
+            assert_eq!(water_after, 0, "Ice must freeze all Water particles in radius");
+            assert_eq!(sim.terrain.get_world(cx, cy), Material::Ice, "Frozen Water must become Material::Ice");
+        }
+
+        // 2. Fire evaporates Water particles into Steam & dries Wet on caster
+        {
+            let mut sim = SimState::new(38202, ArenaMode::Duel1v1, Biome::ALL[0]);
+            let mx = sim.mages[0].x;
+            let my = sim.mages[0].y;
+            sim.mages[0].statuses.wet = 4.0;
+            for k in 0..14 {
+                sim.fields.spawn_particle(mx + (k as f32 - 7.0) * 3.0, my, 0.0, 0.0, 10.0, ParticleKind::Water, 1);
+            }
+            let sp = compile_spell(&[Rune::SelfCast, Rune::Fire]).unwrap();
+            sim.apply_segment_effects(0, &sp.segments[0], mx, my, 1.0, 0.0, Some(0), 1.0);
+            let water_after = sim.fields.pkind.iter().zip(sim.fields.plife.iter()).filter(|(&k, &l)| k == ParticleKind::Water && l > 0.0).count();
+            assert_eq!(water_after, 0, "Fire must evaporate nearby Water into Steam");
+            assert_eq!(sim.mages[0].statuses.wet, 0.0, "Fire must dry Wet status on caster");
+        }
+
+        // 3. Water & Ice cool Lava particles into solid Material::Stone
+        {
+            let mut sim = SimState::new(38203, ArenaMode::Duel1v1, Biome::ALL[0]);
+            let cx = 640.0;
+            let cy = 600.0;
+            for k in 0..12 {
+                sim.fields.spawn_particle(cx + (k as f32 - 6.0) * 3.0, cy, 0.0, 0.0, 10.0, ParticleKind::Lava, 1);
+            }
+            let sp = compile_spell(&[Rune::Bolt, Rune::Aoe, Rune::Water]).unwrap();
+            sim.apply_segment_effects(0, &sp.segments[0], cx, cy, 1.0, 0.0, None, 1.0);
+            let lava_after = sim.fields.pkind.iter().zip(sim.fields.plife.iter()).filter(|(&k, &l)| k == ParticleKind::Lava && l > 0.0).count();
+            assert_eq!(lava_after, 0, "Water must cool Lava particles");
+            assert_eq!(sim.terrain.get_world(cx, cy), Material::Stone, "Cooled Lava must solidify into Material::Stone");
+        }
+
+        // 4. Water neutralizes Acid particles into harmless Steam
+        {
+            let mut sim = SimState::new(38204, ArenaMode::Duel1v1, Biome::ALL[0]);
+            let cx = 620.0;
+            let cy = 600.0;
+            for k in 0..12 {
+                sim.fields.spawn_particle(cx + (k as f32 - 6.0) * 3.0, cy, 0.0, 0.0, 10.0, ParticleKind::Acid, 1);
+            }
+            let sp = compile_spell(&[Rune::Bolt, Rune::Aoe, Rune::Water]).unwrap();
+            sim.apply_segment_effects(0, &sp.segments[0], cx, cy, 1.0, 0.0, None, 1.0);
+            let acid_after = sim.fields.pkind.iter().zip(sim.fields.plife.iter()).filter(|(&k, &l)| k == ParticleKind::Acid && l > 0.0).count();
+            assert_eq!(acid_after, 0, "Water must neutralize Acid particles into harmless Steam");
+        }
+
+        // 5. ForcePush & Reflect deflect flying enemy TerrainChunk back & switch owner!
+        {
+            let mut sim = SimState::new(38205, ArenaMode::Duel1v1, Biome::ALL[0]);
+            let mx = sim.mages[0].x;
+            let my = sim.mages[0].y;
+            sim.boulders.push(TerrainChunk {
+                x: mx + 60.0, y: my, vx: -420.0, vy: 0.0,
+                half_w: 16.0, half_h: 16.0, radius: 16.0, mass: 2.0,
+                material: Material::Stone, angle: 0.0, ang_vel: 3.0,
+                hp: 80.0, max_hp: 80.0, life: 5.0, on_ground_time: 0.0,
+                owner: 1, is_magma: false, is_ice: false, is_hurled: true, portal_tp_cd: 0.0,
+            });
+            let sp = compile_spell(&[Rune::SelfCast, Rune::ForcePush]).unwrap();
+            sim.apply_segment_effects(0, &sp.segments[0], mx, my, 1.0, 0.0, Some(0), 1.0);
+            assert_eq!(sim.boulders[0].owner, 0, "ForcePush must switch TerrainChunk owner to defender");
+            assert!(sim.boulders[0].vx > 200.0, "ForcePush must reverse TerrainChunk velocity toward enemy");
+
+            // Reflect also switches owner & reverses velocity
+            sim.boulders[0].owner = 1;
+            sim.boulders[0].vx = -450.0;
+            sim.boulders[0].x = mx + 55.0;
+            let sp_ref = compile_spell(&[Rune::SelfCast, Rune::Reflect]).unwrap();
+            sim.apply_segment_effects(0, &sp_ref.segments[0], mx, my, 1.0, 0.0, Some(0), 1.0);
+            assert_eq!(sim.boulders[0].owner, 0, "Reflect must switch TerrainChunk owner to defender");
+            assert!(sim.boulders[0].vx > 200.0, "Reflect must bounce TerrainChunk back toward enemy");
+        }
+
+        // 6. Shatter & Pulverize destroy flying enemy TerrainChunk in mid-air
+        {
+            let mut sim = SimState::new(38206, ArenaMode::Duel1v1, Biome::ALL[0]);
+            let cx = 600.0;
+            let cy = 580.0;
+            sim.boulders.push(TerrainChunk {
+                x: cx, y: cy, vx: -400.0, vy: 0.0,
+                half_w: 16.0, half_h: 16.0, radius: 16.0, mass: 2.0,
+                material: Material::Stone, angle: 0.0, ang_vel: 3.0,
+                hp: 80.0, max_hp: 80.0, life: 5.0, on_ground_time: 0.0,
+                owner: 1, is_magma: false, is_ice: false, is_hurled: true, portal_tp_cd: 0.0,
+            });
+            let sp = compile_spell(&[Rune::Bolt, Rune::Shatter]).unwrap();
+            sim.apply_segment_effects(0, &sp.segments[0], cx, cy, 1.0, 0.0, None, 1.0);
+            assert!(sim.boulders.is_empty(), "Shatter must destroy flying enemy TerrainChunk mid-air");
+
+            sim.boulders.push(TerrainChunk {
+                x: sim.mages[0].x + 70.0, y: sim.mages[0].y, vx: -380.0, vy: 0.0,
+                half_w: 16.0, half_h: 16.0, radius: 16.0, mass: 2.0,
+                material: Material::Stone, angle: 0.0, ang_vel: 3.0,
+                hp: 80.0, max_hp: 80.0, life: 5.0, on_ground_time: 0.0,
+                owner: 1, is_magma: false, is_ice: false, is_hurled: true, portal_tp_cd: 0.0,
+            });
+            let sp_p = compile_spell(&[Rune::SelfCast, Rune::Pulverize]).unwrap();
+            sim.apply_segment_effects(0, &sp_p.segments[0], sim.mages[0].x, sim.mages[0].y, 1.0, 0.0, Some(0), 1.0);
+            assert!(sim.boulders.is_empty(), "Pulverize must shatter flying enemy TerrainChunk mid-air");
+        }
+
+        // 7. Dispel destroys enemy Zone turret and enemy RuneTrap
+        {
+            let mut sim = SimState::new(38207, ArenaMode::Duel1v1, Biome::ALL[0]);
+            let zx = 650.0;
+            let zy = 620.0;
+            let zsp = compile_spell(&[Rune::Zone, Rune::Water]).unwrap();
+            sim.zones.push(crate::sim::SpellZone {
+                owner: 1, x: zx, y: zy, radius: 70.0, life: 5.0, max_life: 5.0,
+                tick_timer: 0.3, segment: zsp.segments[0].clone(), tail_segments: Vec::new(),
+                color: [0.3, 0.7, 1.0], cast_seq: 1, is_leyline: false, is_barrier: false,
+                barrier_hp: 0.0, barrier_max_hp: 0.0,
+            });
+            let tsp = compile_spell(&[Rune::RuneTrap, Rune::Lightning]).unwrap();
+            sim.projectiles.push(crate::sim::Projectile {
+                owner: 1, kind: ProjectileKind::RuneTrap, x: zx + 20.0, y: zy, vx: 0.0, vy: 0.0,
+                radius: 10.0, mass: 1.0, life: 6.0, max_life: 6.0, pulse_timer: 0.0, orbit_angle: 0.0,
+                armed: true, bounces_left: 0, pierce_left: 0, homing: false, heavy_arc: false,
+                segment: tsp.segments[0].clone(), tail_segments: Vec::new(),
+                color: [1.0, 0.9, 0.3], power_bonus: 1.0, cast_seq: 2,
+                target_x: zx, target_y: zy, phase_state: 0, state_timer: 0.0,
+                stuck_mage: None, stuck_off_x: 0.0, stuck_off_y: 0.0, is_cluster_child: false,
+                boomerang_hit_mask: 0, meteor_drop_y: 0.0, stuck_chunk_idx: None, portal_tp_cd: 0.0,
+            });
+            let disp = compile_spell(&[Rune::Bolt, Rune::Aoe, Rune::Dispel]).unwrap();
+            sim.apply_segment_effects(0, &disp.segments[0], zx, zy, 1.0, 0.0, None, 1.0);
+            assert!(sim.zones.is_empty(), "Dispel must destroy enemy Zone turret");
+            assert!(sim.projectiles.is_empty(), "Dispel must destroy enemy RuneTrap");
+        }
+    }
+
+    #[test]
+    fn test_v382_sensei_spellbook_covers_all_84_runes_and_valid_16_rune_ults() {
+        use crate::rl::league::{SpellCategory, SENSEI_SPELLBOOK};
+        use crate::runes::{compile_spell, Rune};
+        use crate::sim::{ArenaMode, Biome, SimState};
+
+        let mut covered = [false; 84];
+        let mut efficient_ult_count = 0usize;
+        let mut overcharge_ult_count = 0usize;
+        let mut sixteen_rune_count = 0usize;
+
+        for entry in SENSEI_SPELLBOOK {
+            // 1. Must compile cleanly!
+            let compiled = compile_spell(entry.runes)
+                .unwrap_or_else(|e| panic!("Spell '{}' failed compile_spell: {:?}", entry.name, e));
+            if entry.runes.len() == 16 {
+                sixteen_rune_count += 1;
+            }
+            if entry.category == SpellCategory::EfficientUlt {
+                efficient_ult_count += 1;
+                assert!(
+                    (14..=16).contains(&entry.runes.len()),
+                    "EfficientUlt '{}' must be 14–16 runes",
+                    entry.name
+                );
+                assert!(
+                    compiled.mana_cost <= 95.0,
+                    "EfficientUlt '{}' cost {:.1} > 95.0 MP",
+                    entry.name,
+                    compiled.mana_cost
+                );
+            }
+            if entry.category == SpellCategory::OverchargeUlt {
+                overcharge_ult_count += 1;
+                assert!(
+                    (14..=16).contains(&entry.runes.len()),
+                    "OverchargeUlt '{}' must be 14–16 runes",
+                    entry.name
+                );
+                assert!(
+                    compiled.mana_cost >= 100.0 && compiled.mana_cost <= 165.0,
+                    "OverchargeUlt '{}' cost {:.1} outside 100..165 MP",
+                    entry.name,
+                    compiled.mana_cost
+                );
+            }
+
+            // 2. Step through compute_live_action_mask from rune 0 to CAST!
+            let mut sim = SimState::new(38210, ArenaMode::Duel1v1, Biome::ALL[0]);
+            sim.max_live_buffer_len = 16;
+            sim.mages[0].hp = sim.mages[0].max_hp() * 0.70; // allow Heal & Sacrifice
+            sim.mages[0].statuses.wet = 2.0; // allow Cleanse
+            if entry.runes.contains(&Rune::Mimic) {
+                sim.mages[1].rune_buf.push_rune(Rune::Bolt, 16);
+                sim.mages[1].rune_buf.channel_cd = 0;
+                sim.mages[1].rune_buf.push_rune(Rune::Fire, 16);
+                sim.mages[1].rune_buf.channel_cd = 0;
+                sim.apply_live_rune_action(1, 1, 16);
+            }
+            if entry.requires_overcharge {
+                sim.mages[0].statuses.overcharge_timer = 6.0;
+                sim.mages[0].statuses.overcharge_max_bonus = 85.0;
+                sim.mages[0].mana = 180.0;
+            } else {
+                sim.mages[0].mana = 100.0;
+            }
+
+            for (step_idx, &r) in entry.runes.iter().enumerate() {
+                covered[r as usize] = true;
+                sim.mages[0].rune_buf.channel_cd = 0;
+                let mask = compute_live_action_mask(&sim, 0);
+                let act = 3 + (r as usize);
+                assert!(
+                    mask.rune[act],
+                    "Spell '{}' step {} ({:?}) blocked by compute_live_action_mask (buf={:?}, est={:.1}, max_mana={:.1})",
+                    entry.name,
+                    step_idx,
+                    r,
+                    sim.mages[0].rune_buf.runes,
+                    sim.mages[0].rune_buf.estimated_mana(),
+                    sim.mages[0].max_mana()
+                );
+                assert!(sim.mages[0].rune_buf.push_rune(r, 16));
+            }
+            sim.mages[0].rune_buf.channel_cd = 0;
+            sim.mages[0].rune_buf.global_cd = 0.0;
+            let final_mask = compute_live_action_mask(&sim, 0);
+            assert!(
+                final_mask.rune[1],
+                "Spell '{}' must be CAST-ready (mask[1]=true) after final rune!",
+                entry.name
+            );
+        }
+
+        let missing: Vec<Rune> = Rune::ALL.iter().copied().filter(|&r| !covered[r as usize]).collect();
+        assert!(
+            missing.is_empty(),
+            "SENSEI_SPELLBOOK must cover ALL 84/84 runes! Missing ({}): {:?}",
+            missing.len(),
+            missing
+        );
+        assert!(efficient_ult_count >= 3, "Must have >= 3 EfficientUlts");
+        assert!(overcharge_ult_count >= 2, "Must have >= 2 OverchargeUlts");
+        assert!(sixteen_rune_count >= 4, "Must have >= 4 full 16-rune spells");
+    }
+
+    #[test]
+    fn test_v382_sensei_t10_casts_16_rune_ult_counters_threats_and_monotonic_ladder() {
+        use crate::rl::league::{sensei_action_tier, SenseiTier};
+        use crate::runes::{compile_spell, Rune};
+        use crate::sim::{ArenaMode, Biome, Material, ParticleKind, SimState, TerrainChunk};
+
+        // 1. T10 Sovereign casts >= 14-rune (and 16-rune!) ults in real combat
+        {
+            let mut max_cast_len = 0usize;
+            let mut ults_14_plus = 0usize;
+            let mut ults_16 = 0usize;
+            for seed in 0..4u64 {
+                let mut sim = SimState::new(38220 + seed, ArenaMode::Duel1v1, Biome::ALL[0]);
+                sim.max_live_buffer_len = 16;
+                sim.mages[0].hp = 900.0;
+                sim.mages[1].hp = 900.0;
+                for tick in 0..1800 {
+                    if sim.round_over {
+                        break;
+                    }
+                    let prev_len = sim.mages[0].rune_buf.runes.len();
+                    let act0 = if tick % 4 == 0 {
+                        let a = sensei_action_tier(&sim, 0, SenseiTier::T10Sovereign);
+                        if a.rune_act == 1 && prev_len >= 14 {
+                            ults_14_plus += 1;
+                            if prev_len == 16 {
+                                ults_16 += 1;
+                            }
+                            max_cast_len = max_cast_len.max(prev_len);
+                        }
+                        a.to_mage_input(sim.mages[0].x, sim.mages[0].y)
+                    } else {
+                        crate::sim::MageInput { aim_target_x: sim.mages[0].aim_x, aim_target_y: sim.mages[0].aim_y, ..Default::default() }
+                    };
+                    let act1 = if tick % 4 == 0 {
+                        sensei_action_tier(&sim, 1, SenseiTier::T5Elementalist).to_mage_input(sim.mages[1].x, sim.mages[1].y)
+                    } else {
+                        crate::sim::MageInput { aim_target_x: sim.mages[1].aim_x, aim_target_y: sim.mages[1].aim_y, ..Default::default() }
+                    };
+                    sim.step_with_inputs(&[act0, act1]);
+                }
+            }
+            assert!(
+                ults_14_plus >= 1 && ults_16 >= 1,
+                "T10 Sovereign must cast real 14–16 rune ults in combat (14+={ults_14_plus}, 16={ults_16}, max_len={max_cast_len})"
+            );
+        }
+
+        // 2. T10 Sovereign reacts with physical counters to Water, Lava, Acid, TerrainChunk & enemy Zone
+        {
+            let mut sim = SimState::new(38230, ArenaMode::Duel1v1, Biome::ALL[0]);
+            sim.max_live_buffer_len = 16;
+            let (mx, my) = (sim.mages[0].x, sim.mages[0].y);
+
+            // 2a. Flying enemy TerrainChunk -> ForcePush / Reflect / Wind / Shatter / Pulverize / Devour
+            sim.boulders.push(TerrainChunk {
+                x: mx + 80.0, y: my, vx: -420.0, vy: 0.0,
+                half_w: 16.0, half_h: 16.0, radius: 16.0, mass: 2.0,
+                material: Material::Stone, angle: 0.0, ang_vel: 3.0,
+                hp: 80.0, max_hp: 80.0, life: 5.0, on_ground_time: 0.0,
+                owner: 1, is_magma: false, is_ice: false, is_hurled: true, portal_tp_cd: 0.0,
+            });
+            sim.mages[0].rune_buf.push_rune(Rune::SelfCast, 16);
+            sim.mages[0].rune_buf.channel_cd = 0;
+            let a_chunk = sensei_action_tier(&sim, 0, SenseiTier::T10Sovereign);
+            assert!(
+                matches!(
+                    a_chunk.rune_act.saturating_sub(3),
+                    x if x == Rune::Reflect as u8 || x == Rune::ForcePush as u8 || x == Rune::Devour as u8 || x == Rune::Pulverize as u8
+                ),
+                "T10 must counter flying TerrainChunk (got act={})",
+                a_chunk.rune_act
+            );
+            sim.boulders.clear();
+
+            // 2b. Lava puddle -> Water / Ice / FrostSpike / Warp
+            sim.mages[0].rune_buf.clear();
+            for k in 0..8 {
+                sim.fields.spawn_particle(mx + 40.0 + k as f32 * 2.0, my, 0.0, 0.0, 10.0, ParticleKind::Lava, 1);
+            }
+            sim.mages[0].rune_buf.push_rune(Rune::Bolt, 16);
+            sim.mages[0].rune_buf.channel_cd = 0;
+            let a_lava = sensei_action_tier(&sim, 0, SenseiTier::T10Sovereign);
+            assert!(
+                matches!(
+                    a_lava.rune_act.saturating_sub(3),
+                    x if x == Rune::Aoe as u8 || x == Rune::Water as u8 || x == Rune::FrostSpike as u8 || x == Rune::Ice as u8
+                ),
+                "T10 must counter Lava puddle (got act={})",
+                a_lava.rune_act
+            );
+            sim.fields.clear_particles();
+
+            // 2c. Acid puddle -> Water / Cleanse
+            sim.mages[0].rune_buf.clear();
+            for k in 0..8 {
+                sim.fields.spawn_particle(mx + 40.0 + k as f32 * 2.0, my, 0.0, 0.0, 10.0, ParticleKind::Acid, 1);
+            }
+            sim.mages[0].rune_buf.push_rune(Rune::Bolt, 16);
+            sim.mages[0].rune_buf.channel_cd = 0;
+            let a_acid = sensei_action_tier(&sim, 0, SenseiTier::T10Sovereign);
+            assert!(
+                matches!(
+                    a_acid.rune_act.saturating_sub(3),
+                    x if x == Rune::Aoe as u8 || x == Rune::Water as u8
+                ),
+                "T10 must counter Acid puddle with Water (got act={})",
+                a_acid.rune_act
+            );
+            sim.fields.clear_particles();
+
+            // 2d. Water puddle -> Ice / FrostSpike / Fire / Wind / Cleanse
+            sim.mages[0].rune_buf.clear();
+            for k in 0..10 {
+                sim.fields.spawn_particle(mx + 40.0 + k as f32 * 2.0, my, 0.0, 0.0, 10.0, ParticleKind::Water, 1);
+            }
+            sim.mages[0].rune_buf.push_rune(Rune::Bolt, 16);
+            sim.mages[0].rune_buf.channel_cd = 0;
+            let a_water = sensei_action_tier(&sim, 0, SenseiTier::T10Sovereign);
+            assert!(
+                matches!(
+                    a_water.rune_act.saturating_sub(3),
+                    x if x == Rune::Aoe as u8 || x == Rune::Ice as u8 || x == Rune::FrostSpike as u8 || x == Rune::Fire as u8
+                ) || a_water.rune_act == 2, // switching to SelfCast->Wind
+                "T10 must counter Water puddle (got act={})",
+                a_water.rune_act
+            );
+            sim.fields.clear_particles();
+
+            // 2e. Enemy Zone turret -> Dispel
+            sim.mages[0].rune_buf.clear();
+            let zsp = compile_spell(&[Rune::Zone, Rune::Water]).unwrap();
+            sim.zones.push(crate::sim::SpellZone {
+                owner: 1, x: mx + 180.0, y: my, radius: 70.0, life: 5.0, max_life: 5.0,
+                tick_timer: 0.3, segment: zsp.segments[0].clone(), tail_segments: Vec::new(),
+                color: [0.3, 0.7, 1.0], cast_seq: 1, is_leyline: false, is_barrier: false,
+                barrier_hp: 0.0, barrier_max_hp: 0.0,
+            });
+            sim.mages[0].rune_buf.push_rune(Rune::Bolt, 16);
+            sim.mages[0].rune_buf.channel_cd = 0;
+            sim.mages[0].rune_buf.push_rune(Rune::Aoe, 16);
+            sim.mages[0].rune_buf.channel_cd = 0;
+            let a_zone = sensei_action_tier(&sim, 0, SenseiTier::T10Sovereign);
+            assert_eq!(
+                a_zone.rune_act,
+                (Rune::Dispel as u8) + 3,
+                "T10 must counter enemy Zone turret with Dispel"
+            );
+        }
+
+        // 3. Strict Monotonic Power Ladder: T10 >> T1 (>=85%), T10 > T5, T5 > T1
+        let run_series = |tier_a: SenseiTier, tier_b: SenseiTier, n_games: usize, seed_base: u64| -> usize {
+            let mut a_wins = 0usize;
+            for g in 0..n_games {
+                let mut sim = SimState::new(seed_base + g as u64, ArenaMode::Duel1v1, Biome::ALL[g % Biome::ALL.len()]);
+                sim.max_live_buffer_len = 16;
+                for tick in 0..1800 {
+                    if sim.round_over {
+                        break;
+                    }
+                    let i0 = if tick % 4 == 0 {
+                        sensei_action_tier(&sim, 0, tier_a).to_mage_input(sim.mages[0].x, sim.mages[0].y)
+                    } else {
+                        crate::sim::MageInput { aim_target_x: sim.mages[0].aim_x, aim_target_y: sim.mages[0].aim_y, ..Default::default() }
+                    };
+                    let i1 = if tick % 4 == 0 {
+                        sensei_action_tier(&sim, 1, tier_b).to_mage_input(sim.mages[1].x, sim.mages[1].y)
+                    } else {
+                        crate::sim::MageInput { aim_target_x: sim.mages[1].aim_x, aim_target_y: sim.mages[1].aim_y, ..Default::default() }
+                    };
+                    sim.step_with_inputs(&[i0, i1]);
+                }
+                let a_won = sim.winner_team == Some(0) || (sim.winner_team.is_none() && sim.mages[0].hp > sim.mages[1].hp);
+                if a_won {
+                    a_wins += 1;
+                }
+            }
+            a_wins
+        };
+
+        let t10_vs_t1 = run_series(SenseiTier::T10Sovereign, SenseiTier::T1Novice, 14, 38240);
+        let t10_vs_t5 = run_series(SenseiTier::T10Sovereign, SenseiTier::T5Elementalist, 14, 38260);
+        let t5_vs_t1 = run_series(SenseiTier::T5Elementalist, SenseiTier::T1Novice, 14, 38280);
+        assert!(
+            t10_vs_t1 >= 12,
+            "T10 Sovereign must beat T1 Novice >= 85% (won {t10_vs_t1}/14)"
+        );
+        assert!(
+            t10_vs_t5 >= 8,
+            "T10 Sovereign must beat T5 Elementalist (won {t10_vs_t5}/14)"
+        );
+        assert!(
+            t5_vs_t1 >= 10,
+            "T5 Elementalist must beat T1 Novice (won {t5_vs_t1}/14)"
         );
     }
 

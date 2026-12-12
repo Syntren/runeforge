@@ -383,7 +383,255 @@ impl FighterController {
     }
 }
 
+/// Tactical categories for the 84/84-rune `SENSEI_SPELLBOOK`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpellCategory {
+    FastPoke,
+    CounterWater,
+    CounterLava,
+    CounterAcid,
+    CounterChunk,
+    CounterTurret,
+    CounterDefense,
+    ArenaControl,
+    EfficientUlt,
+    OverchargeUlt,
+}
+
+/// Static combat spell entry in `SENSEI_SPELLBOOK` (100% honest live rune recipe).
+#[derive(Debug, Clone, Copy)]
+pub struct SenseiSpellEntry {
+    pub name: &'static str,
+    pub category: SpellCategory,
+    pub min_tier: u8,
+    pub requires_overcharge: bool,
+    pub runes: &'static [Rune],
+}
+
+/// Complete situational Sensei Spellbook covering ALL 84/84 runes (`Rune::ALL`, indices `0..83`),
+/// organized by tactical role, physical counters, arena control, mana-efficient 14–16 rune ults,
+/// and Overcharge 14–16 rune mythic ults.
+pub const SENSEI_SPELLBOOK: &[SenseiSpellEntry] = &[
+    // --- FastPoke (2–5 runes: relentless high-tempo pressure) ---
+    SenseiSpellEntry { name: "Fire Bolt", category: SpellCategory::FastPoke, min_tier: 1, requires_overcharge: false, runes: &[Rune::Bolt, Rune::Fire] },
+    SenseiSpellEntry { name: "Ice Bolt", category: SpellCategory::FastPoke, min_tier: 1, requires_overcharge: false, runes: &[Rune::Bolt, Rune::Ice] },
+    SenseiSpellEntry { name: "Fire Orb", category: SpellCategory::FastPoke, min_tier: 1, requires_overcharge: false, runes: &[Rune::Orb, Rune::Fire] },
+    SenseiSpellEntry { name: "Lightning Bolt", category: SpellCategory::FastPoke, min_tier: 1, requires_overcharge: false, runes: &[Rune::Bolt, Rune::Lightning] },
+    SenseiSpellEntry { name: "Swift Ice Bolt", category: SpellCategory::FastPoke, min_tier: 1, requires_overcharge: false, runes: &[Rune::Bolt, Rune::Accelerate, Rune::Ice] },
+    SenseiSpellEntry { name: "Storm Surge", category: SpellCategory::FastPoke, min_tier: 2, requires_overcharge: false, runes: &[Rune::Bolt, Rune::Water, Rune::Lightning] },
+    SenseiSpellEntry { name: "Napalm Bolt", category: SpellCategory::FastPoke, min_tier: 2, requires_overcharge: false, runes: &[Rune::Bolt, Rune::Oil, Rune::Fire] },
+    SenseiSpellEntry { name: "Frost Orb", category: SpellCategory::FastPoke, min_tier: 2, requires_overcharge: false, runes: &[Rune::Orb, Rune::Ice] },
+    SenseiSpellEntry { name: "Split Flame", category: SpellCategory::FastPoke, min_tier: 3, requires_overcharge: false, runes: &[Rune::Bolt, Rune::Split, Rune::Fire] },
+    SenseiSpellEntry { name: "Ricochet Ice", category: SpellCategory::FastPoke, min_tier: 3, requires_overcharge: false, runes: &[Rune::Bolt, Rune::Bounce, Rune::Ice] },
+    SenseiSpellEntry { name: "Piercing Arc", category: SpellCategory::FastPoke, min_tier: 3, requires_overcharge: false, runes: &[Rune::Bolt, Rune::Pierce, Rune::Lightning] },
+    SenseiSpellEntry { name: "Seeker Flame", category: SpellCategory::FastPoke, min_tier: 3, requires_overcharge: false, runes: &[Rune::Bolt, Rune::Homing, Rune::Fire] },
+    SenseiSpellEntry { name: "Hyper Bolt", category: SpellCategory::FastPoke, min_tier: 3, requires_overcharge: false, runes: &[Rune::Bolt, Rune::Accelerate, Rune::Lightning] },
+    SenseiSpellEntry { name: "Chain Storm", category: SpellCategory::FastPoke, min_tier: 3, requires_overcharge: false, runes: &[Rune::Bolt, Rune::Lightning, Rune::Chain, Rune::Ice] },
+    SenseiSpellEntry { name: "Heavy Boulder", category: SpellCategory::FastPoke, min_tier: 4, requires_overcharge: false, runes: &[Rune::Bolt, Rune::HeavyArc, Rune::Earth] },
+    SenseiSpellEntry { name: "Frost Spike", category: SpellCategory::FastPoke, min_tier: 4, requires_overcharge: false, runes: &[Rune::Bolt, Rune::FrostSpike] },
+    SenseiSpellEntry { name: "Corrosive Gale", category: SpellCategory::FastPoke, min_tier: 4, requires_overcharge: false, runes: &[Rune::Bolt, Rune::Acid, Rune::Wind] },
+    SenseiSpellEntry { name: "Arc Beam", category: SpellCategory::FastPoke, min_tier: 4, requires_overcharge: false, runes: &[Rune::Beam, Rune::Amplify, Rune::Lightning] },
+    SenseiSpellEntry { name: "Shock Touch", category: SpellCategory::FastPoke, min_tier: 4, requires_overcharge: false, runes: &[Rune::Touch, Rune::Amplify, Rune::Lightning] },
+    SenseiSpellEntry { name: "Frost Boomerang", category: SpellCategory::FastPoke, min_tier: 5, requires_overcharge: false, runes: &[Rune::Boomerang, Rune::Pierce, Rune::Ice] },
+    SenseiSpellEntry { name: "Arc Tether", category: SpellCategory::FastPoke, min_tier: 5, requires_overcharge: false, runes: &[Rune::Tether, Rune::Lightning] },
+    SenseiSpellEntry { name: "Blast Nova", category: SpellCategory::FastPoke, min_tier: 5, requires_overcharge: false, runes: &[Rune::Nova, Rune::Fire, Rune::ForcePush] },
+    SenseiSpellEntry { name: "Storm Orbit", category: SpellCategory::FastPoke, min_tier: 5, requires_overcharge: false, runes: &[Rune::Orbit, Rune::Ice, Rune::Lightning] },
+    SenseiSpellEntry { name: "Phase Rail", category: SpellCategory::FastPoke, min_tier: 5, requires_overcharge: false, runes: &[Rune::Bolt, Rune::Phase, Rune::Lightning] },
+    SenseiSpellEntry { name: "Cluster Flame", category: SpellCategory::FastPoke, min_tier: 5, requires_overcharge: false, runes: &[Rune::Bolt, Rune::Cluster, Rune::Fire] },
+    SenseiSpellEntry { name: "Proximity Acid", category: SpellCategory::FastPoke, min_tier: 5, requires_overcharge: false, runes: &[Rune::Bolt, Rune::Proximity, Rune::Acid] },
+    SenseiSpellEntry { name: "Seeker Siphon", category: SpellCategory::FastPoke, min_tier: 5, requires_overcharge: false, runes: &[Rune::Bolt, Rune::Homing, Rune::Siphon] },
+    SenseiSpellEntry { name: "Swift Mana Drain", category: SpellCategory::FastPoke, min_tier: 5, requires_overcharge: false, runes: &[Rune::Bolt, Rune::Accelerate, Rune::ManaDrain] },
+    SenseiSpellEntry { name: "Blood Lightning", category: SpellCategory::FastPoke, min_tier: 6, requires_overcharge: false, runes: &[Rune::Bolt, Rune::Sacrifice, Rune::Amplify, Rune::Lightning] },
+    SenseiSpellEntry { name: "Abyss Swap", category: SpellCategory::FastPoke, min_tier: 6, requires_overcharge: false, runes: &[Rune::Bolt, Rune::Swap] },
+    SenseiSpellEntry { name: "Astral Echo Flame", category: SpellCategory::FastPoke, min_tier: 8, requires_overcharge: false, runes: &[Rune::Bolt, Rune::AstralEcho, Rune::Fire] },
+
+    // --- CounterWater (freeze water to Ice, evaporate to Steam, cleanse Wet, blow away) ---
+    SenseiSpellEntry { name: "Flash Freeze Water", category: SpellCategory::CounterWater, min_tier: 3, requires_overcharge: false, runes: &[Rune::Bolt, Rune::Aoe, Rune::Ice] },
+    SenseiSpellEntry { name: "Glacial Spike Freeze", category: SpellCategory::CounterWater, min_tier: 4, requires_overcharge: false, runes: &[Rune::Bolt, Rune::FrostSpike] },
+    SenseiSpellEntry { name: "Steam Boil", category: SpellCategory::CounterWater, min_tier: 4, requires_overcharge: false, runes: &[Rune::Bolt, Rune::Aoe, Rune::Fire] },
+    SenseiSpellEntry { name: "Dry Cleanse", category: SpellCategory::CounterWater, min_tier: 4, requires_overcharge: false, runes: &[Rune::SelfCast, Rune::Cleanse] },
+    SenseiSpellEntry { name: "Gale Dispersal", category: SpellCategory::CounterWater, min_tier: 5, requires_overcharge: false, runes: &[Rune::SelfCast, Rune::Wind] },
+    SenseiSpellEntry { name: "Repel Wave", category: SpellCategory::CounterWater, min_tier: 5, requires_overcharge: false, runes: &[Rune::SelfCast, Rune::ForcePush] },
+
+    // --- CounterLava (solidify Lava -> Stone, push lava, warp/portal to high ground) ---
+    SenseiSpellEntry { name: "Quench Lava", category: SpellCategory::CounterLava, min_tier: 3, requires_overcharge: false, runes: &[Rune::Bolt, Rune::Aoe, Rune::Water] },
+    SenseiSpellEntry { name: "Cryo Quench", category: SpellCategory::CounterLava, min_tier: 4, requires_overcharge: false, runes: &[Rune::Bolt, Rune::Aoe, Rune::Ice] },
+    SenseiSpellEntry { name: "Stone Bridge Spike", category: SpellCategory::CounterLava, min_tier: 5, requires_overcharge: false, runes: &[Rune::Bolt, Rune::FrostSpike] },
+    SenseiSpellEntry { name: "High-Ground Warp", category: SpellCategory::CounterLava, min_tier: 4, requires_overcharge: false, runes: &[Rune::SelfCast, Rune::Warp] },
+    SenseiSpellEntry { name: "Escape Portal", category: SpellCategory::CounterLava, min_tier: 6, requires_overcharge: false, runes: &[Rune::SelfCast, Rune::Portal] },
+
+    // --- CounterAcid (neutralize with Water, Cleanse corrosion, Shield contact) ---
+    SenseiSpellEntry { name: "Dilute Acid", category: SpellCategory::CounterAcid, min_tier: 3, requires_overcharge: false, runes: &[Rune::Bolt, Rune::Aoe, Rune::Water] },
+    SenseiSpellEntry { name: "Wash Off Acid", category: SpellCategory::CounterAcid, min_tier: 4, requires_overcharge: false, runes: &[Rune::SelfCast, Rune::Water] },
+    SenseiSpellEntry { name: "Purge Acid", category: SpellCategory::CounterAcid, min_tier: 4, requires_overcharge: false, runes: &[Rune::SelfCast, Rune::Cleanse] },
+    SenseiSpellEntry { name: "Acid Ward", category: SpellCategory::CounterAcid, min_tier: 4, requires_overcharge: false, runes: &[Rune::SelfCast, Rune::Shield] },
+
+    // --- CounterChunk (deflect flying TerrainChunk back with owner switch, or shatter/devour mid-air) ---
+    SenseiSpellEntry { name: "Force Deflect Chunk", category: SpellCategory::CounterChunk, min_tier: 4, requires_overcharge: false, runes: &[Rune::SelfCast, Rune::ForcePush] },
+    SenseiSpellEntry { name: "Mirror Reflect Chunk", category: SpellCategory::CounterChunk, min_tier: 4, requires_overcharge: false, runes: &[Rune::SelfCast, Rune::Reflect] },
+    SenseiSpellEntry { name: "Repulse Bolt", category: SpellCategory::CounterChunk, min_tier: 4, requires_overcharge: false, runes: &[Rune::Bolt, Rune::ForcePush] },
+    SenseiSpellEntry { name: "Gale Deflect", category: SpellCategory::CounterChunk, min_tier: 4, requires_overcharge: false, runes: &[Rune::Bolt, Rune::Wind] },
+    SenseiSpellEntry { name: "Mid-Air Shatter", category: SpellCategory::CounterChunk, min_tier: 5, requires_overcharge: false, runes: &[Rune::Bolt, Rune::Shatter] },
+    SenseiSpellEntry { name: "Chunk Pulverize", category: SpellCategory::CounterChunk, min_tier: 6, requires_overcharge: false, runes: &[Rune::SelfCast, Rune::Pulverize] },
+    SenseiSpellEntry { name: "Chunk Devour", category: SpellCategory::CounterChunk, min_tier: 7, requires_overcharge: false, runes: &[Rune::SelfCast, Rune::Devour] },
+    SenseiSpellEntry { name: "Chunk WorldSlash", category: SpellCategory::CounterChunk, min_tier: 8, requires_overcharge: false, runes: &[Rune::SelfCast, Rune::WorldSlash] },
+
+    // --- CounterTurret (Dispel enemy Zone/RuneTrap/Obelisk/Golem or demolish with Quake/Meteor/WorldSlash/BlackHole) ---
+    SenseiSpellEntry { name: "Ranged Dispel", category: SpellCategory::CounterTurret, min_tier: 4, requires_overcharge: false, runes: &[Rune::Bolt, Rune::Aoe, Rune::Dispel] },
+    SenseiSpellEntry { name: "Close Dispel", category: SpellCategory::CounterTurret, min_tier: 4, requires_overcharge: false, runes: &[Rune::SelfCast, Rune::Dispel] },
+    SenseiSpellEntry { name: "Turret Quake", category: SpellCategory::CounterTurret, min_tier: 5, requires_overcharge: false, runes: &[Rune::Bolt, Rune::Aoe, Rune::Quake] },
+    SenseiSpellEntry { name: "Turret Meteor", category: SpellCategory::CounterTurret, min_tier: 5, requires_overcharge: false, runes: &[Rune::Meteor, Rune::Aoe, Rune::Fire] },
+    SenseiSpellEntry { name: "Turret WorldSlash", category: SpellCategory::CounterTurret, min_tier: 8, requires_overcharge: false, runes: &[Rune::SelfCast, Rune::WorldSlash] },
+    SenseiSpellEntry { name: "Turret BlackHole", category: SpellCategory::CounterTurret, min_tier: 8, requires_overcharge: false, runes: &[Rune::Zone, Rune::BlackHole] },
+
+    // --- CounterDefense (sustain, beam clash, shield break, jinx, overcharge prep) ---
+    SenseiSpellEntry { name: "Quick Heal", category: SpellCategory::CounterDefense, min_tier: 2, requires_overcharge: false, runes: &[Rune::SelfCast, Rune::Heal] },
+    SenseiSpellEntry { name: "Extended Heal", category: SpellCategory::CounterDefense, min_tier: 4, requires_overcharge: false, runes: &[Rune::SelfCast, Rune::Heal, Rune::Duration] },
+    SenseiSpellEntry { name: "Arcane Shield", category: SpellCategory::CounterDefense, min_tier: 2, requires_overcharge: false, runes: &[Rune::SelfCast, Rune::Shield] },
+    SenseiSpellEntry { name: "Spell Reflect", category: SpellCategory::CounterDefense, min_tier: 4, requires_overcharge: false, runes: &[Rune::SelfCast, Rune::Reflect] },
+    SenseiSpellEntry { name: "Spell Redirect", category: SpellCategory::CounterDefense, min_tier: 5, requires_overcharge: false, runes: &[Rune::SelfCast, Rune::Redirect] },
+    SenseiSpellEntry { name: "Illusion Decoy", category: SpellCategory::CounterDefense, min_tier: 5, requires_overcharge: false, runes: &[Rune::SelfCast, Rune::Decoy] },
+    SenseiSpellEntry { name: "Recall Anchor", category: SpellCategory::CounterDefense, min_tier: 6, requires_overcharge: false, runes: &[Rune::SelfCast, Rune::Anchor] },
+    SenseiSpellEntry { name: "Swift Jinx", category: SpellCategory::CounterDefense, min_tier: 6, requires_overcharge: false, runes: &[Rune::Bolt, Rune::Accelerate, Rune::Jinx] },
+    SenseiSpellEntry { name: "Time Stasis", category: SpellCategory::CounterDefense, min_tier: 7, requires_overcharge: false, runes: &[Rune::SelfCast, Rune::Stasis] },
+    SenseiSpellEntry { name: "Time Rewind", category: SpellCategory::CounterDefense, min_tier: 7, requires_overcharge: false, runes: &[Rune::SelfCast, Rune::Rewind] },
+    SenseiSpellEntry { name: "Spirit Phase", category: SpellCategory::CounterDefense, min_tier: 7, requires_overcharge: false, runes: &[Rune::SelfCast, Rune::SpiritWalk] },
+    SenseiSpellEntry { name: "Arcane Devour", category: SpellCategory::CounterDefense, min_tier: 7, requires_overcharge: false, runes: &[Rune::SelfCast, Rune::Devour] },
+    SenseiSpellEntry { name: "Overcharge Font", category: SpellCategory::CounterDefense, min_tier: 7, requires_overcharge: false, runes: &[Rune::SelfCast, Rune::Amplify, Rune::ManaFont] },
+    SenseiSpellEntry { name: "Chrono Haste", category: SpellCategory::CounterDefense, min_tier: 8, requires_overcharge: false, runes: &[Rune::SelfCast, Rune::ChronoHaste] },
+    SenseiSpellEntry { name: "Shield-Break Punish", category: SpellCategory::CounterDefense, min_tier: 9, requires_overcharge: false, runes: &[Rune::Bolt, Rune::Acid, Rune::OnShieldBreak, Rune::Amplify, Rune::Lightning] },
+
+    // --- ArenaControl (zones, traps, constructs, manipulators, mythic battlefield control) ---
+    SenseiSpellEntry { name: "Shatter Zone", category: SpellCategory::ArenaControl, min_tier: 4, requires_overcharge: false, runes: &[Rune::Zone, Rune::Duration, Rune::Fire, Rune::Shatter] },
+    SenseiSpellEntry { name: "Shock Trap", category: SpellCategory::ArenaControl, min_tier: 5, requires_overcharge: false, runes: &[Rune::RuneTrap, Rune::Proximity, Rune::Lightning, Rune::ForcePush] },
+    SenseiSpellEntry { name: "Sticky Time-Bomb", category: SpellCategory::ArenaControl, min_tier: 5, requires_overcharge: false, runes: &[Rune::Bolt, Rune::Sticky, Rune::Fire, Rune::Delay, Rune::Shatter] },
+    SenseiSpellEntry { name: "Pulse Storm Zone", category: SpellCategory::ArenaControl, min_tier: 5, requires_overcharge: false, runes: &[Rune::Zone, Rune::Fire, Rune::Pulse, Rune::Lightning] },
+    SenseiSpellEntry { name: "Gravity Acid Pit", category: SpellCategory::ArenaControl, min_tier: 5, requires_overcharge: false, runes: &[Rune::Zone, Rune::GravityWell, Rune::Acid] },
+    SenseiSpellEntry { name: "Smoke Oil Screen", category: SpellCategory::ArenaControl, min_tier: 5, requires_overcharge: false, runes: &[Rune::Zone, Rune::Smoke, Rune::Oil] },
+    SenseiSpellEntry { name: "Arc Prism", category: SpellCategory::ArenaControl, min_tier: 5, requires_overcharge: false, runes: &[Rune::Prism, Rune::Lightning] },
+    SenseiSpellEntry { name: "Magnet Arc", category: SpellCategory::ArenaControl, min_tier: 5, requires_overcharge: false, runes: &[Rune::Bolt, Rune::Magnet, Rune::Lightning] },
+    SenseiSpellEntry { name: "Alchemical Hurl", category: SpellCategory::ArenaControl, min_tier: 5, requires_overcharge: false, runes: &[Rune::SelfCast, Rune::Gather, Rune::Transmute, Rune::Hurl] },
+    SenseiSpellEntry { name: "Telekinetic Hurl", category: SpellCategory::ArenaControl, min_tier: 5, requires_overcharge: false, runes: &[Rune::SelfCast, Rune::Gather, Rune::Hurl] },
+    SenseiSpellEntry { name: "Anti-Grav Lift", category: SpellCategory::ArenaControl, min_tier: 5, requires_overcharge: false, runes: &[Rune::SelfCast, Rune::Levitator] },
+    SenseiSpellEntry { name: "Matter Multiply", category: SpellCategory::ArenaControl, min_tier: 5, requires_overcharge: false, runes: &[Rune::SelfCast, Rune::Multiply] },
+    SenseiSpellEntry { name: "Frost-Storm Obelisk", category: SpellCategory::ArenaControl, min_tier: 8, requires_overcharge: false, runes: &[Rune::Obelisk, Rune::Lightning, Rune::Ice] },
+    SenseiSpellEntry { name: "Stone Golem", category: SpellCategory::ArenaControl, min_tier: 8, requires_overcharge: false, runes: &[Rune::SelfCast, Rune::Golem] },
+    SenseiSpellEntry { name: "Storm Domain", category: SpellCategory::ArenaControl, min_tier: 8, requires_overcharge: false, runes: &[Rune::SelfCast, Rune::Domain, Rune::Lightning] },
+    SenseiSpellEntry { name: "Fire Maelstrom", category: SpellCategory::ArenaControl, min_tier: 8, requires_overcharge: false, runes: &[Rune::Zone, Rune::Fire, Rune::Maelstrom] },
+    SenseiSpellEntry { name: "Fortress Architect", category: SpellCategory::ArenaControl, min_tier: 8, requires_overcharge: false, runes: &[Rune::SelfCast, Rune::Architect] },
+    SenseiSpellEntry { name: "Fluid Solidify", category: SpellCategory::ArenaControl, min_tier: 8, requires_overcharge: false, runes: &[Rune::SelfCast, Rune::Solidify] },
+    SenseiSpellEntry { name: "Spell Mimic", category: SpellCategory::ArenaControl, min_tier: 8, requires_overcharge: false, runes: &[Rune::SelfCast, Rune::Mimic] },
+
+    // --- EfficientUlt (14–16 runes, compiled_cost <= 94 MP, castable WITHOUT Overcharge!) ---
+    SenseiSpellEntry {
+        name: "16R Elemental Tempest (No-Sac)",
+        category: SpellCategory::EfficientUlt,
+        min_tier: 7,
+        requires_overcharge: false,
+        runes: &[
+            Rune::Bolt, Rune::HeavyArc, Rune::Wind,
+            Rune::OnHit, Rune::Bounce, Rune::Water,
+            Rune::Delay, Rune::Sticky, Rune::Oil, Rune::Fire,
+            Rune::OnExpire, Rune::Ice,
+            Rune::Chain, Rune::Proximity, Rune::Acid, Rune::ForcePush,
+        ],
+    },
+    SenseiSpellEntry {
+        name: "14R Frost-Storm Cascade (No-Sac)",
+        category: SpellCategory::EfficientUlt,
+        min_tier: 7,
+        requires_overcharge: false,
+        runes: &[
+            Rune::Bolt, Rune::Accelerate, Rune::Fire,
+            Rune::OnHit, Rune::Bounce, Rune::Ice,
+            Rune::Delay, Rune::Wind,
+            Rune::OnExpire, Rune::Water,
+            Rune::Chain, Rune::HeavyArc, Rune::Oil, Rune::Lightning,
+        ],
+    },
+    SenseiSpellEntry {
+        name: "16R Glacial Lightning Barrage",
+        category: SpellCategory::EfficientUlt,
+        min_tier: 8,
+        requires_overcharge: false,
+        runes: &[
+            Rune::Bolt, Rune::Sacrifice, Rune::Accelerate, Rune::Fire,
+            Rune::OnHit, Rune::Sacrifice, Rune::Aoe, Rune::Ice,
+            Rune::Delay, Rune::Wind,
+            Rune::OnExpire, Rune::FrostSpike,
+            Rune::Chain, Rune::Bounce, Rune::Water, Rune::Lightning,
+        ],
+    },
+    SenseiSpellEntry {
+        name: "16R Tectonic Shatter Barrage",
+        category: SpellCategory::EfficientUlt,
+        min_tier: 8,
+        requires_overcharge: false,
+        runes: &[
+            Rune::Bolt, Rune::Sacrifice, Rune::Pierce, Rune::Oil,
+            Rune::OnHit, Rune::Sacrifice, Rune::HeavyArc, Rune::Fire,
+            Rune::Delay, Rune::ForcePush,
+            Rune::OnExpire, Rune::Acid,
+            Rune::OnHit, Rune::Bounce, Rune::Earth, Rune::Shatter,
+        ],
+    },
+    SenseiSpellEntry {
+        name: "15R Dimensional WorldSlash Cascade",
+        category: SpellCategory::EfficientUlt,
+        min_tier: 9,
+        requires_overcharge: false,
+        runes: &[
+            Rune::Bolt, Rune::Sacrifice, Rune::Homing, Rune::Water,
+            Rune::OnHit, Rune::Sacrifice, Rune::Aoe, Rune::Lightning,
+            Rune::Delay, Rune::Wind,
+            Rune::OnExpire, Rune::Ice,
+            Rune::OnHit, Rune::WorldSlash, Rune::ForcePush,
+        ],
+    },
+
+    // --- OverchargeUlt (15–16 runes, 120–140 MP, cast right after Overcharge ManaFont!) ---
+    SenseiSpellEntry {
+        name: "16R Sovereign Cataclysm",
+        category: SpellCategory::OverchargeUlt,
+        min_tier: 8,
+        requires_overcharge: true,
+        runes: &[
+            Rune::Bolt, Rune::Accelerate, Rune::AstralEcho, Rune::Fire,
+            Rune::OnHit, Rune::Aoe, Rune::Lightning,
+            Rune::Chain, Rune::Ice, Rune::Wind,
+            Rune::OnExpire, Rune::Zone, Rune::BlackHole,
+            Rune::Delay, Rune::WorldSlash, Rune::ForcePush,
+        ],
+    },
+    SenseiSpellEntry {
+        name: "16R Astral Maelstrom Sovereign",
+        category: SpellCategory::OverchargeUlt,
+        min_tier: 9,
+        requires_overcharge: true,
+        runes: &[
+            Rune::Bolt, Rune::Accelerate, Rune::Fire,
+            Rune::OnHit, Rune::Split, Rune::Lightning,
+            Rune::OnExpire, Rune::Zone, Rune::Maelstrom,
+            Rune::Delay, Rune::FrostSpike, Rune::Ice,
+            Rune::OnHit, Rune::Cluster, Rune::Shatter, Rune::Quake,
+        ],
+    },
+    SenseiSpellEntry {
+        name: "15R Gravity Annihilation",
+        category: SpellCategory::OverchargeUlt,
+        min_tier: 9,
+        requires_overcharge: true,
+        runes: &[
+            Rune::Bolt, Rune::Homing, Rune::Pierce, Rune::Water,
+            Rune::OnHit, Rune::Bounce, Rune::Lightning,
+            Rune::OnExpire, Rune::GravityWell, Rune::Acid,
+            Rune::Delay, Rune::Aoe, Rune::Bounce, Rune::Shatter, Rune::ForcePush,
+        ],
+    },
+];
+
 /// Mask-aware recipe stepper checking `compute_live_action_mask` (cooldowns, Sacrifice HP cap, Jinx, POP).
+/// Never hits `CLEAR` mid-weave unless `urgent_switch` is true and casting is impossible!
 #[inline]
 fn step_live_recipe_masked(
     buf: &crate::runes::LiveRuneBuffer,
@@ -397,17 +645,76 @@ fn step_live_recipe_masked(
             return if mask[1] { 1 } else { 0 };
         }
         let act = (recipe[cur.len()] as usize) + 3;
-        return if mask[act] { act as u8 } else { 0 };
+        if mask[act] {
+            return act as u8;
+        }
+        // Waiting on 2-tick channel_cd while weaving -> Idle (0) rather than aborting!
+        if buf.channel_cd > 0 {
+            return 0;
+        }
+        // Next rune is genuinely blocked (CD or mana cap): cast valid prefix if possible!
+        return if mask[1] { 1 } else if mask[crate::runes::RUNE_ACTION_POP as usize] { crate::runes::RUNE_ACTION_POP } else { 0 };
     }
     if urgent_switch && mask[2] {
         2
     } else if mask[1] {
         1
+    } else if mask[crate::runes::RUNE_ACTION_POP as usize] && cur.len() >= 2 {
+        crate::runes::RUNE_ACTION_POP
     } else if mask[2] {
         2
     } else {
         0
     }
+}
+
+/// Find a committed spell in `SENSEI_SPELLBOOK` whose prefix matches the current non-empty buffer
+/// so higher-tier Senseis finish weaving multi-rune combos & 14–16 rune ults without self-interruption!
+#[inline]
+fn find_committed_spell(
+    cur: &[Rune],
+    tier_u8: u8,
+    tier_max_len: usize,
+    has_overcharge: bool,
+    mask: &[bool; crate::runes::RUNE_ACTION_COUNT],
+    channel_cd: u8,
+) -> Option<&'static [Rune]> {
+    if cur.is_empty() {
+        return None;
+    }
+    // Prefer continuing an active 14–16 rune Ult (prefer OverchargeUlt & longest 16-rune match first!)
+    if tier_u8 >= 7 && cur.len() >= 2 {
+        let mut best: Option<(&'static [Rune], usize)> = None;
+        for entry in SENSEI_SPELLBOOK {
+            if !matches!(entry.category, SpellCategory::EfficientUlt | SpellCategory::OverchargeUlt) {
+                continue;
+            }
+            if entry.min_tier > tier_u8 || entry.runes.len() > tier_max_len {
+                continue;
+            }
+            if entry.requires_overcharge && !has_overcharge {
+                continue;
+            }
+            if cur.len() <= entry.runes.len() && cur.iter().zip(entry.runes.iter()).all(|(a, b)| a == b) {
+                let ok = if cur.len() == entry.runes.len() {
+                    true
+                } else {
+                    let next_act = (entry.runes[cur.len()] as usize) + 3;
+                    mask[next_act] || channel_cd > 0
+                };
+                if ok {
+                    let score = entry.runes.len() + if entry.requires_overcharge { 20 } else { 0 };
+                    if best.map_or(true, |(_, bs)| score > bs) {
+                        best = Some((entry.runes, score));
+                    }
+                }
+            }
+        }
+        if let Some((runes, _)) = best {
+            return Some(runes);
+        }
+    }
+    None
 }
 
 /// Point-to-segment squared distance helper for ActiveBeam telegraph & ray dodge.
@@ -429,8 +736,10 @@ fn dist_sq_point_to_seg(px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32) ->
     (dx * dx + dy * dy, dx, dy)
 }
 
-/// 10-Tier Sighted Dynamic Sensei (`T1 Novice` -> `T10 Sovereign`):
-/// 100% honest (only standard move/jump/aim + 88 live rune actions, strictly validated against `compute_live_action_mask`).
+/// 10-Tier Sighted Dynamic Sensei (`T1 Novice` -> `T10 Sovereign`, v3.8.2):
+/// 100% honest (only standard move/jump/aim + 88 live rune actions, strictly validated against `compute_live_action_mask`),
+/// with physical counters (Water/Lava/Acid/TerrainChunk/Zone), commit-window anti-thrash, monotonic `T1 < ... < T10`
+/// difficulty curve, and real 14–16 rune Efficient + Overcharge Ults on `T7–T10`.
 pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> SingleHandAction {
     let Some(me) = sim.mages.get(mage_id) else {
         return SingleHandAction::default();
@@ -494,28 +803,31 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
         (WORLD_W * 0.5, 800.0, 0.0, 0.0, false, false, false, false, false, false, 0, false)
     };
 
-    // Tier-scaled aim precision & velocity lead prediction
+    // Tier-scaled aim precision & velocity lead prediction (strictly monotonic T1..T10)
     let (mut tx, mut ty) = (raw_tx, raw_ty);
     if t == 1 {
-        let wob = ((sim.tick as f32) * 0.17 + (mage_id as f32) * 1.9).sin() * 54.0;
-        let wob_y = ((sim.tick as f32) * 0.13 + (mage_id as f32) * 2.7).cos() * 42.0;
+        let wob = ((sim.tick as f32) * 0.17 + (mage_id as f32) * 1.9).sin() * 115.0;
+        let wob_y = ((sim.tick as f32) * 0.13 + (mage_id as f32) * 2.7).cos() * 85.0;
         tx += wob;
         ty += wob_y;
     } else if t == 2 {
-        let wob = ((sim.tick as f32) * 0.19 + (mage_id as f32) * 1.3).sin() * 20.0;
-        let wob_y = ((sim.tick as f32) * 0.15 + (mage_id as f32) * 2.1).cos() * 14.0;
+        let wob = ((sim.tick as f32) * 0.19 + (mage_id as f32) * 1.3).sin() * 42.0;
+        let wob_y = ((sim.tick as f32) * 0.15 + (mage_id as f32) * 2.1).cos() * 28.0;
         tx += wob;
         ty += wob_y;
     } else if t == 3 {
-        let wob = ((sim.tick as f32) * 0.21 + (mage_id as f32) * 1.1).sin() * 9.0;
+        let wob = ((sim.tick as f32) * 0.21 + (mage_id as f32) * 1.1).sin() * 14.0;
         tx += wob;
-    } else if t >= 4 {
+    } else {
         let dist_raw = ((tx - me.x).powi(2) + (ty - me.y).powi(2)).sqrt();
         let lead_scale = match t {
-            4 => 0.35,
-            5..=6 => 0.58,
-            7..=8 => 0.80,
-            _ => 1.0, // T9 & T10 exact velocity lead prediction
+            4 => 0.45,
+            5 => 0.62,
+            6 => 0.78,
+            7 => 0.86,
+            8 => 0.92,
+            9 => 0.98,
+            _ => 1.0, // T10 exact velocity lead prediction
         };
         let lead_t = ((dist_raw / 760.0) * lead_scale).clamp(0.03, 0.46);
         tx = (tx + tvx * lead_t).clamp(40.0, WORLD_W - 40.0);
@@ -528,7 +840,7 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
     let has_los = sim.terrain.has_line_of_sight(me.x, me.y, raw_tx, raw_ty)
         && !crate::rl::spatial::is_smoke_occluded(&sim.fields, me.x, me.y, raw_tx, raw_ty);
 
-    // 2. Terrain, Abyss & Biome Sensors (identical to v47 abyss_left / abyss_right)
+    // 2. Terrain, Abyss & Biome Sensors
     let abyss_here = sim.terrain.has_abyss_below(me.x, me.y);
     let abyss_left = sim.terrain.has_abyss_below(me.x - 42.0, me.y);
     let abyss_right = sim.terrain.has_abyss_below(me.x + 42.0, me.y);
@@ -539,13 +851,94 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
     let enemy_abyss_right = sim.terrain.has_abyss_below(raw_tx + 52.0, raw_ty);
     let enemy_near_abyss = enemy_abyss_left || enemy_abyss_right || sim.terrain.has_abyss_below(raw_tx, raw_ty);
 
-    // 3. Threat Scanning: Projectiles, ActiveBeams, BlackHoles, Maelstroms, Zones, Fields
+    // 3. Threat Scanning: Fluids (Water/Lava/Acid), Turrets (Zone/RuneTrap/Obelisk/Golem), Chunks, Projectiles, Beams, Vortexes
     let (fx, fy) = crate::sim::ElementalFields::field_coords(me.x, me.y);
     let fidx = fy * crate::sim::FIELD_W + fx;
-    let in_lava_acid = sim.fields.acid_density[fidx] > 0 || sim.fields.lava_density[fidx] > 0;
+    let in_lava = sim.fields.lava_density[fidx] > 0;
+    let in_acid = sim.fields.acid_density[fidx] > 0;
+    let in_water = sim.fields.water_density[fidx] >= 2;
+    let in_lava_acid = in_lava || in_acid;
+
+    let mut near_water_pos: Option<(f32, f32)> = None;
+    let mut near_lava_pos: Option<(f32, f32)> = None;
+    let mut near_acid_pos: Option<(f32, f32)> = None;
+    let mut near_water = 0usize;
+    let mut enemy_near_water = 0usize;
+    let mut enemy_near_lava = 0usize;
+    let mut enemy_near_acid = 0usize;
+    let mut near_matter = 0usize;
+    if t >= 3 {
+        let pcnt = sim.fields.particle_count();
+        let step = if pcnt > 180 { 2 } else { 1 };
+        let mut i = 0;
+        let mut best_wd2 = 135.0_f32 * 135.0;
+        let mut best_ld2 = 155.0_f32 * 155.0;
+        let mut best_ad2 = 145.0_f32 * 145.0;
+        while i < pcnt {
+            let px = sim.fields.px[i];
+            let py = sim.fields.py[i];
+            let d2 = (px - me.x).powi(2) + (py - me.y).powi(2);
+            if d2 < 210.0 * 210.0 {
+                near_matter += step;
+                let owner = sim.fields.powner[i];
+                let is_enemy_fluid = owner >= 0 && owner != mage_id as i8;
+                match sim.fields.pkind[i] {
+                    crate::sim::ParticleKind::Water => {
+                        if owner != mage_id as i8 {
+                            near_water += step;
+                        }
+                        if is_enemy_fluid {
+                            enemy_near_water += step;
+                            if d2 < best_wd2 {
+                                best_wd2 = d2;
+                                near_water_pos = Some((px, py));
+                            }
+                        }
+                    }
+                    crate::sim::ParticleKind::Lava => {
+                        if is_enemy_fluid {
+                            enemy_near_lava += step;
+                            if d2 < best_ld2 {
+                                best_ld2 = d2;
+                                near_lava_pos = Some((px, py));
+                            }
+                        } else if in_lava && d2 < best_ld2 {
+                            best_ld2 = d2;
+                            near_lava_pos = Some((px, py));
+                        }
+                    }
+                    crate::sim::ParticleKind::Acid => {
+                        if is_enemy_fluid {
+                            enemy_near_acid += step;
+                            if d2 < best_ad2 {
+                                best_ad2 = d2;
+                                near_acid_pos = Some((px, py));
+                            }
+                        } else if in_acid && d2 < best_ad2 {
+                            best_ad2 = d2;
+                            near_acid_pos = Some((px, py));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            i += step;
+        }
+    }
+
+    // Enemy-spawned fluids always trigger immediate counter; neutral biome fluids only trigger when actually standing in them (throttled),
+    // and never waste mana cleansing/fighting endless biome water in SunkenFloodedTemple unless the enemy is flooding water.
+    let is_water_biome = sim.biome == Biome::SunkenFloodedTemple;
+    let water_threat = enemy_near_water >= 4
+        || (me.statuses.wet > 0.0 && me.statuses.cleanse_cd <= 0.0 && !is_water_biome)
+        || (in_water && !is_water_biome && (sim.tick / 45) % 4 == 0 && near_water_pos.is_some());
+    let lava_threat = enemy_near_lava >= 3 || (in_lava && (sim.tick / 30) % 2 == 0);
+    let acid_threat = enemy_near_acid >= 3 || me.statuses.corroded > 0.0 || (in_acid && (sim.tick / 30) % 2 == 0);
+
+    // Scan enemy Zones, RuneTraps, Obelisks, Golems & Domains with exact target position!
     let mut in_enemy_zone = false;
     let mut zone_escape_dx = 0.0_f32;
-    let mut enemy_barrier_or_domain = false;
+    let mut enemy_turret_pos: Option<(f32, f32, f32)> = None; // (x, y, d2)
     for z in &sim.zones {
         if z.owner == mage_id {
             continue;
@@ -553,21 +946,36 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
         let zx = me.x - z.x;
         let zy = me.y - z.y;
         let zd2 = zx * zx + zy * zy;
-        if (z.is_barrier || z.is_leyline) && zd2 < 460.0 * 460.0 {
-            enemy_barrier_or_domain = true;
-        } else if !z.is_barrier && !z.is_leyline && zd2 < (z.radius + 28.0).powi(2) {
+        if !z.is_barrier && !z.is_leyline && zd2 < (z.radius + 28.0).powi(2) {
             in_enemy_zone = true;
             zone_escape_dx += if zx.abs() > 1.0 { zx.signum() } else { (WORLD_W * 0.5 - me.x).signum() };
         }
+        if zd2 < 460.0 * 460.0 {
+            if enemy_turret_pos.map_or(true, |(_, _, bd2)| zd2 < bd2) {
+                enemy_turret_pos = Some((z.x, z.y, zd2));
+            }
+        }
+    }
+    for ob in &sim.obelisks {
+        if ob.owner != mage_id && ob.hp > 0.0 {
+            let d2 = (ob.x - me.x).powi(2) + (ob.y - me.y).powi(2);
+            if d2 < 540.0 * 540.0 && enemy_turret_pos.map_or(true, |(_, _, bd2)| d2 < bd2) {
+                enemy_turret_pos = Some((ob.x, ob.y, d2));
+            }
+        }
+    }
+    for g in &sim.golems {
+        if g.owner != mage_id && g.hp > 0.0 {
+            let d2 = (g.x - me.x).powi(2) + (g.y - me.y).powi(2);
+            if d2 < 440.0 * 440.0 && enemy_turret_pos.map_or(true, |(_, _, bd2)| d2 < bd2) {
+                enemy_turret_pos = Some((g.x, g.y, d2));
+            }
+        }
     }
     let enemy_has_domain = sim.domains.iter().any(|d| d.owner != mage_id);
-    let enemy_has_obelisk = sim.obelisks.iter().any(|o| o.owner != mage_id && o.hp > 0.0);
-    let enemy_has_golem = sim.golems.iter().any(|g| g.owner != mage_id && g.hp > 0.0);
-    let enemy_has_construct_or_buff = enemy_shield_active || enemy_barrier_or_domain || enemy_has_domain || enemy_has_obelisk || enemy_has_golem;
-
     let in_hazard = t >= 2 && (in_lava_acid || (t >= 3 && in_enemy_zone));
 
-    // Scan hostile projectiles (distinguish urgent, heavy, and dodge perpendicular vector)
+    // Scan hostile projectiles & RuneTraps
     let mut incoming_proj = false;
     let mut urgent_proj = false;
     let mut heavy_proj = false;
@@ -581,6 +989,11 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
         let to_x = me.x - p.x;
         let to_y = me.y - p.y;
         let d2 = to_x * to_x + to_y * to_y;
+        if p.kind == crate::sim::ProjectileKind::RuneTrap && d2 < 380.0 * 380.0 {
+            if enemy_turret_pos.map_or(true, |(_, _, bd2)| d2 < bd2) {
+                enemy_turret_pos = Some((p.x, p.y, d2));
+            }
+        }
         if d2 >= 320.0 * 320.0 || d2 <= 1.0 {
             continue;
         }
@@ -592,7 +1005,7 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
         if align > 0.42 {
             incoming_proj = true;
             let is_heavy = p.radius >= 11.0 || p.mass >= 2.0 || matches!(p.segment.delivery, Some(Rune::Meteor | Rune::Orb)) || p.segment.effects.contains(&Rune::WorldSlash);
-            if is_heavy && d2 < 290.0 * 290.0 {
+            if is_heavy && d2 < 165.0 * 165.0 && align > 0.55 {
                 heavy_proj = true;
             }
             if d2 < 175.0 * 175.0 && align > 0.55 {
@@ -600,7 +1013,6 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
             }
             if d2 < closest_threat_d2 {
                 closest_threat_d2 = d2;
-                // Perpendicular away from projectile line
                 let cross = p.vx * to_y - p.vy * to_x;
                 let sgn = if cross >= 0.0 { 1.0 } else { -1.0 };
                 dodge_perp_x = (-p.vy / spd) * sgn;
@@ -609,25 +1021,30 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
         }
     }
 
+    // Scan flying enemy TerrainChunks with exact position for ForcePush/Reflect/Wind/Shatter/Pulverize/Devour counter!
     let mut incoming_chunk = false;
     let mut urgent_chunk = false;
+    let mut incoming_chunk_pos: Option<(f32, f32, f32)> = None;
     for b in &sim.boulders {
-        if b.owner == mage_id && b.vy <= 110.0 {
+        if b.owner == mage_id {
             continue;
         }
         let to_x = me.x - b.x;
         let to_y = me.y - b.y;
         let d2 = to_x * to_x + to_y * to_y;
-        if d2 >= 230.0 * 230.0 || d2 <= 1.0 {
+        if d2 >= 260.0 * 260.0 || d2 <= 1.0 {
             continue;
         }
         let spd = (b.vx * b.vx + b.vy * b.vy).sqrt();
-        if spd > 125.0 {
+        if spd > 100.0 {
             let align = (to_x * b.vx + to_y * b.vy) / (d2.sqrt() * spd);
-            if align > 0.45 {
+            if align > 0.35 || d2 < 130.0 * 130.0 {
                 incoming_chunk = true;
-                if d2 < 165.0 * 165.0 {
+                if d2 < 175.0 * 175.0 {
                     urgent_chunk = true;
+                }
+                if incoming_chunk_pos.map_or(true, |(_, _, bd2)| d2 < bd2) {
+                    incoming_chunk_pos = Some((b.x, b.y, d2));
                 }
             }
         }
@@ -676,23 +1093,22 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
         }
     }
 
-    let threatened = incoming_proj || incoming_chunk || beam_telegraphed || in_vortex;
+    let threatened = incoming_proj || incoming_chunk || active_beam_threat || in_vortex;
+    let lethal_threat = ((urgent_proj || active_beam_threat) && (me.hp / me.max_hp() < 0.30)) || (urgent_chunk && incoming_chunk_pos.map_or(false, |(_, _, d2)| d2 < 145.0 * 145.0));
 
     // 4. Advanced Movement, 7-Map Navigation, Anti-Stuck & Tiered Active Dodging
     let mut move_dir = 1u8;
     let mut jump = 0u8;
 
-    // Desired tactical combat range
-    let opt_min = if t >= 7 && me.hp < me.max_hp() * 0.42 { 310.0 } else { 195.0 };
-    let opt_max = if t >= 6 { 430.0 } else { 470.0 };
+    let opt_min = if t >= 7 && me.hp < me.max_hp() * 0.38 { 290.0 } else { 185.0 };
+    let opt_max = if t >= 6 { 400.0 } else { 460.0 };
 
-    // Base horizontal positioning
-    if me.x < 280.0 {
+    if me.x < 260.0 {
         move_dir = 2;
-    } else if me.x > WORLD_W - 280.0 {
+    } else if me.x > WORLD_W - 260.0 {
         move_dir = 0;
     } else if !has_los {
-        if me.stuck_timer > 0.45 {
+        if me.stuck_timer > 0.95 {
             move_dir = if dx > 0.0 { 0 } else { 2 };
         } else {
             move_dir = if dx > 0.0 { 2 } else { 0 };
@@ -702,8 +1118,7 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
     } else if dist < opt_min {
         move_dir = if dx > 0.0 { 0 } else { 2 };
     } else if t >= 5 {
-        // Active strafing rhythm so higher tiers aren't stationary targets
-        let strafe_phase = ((sim.tick / 28) + (mage_id as u64)) % 3;
+        let strafe_phase = ((sim.tick / 24) + (mage_id as u64)) % 3;
         move_dir = match strafe_phase {
             0 => 0,
             1 => 2,
@@ -711,7 +1126,6 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
         };
     }
 
-    // Active Dodging (T3–T6 moderate; T7–T10 sharp reactive perpendicular dodge & vortex escape)
     if t >= 3 {
         if in_enemy_zone && zone_escape_dx.abs() > 0.01 {
             move_dir = if zone_escape_dx > 0.0 { 2 } else { 0 };
@@ -721,6 +1135,8 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
         } else if in_lava_acid && me.jumps_left > 0 {
             jump = 1;
             move_dir = if WORLD_W * 0.5 > me.x { 2 } else { 0 };
+        } else if in_water && me.jumps_left > 0 && (sim.tick % 12 < 8) {
+            jump = 1;
         }
     }
     if t >= 7 && in_vortex {
@@ -729,21 +1145,20 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
             jump = 1;
         }
     }
-    if t >= 7 && active_beam_threat {
+    if t >= 6 && active_beam_threat {
         move_dir = if beam_dodge_x >= 0.0 { 2 } else { 0 };
         if me.jumps_left > 0 && beam_dodge_y < 0.2 {
             jump = 1;
         }
-    } else if t >= 3 && (urgent_proj || (t >= 7 && incoming_proj)) {
+    } else if t >= 3 && (urgent_proj || urgent_chunk || (t >= 7 && incoming_proj)) {
         if dodge_perp_x.abs() > 0.2 {
             move_dir = if dodge_perp_x > 0.0 { 2 } else { 0 };
         }
-        if me.jumps_left > 0 && (dodge_perp_y < -0.15 || urgent_proj) {
+        if me.jumps_left > 0 && (dodge_perp_y < -0.15 || urgent_proj || urgent_chunk) && !(me.on_ice && (abyss_far_left || abyss_far_right)) {
             jump = 1;
         }
     }
 
-    // T7–T10: Stay away from abyss edge when enemy threatens ForcePush / Wind / Maelstrom
     if t >= 7 && enemy_force_threat {
         let near_edge_l = sim.terrain.has_abyss_below(me.x - 90.0, me.y);
         let near_edge_r = sim.terrain.has_abyss_below(me.x + 90.0, me.y);
@@ -754,7 +1169,6 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
         }
     }
 
-    // High ground & platform navigation on vertical/multi-platform biomes (T3+)
     let dir_sign_pre = (move_dir as f32) - 1.0;
     if t >= 3 && me.jumps_left > 0 {
         let high_ground_biome = matches!(
@@ -775,10 +1189,9 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
         }
     }
 
-    // Abyss avoidance & chasm jumping (T2+: NEVER walk blindly into void!)
+    // Abyss avoidance & chasm jumping (T2+)
     if t >= 2 {
         if abyss_here {
-            // Currently over an abyss — steer immediately toward solid ground & jump!
             let solid_l = !abyss_left || !abyss_far_left;
             let solid_r = !abyss_right || !abyss_far_right;
             if solid_l && !solid_r {
@@ -791,20 +1204,17 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
             if me.jumps_left > 0 {
                 jump = 1;
             }
-        } else {
-            if move_dir == 0 && abyss_left {
-                // Jump across narrow chasm only if solid ground exists on the other side and we want to cross
-                if t >= 3 && !abyss_far_left && dx < -40.0 && me.jumps_left > 0 && me.grounded {
-                    jump = 1;
-                } else {
-                    move_dir = if !abyss_right { 2 } else { 1 };
-                }
-            } else if move_dir == 2 && abyss_right {
-                if t >= 3 && !abyss_far_right && dx > 40.0 && me.jumps_left > 0 && me.grounded {
-                    jump = 1;
-                } else {
-                    move_dir = if !abyss_left { 0 } else { 1 };
-                }
+        } else if move_dir == 0 && (abyss_left || (t >= 4 && (me.on_ice || me.vx < -140.0) && abyss_far_left)) {
+            if t >= 3 && !abyss_far_left && !me.on_ice && dx < -40.0 && me.jumps_left > 0 && me.grounded {
+                jump = 1;
+            } else {
+                move_dir = if !abyss_right && !abyss_far_right { 2 } else { 1 };
+            }
+        } else if move_dir == 2 && (abyss_right || (t >= 4 && (me.on_ice || me.vx > 140.0) && abyss_far_right)) {
+            if t >= 3 && !abyss_far_right && !me.on_ice && dx > 40.0 && me.jumps_left > 0 && me.grounded {
+                jump = 1;
+            } else {
+                move_dir = if !abyss_left && !abyss_far_left { 0 } else { 1 };
             }
         }
     }
@@ -815,11 +1225,10 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
         jump = 1;
     }
 
-    // Stuck Detection & Recovery (T3+: 0.6s..1.2s threshold depending on tier)
     let wall_left = sim.terrain.is_solid_world(me.x - 28.0, me.y);
     let wall_right = sim.terrain.is_solid_world(me.x + 28.0, me.y);
     let trapped_in_pit = wall_left && wall_right && me.grounded;
-    let stuck_thresh = (1.20 - (t.saturating_sub(3) as f32) * 0.085).clamp(0.60, 1.20);
+    let stuck_thresh = (1.15 - (t.saturating_sub(3) as f32) * 0.08).clamp(0.55, 1.15);
     let is_stuck = t >= 3 && (me.stuck_timer >= stuck_thresh || (trapped_in_pit && me.stuck_timer >= stuck_thresh * 0.55));
     if is_stuck && me.jumps_left > 0 {
         jump = 1;
@@ -828,9 +1237,15 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
     // 5. Aim vector & Spellcraft Capabilities
     let mut aim_dx = (dx / crate::sim::CURSOR_MAX_RADIUS).clamp(-1.0, 1.0);
     let mut aim_dy = (dy / crate::sim::CURSOR_MAX_RADIUS).clamp(-1.0, 1.0);
+    let aim_at = |px: f32, py: f32| -> (f32, f32) {
+        (
+            ((px - me.x) / crate::sim::CURSOR_MAX_RADIUS).clamp(-1.0, 1.0),
+            ((py - me.y) / crate::sim::CURSOR_MAX_RADIUS).clamp(-1.0, 1.0),
+        )
+    };
     let tier_max_len = sim.max_live_buffer_len.min(tier.max_runes());
 
-    // T7–T10: Instant POP (action 87) on mana deadlock after Overcharge fades!
+    // Instant POP (action 87) on mana deadlock (e.g. if Overcharge expired mid-16-rune weave!)
     let est_cost = me.rune_buf.estimated_mana();
     if t >= 7 && !me.rune_buf.runes.is_empty() && est_cost > me.max_mana() && mask[crate::runes::RUNE_ACTION_POP as usize] {
         return SingleHandAction {
@@ -843,7 +1258,6 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
         };
     }
 
-    // Helper: pick safe Warp aim upward & toward center (never over abyss)
     let compute_safe_warp_aim = |prefer_x: f32, prefer_y: f32| -> (f32, f32) {
         let mut wx = if prefer_x.abs() > 0.15 {
             prefer_x.clamp(-0.65, 0.65)
@@ -855,15 +1269,34 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
         let wy = prefer_y.clamp(-0.68, -0.25);
         let cand_x = (me.x + wx * crate::sim::CURSOR_MAX_RADIUS).clamp(120.0, WORLD_W - 120.0);
         let cand_y = (me.y + wy * crate::sim::CURSOR_MAX_RADIUS).clamp(100.0, crate::sim::WORLD_H - 180.0);
-        if sim.terrain.has_abyss_below(cand_x, cand_y) {
-            wx = ((WORLD_W * 0.5 - me.x) / crate::sim::CURSOR_MAX_RADIUS).clamp(-0.60, 0.60);
+        if sim.terrain.has_abyss_below(cand_x, cand_y) || sim.terrain.is_solid_world(cand_x, cand_y) {
+            wx = ((WORLD_W * 0.5 - me.x) / crate::sim::CURSOR_MAX_RADIUS).clamp(-0.55, 0.55);
         }
         (wx, wy)
     };
 
-    // Cooldowns & status flags
+    // --- T1 (Novice, MaxRunes 4): intentionally slow beginner with aim wobble & no dodging/sustain ---
+    if t == 1 {
+        let phase1 = ((sim.tick / 110) + (mage_id as u64)) % 4;
+        let idle_pause = me.rune_buf.runes.is_empty() && ((sim.tick / 5 + mage_id as u64) % 14) < 10;
+        let recipe: Option<&[Rune]> = if idle_pause {
+            None
+        } else if !has_los {
+            if dist < 440.0 && me.mana > 26.0 { Some(&[Rune::Bolt, Rune::Shatter]) } else { None }
+        } else {
+            match phase1 {
+                0 => Some(&[Rune::Bolt, Rune::Fire]),
+                1 => Some(&[Rune::Bolt, Rune::Ice]),
+                2 => Some(&[Rune::Orb, Rune::Fire]),
+                _ => Some(&[Rune::Bolt, Rune::Lightning]),
+            }
+        };
+        let rune_act = recipe.map_or(0, |rec| step_live_recipe_masked(&me.rune_buf, mask, rec, false));
+        return SingleHandAction { aim_dx, aim_dy, move_dir, jump, rune_act, is_live_rune_act: true };
+    }
+
     let hp_frac = me.hp / me.max_hp();
-    let can_shield = me.statuses.shield_hp <= 12.0 && me.statuses.shield_cd <= 0.0;
+    let can_shield = me.statuses.shield_hp <= 10.0 && me.statuses.shield_cd <= 0.0;
     let can_heal = me.heal_cd <= 0.0 && me.hp < me.max_hp() - 10.0;
     let can_reflect = me.statuses.reflect_timer <= 0.05 && me.statuses.reflect_cd <= 0.0;
     let can_cleanse = me.statuses.cleanse_cd <= 0.0 && me.statuses.has_any_debuff();
@@ -892,81 +1325,27 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
     let can_solidify = me.statuses.solidify_cd <= 0.0;
     let rewind_hp_gain = (me.rewind_sample_ago(149).hp - me.hp).max(0.0) * 0.65;
 
-    let own_prism = sim.prisms.iter().find(|p| p.owner == mage_id).map(|p| (p.x, p.y));
-    let phase = ((sim.tick / 90) + (mage_id as u64)) % 16;
-
-    // Nearby loose matter / chunks for elemental manipulators (T5+)
-    let mut near_water = 0usize;
-    let mut near_matter = 0usize;
-    if t >= 5 {
-        let pcnt = sim.fields.particle_count();
-        let step = if pcnt > 120 { 2 } else { 1 };
-        let mut i = 0;
-        while i < pcnt {
-            let d2 = (sim.fields.px[i] - me.x).powi(2) + (sim.fields.py[i] - me.y).powi(2);
-            if d2 < 210.0 * 210.0 {
-                near_matter += step;
-                if sim.fields.pkind[i] == crate::sim::ParticleKind::Water {
-                    near_water += step;
-                }
-            }
-            i += step;
-        }
-    }
-    let near_chunks = if t >= 5 {
-        sim.boulders.iter().filter(|b| (b.x - me.x).powi(2) + (b.y - me.y).powi(2) < 220.0 * 220.0).count()
-    } else {
-        0
-    };
-
-    // --- T1 (Novice, MaxRunes 4): simple 2-4 rune Bolt/Orb/Fire/Ice, slow pace ---
-    if t == 1 {
-        let recipe: Option<&[Rune]> = if !has_los {
-            if dist < 460.0 && me.mana > 25.0 {
-                Some(&[Rune::Bolt, Rune::Shatter])
-            } else {
-                None
-            }
-        } else if (sim.tick / 6 + mage_id as u64) % 3 == 0 {
-            None
-        } else if phase % 4 == 0 {
-            Some(&[Rune::Bolt, Rune::Fire])
-        } else if phase % 4 == 1 {
-            Some(&[Rune::Bolt, Rune::Ice])
-        } else if phase % 4 == 2 {
-            Some(&[Rune::Orb, Rune::Fire])
-        } else if tier_max_len >= 3 {
-            Some(&[Rune::Bolt, Rune::Accelerate, Rune::Ice])
-        } else {
-            Some(&[Rune::Bolt, Rune::Lightning])
-        };
-        let rune_act = recipe.map_or(0, |rec| step_live_recipe_masked(&me.rune_buf, mask, rec, false));
-        return SingleHandAction { aim_dx, aim_dy, move_dir, jump, rune_act, is_live_rune_act: true };
-    }
-
-    // --- T2 (Apprentice, MaxRunes 6): basic Shield/Heal (<60% HP), simple Water+Lightning / Oil+Fire ---
+    // --- T2 (Apprentice, MaxRunes 6): moderate pauses, basic Heal/Shield & 2-3 rune combos ---
     if t == 2 {
-        let recipe: Option<&[Rune]> = if can_heal && hp_frac < 0.60 && !in_hazard && me.mana > 16.0 {
+        let phase2 = ((sim.tick / 100) + (mage_id as u64)) % 4;
+        let idle_pause = me.rune_buf.runes.is_empty() && ((sim.tick / 7 + mage_id as u64) % 10) < 3;
+        let recipe: Option<&[Rune]> = if can_heal && hp_frac < 0.45 && !in_hazard && me.mana > 18.0 {
             Some(&[Rune::SelfCast, Rune::Heal])
-        } else if can_shield && hp_frac < 0.70 && me.mana > 42.0 {
+        } else if can_shield && hp_frac < 0.50 && me.mana > 40.0 {
             Some(&[Rune::SelfCast, Rune::Shield])
-        } else if !has_los {
-            if dist < 500.0 && me.mana > 25.0 {
-                Some(&[Rune::Bolt, Rune::Shatter])
-            } else {
-                None
-            }
-        } else if (sim.tick / 10 + mage_id as u64) % 7 == 0 {
+        } else if idle_pause {
             None
+        } else if !has_los {
+            if dist < 480.0 && me.mana > 25.0 { Some(&[Rune::Bolt, Rune::Shatter]) } else { None }
         } else if enemy_oiled {
             Some(&[Rune::Bolt, Rune::Fire])
         } else if enemy_wet {
             Some(&[Rune::Bolt, Rune::Lightning])
-        } else if phase % 4 == 0 && tier_max_len >= 3 {
+        } else if phase2 == 0 && tier_max_len >= 3 {
             Some(&[Rune::Bolt, Rune::Water, Rune::Lightning])
-        } else if phase % 4 == 1 && tier_max_len >= 3 {
+        } else if phase2 == 1 && tier_max_len >= 3 {
             Some(&[Rune::Bolt, Rune::Oil, Rune::Fire])
-        } else if phase % 4 == 2 {
+        } else if phase2 == 2 {
             Some(&[Rune::Orb, Rune::Ice])
         } else {
             Some(&[Rune::Bolt, Rune::Fire])
@@ -975,7 +1354,16 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
         return SingleHandAction { aim_dx, aim_dy, move_dir, jump, rune_act, is_live_rune_act: true };
     }
 
-    // --- T3+ Stuck Recovery (Warp / SpiritWalk / Portal / Quake / Shatter / ForcePush) ---
+    // --- T5+ Emergency Abyss-Fall Warp Rescue ---
+    if t >= 5 && abyss_here && me.vy > 105.0 && me.jumps_left == 0 && me.mana >= 20.0 {
+        let (wx, wy) = compute_safe_warp_aim(((WORLD_W * 0.5 - me.x) / crate::sim::CURSOR_MAX_RADIUS).clamp(-0.60, 0.60), -0.70);
+        aim_dx = wx;
+        aim_dy = wy;
+        let act = step_live_recipe_masked(&me.rune_buf, mask, &[Rune::SelfCast, Rune::Warp], true);
+        return SingleHandAction { aim_dx, aim_dy, move_dir, jump, rune_act: act, is_live_rune_act: true };
+    }
+
+    // --- T3+ Stuck Recovery ---
     if is_stuck {
         let (wx, wy) = compute_safe_warp_aim((WORLD_W * 0.5 - me.x).signum() * 0.45, -0.58);
         let stuck_recipe: Option<&[Rune]> = if me.mana > 22.0 {
@@ -1001,50 +1389,121 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
         }
     }
 
-    // --- Urgent Counter-Spell & Defense Selection (scales cleanly from T3 to T10 Sovereign) ---
-    let mut urgent_switch = false;
-    let recipe: Option<&[Rune]> = if t == 10 && hp_frac < 0.35 && (can_rewind || can_stasis || can_spirit_walk || can_heal || can_shield) {
-        // T10 Rule 5: Fatal burst / critical low HP (<35%) -> Rewind / Stasis / SpiritWalk + Heal + Shield
-        urgent_switch = true;
-        if can_rewind && rewind_hp_gain >= 22.0 && me.mana > 26.0 {
-            Some(&[Rune::SelfCast, Rune::Rewind])
-        } else if can_stasis && (threatened || urgent_proj) && me.mana > 24.0 {
-            Some(&[Rune::SelfCast, Rune::Stasis])
-        } else if can_spirit_walk && (threatened || in_hazard) && me.mana > 24.0 {
-            Some(&[Rune::SelfCast, Rune::SpiritWalk])
-        } else if can_heal && me.mana > 16.0 {
-            if tier_max_len >= 3 && me.mana > 28.0 && !urgent_proj {
-                Some(&[Rune::SelfCast, Rune::Heal, Rune::Duration])
-            } else {
-                Some(&[Rune::SelfCast, Rune::Heal])
+    // --- COMMIT WINDOW (v3.8.2): NEVER interrupt an in-progress 14–16 rune Ult unless truly lethal! ---
+    let has_overcharge = me.statuses.overcharge_timer > 0.25 && me.max_mana() >= 150.0;
+    if !me.rune_buf.runes.is_empty() && !lethal_threat {
+        if let Some(committed) = find_committed_spell(
+            &me.rune_buf.runes,
+            t,
+            tier_max_len,
+            has_overcharge,
+            mask,
+            me.rune_buf.channel_cd,
+        ) {
+            let act = step_live_recipe_masked(&me.rune_buf, mask, committed, false);
+            return SingleHandAction { aim_dx, aim_dy, move_dir, jump, rune_act: act, is_live_rune_act: true };
+        }
+        // Also: if we already have a ready-to-cast offensive buffer (>= 2 runes) and no lethal threat,
+        // cast it right away if we're not matching a longer ult, instead of wasting it with CLEAR!
+    }
+
+    let own_prism = sim.prisms.iter().find(|p| p.owner == mage_id).map(|p| (p.x, p.y));
+    let near_chunks = if t >= 5 {
+        sim.boulders.iter().filter(|b| (b.x - me.x).powi(2) + (b.y - me.y).powi(2) < 220.0 * 220.0).count()
+    } else {
+        0
+    };
+    let phase = ((sim.tick / 120) + (mage_id as u64) * 3 + (sim.seed & 7)) % 16;
+
+    // --- TWO-PHASE OVERCHARGE & EFFICIENT 14–16 RUNE ULT ENGINE (T7–T10) ---
+    // Phase B1: Overcharge is active -> IMMEDIATELY weave & cast a real 15–16 rune OverchargeUlt (zero mana stall)!
+    if t >= 7 && tier_max_len >= 15 && has_overcharge && !wall_ahead && dist >= 120.0 && !lethal_threat && me.mana >= 82.0 {
+        let oc_ults: &[&[Rune]] = &[
+            SENSEI_SPELLBOOK[SENSEI_SPELLBOOK.len() - 3].runes, // 16R Sovereign Cataclysm
+            SENSEI_SPELLBOOK[SENSEI_SPELLBOOK.len() - 2].runes, // 16R Astral Maelstrom Sovereign
+            SENSEI_SPELLBOOK[SENSEI_SPELLBOOK.len() - 1].runes, // 15R Gravity Annihilation
+        ];
+        // Pick an OverchargeUlt whose CD-gated runes (BlackHole/Maelstrom/AstralEcho/WorldSlash) are available!
+        let pick_start = ((sim.tick / 240) as usize + mage_id) % oc_ults.len();
+        let mut chosen_oc: Option<&[Rune]> = None;
+        for k in 0..oc_ults.len() {
+            let cand = oc_ults[(pick_start + k) % oc_ults.len()];
+            if cand.len() <= tier_max_len {
+                let blocked = cand.iter().any(|&r| {
+                    (r == Rune::BlackHole && !can_black_hole)
+                        || (r == Rune::Maelstrom && !can_maelstrom)
+                        || (r == Rune::AstralEcho && !can_astral_echo)
+                        || (r == Rune::WorldSlash && !can_world_slash)
+                });
+                if !blocked {
+                    chosen_oc = Some(cand);
+                    break;
+                }
             }
-        } else if can_shield && me.mana > 38.0 {
-            Some(&[Rune::SelfCast, Rune::Shield])
+        }
+        // Fallback to 16R No-Sacrifice EfficientUlt if all Overcharge mythic CDs are busy
+        let ult_rec = chosen_oc.unwrap_or(SENSEI_SPELLBOOK[SENSEI_SPELLBOOK.len() - 8].runes);
+        let act = step_live_recipe_masked(&me.rune_buf, mask, ult_rec, false);
+        if act != 0 || me.rune_buf.channel_cd > 0 {
+            return SingleHandAction { aim_dx, aim_dy, move_dir, jump, rune_act: act, is_live_rune_act: true };
+        }
+    }
+
+    // --- Priority Decision Tree (Counters -> Sustains -> Ults -> Arena Control -> Relentless FastPoke) ---
+    let mut urgent_switch = false;
+    let recipe: Option<&[Rune]> = if t >= 9 && hp_frac < 0.30 && (can_rewind || can_stasis || can_spirit_walk || can_heal) {
+        // True critical low HP (<30%): emergency save!
+        urgent_switch = true;
+        if can_rewind && rewind_hp_gain >= 22.0 && me.mana >= 24.0 {
+            Some(&[Rune::SelfCast, Rune::Rewind])
+        } else if can_stasis && threatened && me.mana >= 22.0 {
+            Some(&[Rune::SelfCast, Rune::Stasis])
+        } else if can_spirit_walk && (threatened || in_hazard) && me.mana >= 22.0 {
+            Some(&[Rune::SelfCast, Rune::SpiritWalk])
+        } else if can_heal && me.mana >= 16.0 {
+            Some(&[Rune::SelfCast, Rune::Heal])
         } else {
             None
         }
-    } else if t >= 4 && can_cleanse && me.mana > 14.0 {
-        // T4+ / T10 Rule 4: Instant Cleanse on any debuff (Oiled, Burn, Slow/Chill/Freeze, Jinx, Corroded)
-        urgent_switch = t >= 7;
-        Some(&[Rune::SelfCast, Rune::Cleanse])
-    } else if t == 10 && me.statuses.burning > 0.0 && me.mana > 14.0 {
-        // T10 Rule 4 fallback: SelfCast + Water to extinguish fire when Cleanse is on CD
-        urgent_switch = true;
-        Some(&[Rune::SelfCast, Rune::Water])
-    } else if t >= 4 && beam_telegraphed {
-        // T4+ / T10 Rule 1: Enemy telegraphs Beam -> Counter-Beam Clash or Warp / Shield / Devour
-        urgent_switch = t >= 6;
-        if has_los && dist < 680.0 && me.mana > 34.0 && (t >= 8 || phase % 2 == 0) {
-            if tier_max_len >= 3 && me.mana > 44.0 {
-                Some(&[Rune::Beam, Rune::Amplify, Rune::Lightning])
+    } else if t >= 4 && incoming_chunk && me.mana >= 16.0 {
+        // PHYSICAL COUNTER: Flying enemy TerrainChunk -> ForcePush/Reflect/Wind deflect back, or Shatter/Pulverize/Devour!
+        urgent_switch = urgent_chunk && t >= 6;
+        if let Some((cx, cy, cd2)) = incoming_chunk_pos {
+            if can_reflect && cd2 < 155.0 * 155.0 && me.mana >= 18.0 {
+                // Aim at enemy so reflected boulder flies straight back at them!
+                Some(&[Rune::SelfCast, Rune::Reflect])
+            } else if cd2 < 155.0 * 155.0 && me.mana >= 16.0 {
+                // SelfCast ForcePush deflects nearby chunk directly toward aim (enemy)!
+                Some(&[Rune::SelfCast, Rune::ForcePush])
+            } else if t >= 7 && can_devour && cd2 < 145.0 * 145.0 && me.mana >= 22.0 {
+                let (ax, ay) = aim_at(cx, cy);
+                aim_dx = ax;
+                aim_dy = ay;
+                Some(&[Rune::SelfCast, Rune::Devour])
+            } else if t >= 6 && cd2 < 165.0 * 165.0 && me.mana >= 16.0 && phase % 3 == 0 {
+                Some(&[Rune::SelfCast, Rune::Pulverize])
+            } else if t >= 5 && me.mana >= 22.0 && phase % 2 == 0 {
+                let (ax, ay) = aim_at(cx, cy);
+                aim_dx = ax;
+                aim_dy = ay;
+                Some(&[Rune::Bolt, Rune::Shatter])
             } else {
-                Some(&[Rune::Beam, Rune::Fire])
+                let (ax, ay) = aim_at(cx, cy);
+                aim_dx = ax;
+                aim_dy = ay;
+                Some(&[Rune::Bolt, Rune::Wind])
             }
-        } else if can_devour && me.mana > 24.0 {
+        } else {
+            Some(&[Rune::SelfCast, Rune::ForcePush])
+        }
+    } else if t >= 4 && beam_telegraphed && me.mana >= 22.0 && (active_beam_threat || (has_los && dist < 660.0 && me.mana >= 34.0)) {
+        // Active Beam Clash (offense) or urgent beam evade (never spam Warp on uncast enemy buffer!)
+        urgent_switch = active_beam_threat && t >= 6;
+        if has_los && dist < 680.0 && me.mana >= 34.0 && (t >= 7 || phase % 2 == 0) {
+            Some(&[Rune::Beam, Rune::Amplify, Rune::Lightning])
+        } else if can_devour && me.mana >= 22.0 {
             Some(&[Rune::SelfCast, Rune::Devour])
-        } else if can_shield && me.mana > 38.0 {
-            Some(&[Rune::SelfCast, Rune::Shield])
-        } else if me.mana > 22.0 {
+        } else if active_beam_threat && me.mana >= 22.0 {
             let (wx, wy) = compute_safe_warp_aim(beam_dodge_x * 0.55, -0.48);
             aim_dx = wx;
             aim_dy = wy;
@@ -1052,281 +1511,305 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
         } else {
             None
         }
-    } else if t >= 4 && (heavy_proj || ((urgent_proj || urgent_chunk) && (me.rune_buf.runes.is_empty() || hp_frac < 0.55))) {
-        // T4+ / T10 Rule 6: Heavy enemy projectile (Meteor/Orb/WorldSlash) -> Devour / Reflect / Redirect / Warp
-        urgent_switch = heavy_proj && t >= 6;
-        if can_devour && me.mana > 24.0 {
+    } else if t >= 4 && heavy_proj && (can_devour || can_reflect || (closest_threat_d2 < 120.0 * 120.0 && (sim.tick / 20) % 2 == 0)) && me.mana >= 20.0 {
+        // Close heavy enemy projectile -> Devour / Reflect / timed Redirect (NEVER spam cooldown-less Redirect/Warp!)
+        urgent_switch = urgent_proj && t >= 6 && (can_devour || can_reflect);
+        if can_devour && me.mana >= 22.0 {
             Some(&[Rune::SelfCast, Rune::Devour])
-        } else if can_reflect && me.mana > 18.0 {
+        } else if can_reflect && me.mana >= 18.0 {
             Some(&[Rune::SelfCast, Rune::Reflect])
-        } else if t >= 8 && heavy_proj && me.mana > 18.0 {
+        } else if t >= 7 && closest_threat_d2 < 120.0 * 120.0 && me.mana >= 20.0 {
             Some(&[Rune::SelfCast, Rune::Redirect])
-        } else if t >= 6 && heavy_proj && me.mana > 26.0 {
-            let (wx, wy) = compute_safe_warp_aim(dodge_perp_x * 0.55, -0.45);
-            aim_dx = wx;
-            aim_dy = wy;
-            Some(&[Rune::SelfCast, Rune::Warp])
-        } else if can_shield && me.mana > 42.0 {
-            Some(&[Rune::SelfCast, Rune::Shield])
         } else {
             None
         }
-    } else if t >= 7 && (in_vortex || (in_hazard && hp_frac < 0.65)) && me.mana > 22.0 {
-        // T7–T10: Escape BlackHole / Maelstrom / Lava via Warp or SpiritWalk
-        urgent_switch = true;
-        if can_spirit_walk && me.mana > 24.0 && in_lava_acid {
-            Some(&[Rune::SelfCast, Rune::SpiritWalk])
+    } else if t >= 3 && lava_threat && me.mana >= 16.0 {
+        // PHYSICAL COUNTER: Lava -> Water/Ice/FrostSpike to solidify into Stone, or Warp to high ground!
+        if let Some((lx, ly)) = near_lava_pos {
+            let (ax, ay) = aim_at(lx, ly);
+            aim_dx = ax;
+            aim_dy = ay;
+            if t >= 5 && phase % 3 == 0 && me.mana >= 20.0 {
+                Some(&[Rune::Bolt, Rune::FrostSpike])
+            } else if tier_max_len >= 3 && me.mana >= 24.0 {
+                Some(&[Rune::Bolt, Rune::Aoe, Rune::Water])
+            } else {
+                Some(&[Rune::Bolt, Rune::Water])
+            }
         } else {
-            let (wx, wy) = compute_safe_warp_aim(if in_vortex { vortex_escape_x * 0.55 } else { 0.0 }, -0.52);
+            let (wx, wy) = compute_safe_warp_aim(0.0, -0.58);
             aim_dx = wx;
             aim_dy = wy;
             Some(&[Rune::SelfCast, Rune::Warp])
         }
-    } else if t >= 4 && can_dispel && enemy_has_construct_or_buff && me.mana > 22.0 && dist < 520.0 {
-        // T4+ / T9–T10 Rule 2: Priority Dispel vs Shield / Domain / Obelisk / Golem
-        urgent_switch = t >= 9;
-        if dist < 120.0 {
+    } else if t >= 3 && acid_threat && me.mana >= 16.0 {
+        // PHYSICAL COUNTER: Acid -> Cleanse corrosion, Water to neutralize, or Shield!
+        if can_cleanse && me.statuses.corroded > 0.0 && me.mana >= 15.0 {
+            Some(&[Rune::SelfCast, Rune::Cleanse])
+        } else if let Some((ax_p, ay_p)) = near_acid_pos {
+            let (ax, ay) = aim_at(ax_p, ay_p);
+            aim_dx = ax;
+            aim_dy = ay;
+            if tier_max_len >= 3 && me.mana >= 24.0 {
+                Some(&[Rune::Bolt, Rune::Aoe, Rune::Water])
+            } else {
+                Some(&[Rune::Bolt, Rune::Water])
+            }
+        } else if can_shield && me.mana >= 28.0 {
+            Some(&[Rune::SelfCast, Rune::Shield])
+        } else {
+            Some(&[Rune::SelfCast, Rune::Water])
+        }
+    } else if t >= 3 && water_threat && me.mana >= 16.0 && (me.statuses.wet > 0.0 || enemy_near_water >= 4) {
+        // PHYSICAL COUNTER: Water / Wet -> Ice/FrostSpike freeze, Fire evaporate, Cleanse, or Wind/ForcePush!
+        if can_cleanse && me.statuses.wet > 0.0 && me.mana >= 15.0 {
+            Some(&[Rune::SelfCast, Rune::Cleanse])
+        } else if let Some((wx_p, wy_p)) = near_water_pos {
+            let (ax, ay) = aim_at(wx_p, wy_p);
+            aim_dx = ax;
+            aim_dy = ay;
+            if phase % 4 == 0 && me.mana >= 24.0 && tier_max_len >= 3 {
+                Some(&[Rune::Bolt, Rune::Aoe, Rune::Ice])
+            } else if phase % 4 == 1 && t >= 4 && me.mana >= 20.0 {
+                Some(&[Rune::Bolt, Rune::FrostSpike])
+            } else if phase % 4 == 2 && me.mana >= 24.0 && tier_max_len >= 3 {
+                Some(&[Rune::Bolt, Rune::Aoe, Rune::Fire])
+            } else {
+                Some(&[Rune::SelfCast, Rune::Wind])
+            }
+        } else {
+            Some(&[Rune::SelfCast, Rune::Wind])
+        }
+    } else if t >= 4 && can_cleanse && (me.statuses.oiled > 0.0 || me.statuses.burning >= 2.5 || (me.statuses.burning > 0.0 && hp_frac < 0.55)) && me.mana >= 18.0 {
+        Some(&[Rune::SelfCast, Rune::Cleanse])
+    } else if t >= 4 && enemy_turret_pos.is_some() && me.mana >= 20.0 && (can_dispel || (t >= 5 && phase % 3 == 0)) {
+        // PHYSICAL COUNTER: Enemy Zone / RuneTrap / Obelisk / Golem -> Aim directly at turret & Dispel / demolish!
+        let (tx_z, ty_z, td2) = enemy_turret_pos.unwrap();
+        let (ax, ay) = aim_at(tx_z, ty_z);
+        aim_dx = ax;
+        aim_dy = ay;
+        if can_dispel {
+            if td2 < 125.0 * 125.0 {
+                Some(&[Rune::SelfCast, Rune::Dispel])
+            } else if tier_max_len >= 3 && me.mana >= 28.0 {
+                Some(&[Rune::Bolt, Rune::Aoe, Rune::Dispel])
+            } else {
+                Some(&[Rune::Bolt, Rune::Dispel])
+            }
+        } else if t >= 8 && can_world_slash && td2 < 400.0 * 400.0 && me.mana >= 24.0 {
+            Some(&[Rune::SelfCast, Rune::WorldSlash])
+        } else if tier_max_len >= 3 && me.mana >= 28.0 {
+            Some(&[Rune::Bolt, Rune::Aoe, Rune::Quake])
+        } else {
+            Some(&[Rune::Meteor, Rune::Aoe, Rune::Fire])
+        }
+    } else if t >= 7 && in_vortex && me.mana >= 18.0 {
+        urgent_switch = true;
+        let (wx, wy) = compute_safe_warp_aim(vortex_escape_x * 0.55, -0.52);
+        aim_dx = wx;
+        aim_dy = wy;
+        Some(&[Rune::SelfCast, Rune::Warp])
+    } else if t >= 5 && can_dispel && (enemy_shield_active || enemy_has_domain) && dist < 480.0 && me.mana >= 24.0 {
+        if dist < 125.0 {
             Some(&[Rune::SelfCast, Rune::Dispel])
-        } else if tier_max_len >= 3 {
+        } else if tier_max_len >= 3 && me.mana >= 28.0 {
             Some(&[Rune::Bolt, Rune::Aoe, Rune::Dispel])
         } else {
             Some(&[Rune::Bolt, Rune::Dispel])
         }
-    } else if t >= 9 && enemy_shield_active && has_los && tier_max_len >= 4 && me.mana > 30.0 {
-        // T9–T10 Rule 2b: OnShieldBreak punishment combo when Dispel is on CD
-        Some(&[Rune::Bolt, Rune::OnShieldBreak, Rune::Amplify, Rune::Lightning])
-    } else if t >= 6 && can_jinx && enemy_buf_len >= (if t >= 10 { 6 } else { 4 }) && has_los && me.mana > 20.0 {
-        // T6+ / T10 Rule 3: Interrupt long enemy weave with Jinx
-        urgent_switch = t >= 9;
+    } else if t >= 9 && enemy_shield_active && has_los && tier_max_len >= 5 && me.mana >= 34.0 {
+        Some(&[Rune::Bolt, Rune::Acid, Rune::OnShieldBreak, Rune::Amplify, Rune::Lightning])
+    } else if t >= 6 && can_jinx && enemy_buf_len >= 5 && has_los && me.mana >= 20.0 {
         if tier_max_len >= 3 {
             Some(&[Rune::Bolt, Rune::Accelerate, Rune::Jinx])
         } else {
             Some(&[Rune::Bolt, Rune::Jinx])
         }
-    } else if t >= 7 && can_rewind && rewind_hp_gain >= 32.0 && hp_frac < 0.58 && me.mana > 26.0 {
-        Some(&[Rune::SelfCast, Rune::Rewind])
-    } else if t >= 7 && can_spirit_walk && (in_hazard || (threatened && hp_frac < 0.48)) && me.mana > 24.0 {
-        Some(&[Rune::SelfCast, Rune::SpiritWalk])
-    } else if t >= 7 && can_stasis && dist < 320.0 && threatened && hp_frac < 0.50 && me.mana > 24.0 {
-        Some(&[Rune::SelfCast, Rune::Stasis])
-    } else if can_heal && hp_frac < (if t >= 9 { 0.72 } else { 0.68 }) && !urgent_proj && !urgent_chunk && !in_hazard && me.mana > 16.0 {
-        if tier_max_len >= 3 && t >= 4 && me.mana > 28.0 {
+    } else if can_heal && hp_frac < (if t >= 7 { 0.60 } else { 0.46 }) && !urgent_proj && !urgent_chunk && !in_hazard && me.mana >= 22.0 {
+        if tier_max_len >= 3 && t >= 4 && me.mana >= 34.0 {
             Some(&[Rune::SelfCast, Rune::Heal, Rune::Duration])
         } else {
             Some(&[Rune::SelfCast, Rune::Heal])
         }
-    } else if can_shield && hp_frac < (if t >= 9 { 0.78 } else { 0.72 }) && me.mana > 42.0 {
+    } else if can_shield && hp_frac < 0.40 && urgent_proj && me.mana >= 28.0 {
         Some(&[Rune::SelfCast, Rune::Shield])
-    } else if t >= 8 && can_architect && (incoming_proj || incoming_chunk) && !in_hazard && me.mana > 22.0 && phase % 4 == 1 {
-        Some(&[Rune::SelfCast, Rune::Architect])
-    } else if t >= 5 && can_decoy && threatened && hp_frac < 0.62 && me.mana > 20.0 {
-        Some(&[Rune::SelfCast, Rune::Decoy])
-    } else if t >= 7 && can_mana_font && ((me.mana < 48.0 && me.mana >= 12.0) || (tier_max_len >= 12 && me.mana < 85.0 && !threatened && hp_frac > 0.65 && phase == 5)) {
-        // T7+ ManaFont Overcharge engine for 12–16 rune combos
-        if !threatened && dist > 260.0 && me.mana >= 21.0 && phase == 6 {
-            aim_dx = (me.x - tx).signum() * 0.15;
-            aim_dy = 0.0;
-            Some(&[Rune::Zone, Rune::ManaFont])
-        } else if tier_max_len >= 3 && me.mana >= 16.0 {
+    } else if t >= 7 && tier_max_len >= 14 && can_mana_font && me.mana >= 64.0 && hp_frac > 0.40 && (sim.tick >= 60) && ((sim.tick / 260 + mage_id as u64) % 4 == 0) {
+        // TWO-PHASE OVERCHARGE ULT — Phase A: Cast SelfCast -> Amplify -> ManaFont (jumps straight to ~90+ MP & 185 max MP!)
+        if tier_max_len >= 3 {
             Some(&[Rune::SelfCast, Rune::Amplify, Rune::ManaFont])
         } else {
             Some(&[Rune::SelfCast, Rune::ManaFont])
         }
+    } else if t >= 7 && tier_max_len >= 14 && !incoming_chunk && me.mana >= 74.0 && hp_frac > 0.45 && has_los && dist >= 145.0 && ((sim.tick / 260 + mage_id as u64) % 4 == 2) {
+        // MANA-EFFICIENT 14–16 RUNE ULT (NO Overcharge needed! Starts at >=74 MP so CAST fires immediately on rune #16!)
+        let base_i = SENSEI_SPELLBOOK.len() - 8; // 5 EfficientUlts right before 3 OverchargeUlts
+        // Always prefer No-Sacrifice 16R/14R EfficientUlts (indices 0 & 1) so T7-T10 never gift self-damage HP
+        let idx = ((sim.tick / 300) as usize + mage_id) % 2;
+        let cand = &SENSEI_SPELLBOOK[base_i + idx];
+        if cand.min_tier <= t
+            && cand.runes.len() <= tier_max_len
+            && !cand.runes.contains(&Rune::Sacrifice)
+            && (can_world_slash || !cand.runes.contains(&Rune::WorldSlash))
+        {
+            Some(cand.runes)
+        } else {
+            let fallback = if tier_max_len >= 16 { SENSEI_SPELLBOOK[base_i].runes } else { SENSEI_SPELLBOOK[base_i + 1].runes };
+            Some(fallback)
+        }
     } else if !has_los {
-        // Cover-breaking & indirect attacks when LOS is blocked (hold mana if >640px away!)
-        if dist < 640.0 && me.mana > 26.0 {
-            if let Some((px, py)) = own_prism {
-                aim_dx = ((px - me.x) / crate::sim::CURSOR_MAX_RADIUS).clamp(-1.0, 1.0);
-                aim_dy = ((py - me.y) / crate::sim::CURSOR_MAX_RADIUS).clamp(-1.0, 1.0);
-                Some(&[Rune::Beam, Rune::Lightning])
-            } else if t >= 5 && tier_max_len >= 3 && (phase == 0 || phase == 5) && me.mana > 36.0 {
-                Some(&[Rune::Meteor, Rune::Aoe, Rune::Fire])
-            } else if t >= 5 && tier_max_len >= 3 && phase == 2 && me.mana > 28.0 {
-                Some(&[Rune::Bolt, Rune::Phase, Rune::Lightning])
-            } else if t >= 5 && tier_max_len >= 3 && phase % 3 == 1 && me.mana > 30.0 {
-                Some(&[Rune::Bolt, Rune::Aoe, Rune::Quake])
-            } else if tier_max_len >= 3 {
-                Some(&[Rune::Bolt, Rune::Aoe, Rune::Shatter])
+        let safe_wet = in_water || me.statuses.wet > 0.0;
+        if let Some((px, py)) = own_prism {
+            if me.mana >= 24.0 {
+                let (ax, ay) = aim_at(px, py);
+                aim_dx = ax;
+                aim_dy = ay;
+                Some(&[Rune::Beam, Rune::Fire])
             } else {
-                Some(&[Rune::Bolt, Rune::Shatter])
+                None
             }
+        } else if t >= 5 && tier_max_len >= 4 && (t >= 7 || dist < 740.0) {
+            if dist > 420.0 {
+                aim_dy = (aim_dy - (dist / 3600.0).min(0.12)).clamp(-1.0, 1.0);
+            }
+            if safe_wet {
+                // Ice passes through walls with Phase and never fizzles or self-shocks in water
+                if me.mana >= 30.0 { Some(&[Rune::Bolt, Rune::Phase, Rune::Accelerate, Rune::Ice]) } else { None }
+            } else {
+                if me.mana >= 30.0 { Some(&[Rune::Bolt, Rune::Phase, Rune::Accelerate, Rune::Fire]) } else { None }
+            }
+        } else if t >= 4 && tier_max_len >= 3 && dist < 680.0 && me.mana >= 28.0 {
+            Some(&[Rune::Bolt, Rune::Phase, Rune::Fire])
+        } else if !wall_ahead && dist < 520.0 && me.mana >= 22.0 {
+            Some(&[Rune::Bolt, Rune::Shatter])
         } else {
             None
         }
-    } else if t >= 6 && enemy_near_abyss && dist < 520.0 && me.mana > 26.0 {
-        // T6+ / T10 Rule 7a: Void KO push when enemy is near an abyss!
+    } else if t >= 6 && enemy_near_abyss && dist < 500.0 && me.mana >= 22.0 {
         if dist < 190.0 {
-            Some(&[Rune::Nova, Rune::ForcePush])
-        } else if t >= 8 && can_maelstrom && me.mana > 36.0 && phase % 3 == 0 {
-            Some(&[Rune::Zone, Rune::Wind, Rune::Maelstrom])
-        } else if tier_max_len >= 4 && me.mana > 34.0 && phase % 2 == 0 {
-            Some(&[Rune::Bolt, Rune::Amplify, Rune::Wind, Rune::ForcePush])
-        } else if tier_max_len >= 3 {
+            Some(&[Rune::Nova, Rune::Fire, Rune::ForcePush])
+        } else if t >= 8 && can_maelstrom && me.mana >= 36.0 && phase % 3 == 0 {
+            Some(&[Rune::Zone, Rune::Fire, Rune::Maelstrom])
+        } else if tier_max_len >= 3 && me.mana >= 26.0 {
             Some(&[Rune::Bolt, Rune::Amplify, Rune::ForcePush])
         } else {
             Some(&[Rune::Bolt, Rune::ForcePush])
         }
-    } else if t >= 5 && enemy_on_ice && sim.biome == Biome::FrozenGlacierCitadel && me.mana > 24.0 {
-        // T5+ / T10 Rule 7b: Melt ice bridge beneath enemy on Frozen Glacier Citadel!
+    } else if t >= 5 && enemy_on_ice && sim.biome == Biome::FrozenGlacierCitadel && me.mana >= 22.0 {
         aim_dy = (aim_dy + 0.08).clamp(-1.0, 1.0);
-        if tier_max_len >= 3 && me.mana > 36.0 && phase % 2 == 0 {
+        if tier_max_len >= 3 && me.mana >= 34.0 && phase % 2 == 0 {
             Some(&[Rune::Meteor, Rune::Aoe, Rune::Fire])
-        } else if tier_max_len >= 3 && me.mana > 30.0 {
-            Some(&[Rune::Zone, Rune::Fire, Rune::Shatter])
         } else {
             Some(&[Rune::Bolt, Rune::Fire])
         }
-    } else if enemy_oiled && me.mana > 18.0 {
+    } else if enemy_oiled && me.mana >= 18.0 {
         Some(&[Rune::Bolt, Rune::Fire])
-    } else if enemy_wet && me.mana > 20.0 {
-        if tier_max_len >= 3 {
+    } else if enemy_wet && me.mana >= 20.0 {
+        if tier_max_len >= 3 && me.mana >= 34.0 {
             Some(&[Rune::Beam, Rune::Amplify, Rune::Lightning])
         } else {
             Some(&[Rune::Bolt, Rune::Lightning])
         }
-    } else if enemy_frozen && t >= 5 && me.mana > 22.0 {
-        if tier_max_len >= 3 {
-            Some(&[Rune::Bolt, Rune::Amplify, Rune::Shatter])
-        } else {
-            Some(&[Rune::Bolt, Rune::Shatter])
-        }
-    } else if t >= 7 && tier_max_len >= 12 && me.mana >= 158.0 && !threatened && phase % 4 == 1 {
-        // T7–T10 Overcharge 12–16 rune Mythic Payoff Combos!
-        if t >= 9 && tier_max_len >= 14 && me.mana >= 180.0 {
-            Some(&[
-                Rune::Bolt,
-                Rune::Accelerate,
-                Rune::Fire,
-                Rune::Wind,
-                Rune::OnHit,
-                Rune::Aoe,
-                Rune::Lightning,
-                Rune::Chain,
-                Rune::Ice,
-                Rune::OnExpire,
-                Rune::Zone,
-                Rune::Acid,
-                Rune::GravityWell,
-                Rune::Shatter,
-            ])
-        } else {
-            Some(&[
-                Rune::Bolt,
-                Rune::Fire,
-                Rune::Wind,
-                Rune::OnHit,
-                Rune::Aoe,
-                Rune::Lightning,
-                Rune::OnExpire,
-                Rune::Zone,
-                Rune::Acid,
-                Rune::GravityWell,
-                Rune::Shatter,
-                Rune::ForcePush,
-            ])
-        }
-    } else if t >= 8 && can_world_slash && dist < 410.0 && me.mana > 34.0 && phase % 5 == 0 {
+    } else if enemy_frozen && t >= 5 && me.mana >= 22.0 {
+        Some(&[Rune::Bolt, Rune::Shatter])
+    } else if t >= 8 && can_world_slash && dist < 410.0 && me.mana >= 26.0 && phase % 3 == 0 {
         Some(&[Rune::SelfCast, Rune::WorldSlash])
-    } else if t >= 8 && can_black_hole && dist < 480.0 && me.mana > 46.0 && phase == 2 {
+    } else if t >= 8 && can_black_hole && dist < 480.0 && me.mana >= 42.0 && phase == 2 {
         Some(&[Rune::Zone, Rune::BlackHole])
-    } else if t >= 8 && can_astral_echo && tier_max_len >= 3 && me.mana > 40.0 && phase == 3 {
+    } else if t >= 8 && can_astral_echo && tier_max_len >= 3 && me.mana >= 32.0 && phase == 3 {
         Some(&[Rune::Bolt, Rune::AstralEcho, Rune::Fire])
-    } else if t >= 8 && can_chrono_haste && me.mana > 72.0 && phase == 1 {
+    } else if t >= 8 && can_chrono_haste && me.mana >= 76.0 && hp_frac > 0.55 && phase == 1 {
         Some(&[Rune::SelfCast, Rune::ChronoHaste])
-    } else if t >= 8 && can_domain && me.mana > 68.0 && dist < 380.0 && phase == 4 {
-        if tier_max_len >= 3 {
-            Some(&[Rune::SelfCast, Rune::Lightning, Rune::Domain])
-        } else {
-            Some(&[Rune::SelfCast, Rune::Domain])
-        }
-    } else if t >= 8 && can_golem && me.mana > 62.0 && phase == 6 {
+    } else if t >= 8 && can_domain && me.mana >= 78.0 && hp_frac > 0.55 && dist < 380.0 && phase == 4 {
+        Some(&[Rune::SelfCast, Rune::Domain, Rune::Lightning])
+    } else if t >= 8 && can_golem && me.mana >= 78.0 && hp_frac > 0.60 && phase == 6 {
         Some(&[Rune::SelfCast, Rune::Golem])
-    } else if t >= 8 && can_obelisk && tier_max_len >= 3 && me.mana > 62.0 && phase == 8 {
+    } else if t >= 8 && can_obelisk && tier_max_len >= 3 && me.mana >= 76.0 && hp_frac > 0.55 && phase == 8 {
         Some(&[Rune::Obelisk, Rune::Lightning, Rune::Ice])
-    } else if t >= 8 && can_maelstrom && me.mana > 52.0 && phase == 9 {
-        if tier_max_len >= 3 {
-            Some(&[Rune::Zone, Rune::Fire, Rune::Maelstrom])
-        } else {
-            Some(&[Rune::Zone, Rune::Maelstrom])
-        }
-    } else if t >= 8 && can_mimic && me.mana > 44.0 && phase == 11 {
+    } else if t >= 8 && can_maelstrom && dist > 260.0 && me.mana >= 62.0 && phase == 9 {
+        Some(&[Rune::Zone, Rune::Fire, Rune::Maelstrom])
+    } else if t >= 8 && can_mimic && me.mana >= 38.0 && phase == 11 {
         Some(&[Rune::SelfCast, Rune::Mimic])
-    } else if t >= 8 && can_solidify && near_matter >= 12 && me.mana > 48.0 && phase == 12 {
+    } else if t >= 8 && can_solidify && near_matter >= 14 && me.mana >= 56.0 && phase == 12 {
         Some(&[Rune::SelfCast, Rune::Solidify])
-    } else if t >= 6 && can_portal && dist > 380.0 && me.mana > 65.0 && phase == 13 {
+    } else if t >= 8 && can_architect && incoming_proj && !in_hazard && me.mana >= 48.0 && phase == 13 {
+        Some(&[Rune::SelfCast, Rune::Architect])
+    } else if t >= 6 && can_portal && dist > 560.0 && me.mana >= 78.0 && hp_frac > 0.60 && phase == 14 {
         Some(&[Rune::SelfCast, Rune::Portal])
-    } else if t >= 6 && can_anchor && hp_frac > 0.78 && me.mana > 65.0 && phase == 14 {
+    } else if t >= 6 && can_anchor && hp_frac > 0.80 && me.mana >= 82.0 && phase == 15 {
         Some(&[Rune::SelfCast, Rune::Anchor])
-    } else if t >= 6 && dist > 360.0 && me.mana > 30.0 && phase == 15 && enemy_near_abyss {
-        Some(&[Rune::Bolt, Rune::Swap])
-    } else if t >= 5 && sim.biome == Biome::ObsidianPrismSanctum && own_prism.is_none() && me.mana > 30.0 && phase % 5 == 0 {
+    } else if t >= 5 && sim.biome == Biome::ObsidianPrismSanctum && own_prism.is_none() && me.mana >= 26.0 && phase % 5 == 0 {
         aim_dy = (aim_dy - 0.16).clamp(-1.0, 1.0);
         Some(&[Rune::Prism, Rune::Lightning])
-    } else if t >= 5 && sim.biome == Biome::ObsidianPrismSanctum && me.mana > 28.0 && phase % 5 == 2 && tier_max_len >= 3 {
-        Some(&[Rune::Bolt, Rune::Magnet, Rune::Lightning])
-    } else if t >= 5 && own_prism.is_some() && phase % 4 == 3 && me.mana > 26.0 {
+    } else if t >= 5 && own_prism.is_some() && phase % 4 == 3 && me.mana >= 26.0 {
         let (px, py) = own_prism.unwrap();
-        aim_dx = ((px - me.x) / crate::sim::CURSOR_MAX_RADIUS).clamp(-1.0, 1.0);
-        aim_dy = ((py - me.y) / crate::sim::CURSOR_MAX_RADIUS).clamp(-1.0, 1.0);
+        let (ax, ay) = aim_at(px, py);
+        aim_dx = ax;
+        aim_dy = ay;
         Some(&[Rune::Beam, Rune::Lightning])
-    } else if t >= 5 && near_water >= 6 && tier_max_len >= 4 && me.mana > 26.0 {
+    } else if t >= 5 && near_water >= 8 && tier_max_len >= 4 && me.mana >= 24.0 && phase == 7 {
         Some(&[Rune::SelfCast, Rune::Gather, Rune::Transmute, Rune::Hurl])
-    } else if t >= 5 && can_multiply && near_matter >= 12 && phase == 13 && me.mana > 20.0 {
+    } else if t >= 5 && can_multiply && near_matter >= 12 && phase == 10 && me.mana >= 20.0 {
         Some(&[Rune::SelfCast, Rune::Multiply])
-    } else if t >= 5 && (near_matter >= 8 || near_chunks >= 1) && phase == 14 && me.mana > 18.0 {
-        if tier_max_len >= 3 {
-            Some(&[Rune::SelfCast, Rune::Gather, Rune::Hurl])
-        } else {
-            Some(&[Rune::SelfCast, Rune::Hurl])
-        }
-    } else if t >= 5 && can_levitator && dist < 340.0 && phase == 15 && me.mana > 22.0 {
+    } else if t >= 5 && (near_matter >= 8 || near_chunks >= 1) && phase == 13 && me.mana >= 18.0 {
+        Some(&[Rune::SelfCast, Rune::Gather, Rune::Hurl])
+    } else if t >= 5 && can_levitator && dist < 340.0 && phase == 14 && me.mana >= 22.0 {
         Some(&[Rune::SelfCast, Rune::Levitator])
-    } else if hp_frac < 0.55 && me.mana > 22.0 {
+    } else if t >= 5 && can_decoy && threatened && hp_frac < 0.55 && me.mana >= 22.0 {
+        Some(&[Rune::SelfCast, Rune::Decoy])
+    } else if hp_frac < 0.55 && me.mana >= 22.0 {
         if tier_max_len >= 3 {
             Some(&[Rune::Bolt, Rune::Homing, Rune::Siphon])
         } else {
             Some(&[Rune::Bolt, Rune::Siphon])
         }
     } else if t == 3 {
-        // T3 Adept signature combos: OnHit, Chain, Bounce, Split
-        if tier_max_len >= 4 && phase % 4 == 0 && me.mana > 30.0 {
-            Some(&[Rune::Bolt, Rune::Fire, Rune::OnHit, Rune::Lightning])
+        // T3 Adept: light idle pause (10%), solid 3–4 rune combos
+        if me.rune_buf.runes.is_empty() && ((sim.tick / 8 + mage_id as u64) % 10) == 0 {
+            None
+        } else if tier_max_len >= 4 && phase % 4 == 0 && me.mana >= 28.0 {
+            Some(&[Rune::Bolt, Rune::Lightning, Rune::Chain, Rune::Ice])
         } else if tier_max_len >= 3 && phase % 4 == 1 {
             Some(&[Rune::Bolt, Rune::Bounce, Rune::Ice])
         } else if tier_max_len >= 3 && phase % 4 == 2 {
             Some(&[Rune::Bolt, Rune::Split, Rune::Fire])
-        } else if tier_max_len >= 3 {
-            Some(&[Rune::Bolt, Rune::Chain, Rune::Lightning])
         } else {
             Some(&[Rune::Bolt, Rune::Fire])
         }
-    } else if tier_max_len >= 5 && phase == 7 && me.mana > 40.0 {
-        Some(&[Rune::Bolt, Rune::Sticky, Rune::Fire, Rune::Delay, Rune::Shatter])
-    } else if t >= 9 && tier_max_len >= 3 && phase % 3 == 0 && me.mana > 52.0 {
-        Some(&[Rune::Beam, Rune::Amplify, Rune::Lightning])
-    } else if t >= 9 && tier_max_len >= 3 && phase % 3 == 1 && me.mana > 34.0 {
-        Some(&[Rune::Bolt, Rune::Homing, Rune::Fire])
-    } else if t >= 9 && me.mana > 22.0 {
-        Some(&[Rune::Bolt, Rune::Accelerate, Rune::Lightning])
-    } else if tier_max_len >= 4 && phase % 6 == 0 && me.mana > 34.0 {
-        Some(&[Rune::Bolt, Rune::Fire, Rune::OnHit, Rune::Aoe])
-    } else if tier_max_len >= 3 && phase % 6 == 1 && me.mana > 28.0 {
-        Some(&[Rune::Bolt, Rune::Accelerate, Rune::Lightning])
-    } else if tier_max_len >= 3 && phase % 6 == 2 && me.mana > 30.0 {
-        Some(&[Rune::Bolt, Rune::Oil, Rune::Fire])
-    } else if tier_max_len >= 3 && phase % 6 == 3 && me.mana > 28.0 {
-        Some(&[Rune::Tether, Rune::Lightning])
-    } else if tier_max_len >= 3 && phase % 6 == 4 && me.mana > 28.0 {
-        Some(&[Rune::Boomerang, Rune::Ice])
-    } else if tier_max_len >= 3 {
-        Some(&[Rune::Bolt, Rune::Water, Rune::Ice])
     } else {
-        Some(&[Rune::Bolt, Rune::Fire])
+        // RELENTLESS HIGH-TEMPO FASTPOKE & ARENA CONTROL (T6–T10 NEVER stall on Wait with mana!)
+        let poke_idx = ((sim.tick / 90) + (mage_id as u64) * 5 + (sim.seed & 15)) % 12;
+        let mid_tier_pause = t <= 5 && me.rune_buf.runes.is_empty() && ((sim.tick / 6 + mage_id as u64) % (if t == 4 { 5 } else { 7 })) == 0;
+        if mid_tier_pause {
+            None
+        } else if me.mana < 26.0 {
+            if poke_idx % 2 == 0 {
+                Some(&[Rune::Bolt, Rune::Fire])
+            } else {
+                Some(&[Rune::Bolt, Rune::FrostSpike])
+            }
+        } else if dist < 110.0 && tier_max_len >= 3 && me.mana >= 32.0 {
+            Some(&[Rune::Touch, Rune::Amplify, Rune::Lightning])
+        } else {
+            match poke_idx {
+                0 if t >= 6 && me.mana >= 38.0 && tier_max_len >= 3 => Some(&[Rune::Beam, Rune::Amplify, Rune::Lightning]),
+                1 if tier_max_len >= 3 && me.mana >= 28.0 => Some(&[Rune::Bolt, Rune::Accelerate, Rune::Lightning]),
+                2 if tier_max_len >= 3 && me.mana >= 26.0 => Some(&[Rune::Bolt, Rune::Homing, Rune::Fire]),
+                3 if tier_max_len >= 3 && me.mana >= 28.0 => Some(&[Rune::Bolt, Rune::Pierce, Rune::Lightning]),
+                4 if t >= 5 && tier_max_len >= 3 && me.mana >= 32.0 => Some(&[Rune::Bolt, Rune::Cluster, Rune::Fire]),
+                5 if t >= 5 && tier_max_len >= 3 && me.mana >= 30.0 => Some(&[Rune::Bolt, Rune::Water, Rune::Lightning]),
+                6 if t >= 5 && tier_max_len >= 3 && me.mana >= 30.0 => Some(&[Rune::Bolt, Rune::Oil, Rune::Fire]),
+                7 if t >= 6 && tier_max_len >= 3 && me.mana >= 34.0 => Some(&[Rune::Bolt, Rune::Amplify, Rune::Lightning]),
+                8 if tier_max_len >= 3 && me.mana >= 28.0 => Some(&[Rune::Bolt, Rune::Split, Rune::Fire]),
+                9 if t >= 5 && tier_max_len >= 4 && me.mana >= 40.0 => Some(&[Rune::Bolt, Rune::Lightning, Rune::Chain, Rune::Ice]),
+                10 if t >= 5 && tier_max_len >= 3 && me.mana >= 30.0 => Some(&[Rune::Bolt, Rune::Homing, Rune::Lightning]),
+                _ => Some(&[Rune::Bolt, Rune::FrostSpike]),
+            }
+        }
     };
 
     let mut rune_act = recipe.map_or(0, |rec| step_live_recipe_masked(&me.rune_buf, mask, rec, urgent_switch));
     if !mask[rune_act as usize] {
-        rune_act = 0;
+        rune_act = if mask[1] { 1 } else { 0 };
     }
 
     SingleHandAction {

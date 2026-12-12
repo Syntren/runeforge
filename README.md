@@ -1,10 +1,16 @@
-# RuneForge (v3.8.4)
+# RuneForge (v3.9.0)
 
 **RuneForge** is a high-performance 2D Deep RL elemental mage combat arena built from scratch in **100% stable Rust**. Mages weave custom **2–16 rune** spells **live during combat from all 84 physical runes** in a single focused weaving buffer, aim with **direct bounded 2D cursor control**, cancel spells instantaneously with tactical `CLEAR`, pour continuous PIC/FLIP-lite fluids rendered via **Screen-Space Metaball Iso-Surfaces**, hide behind stealth `Smoke` screens, shatter platforms into **real material `TerrainChunk`s**, fight across a **10-Tier Sensei Ladder (`T1 Novice` → `T10 Sovereign`)**, and render inside a **Dark Arcane** custom `wgpu` WGSL pipeline with ornate SDF crystal staves and 54 procedural rune glyphs.
 
 ---
 
-## Highlights (v2.0.0 – v3.8.4)
+## Highlights (v2.0.0 – v3.9.0)
+
+- **v3.9.0 Full `1×–4×` Rune Resonance System (All 84 Runes), WGSL Geometric Halo Rings, Collapsed `×2/×3/×4` Chips & `T1–T10` Sensei Progression (`100% v47` Compatible, `104/104` Tests, `0` Warnings, `0` `unsafe`)**:
+  - **Unified `1×–4×` Consecutive Resonance (`src/runes/mod.rs`, `src/rl/spatial.rs`)**: Repeating any of the **84 runes** `1..=4` times consecutively collapses them into a single Resonant node (`1 = Base`, `2 = Empowered`, `3 = Awakened`, `4 = Ascended`) with zero changes to the 88-action space or v47 checkpoints — scaling power **`1.00× / 1.75× / 2.35× / 2.85×`** and radius/scale **`1.00× / 1.18× / 1.36× / 1.55×`** with honest per-copy mana cost, `Sacrifice` anti-suicide (`hp <= 30 + 15 * count`), and preserved non-consecutive anti-spam.
+  - **Full `84/84`-Rune Mechanical Evolutions (`src/sim/`)**: Every runtime spell entity (`Projectile`, `ActiveBeam`, `Zone`, `RuneTrap`, `Obelisk`, `Portal`, `Golem`, `Domain`, `Decoy`, `Prism`, `TerrainChunk`) tracks `tier: u8` (`1..=4`) and unlocks distinct `T2/T3/T4` behaviors across all 84 runes (Blue Fire / Starfire, enhanced `Beam Clash` dominance, `Golem` HP `95→220`, `Dispel` `shield_lockout` & buff-burn, `Portal` T4 split with recursion lock, `Obelisk` death blast, `Prism` 5-ray refraction, `Cluster` 8 bomblets) while preserving `MAX_PARTICLES = 16_000`, `MAX_CHUNKS = 48`, and the `125 HP` burst cap.
+  - **GUI-Only WGSL Shapes, Collapsed `×2/×3/×4` Chips & Harmonic SFX (`src/render/`, `src/ui/mod.rs`, `0%` Headless Overhead)**: Added procedural WGSL `kind == 19u` Resonance Geometric Halo Rings (`T2` sapphire twin-arc, `T3` amethyst 6-petal sigil, `T4` ascended gold 8-fold star-mandala with HDR bloom), tier color shifts, collapsed orbital staff glyphs, harmonic `rodio` overtones (fifth `1.498×` on T2+, octave `1.995×` on T4), collapsed `×2/×3/×4` UI chips with Resonance tooltips, and `Grimoire` Resonance docs & search.
+  - **Progressive `T1–T10` Sensei Resonance & Verification (`src/rl/league.rs`)**: `T1–T2` cast `1×`, `T3–T5` weave `2×`, `T6–T8` weave `3×`, and `T9–T10` unleash `4×` Ascended combos + 16-rune Resonance ults (`104/104` tests in `2.91 s`, `Arena_Chaos_4M = 76.80 ms` / `52,080 steps/s`, `38,243 agent_steps/s` e2e in 1-min `--train`, `80.0% SenseiWR_50` on v47 `models/best_champion.rfv2`, clean GUI launch).
 
 - **v3.8.4 Full Physical/Fluid `Shield` Protection, `1×–4×` `Shield`/`Heal` Stacking with Visual Tiers & Sensei Progression (`100% v47` Compatible, `101/101` Tests, `0` Warnings, `0` `unsafe`)**:
   - **Physical & Elemental `Shield` Protection (`src/sim/mod.rs`, `src/sim/entities.rs`, `src/sim/spells.rs`)**: Active `Shield` (and `BarrierDome`) absorbs `Wall Slam`, `TerrainChunk` impacts, `Water`/`Acid`/`Lava`/`Fire`/`Oil` contact, and `Water + Lightning` conduction with Shield-Gating, blocks `Wet`/`Oiled`/`Acid` debuffs while intact, and damps fluid/impact knockback by `35%–50%` across shield tiers `1..=4` (while `Sacrifice`, `Void KO`, and `Dispel` + `OnShieldBreak` remain intact).
@@ -141,7 +147,7 @@ cargo run --release -- --eval pro_v3
 ./target/release/runeforge --migrate-v45 models/autosave_latest.rfv2 models/legend_v370_migrated.rfv2
 ./target/release/runeforge --migrate-v44 models/legend_v341_82d.rfv2 models/legend_v350_migrated.rfv2
 
-# Run all 99 unit, Golden-Trace & GPU WGSL validation tests
+# Run all 104 unit, Golden-Trace & GPU WGSL validation tests
 RUSTFLAGS="-C target-cpu=native" cargo test --release
 
 # Build with native AVX2/FMA/AVX-512 optimizations & run benchmarks

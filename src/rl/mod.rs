@@ -1723,7 +1723,7 @@ mod tests {
                 x: 1140.0, y: 1120.0, vx: 0.0, vy: 0.0, half_w: 18.0, half_h: 14.0, radius: 18.0,
                 mass: 2.0, material: Material::Metal, angle: 0.0, ang_vel: 0.0, hp: 90.0, max_hp: 90.0,
                 life: 8.0, on_ground_time: 0.0, owner: 0, is_magma: false, is_ice: false, is_hurled: false,
-                portal_tp_cd: 0.0,
+                portal_tp_cd: 0.0, tier: 1,
             });
             assert!(cast_runes(&mut sim, 0, &[Rune::Touch, Rune::Magnet]));
             for _ in 0..4 {
@@ -1891,7 +1891,7 @@ mod tests {
                 x: 1000.0, y: 1150.0, vx: 0.0, vy: 0.0, half_w: 18.0, half_h: 14.0, radius: 18.0,
                 mass: 2.0, material: Material::Stone, angle: 0.0, ang_vel: 0.0, hp: 90.0, max_hp: 90.0,
                 life: 8.0, on_ground_time: 0.0, owner: 0, is_magma: false, is_ice: false, is_hurled: false,
-                portal_tp_cd: 0.0,
+                portal_tp_cd: 0.0, tier: 1,
             });
             sim.mages[0].x = 960.0;
             sim.mages[0].y = 1150.0;
@@ -1975,11 +1975,11 @@ mod tests {
         sim_l.decoys.push(crate::sim::DecoyIllusion {
             owner: 1, team: 1, x: sim_l.mages[1].x - 80.0, y: 1120.0, vx: -120.0, vy: 0.0,
             facing: -1.0, hp: 1.0, life: 2.0, max_life: 3.0, max_mana: 150.0, grounded: true, color: [1.0; 3],
-        });
+            tier: 1, hits_left: 1 });
         sim_r.decoys.push(crate::sim::DecoyIllusion {
             owner: 1, team: 1, x: WORLD_W - (sim_l.mages[1].x - 80.0), y: 1120.0, vx: 120.0, vy: 0.0,
             facing: 1.0, hp: 1.0, life: 2.0, max_life: 3.0, max_mana: 150.0, grounded: true, color: [1.0; 3],
-        });
+            tier: 1, hits_left: 1 });
 
         let mut obs_l = SpatialObservation::default();
         let mut obs_r = SpatialObservation::default();
@@ -2596,7 +2596,7 @@ mod tests {
                 is_hurled: false,
                 is_magma: false,
                 is_ice: false,
-                portal_tp_cd: 0.0,
+                portal_tp_cd: 0.0, tier: 1,
             });
         }
         // Add a Portal pair far away — Priority 0 must NEVER be evicted by Priority 2 boulders!
@@ -2609,6 +2609,7 @@ mod tests {
             radius: 26.0,
             life: 5.0,
             max_life: 6.5,
+        tier: 1,
         });
         let mut obs = SpatialObservation::default();
         build_spatial_observation_into(&sim, 0, false, 0, 0, &mut obs);
@@ -3295,7 +3296,7 @@ mod tests {
                 half_w: 16.0, half_h: 16.0, radius: 16.0, mass: 2.0,
                 material: Material::Stone, angle: 0.0, ang_vel: 3.0,
                 hp: 80.0, max_hp: 80.0, life: 5.0, on_ground_time: 0.0,
-                owner: 1, is_magma: false, is_ice: false, is_hurled: true, portal_tp_cd: 0.0,
+                owner: 1, is_magma: false, is_ice: false, is_hurled: true, portal_tp_cd: 0.0, tier: 1,
             });
             let sp = compile_spell(&[Rune::SelfCast, Rune::ForcePush]).unwrap();
             sim.apply_segment_effects(0, &sp.segments[0], mx, my, 1.0, 0.0, Some(0), 1.0);
@@ -3322,7 +3323,7 @@ mod tests {
                 half_w: 16.0, half_h: 16.0, radius: 16.0, mass: 2.0,
                 material: Material::Stone, angle: 0.0, ang_vel: 3.0,
                 hp: 80.0, max_hp: 80.0, life: 5.0, on_ground_time: 0.0,
-                owner: 1, is_magma: false, is_ice: false, is_hurled: true, portal_tp_cd: 0.0,
+                owner: 1, is_magma: false, is_ice: false, is_hurled: true, portal_tp_cd: 0.0, tier: 1,
             });
             let sp = compile_spell(&[Rune::Bolt, Rune::Shatter]).unwrap();
             sim.apply_segment_effects(0, &sp.segments[0], cx, cy, 1.0, 0.0, None, 1.0);
@@ -3333,7 +3334,7 @@ mod tests {
                 half_w: 16.0, half_h: 16.0, radius: 16.0, mass: 2.0,
                 material: Material::Stone, angle: 0.0, ang_vel: 3.0,
                 hp: 80.0, max_hp: 80.0, life: 5.0, on_ground_time: 0.0,
-                owner: 1, is_magma: false, is_ice: false, is_hurled: true, portal_tp_cd: 0.0,
+                owner: 1, is_magma: false, is_ice: false, is_hurled: true, portal_tp_cd: 0.0, tier: 1,
             });
             let sp_p = compile_spell(&[Rune::SelfCast, Rune::Pulverize]).unwrap();
             sim.apply_segment_effects(0, &sp_p.segments[0], sim.mages[0].x, sim.mages[0].y, 1.0, 0.0, Some(0), 1.0);
@@ -3351,6 +3352,8 @@ mod tests {
                 tick_timer: 0.3, segment: zsp.segments[0].clone(), tail_segments: Vec::new(),
                 color: [0.3, 0.7, 1.0], cast_seq: 1, is_leyline: false, is_barrier: false,
                 barrier_hp: 0.0, barrier_max_hp: 0.0,
+                tier: 1,
+                dispel_resist: false,
             });
             let tsp = compile_spell(&[Rune::RuneTrap, Rune::Lightning]).unwrap();
             sim.projectiles.push(crate::sim::Projectile {
@@ -3361,7 +3364,8 @@ mod tests {
                 color: [1.0, 0.9, 0.3], power_bonus: 1.0, cast_seq: 2,
                 target_x: zx, target_y: zy, phase_state: 0, state_timer: 0.0,
                 stuck_mage: None, stuck_off_x: 0.0, stuck_off_y: 0.0, is_cluster_child: false,
-                boomerang_hit_mask: 0, meteor_drop_y: 0.0, stuck_chunk_idx: None, portal_tp_cd: 0.0,
+                boomerang_hit_mask: 0, meteor_drop_y: 0.0, stuck_chunk_idx: None, portal_tp_cd: 0.0, tier: 1,
+            orbit_blocks_left: 0, trap_second_pulse: false, sticky_pulsed: false, passed_solid_wall: false, portal_split_done: false,
             });
             let disp = compile_spell(&[Rune::Bolt, Rune::Aoe, Rune::Dispel]).unwrap();
             sim.apply_segment_effects(0, &disp.segments[0], zx, zy, 1.0, 0.0, None, 1.0);
@@ -3536,7 +3540,7 @@ mod tests {
                 half_w: 16.0, half_h: 16.0, radius: 16.0, mass: 2.0,
                 material: Material::Stone, angle: 0.0, ang_vel: 3.0,
                 hp: 80.0, max_hp: 80.0, life: 5.0, on_ground_time: 0.0,
-                owner: 1, is_magma: false, is_ice: false, is_hurled: true, portal_tp_cd: 0.0,
+                owner: 1, is_magma: false, is_ice: false, is_hurled: true, portal_tp_cd: 0.0, tier: 1,
             });
             sim.mages[0].rune_buf.push_rune(Rune::SelfCast, 16);
             sim.mages[0].rune_buf.channel_cd = 0;
@@ -3613,6 +3617,8 @@ mod tests {
                 tick_timer: 0.3, segment: zsp.segments[0].clone(), tail_segments: Vec::new(),
                 color: [0.3, 0.7, 1.0], cast_seq: 1, is_leyline: false, is_barrier: false,
                 barrier_hp: 0.0, barrier_max_hp: 0.0,
+                tier: 1,
+                dispel_resist: false,
             });
             sim.mages[0].rune_buf.push_rune(Rune::Bolt, 16);
             sim.mages[0].rune_buf.channel_cd = 0;

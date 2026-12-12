@@ -98,19 +98,23 @@ pub fn compute_live_action_mask(sim: &SimState, mage_id: usize) -> LiveActionMas
         silenced,
         sim.max_live_buffer_len,
     );
+    let current_sac_count = m.rune_buf.runes.iter().filter(|&&r| r == Rune::Sacrifice).count();
+    if m.hp <= 30.0 + 15.0 * (current_sac_count as f32) {
+        rune[3 + Rune::Sacrifice as usize] = false;
+        if m.hp <= 30.0 && m.rune_buf.runes.contains(&Rune::Sacrifice) {
+            rune[1] = false;
+        }
+    }
     let mut block_rune = |r: Rune| {
         rune[3 + r as usize] = false;
         if m.rune_buf.runes.contains(&r) {
             rune[1] = false;
         }
     };
-    if m.hp <= 30.0 {
-        block_rune(Rune::Sacrifice);
-    }
     if m.statuses.reflect_timer > 0.0 || m.statuses.reflect_cd > 0.0 {
         block_rune(Rune::Reflect);
     }
-    if m.statuses.shield_cd > 0.0 || m.statuses.shield_hp > 10.0 {
+    if m.statuses.shield_cd > 0.0 || m.statuses.shield_lockout > 0.0 || m.statuses.shield_hp > 10.0 {
         block_rune(Rune::Shield);
     }
     let has_wounded_ally = sim.mode == ArenaMode::Team2v2

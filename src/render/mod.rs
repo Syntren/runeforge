@@ -7,7 +7,41 @@ use crate::rl::{
 };
 use crate::runes::{Rune, RuneCategory};
 
+/// Shifts an entity's RGB color across Resonance Tiers 1..=4 (GUI-only, 0% headless overhead).
 #[inline]
+fn resonance_shift_color(base: [f32; 3], primary: Option<Rune>, tier: u8) -> [f32; 3] {
+    if tier <= 1 {
+        return base;
+    }
+    match (primary, tier) {
+        (Some(Rune::Fire), 2) => [1.0, 0.56, 0.14],
+        (Some(Rune::Fire), 3) => [0.28, 0.76, 1.0],
+        (Some(Rune::Fire), _) => [0.92, 0.96, 1.0],
+        (Some(Rune::Ice | Rune::FrostSpike), 3) => [0.68, 0.95, 1.0],
+        (Some(Rune::Ice | Rune::FrostSpike), 4..) => [0.88, 0.99, 1.0],
+        (Some(Rune::Lightning), 3) => [0.78, 0.54, 1.0],
+        (Some(Rune::Lightning), 4..) => [1.0, 0.42, 0.62],
+        (Some(Rune::Water), 3..) => [0.18, 0.58, 1.0],
+        (Some(Rune::Acid), 3..) => [0.58, 1.0, 0.34],
+        (Some(Rune::Warp | Rune::Portal | Rune::AstralEcho), 3) => [0.46, 0.96, 0.84],
+        (Some(Rune::Warp | Rune::Portal | Rune::AstralEcho), 4..) => [1.0, 0.84, 0.42],
+        (Some(Rune::Golem), 3..) => [0.98, 0.82, 0.42],
+        (_, 2) => [(base[0] * 1.12).min(1.0), (base[1] * 1.12).min(1.0), (base[2] * 1.15).min(1.0)],
+        (_, 3) => [(base[0] * 0.72 + 0.28).min(1.0), (base[1] * 0.62 + 0.18).min(1.0), (base[2] * 0.75 + 0.35).min(1.0)],
+        _ => [(base[0] * 0.55 + 0.45).min(1.0), (base[1] * 0.52 + 0.40).min(1.0), (base[2] * 0.45 + 0.25).min(1.0)],
+    }
+}
+
+#[inline]
+fn resonance_ring_color(tier: u8) -> [f32; 3] {
+    match tier {
+        2 => [0.32, 0.74, 1.0],   // Sapphire
+        3 => [0.78, 0.42, 1.0],   // Amethyst
+        4.. => [1.0, 0.84, 0.32], // Ascended Gold
+        _ => [0.8, 0.8, 0.9],
+    }
+}
+
 fn rune_glyph_id(r: Rune) -> u32 {
     match r {
         Rune::Fire => 0,
@@ -1398,16 +1432,30 @@ impl GpuState {
                 push_light(z.x, z.y, z.radius * 1.85, 0.35 + 0.65 * hp_frac, z.color);
                 continue;
             }
+            let zc = resonance_shift_color(z.color, z.segment.effects.first().copied(), z.tier);
             self.instances.push(InstanceGpu {
                 pos: [z.x, z.y],
                 size: [z.radius * 2.0, z.radius * 2.0],
-                color_a: [z.color[0], z.color[1], z.color[2], if z.is_leyline { 0.56 } else { 0.44 }],
+                color_a: [zc[0], zc[1], zc[2], if z.is_leyline { 0.56 } else { 0.44 }],
                 color_b: [1.0; 4],
-                rot: sim.time,
+                rot: sim.time * (1.0 + 0.35 * ((z.tier.saturating_sub(1)) as f32)),
                 kind: 4,
                 aux: if z.is_leyline { 0.08 } else { 0.06 },
                 _pad: 0.0,
             });
+            if z.tier >= 2 {
+                let rc = resonance_ring_color(z.tier);
+                self.instances.push(InstanceGpu {
+                    pos: [z.x, z.y],
+                    size: [z.radius * 2.16, z.radius * 2.16],
+                    color_a: [rc[0], rc[1], rc[2], 0.56],
+                    color_b: [1.0, 0.96, 0.88, 0.88],
+                    rot: -sim.time * 1.8,
+                    kind: 19,
+                    aux: z.tier as f32,
+                    _pad: 0.0,
+                });
+            }
             if z.is_leyline {
                 self.instances.push(InstanceGpu {
                     pos: [z.x, z.y],
@@ -1542,12 +1590,15 @@ impl GpuState {
 
         for pp in &sim.portals {
             let fade = (pp.life / pp.max_life.max(0.01)).clamp(0.2, 1.0);
+            let pa_col = resonance_shift_color([0.18, 0.92, 1.00], Some(Rune::Portal), pp.tier);
+            let pb_col = if pp.tier >= 4 { [1.0, 0.84, 0.38] } else { [0.82, 0.32, 1.00] };
+            let spin = 2.8 + 0.65 * ((pp.tier.saturating_sub(1)) as f32);
             self.instances.push(InstanceGpu {
                 pos: [pp.ax, pp.ay],
                 size: [pp.radius * 2.2, pp.radius * 2.6],
-                color_a: [0.18, 0.92, 1.00, 0.92 * fade],
-                color_b: [0.85, 0.98, 1.00, fade],
-                rot: sim.time * 2.8,
+                color_a: [pa_col[0], pa_col[1], pa_col[2], 0.92 * fade],
+                color_b: [0.88, 0.98, 1.00, fade],
+                rot: sim.time * spin,
                 kind: 14,
                 aux: 14.0,
                 _pad: 0.0,
@@ -1555,9 +1606,9 @@ impl GpuState {
             self.instances.push(InstanceGpu {
                 pos: [pp.bx, pp.by],
                 size: [pp.radius * 2.2, pp.radius * 2.6],
-                color_a: [0.82, 0.32, 1.00, 0.92 * fade],
-                color_b: [1.00, 0.86, 1.00, fade],
-                rot: -sim.time * 2.8,
+                color_a: [pb_col[0], pb_col[1], pb_col[2], 0.92 * fade],
+                color_b: [1.00, 0.90, 0.96, fade],
+                rot: -sim.time * spin,
                 kind: 14,
                 aux: 14.0,
                 _pad: 0.0,
@@ -1643,11 +1694,14 @@ impl GpuState {
         for g in &sim.golems {
             if g.hp <= 0.0 { continue; }
             let hp_frac = (g.hp / g.max_hp.max(1.0)).clamp(0.0, 1.0);
-            let (ca, cb) = match g.material {
+            let (ca, mut cb) = match g.material {
                 Material::Ice => ([0.45, 0.86, 1.00, 0.95], [0.92, 0.99, 1.0, 1.0]),
                 Material::Metal => ([0.62, 0.68, 0.78, 0.98], [1.00, 0.76, 0.28, 1.0]),
                 _ => ([0.56, 0.52, 0.48, 0.98], [1.00, 0.62, 0.20, 1.0]),
             };
+            if g.tier >= 3 {
+                cb = [1.0, 0.86, 0.36, 1.0];
+            }
             self.instances.push(InstanceGpu {
                 pos: [g.x, g.y],
                 size: [g.radius * 2.1, g.radius * 2.3],
@@ -2050,16 +2104,30 @@ impl GpuState {
                     }
                 }
                 ProjectileKind::Orb => {
+                    let pc = resonance_shift_color(p.color, p.segment.effects.first().copied(), p.tier);
                     self.instances.push(InstanceGpu {
                         pos: [p.x, p.y],
                         size: [p.radius * 3.2, p.radius * 3.2],
-                        color_a: [p.color[0], p.color[1], p.color[2], 0.96],
+                        color_a: [pc[0], pc[1], pc[2], 0.96],
                         color_b: [1.0, 1.0, 1.0, 1.0],
-                        rot: sim.time * 2.0,
+                        rot: sim.time * (2.0 + 0.8 * ((p.tier.saturating_sub(1)) as f32)),
                         kind: 8,
-                        aux: 1.6,
+                        aux: 1.6 + 0.35 * ((p.tier.saturating_sub(1)) as f32),
                         _pad: 0.0,
                     });
+                    if p.tier >= 2 {
+                        let rc = resonance_ring_color(p.tier);
+                        self.instances.push(InstanceGpu {
+                            pos: [p.x, p.y],
+                            size: [p.radius * 3.9, p.radius * 3.9],
+                            color_a: [rc[0], rc[1], rc[2], 0.68],
+                            color_b: [1.0; 4],
+                            rot: -sim.time * 3.2,
+                            kind: 19,
+                            aux: p.tier as f32,
+                            _pad: 0.0,
+                        });
+                    }
                 }
                 ProjectileKind::Boomerang => {
                     self.instances.push(InstanceGpu {
@@ -2149,13 +2217,14 @@ impl GpuState {
             let dy = b.y1 - b.y0;
             let len = (dx * dx + dy * dy).sqrt().max(1.0);
             let rot = dy.atan2(dx);
+            let bc = resonance_shift_color(b.color, b.segment.effects.first().copied(), b.tier);
             if b.is_telegraph() {
                 let charge = (1.0 - b.telegraph_left / crate::sim::BEAM_TELEGRAPH_TIME).clamp(0.0, 1.0);
                 let alpha = 0.45 + 0.45 * charge;
                 self.instances.push(InstanceGpu {
                     pos: [(b.x0 + b.x1) * 0.5, (b.y0 + b.y1) * 0.5],
-                    size: [len, 4.5 + 3.5 * charge],
-                    color_a: [b.color[0], b.color[1], b.color[2], alpha],
+                    size: [len, (4.5 + 3.5 * charge) * (1.0 + 0.18 * ((b.tier.saturating_sub(1)) as f32))],
+                    color_a: [bc[0], bc[1], bc[2], alpha],
                     color_b: [1.0, 0.98, 0.90, alpha],
                     rot,
                     kind: 3,
@@ -2311,8 +2380,22 @@ impl GpuState {
                     });
                     push_light(*x0, *y0, radius * 1.4, 0.9 * frac, *color);
                 }
-                VisualEvent::RuneWeave { mage_id, x, y, rune, buf_len, color, life, max_life } => {
+                VisualEvent::RuneWeave { mage_id, x, y, rune, buf_len, color, life, max_life, tier } => {
                     let frac = (*life / max_life.max(0.01)).clamp(0.0, 1.0);
+                    if *tier >= 2 {
+                        let rc = resonance_ring_color(*tier);
+                        let r_sz = (24.0 + 18.0 * (1.0 - frac)) * (1.0 + 0.16 * ((*tier - 1) as f32));
+                        self.instances.push(InstanceGpu {
+                            pos: [*x, *y],
+                            size: [r_sz, r_sz],
+                            color_a: [rc[0], rc[1], rc[2], 0.82 * frac],
+                            color_b: [1.0, 0.96, 0.85, frac],
+                            rot: sim.time * 4.5,
+                            kind: 19,
+                            aux: *tier as f32,
+                            _pad: 0.0,
+                        });
+                    }
                     let (mx, my, aim_a) = sim
                         .mages
                         .get(*mage_id)
@@ -2830,29 +2913,44 @@ impl GpuState {
                     push_light(staff_tip_x, staff_tip_y, 260.0, 1.45, [1.0, 0.86, 0.40]);
                 }
 
-                for (k, &rune) in m.rune_buf.runes.iter().enumerate() {
-                    let ang = sim.time * 3.8 + (k as f32) * std::f32::consts::TAU / (n_r as f32);
+                let orbit_collapsed = crate::runes::collapse_consecutive_runes(&m.rune_buf.runes);
+                let n_orb = orbit_collapsed.len().max(1);
+                for (k, &(rune, r_tier)) in orbit_collapsed.iter().enumerate() {
+                    let ang = sim.time * 3.8 + (k as f32) * std::f32::consts::TAU / (n_orb as f32);
                     let rx = staff_tip_x + ang.cos() * orbit_r;
                     let ry = staff_tip_y + ang.sin() * orbit_r;
-                    let rc = rune.color();
+                    let rc = resonance_shift_color(rune.color(), Some(rune), r_tier);
                     let dx_t = rx - staff_tip_x;
                     let dy_t = ry - staff_tip_y;
                     let t_len = (dx_t * dx_t + dy_t * dy_t).sqrt().max(1.0);
-                    // Dynamic energy thread linking staff crystal to each woven rune
                     self.instances.push(InstanceGpu {
                         pos: [(staff_tip_x + rx) * 0.5, (staff_tip_y + ry) * 0.5],
-                        size: [t_len, 2.8],
-                        color_a: [rc[0], rc[1], rc[2], 0.65],
-                        color_b: [tip_col[0], tip_col[1], tip_col[2], 0.90],
+                        size: [t_len, 2.8 + 0.7 * ((r_tier - 1) as f32)],
+                        color_a: [rc[0], rc[1], rc[2], 0.68],
+                        color_b: [tip_col[0], tip_col[1], tip_col[2], 0.92],
                         rot: dy_t.atan2(dx_t),
                         kind: 3,
                         aux: 1.5,
                         _pad: 0.0,
                     });
-                    // Crisp procedural SDF glyph inside thin light frame
+                    let pulse = if r_tier >= 2 { 1.0 + 0.08 * (sim.time * 7.5 + k as f32).sin() } else { 1.0 };
+                    let g_sz = (15.5 + 2.6 * ((r_tier - 1) as f32)) * pulse;
+                    if r_tier >= 2 {
+                        let ring_c = resonance_ring_color(r_tier);
+                        self.instances.push(InstanceGpu {
+                            pos: [rx, ry],
+                            size: [g_sz * 1.65, g_sz * 1.65],
+                            color_a: [ring_c[0], ring_c[1], ring_c[2], 0.82],
+                            color_b: [1.0, 0.96, 0.86, 0.92],
+                            rot: sim.time * (2.5 + r_tier as f32),
+                            kind: 19,
+                            aux: r_tier as f32,
+                            _pad: 0.0,
+                        });
+                    }
                     self.instances.push(InstanceGpu {
                         pos: [rx, ry],
-                        size: [15.5, 15.5],
+                        size: [g_sz, g_sz],
                         color_a: [rc[0], rc[1], rc[2], 0.98],
                         color_b: [0.96, 0.98, 1.0, 1.0],
                         rot: 0.0,
@@ -4179,15 +4277,22 @@ impl RuneForgeApp {
                         VisualEvent::PortalFlash { .. } => {
                             if sfx_active { self.audio.play(audio::SfxKind::Warp, audio_pitch); }
                         }
-                        VisualEvent::RuneWeave { buf_len, .. } => {
+                        VisualEvent::RuneWeave { buf_len, tier, .. } => {
                             if sfx_active {
-                                // Smooth pentatonic scale rising across buffer lengths 1..16
+                                // Smooth pentatonic scale rising across buffer lengths 1..16 + harmonic overtones on Resonance T2-T4
                                 const PENTA: [f32; 16] = [
                                     0.80, 0.90, 1.00, 1.125, 1.25, 1.50, 1.667, 1.80,
                                     2.00, 2.08, 2.15, 2.22, 2.28, 2.34, 2.39, 2.44,
                                 ];
                                 let idx = (*buf_len as usize).saturating_sub(1).min(15);
-                                self.audio.play_scaled(audio::SfxKind::RuneWeave, PENTA[idx] * audio_pitch, 0.52);
+                                let base_p = PENTA[idx] * audio_pitch;
+                                self.audio.play_scaled(audio::SfxKind::RuneWeave, base_p, 0.52);
+                                if *tier >= 2 {
+                                    self.audio.play_scaled(audio::SfxKind::RuneWeave, (base_p * 1.498).min(2.85), 0.36);
+                                }
+                                if *tier >= 4 {
+                                    self.audio.play_scaled(audio::SfxKind::RuneWeave, (base_p * 1.995).min(3.10), 0.30);
+                                }
                             }
                         }
                         VisualEvent::RunePop { .. } => {
@@ -4597,7 +4702,7 @@ impl ApplicationHandler for RuneForgeApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gpu.is_none() {
             let attrs = Window::default_attributes()
-                .with_title("RuneForge v3.8.4 — Physical Shield, 1x–4x Shield/Heal Stacking & Sensei T1–T10")
+                .with_title("RuneForge v3.9.0 — Full 1x–4x Rune Resonance (84 Runes), WGSL Evolution & Sensei T1–T10")
                 .with_inner_size(LogicalSize::new(1440.0, 860.0));
             let window = Arc::new(
                 event_loop

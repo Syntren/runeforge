@@ -419,3 +419,29 @@ Measured on the target workstation (`RUSTFLAGS="-C target-cpu=native" cargo buil
   - Action telemetry: `Heal Casts 322 | POP Unweaves 20,937 (total live casts: 21,285)`.
   - Timing breakdown (`110,857.8 ms` active): `sim_step 36.2%`, `ppo_backward_and_optim 35.9%`, `policy_forward_rollout 19.6%`, `obs_and_spatial_grid 7.9%`, `checkpoint_compress_io 0.4%`.
 - **Verification**: `94/94` unit, Golden-Trace & GPU WGSL validation tests passed (`1.02 s`), bit-exact `v46 -> v47` migration verified (`test_migrate_v46_to_v47_preserves_old_logits_bit_exact`), `0` compiler warnings, `0` `unsafe` blocks in `src/`, GUI smoke test (`timeout 4 ./target/release/runeforge`, `GUI_EXIT = 124`).
+
+---
+
+## 19. v3.9.0 Release Benchmarks (Full `1×–4×` Rune Resonance for 84 Runes, `100% v47` Compatible, `104/104` Tests, `0` Warnings, `0` `unsafe`)
+
+Measured on the target workstation (`RUSTFLAGS="-C target-cpu=native" cargo build --release`, `./target/release/runeforge --bench --runs 5`, fixed `seed = 42`, `CHECKPOINT_VERSION_V2 = 47`, `RUNE_COUNT = 84`, `RUNE_ACTION_COUNT = 88`, `MAX_SPELL_RUNES = 16`):
+
+### 19.1 Hardware & Kernel Microbenchmarks (`--bench --runs 5`, v3.9.0 vs v3.8.0)
+
+| Benchmark | v3.8.0 Median | v3.9.0 Median | v3.9.0 p95 | v3.9.0 Throughput | Delta vs v3.8.0 |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`Arena_Chaos_4M`** (`4000 ticks`) | `106.96 ms` | **`76.80 ms`** | `80.67 ms` | **`52,080 steps/s`** (`0.0192 ms/step`) | **`-28.2%` faster** |
+| **`Elemental_Stress`** (`3000 ticks`) | `153.94 ms` | **`134.75 ms`** | `139.19 ms` | **`22,263 steps/s`** (`0.0449 ms/step`) | **`-12.5%` faster** |
+| **`Parallel_Rollout_Bo3`** (`2000 steps`) | `72.65 ms` | **`75.99 ms`** | `202.35 ms` | `26,319 steps/s` (`0.0380 ms/step`) | `+4.6%` |
+| **`PPO_Update_v2`** (`8192 trans`) | `280.31 ms` | **`284.65 ms`** | `347.30 ms` | `284.65 ms/update` | `+1.5%` |
+
+- **Per-phase profile (`400` ticks, `4` mages)**: `gru_and_heads_fwd` `0.0803 ms` (`35.8%`), `particles_physics` `0.0582 ms` (`25.9%`), `spatial_grid_build` `0.0566 ms` (`25.2%`), `terrain_grid` `0.0111 ms` (`4.9%`), `spatial_encoder_fwd` `0.0103 ms` (`4.6%`), `fluid_wind_fields` `0.0078 ms` (`3.5%`), `grammar_masking` `0.0003 ms` (`0.1%`).
+
+### 19.2 1-Min Headless Training, `v47` Eval & Verification
+
+- **1-Min `--train --fresh --bc-steps 2000 --bc-epochs 3 --minutes 1 --save /tmp/v390_verify.rfv2`**:
+  - BC Pretrain: `1.02 s` | `BC_Loss = 10.9566` | `Rune_Acc = 58.4%` | `WR vs Sensei = 37.5%` (`Left 25.0% / Right 50.0%`).
+  - PPO Train: `133` updates in `60.02 s` (`767,121` env steps, `600` rounds, `18,992` live casts), **`38,243 agent_steps/s`** e2e (`12,748 arena_steps/s`), `0` NaN.
+  - Reloaded `--eval /tmp/v390_verify.rfv2` (`0.74 s`, bit-identical): `SenseiWR_50 = 14.0%`, `Elo = 828.8`, `AvgSpellLen = 5.10`, `AgentActiveRunes = 23/84`.
+- **`v47` Checkpoint Compatibility (`--eval models/best_champion.rfv2`, `0.76 s`)**: Loaded `Gen 60280` (`346,721,018` steps, `Sim 66d 21h`) cleanly — `SenseiWR_50 = 80.0%` (`T1 40% T2 60% T3 100% T4 80% T5 80% | T6 100% T7 80% T8 80% T9 80% T10 100%`, `Left 76.0% | Right 84.0%`, `Elo 1709.4`, `Mean Dmg Dealt/Tk = 412.1 / 119.7`).
+- **Verification**: `104/104` unit, Golden-Trace & GPU WGSL validation tests passed (`2.91 s`), `0` compiler warnings, `0` `unsafe` blocks in `src/`, GUI smoke test (`timeout 4 ./target/release/runeforge`, `GUI_EXIT = 124`).

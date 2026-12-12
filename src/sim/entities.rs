@@ -119,11 +119,37 @@ pub struct StatusEffects {
     pub solidify_cd: f32,
     #[serde(default)]
     pub portal_tp_cd: f32,
+    // v3.9.0 Resonance runtime status timers & tiers
+    #[serde(default)]
+    pub shield_lockout: f32,
+    #[serde(default)]
+    pub mana_regen_slow: f32,
+    #[serde(default)]
+    pub sacrifice_haste: f32,
+    #[serde(default)]
+    pub cast_barrier_timer: f32,
+    #[serde(default)]
+    pub reflect_tier: u8,
+    #[serde(default)]
+    pub devour_tier: u8,
+    #[serde(default)]
+    pub chrono_haste_tier: u8,
+    #[serde(default)]
+    pub spirit_walk_tier: u8,
 }
 
 impl StatusEffects {
     pub fn tick(&mut self, dt: f32) {
-        let cd_dt = if self.chrono_haste_timer > 0.0 { dt * 2.0 } else { dt };
+        let cd_dt = if self.chrono_haste_timer > 0.0 {
+            let mult = match self.chrono_haste_tier {
+                4.. => 2.6,
+                2 | 3 => 2.2,
+                _ => 2.0,
+            };
+            dt * mult
+        } else {
+            dt
+        };
         self.burning = (self.burning - dt).max(0.0);
         self.wet = (self.wet - dt).max(0.0);
         self.chilled = (self.chilled - dt).max(0.0);
@@ -170,6 +196,19 @@ impl StatusEffects {
         self.architect_cd = (self.architect_cd - cd_dt).max(0.0);
         self.solidify_cd = (self.solidify_cd - cd_dt).max(0.0);
         self.portal_tp_cd = (self.portal_tp_cd - dt).max(0.0);
+        self.shield_lockout = (self.shield_lockout - dt).max(0.0);
+        self.mana_regen_slow = (self.mana_regen_slow - dt).max(0.0);
+        self.sacrifice_haste = (self.sacrifice_haste - dt).max(0.0);
+        self.cast_barrier_timer = (self.cast_barrier_timer - dt).max(0.0);
+        if self.reflect_timer <= 0.0 {
+            self.reflect_tier = 0;
+        }
+        if self.chrono_haste_timer <= 0.0 {
+            self.chrono_haste_tier = 0;
+        }
+        if self.spirit_walk_timer <= 0.0 {
+            self.spirit_walk_tier = 0;
+        }
         self.overcharge_timer = (self.overcharge_timer - dt).max(0.0);
         if self.overcharge_timer <= 0.0 {
             self.overcharge_max_bonus = 0.0;
@@ -609,6 +648,7 @@ pub struct TerrainChunk {
     pub is_ice: bool,
     pub is_hurled: bool,
     pub portal_tp_cd: f32,
+    pub tier: u8,
 }
 
 pub type Boulder = TerrainChunk;
@@ -622,6 +662,7 @@ pub struct GravityWell {
     pub life: f32,
     pub max_life: f32,
     pub owner: usize,
+    pub tier: u8,
 }
 
 /// Destructible central Mana Crystal objective spawning once per match (v3.6.0).

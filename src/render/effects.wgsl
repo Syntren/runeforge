@@ -767,6 +767,24 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     // kind 18: Rotating Faceted Arcane Crystal with HDR Glow (v3.6.0)
+    // kind 19: v3.9.0 Resonance Geometric Halo Ring (aux = tier 2..=4)
+    // T2: crisp sapphire twin-arc ring; T3: 6-petal rotating amethyst sigil; T4: 8-fold ascended gold star-mandala
+    if (in.kind == 19u) {
+        if (r > 1.0) { discard; }
+        let tier = clamp(in.aux, 2.0, 4.0);
+        let petals = select(select(4.0, 6.0, tier >= 2.5), 8.0, tier >= 3.5);
+        let ring_r = 0.78 + 0.05 * sin(ang * petals + cam.time * 4.2);
+        let outer = smoothstep(0.085, 0.015, abs(r - ring_r));
+        let inner = smoothstep(0.06, 0.01, abs(r - 0.56)) * select(0.35, 0.78, tier >= 3.0);
+        let spokes = smoothstep(0.14, 0.0, abs(sin(ang * petals * 0.5))) * smoothstep(0.92, 0.50, r) * smoothstep(0.32, 0.52, r) * select(0.0, 0.55, tier >= 3.0);
+        let core_star = smoothstep(0.36, 0.0, r) * select(0.15, 0.55, tier >= 3.5);
+        let m = clamp(outer + inner + spokes + core_star, 0.0, 1.0);
+        if (m < 0.02) { discard; }
+        let hdr = 1.25 + (tier - 2.0) * 0.42;
+        let col = mix(in.color_a.rgb, in.color_b.rgb, clamp(inner * 0.6 + core_star, 0.0, 1.0));
+        return vec4<f32>(col * hdr, m * in.color_a.a);
+    }
+
     if (in.kind == 18u) {
         if (r > 1.0) { discard; }
         let ca = cos(cam.time * 1.15);

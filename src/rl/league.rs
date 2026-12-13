@@ -5472,24 +5472,74 @@ impl ArenaReport {
 /// Trait abstracting deterministic evaluation-time inference (`act_eval`) for `--arena` sparring,
 /// allowing seamless cross-version duels (e.g. v49 vs legacy v48 checkpoints).
 pub trait ArenaEvalPolicy: Sync {
+    fn arena_hidden_dim(&self) -> usize;
     fn arena_act_eval<R: Rng>(
         &self,
         obs: &SpatialObservation,
-        h_prev: &[f32; GRU_DIM_V2],
+        h_prev: &[f32],
         mask: &LiveActionMask,
         rng: &mut R,
-    ) -> (SingleHandAction, [f32; GRU_DIM_V2]);
+    ) -> (SingleHandAction, Vec<f32>);
 }
 
 impl ArenaEvalPolicy for SpatialGRUActorCritic {
+    fn arena_hidden_dim(&self) -> usize {
+        GRU_DIM_V2
+    }
     fn arena_act_eval<R: Rng>(
         &self,
         obs: &SpatialObservation,
-        h_prev: &[f32; GRU_DIM_V2],
+        h_prev: &[f32],
         mask: &LiveActionMask,
         rng: &mut R,
-    ) -> (SingleHandAction, [f32; GRU_DIM_V2]) {
+    ) -> (SingleHandAction, Vec<f32>) {
+        let mut arr = [0.0_f32; GRU_DIM_V2];
+        let n = h_prev.len().min(GRU_DIM_V2);
+        arr[..n].copy_from_slice(&h_prev[..n]);
+        let (act, h_new) = self.act_eval(obs, &arr, mask, rng);
+        (act, h_new.to_vec())
+    }
+}
+
+impl ArenaEvalPolicy for crate::rl::v49_compat::V49SpatialGRUActorCritic {
+    fn arena_hidden_dim(&self) -> usize {
+        crate::rl::v49_compat::V49_GRU_DIM
+    }
+    fn arena_act_eval<R: Rng>(
+        &self,
+        obs: &SpatialObservation,
+        h_prev: &[f32],
+        mask: &LiveActionMask,
+        rng: &mut R,
+    ) -> (SingleHandAction, Vec<f32>) {
         self.act_eval(obs, h_prev, mask, rng)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum ArenaPolicy {
+    Current(Box<SpatialGRUActorCritic>),
+    LegacyV49(Box<crate::rl::v49_compat::V49SpatialGRUActorCritic>),
+}
+
+impl ArenaEvalPolicy for ArenaPolicy {
+    fn arena_hidden_dim(&self) -> usize {
+        match self {
+            ArenaPolicy::Current(p) => p.arena_hidden_dim(),
+            ArenaPolicy::LegacyV49(p) => p.arena_hidden_dim(),
+        }
+    }
+    fn arena_act_eval<R: Rng>(
+        &self,
+        obs: &SpatialObservation,
+        h_prev: &[f32],
+        mask: &LiveActionMask,
+        rng: &mut R,
+    ) -> (SingleHandAction, Vec<f32>) {
+        match self {
+            ArenaPolicy::Current(p) => p.arena_act_eval(obs, h_prev, mask, rng),
+            ArenaPolicy::LegacyV49(p) => p.arena_act_eval(obs, h_prev, mask, rng),
+        }
     }
 }
 
@@ -5535,8 +5585,8 @@ pub fn evaluate_arena_1v1<A: ArenaEvalPolicy, B: ArenaEvalPolicy>(
             }
             let mut rng_a = Xoshiro256PlusPlus::seed_from_u64(seed ^ if a_right { 0xB0B_5EED } else { 0xA11CE_5EED });
             let mut rng_b = Xoshiro256PlusPlus::seed_from_u64(seed ^ if a_right { 0xA11CE_5EED } else { 0xB0B_5EED });
-            let mut h_a = [0.0_f32; GRU_DIM_V2];
-            let mut h_b = [0.0_f32; GRU_DIM_V2];
+            let mut h_a = vec![0.0_f32; policy_a.arena_hidden_dim()];
+            let mut h_b = vec![0.0_f32; policy_b.arena_hidden_dim()];
             let mut obs_a = SpatialObservation::default();
             let mut obs_b = SpatialObservation::default();
             let mut inputs = [MageInput::default(); 2];

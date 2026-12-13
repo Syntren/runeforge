@@ -5,6 +5,7 @@ pub mod obs;
 pub mod ppo;
 pub mod ppo_v2;
 pub mod spatial;
+pub mod v49_compat;
 
 pub use checkpoint::{
     find_best_checkpoint_in_dir, load_checkpoint_any, load_playable_snapshot, migrate_checkpoint_v44_to_v45, read_checkpoint_meta,
@@ -4441,7 +4442,7 @@ mod tests {
         use crate::rl::ppo_v2::CHECKPOINT_VERSION_V2;
         use crate::runes::{compile_spell, Rune, RUNE_ACTION_COUNT, RUNE_ACTION_POP};
 
-        assert_eq!(CHECKPOINT_VERSION_V2, 49);
+        assert_eq!(CHECKPOINT_VERSION_V2, 50);
         assert_eq!(Rune::COUNT, 88);
         assert_eq!(RUNE_ACTION_COUNT, 92);
         assert_eq!(RUNE_ACTION_POP, 91);
@@ -4507,8 +4508,8 @@ mod tests {
 
     #[test]
     fn test_v410_resonance_aware_buf_encoder_and_gradients() {
-        assert_eq!(CHECKPOINT_VERSION_V2, 49);
-        assert_eq!(CHECKPOINT_VERSION_V3, 49);
+        assert_eq!(CHECKPOINT_VERSION_V2, 50);
+        assert_eq!(CHECKPOINT_VERSION_V3, 50);
         crate::rl::ppo_v2::debug_verify_finite_diff_gradients()
             .expect("v4.1.0 Resonance-Aware StructuredEncoder finite-diff gradients must pass");
     }

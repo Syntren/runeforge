@@ -1,6 +1,6 @@
 use crate::rl::obs::{
-    compute_archetype_mastery_reward, compute_critic_privileged_features, compute_step_reward,
-    mirror_priv_critic, AgentArchetype, RewardSnapshot,
+    compute_critic_privileged_features, compute_step_reward,
+    mirror_priv_critic, RewardSnapshot,
     SingleHandAction, PRIV_CRITIC_DIM,
 };
 use crate::rl::ppo::{PpoStats, RlConfig};
@@ -253,6 +253,7 @@ pub struct TierTelemetry {
 pub struct EvalReport {
     pub matches: usize,
     pub sensei_wr_50: f32,
+    pub draft_wr_14: f32,
     pub tier_wrs: [f32; 10],
     pub left_wr: f32,
     pub right_wr: f32,
@@ -269,7 +270,7 @@ pub struct EvalReport {
     pub total_warp_casts: u32,
     pub total_manip_casts: u32,
     pub league_active_runes_count: usize,
-    pub archetype_top_3: Vec<(String, AgentArchetype, Vec<(Rune, u32, f32)>)>,
+    pub league_top_3: Vec<(String, Vec<(Rune, u32, f32)>)>,
 }
 
 impl EvalReport {
@@ -300,6 +301,10 @@ impl EvalReport {
             self.tier_wrs[9] * 100.0,
         );
         println!(
+            "  DraftWR_14       : {:.1}% (14m, 7 biomes × L/R vs T5/T8)",
+            self.draft_wr_14 * 100.0,
+        );
+        println!(
             "  Left / Right WR  : Left {:.1}% | Right {:.1}%",
             self.left_wr * 100.0,
             self.right_wr * 100.0
@@ -325,16 +330,16 @@ impl EvalReport {
             "  Sim Top-10       : {}",
             if top_str.is_empty() { "none".to_string() } else { top_str.join(", ") }
         );
-        if !self.archetype_top_3.is_empty() {
+        if !self.league_top_3.is_empty() {
             println!(
                 "  LeagueActiveRunes (>1%): {}/{}",
                 self.league_active_runes_count,
                 Rune::COUNT
             );
-            let arch_parts: Vec<String> = self
-                .archetype_top_3
+            let league_parts: Vec<String> = self
+                .league_top_3
                 .iter()
-                .map(|(name, arch, top3)| {
+                .map(|(name, top3)| {
                     let rstr = if top3.is_empty() {
                         "none".to_string()
                     } else {
@@ -343,10 +348,10 @@ impl EvalReport {
                             .collect::<Vec<_>>()
                             .join("/")
                     };
-                    format!("{}·{}: {}", name, arch.badge_short(), rstr)
+                    format!("{}: {}", name, rstr)
                 })
                 .collect();
-            println!("  Archetype Top-3  : {}", arch_parts.join(" | "));
+            println!("  League Top-3     : {}", league_parts.join(" | "));
         }
         println!(
             "  T1 Telemetry (5m): aim_err={:.1}° | hit_rate={:.1}% | Wait={:.1}/m | CLEAR={:.2}/m | CAST_Off={:.1}/m | Warp={} | Manip={}",
@@ -774,6 +779,8 @@ fn step_live_recipe_masked(
 /// so higher-tier Senseis finish weaving multi-rune combos & 14–16 rune ults without self-interruption!
 #[inline]
 fn find_committed_spell(
+    sim: &SimState,
+    _me: &crate::sim::MageState,
     cur: &[Rune],
     tier_u8: u8,
     tier_max_len: usize,
@@ -795,6 +802,9 @@ fn find_committed_spell(
                 continue;
             }
             if entry.requires_overcharge && !has_overcharge {
+                continue;
+            }
+            if entry.runes.iter().any(|&r| sim.round_banned_mask[r as usize]) {
                 continue;
             }
             if cur.len() <= entry.runes.len() && cur.iter().zip(entry.runes.iter()).all(|(a, b)| a == b) {
@@ -819,158 +829,245 @@ fn find_committed_spell(
     None
 }
 
-/// Curated school-focused Sensei action for thematic BC pretraining (v4.2.0):
-/// Reuses Sensei's movement, dodging, aiming, and deadlock escape while biasing live spell
-/// weaving toward `SENSEI_SPELLBOOK` recipes (and 2x-4x resonance / reaction / counter / combo
-/// spells) belonging to `archetype`.
-fn sensei_action_archetype(
+/// v4.3.0 Draft- and rotational-CD-aware Sensei recipe executor:
+/// Filters recipes against `sim.round_banned_mask` and `me.rune_cooldowns`, falling back to an
+/// open `SENSEI_SPELLBOOK` entry or a fast valid `[Bolt, (Mod), Effect]` / `[SelfCast, Arcane]`
+/// synthesis so Sensei T1-T10 never deadlocks in Arena-Draft or under rotational CDs.
+fn step_sensei_recipe_with_fallback(
     sim: &SimState,
+    me: &crate::sim::MageState,
     mage_id: usize,
-    tier: SenseiTier,
-    archetype: AgentArchetype,
-    ep_seed: usize,
-) -> SingleHandAction {
-    let mut act = sensei_action_tier(sim, mage_id, tier);
-    let Some(me) = sim.mages.get(mage_id) else {
-        return act;
+    mask: &[bool; crate::runes::RUNE_ACTION_COUNT],
+    tier_u8: u8,
+    tier_max_len: usize,
+    has_overcharge: bool,
+    has_los: bool,
+    recipe: Option<&[Rune]>,
+    urgent_switch: bool,
+) -> u8 {
+    let rune_open = |r: Rune| -> bool {
+        !sim.round_banned_mask[r as usize]
+            && (matches!(r, Rune::SelfCast | Rune::Bolt) || me.rune_cooldowns[r as usize] <= 0.0)
     };
-    if !me.alive || me.statuses.silenced > 0.0 || me.statuses.frozen > 0.0 || me.statuses.jinx_timer > 0.0 {
-        return act;
-    }
-    let est_cost = me.rune_buf.estimated_mana();
-    if !me.rune_buf.runes.is_empty() && est_cost > me.max_mana() {
-        return act;
-    }
-    let mask = compute_live_action_mask(sim, mage_id).rune;
-    let tier_u8 = tier.as_u8();
-    let tier_max_len = sim.max_live_buffer_len.min(tier.max_runes());
-    let has_oc = me.statuses.overcharge_timer > 0.0;
-
-    // Signature school recipes (including 2x-4x resonances, deep reactions, arcane counters, constructs & 6-16R combos)
-    const SCHOOL_SIGNATURES: [&[&[Rune]]; 4] = [
-        // Slot 0: Vaelor — ElementalCatalyst
-        &[
-            &[Rune::Beam, Rune::Fire, Rune::Fire],
-            &[Rune::Nova, Rune::Oil, Rune::Fire, Rune::Catalyst],
-            &[Rune::Bolt, Rune::Briar, Rune::Fire, Rune::Catalyst],
-            &[Rune::Beam, Rune::Water, Rune::Lightning, Rune::Lightning],
-            &[Rune::Bolt, Rune::Ice, Rune::Ice, Rune::Amplify],
-            &[Rune::Bolt, Rune::Acid, Rune::Acid, Rune::Aoe],
-        ],
-        // Slot 1: Nyxis — ArcaneControl
-        &[
-            &[Rune::SelfCast, Rune::Shield, Rune::Shield],
-            &[Rune::Bolt, Rune::Dispel, Rune::ManaDrain],
-            &[Rune::Bolt, Rune::Jinx, Rune::Siphon],
-            &[Rune::Zone, Rune::NullField, Rune::SoulLink],
-            &[Rune::SelfCast, Rune::Heal, Rune::Heal],
-            &[Rune::Bolt, Rune::Stasis, Rune::Rewind],
-        ],
-        // Slot 2: Kaelen — ArchitectPhysics
-        &[
-            &[Rune::Zone, Rune::Earth, Rune::Quake],
-            &[Rune::Obelisk, Rune::Lightning, Rune::ForcePush],
-            &[Rune::Zone, Rune::Golem, Rune::Earth],
-            &[Rune::Bolt, Rune::BlackHole, Rune::Shatter],
-            &[Rune::Zone, Rune::Domain, Rune::GravityWell],
-            &[Rune::Bolt, Rune::WorldSlash, Rune::ForcePush],
-        ],
-        // Slot 3: Sorin — ArchmageCombo
-        &[
-            &[Rune::Bolt, Rune::Split, Rune::Fire, Rune::OnHit, Rune::Bolt, Rune::Lightning],
-            &[Rune::Orb, Rune::Homing, Rune::Ice, Rune::Chain, Rune::Bolt, Rune::Shatter],
-            &[Rune::Meteor, Rune::Cluster, Rune::Fire, Rune::OnExpire, Rune::Nova, Rune::Lightning],
-            &[Rune::Bolt, Rune::Pierce, Rune::Acid, Rune::Pulse, Rune::Bolt, Rune::Fire, Rune::OnHit, Rune::Shatter],
-            &[Rune::RuneTrap, Rune::Proximity, Rune::Ice, Rune::OnHit, Rune::Bolt, Rune::ForcePush],
-            &[Rune::Boomerang, Rune::Accelerate, Rune::Lightning, Rune::OnHit, Rune::Bolt, Rune::Fire],
-        ],
-    ];
-
-    // If current buffer already prefixes a valid school recipe, keep weaving it cleanly!
-    let cur = &me.rune_buf.runes;
-    let sigs = SCHOOL_SIGNATURES[archetype as usize];
-    let mut chosen: Option<&'static [Rune]> = None;
-    if !cur.is_empty() {
-        for &rec in sigs {
-            if rec.len() <= tier_max_len
-                && cur.len() <= rec.len()
-                && cur.iter().zip(rec.iter()).all(|(a, b)| a == b)
-            {
-                chosen = Some(rec);
-                break;
-            }
+    let recipe_open = |rec: &[Rune]| -> bool {
+        if rec.is_empty() || rec.len() > tier_max_len {
+            return false;
         }
-        if chosen.is_none() {
-            for entry in SENSEI_SPELLBOOK {
-                if entry.min_tier <= tier_u8
-                    && entry.runes.len() <= tier_max_len
-                    && (!entry.requires_overcharge || has_oc)
-                    && cur.len() <= entry.runes.len()
-                    && cur.iter().zip(entry.runes.iter()).all(|(a, b)| a == b)
-                    && entry.runes.iter().any(|&r| AgentArchetype::for_rune(r) == archetype)
+        if !rec.iter().all(|&r| rune_open(r)) {
+            return false;
+        }
+        if crate::runes::estimate_mana_with_extra(rec, None) > me.max_mana() {
+            return false;
+        }
+        if me.rune_buf.runes.is_empty() && me.rune_buf.channel_cd == 0 && !mask[(rec[0] as usize) + 3] {
+            return false;
+        }
+        true
+    };
+
+    let Some(primary) = recipe else {
+        return 0;
+    };
+
+    if recipe_open(primary) {
+        let mut ra = step_live_recipe_masked(&me.rune_buf, mask, primary, urgent_switch);
+        if !mask[ra as usize] {
+            ra = if mask[1] { 1 } else { 0 };
+        }
+        return ra;
+    }
+
+    // If buffer already holds a legal castable spell, fire it right away!
+    if !me.rune_buf.runes.is_empty() && mask[1] {
+        return 1;
+    }
+
+    // 0. For T5+, prefer high-DPS damaging rotation combos over utility spellbook entries when primary is on CD
+    let rot_seed = (sim.tick / 90)
+        .wrapping_add((mage_id as u64).wrapping_mul(17))
+        .wrapping_add(sim.seed & 0xFF) as usize;
+    if tier_u8 >= 5 {
+        const FAST_DPS_LOS: &[&[Rune]] = &[
+            &[Rune::Bolt, Rune::Homing, Rune::Lightning, Rune::Lightning],
+            &[Rune::Bolt, Rune::Accelerate, Rune::Fire, Rune::Fire],
+            &[Rune::Bolt, Rune::Pierce, Rune::FrostSpike, Rune::FrostSpike],
+            &[Rune::Bolt, Rune::Amplify, Rune::Ice, Rune::Ice],
+            &[Rune::Bolt, Rune::Homing, Rune::Acid, Rune::Acid],
+            &[Rune::Bolt, Rune::Accelerate, Rune::Siphon, Rune::Siphon],
+            &[Rune::Bolt, Rune::Fire, Rune::Fire, Rune::Fire],
+            &[Rune::Bolt, Rune::Lightning, Rune::Lightning, Rune::Lightning],
+            &[Rune::Bolt, Rune::Ice, Rune::Ice, Rune::Ice],
+            &[Rune::Bolt, Rune::FrostSpike, Rune::FrostSpike],
+            &[Rune::Bolt, Rune::Acid, Rune::Acid],
+            &[Rune::Bolt, Rune::Siphon, Rune::Siphon],
+            &[Rune::Bolt, Rune::Fire],
+            &[Rune::Bolt, Rune::Lightning],
+            &[Rune::Bolt, Rune::Ice],
+        ];
+        const FAST_DPS_NOLOS: &[&[Rune]] = &[
+            &[Rune::Bolt, Rune::Phase, Rune::Accelerate, Rune::Ice],
+            &[Rune::Bolt, Rune::Phase, Rune::Fire],
+            &[Rune::Bolt, Rune::Phase, Rune::Lightning],
+            &[Rune::Bolt, Rune::Phase, Rune::FrostSpike],
+            &[Rune::Bolt, Rune::Phase, Rune::Acid],
+            &[Rune::Bolt, Rune::Phase, Rune::Ice],
+        ];
+        let rot_list = if has_los { FAST_DPS_LOS } else { FAST_DPS_NOLOS };
+        // First check if current non-empty buffer already prefixes one of these
+        if !me.rune_buf.runes.is_empty() {
+            for &rec in rot_list {
+                if rec.starts_with(&me.rune_buf.runes)
+                    && recipe_open(rec)
+                    && crate::runes::estimate_mana_with_extra(rec, None) <= me.mana + 6.0
                 {
-                    chosen = Some(entry.runes);
-                    break;
+                    let mut ra = step_live_recipe_masked(&me.rune_buf, mask, rec, urgent_switch);
+                    if !mask[ra as usize] {
+                        ra = if mask[1] { 1 } else { 0 };
+                    }
+                    return ra;
                 }
             }
         }
+        for &rec in rot_list {
+            if recipe_open(rec) && crate::runes::estimate_mana_with_extra(rec, None) <= me.mana + 6.0 {
+                let mut ra = step_live_recipe_masked(&me.rune_buf, mask, rec, urgent_switch);
+                if !mask[ra as usize] {
+                    ra = if mask[1] { 1 } else { 0 };
+                }
+                return ra;
+            }
+        }
+        // When behind a wall (!has_los) and Phase/Zone are merely on their short rotational CD (not banned),
+        // conserve mana instead of firing useless bolts into solid walls or Meteors into indoor ceilings.
+        if !has_los && (!sim.round_banned_mask[Rune::Phase as usize] || !sim.round_banned_mask[Rune::Zone as usize]) {
+            return 0;
+        }
     }
 
-    if chosen.is_none() {
-        // Rotate between curated school signatures (50%) and matching SENSEI_SPELLBOOK entries (50%)
-        let sel_hash = ep_seed
-            .wrapping_mul(31)
-            .wrapping_add((sim.time * 0.45) as usize)
-            .wrapping_add(mage_id * 7);
-        if sel_hash % 2 == 0 {
-            let mut valid_sigs: [Option<&'static [Rune]>; 6] = [None; 6];
-            let mut vc = 0usize;
-            for &rec in sigs {
-                if rec.len() <= tier_max_len
-                    && crate::runes::estimate_mana_with_extra(rec, None) <= me.max_mana()
+    // 1. Search SENSEI_SPELLBOOK for a legal, unbanned, off-CD spell appropriate for this tier.
+    //    Prefer fast, affordable offensive spells (len <= 5, cost <= me.mana) so high tiers keep
+    //    high DPS cadence under rotational CDs instead of stalling on 14-rune ults.
+    let mut chosen_sb: Option<&'static [Rune]> = None;
+    let mut best_priority = 0u8;
+    let mut matches_found = 0usize;
+    let hp_frac = me.hp / me.max_hp();
+    let cur_buf = &me.rune_buf.runes;
+    for entry in SENSEI_SPELLBOOK {
+        if entry.min_tier > tier_u8 || entry.runes.len() > tier_max_len {
+            continue;
+        }
+        if entry.requires_overcharge && !has_overcharge {
+            continue;
+        }
+        if matches!(entry.category, SpellCategory::EfficientUlt | SpellCategory::OverchargeUlt) {
+            continue;
+        }
+        if entry.runes.contains(&Rune::Sacrifice) && hp_frac < 0.70 {
+            continue;
+        }
+        if !recipe_open(entry.runes) {
+            continue;
+        }
+        let est_mana = crate::runes::estimate_mana_with_extra(entry.runes, None);
+        if est_mana > me.mana.max(30.0) {
+            continue;
+        }
+        let is_self_only = entry.runes.first() == Some(&Rune::SelfCast);
+        if is_self_only && hp_frac >= 0.65 {
+            continue;
+        }
+        let prefix_match = !cur_buf.is_empty() && entry.runes.starts_with(cur_buf);
+        let fast_lethal = !is_self_only && entry.runes.len() <= 5 && est_mana <= me.mana + 4.0;
+        let high_tier_fast = fast_lethal && tier_u8 >= 5 && entry.runes.len() >= 3;
+        let priority = if prefix_match && fast_lethal {
+            5
+        } else if prefix_match {
+            4
+        } else if high_tier_fast {
+            3
+        } else if fast_lethal {
+            2
+        } else {
+            1
+        };
+        if priority > best_priority {
+            best_priority = priority;
+            matches_found = 1;
+            chosen_sb = Some(entry.runes);
+        } else if priority == best_priority {
+            matches_found += 1;
+            if chosen_sb.is_none() || (rot_seed % matches_found == 0) {
+                chosen_sb = Some(entry.runes);
+            }
+        }
+    }
+    if let Some(sb_rec) = chosen_sb {
+        let mut ra = step_live_recipe_masked(&me.rune_buf, mask, sb_rec, urgent_switch);
+        if !mask[ra as usize] {
+            ra = if mask[1] { 1 } else { 0 };
+        }
+        return ra;
+    }
+
+    // 2. Fast synthesized valid fallback from currently open runes (Bolt/Self + open Effect/Modifier)
+    let mut open_effects: [Rune; 48] = [Rune::Fire; 48];
+    let mut eff_cnt = 0usize;
+    for &r in &Rune::ALL {
+        if eff_cnt >= open_effects.len() {
+            break;
+        }
+        if matches!(
+            r.category(),
+            crate::runes::RuneCategory::Elemental | crate::runes::RuneCategory::Manipulation
+        ) && rune_open(r)
+        {
+            open_effects[eff_cnt] = r;
+            eff_cnt += 1;
+        }
+    }
+    if eff_cnt > 0 {
+        let eff = open_effects[rot_seed % eff_cnt];
+        let mut open_mod: Option<Rune> = None;
+        if tier_max_len >= 3 && me.mana >= 28.0 {
+            let mut mods_seen = 0usize;
+            for &r in &Rune::ALL {
+                if r.category() == crate::runes::RuneCategory::Modifier
+                    && r != Rune::Sacrifice
+                    && rune_open(r)
                 {
-                    let first_ok = mask[(rec[0] as usize) + 3];
-                    if first_ok && vc < valid_sigs.len() {
-                        valid_sigs[vc] = Some(rec);
-                        vc += 1;
+                    mods_seen += 1;
+                    if open_mod.is_none() || (rot_seed % mods_seen == 0) {
+                        open_mod = Some(r);
                     }
                 }
             }
-            if vc > 0 {
-                chosen = valid_sigs[sel_hash % vc];
-            }
         }
-        if chosen.is_none() {
-            let mut matches_found = 0usize;
-            for entry in SENSEI_SPELLBOOK {
-                if entry.min_tier <= tier_u8
-                    && entry.runes.len() <= tier_max_len
-                    && (!entry.requires_overcharge || has_oc)
-                    && crate::runes::estimate_mana_with_extra(entry.runes, None) <= me.max_mana()
-                {
-                    let school_cnt = entry
-                        .runes
-                        .iter()
-                        .filter(|&&r| AgentArchetype::for_rune(r) == archetype)
-                        .count();
-                    if school_cnt * 2 >= entry.runes.len() {
-                        matches_found += 1;
-                        if chosen.is_none() || (sel_hash % matches_found == 0) {
-                            chosen = Some(entry.runes);
-                        }
-                    }
-                }
+        let synth_buf: [Rune; 3] = if let Some(md) = open_mod {
+            [Rune::Bolt, md, eff]
+        } else {
+            [Rune::Bolt, eff, Rune::Fire]
+        };
+        let synth_slice = if open_mod.is_some() { &synth_buf[..3] } else { &synth_buf[..2] };
+        let mut ra = step_live_recipe_masked(&me.rune_buf, mask, synth_slice, urgent_switch);
+        if !mask[ra as usize] {
+            ra = if mask[1] { 1 } else { 0 };
+        }
+        return ra;
+    }
+
+    // 3. Last-resort open Arcane self-cast if all Elemental/Manipulation runes are somehow on CD
+    for &r in &Rune::ALL {
+        if r.category() == crate::runes::RuneCategory::Arcane && rune_open(r) && mask[(r as usize) + 3] {
+            let synth = [Rune::SelfCast, r];
+            let mut ra = step_live_recipe_masked(&me.rune_buf, mask, &synth, urgent_switch);
+            if !mask[ra as usize] {
+                ra = if mask[1] { 1 } else { 0 };
             }
+            return ra;
         }
     }
 
-    if let Some(rec) = chosen {
-        let ra = step_live_recipe_masked(&me.rune_buf, &mask, rec, false);
-        if ra != 0 || me.rune_buf.channel_cd > 0 {
-            act.rune_act = ra;
-        }
-    }
-    act
+    if mask[1] { 1 } else { 0 }
 }
 
 /// Point-to-segment squared distance helper for ActiveBeam telegraph & ray dodge.
@@ -1543,9 +1640,15 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
 
     // Hard Warp anti-loop & cooldown (v3.8.3):
     // >= 1.2s CD after a successful Warp; 2.5s lockout if previous Warp moved < 40px.
+    let rune_open = |r: Rune| -> bool {
+        !sim.round_banned_mask[r as usize]
+            && (matches!(r, Rune::SelfCast | Rune::Bolt) || me.rune_cooldowns[r as usize] <= 0.0)
+    };
     let warp_dt = sim.time - me.last_warp_time;
     let warp_fizzled_recently = me.last_warp_time >= 0.0 && me.last_warp_dist < 40.0 && warp_dt < 2.5;
-    let can_sensei_warp = !warp_fizzled_recently && (me.last_warp_time < 0.0 || warp_dt >= 1.2);
+    let can_sensei_warp = !warp_fizzled_recently
+        && (me.last_warp_time < 0.0 || warp_dt >= 1.2)
+        && rune_open(Rune::Warp);
 
     // Explicit verified open-air landing spot selector for Warp:
     // Checks full mage AABB clearance, no Lava/Acid, floor below (not open abyss), dist >= 110px,
@@ -1652,37 +1755,39 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
                 _ => Some(&[Rune::Bolt, Rune::Lightning]),
             }
         };
-        let rune_act = recipe.map_or(0, |rec| step_live_recipe_masked(&me.rune_buf, mask, rec, false));
+        let rune_act = step_sensei_recipe_with_fallback(
+            sim, me, mage_id, mask, t, tier_max_len, false, has_los, recipe, false,
+        );
         return SingleHandAction { aim_dx, aim_dy, move_dir, jump, rune_act, is_live_rune_act: true };
     }
 
     let hp_frac = me.hp / me.max_hp();
-    let can_shield = me.statuses.shield_hp <= 10.0 && me.statuses.shield_cd <= 0.0;
-    let can_heal = me.heal_cd <= 0.0 && me.hp < me.max_hp() - 10.0;
-    let can_reflect = me.statuses.reflect_timer <= 0.05 && me.statuses.reflect_cd <= 0.0;
-    let can_cleanse = me.statuses.cleanse_cd <= 0.0 && me.statuses.has_any_debuff();
-    let can_mana_font = me.statuses.mana_font_cd <= 0.0 && me.statuses.overcharge_timer <= 0.0;
-    let can_dispel = me.statuses.dispel_cd <= 0.0;
-    let can_jinx = me.statuses.jinx_cd <= 0.0;
-    let can_decoy = me.statuses.decoy_cd <= 0.0 && !sim.decoys.iter().any(|d| d.owner == mage_id);
-    let can_anchor = me.statuses.anchor_cd <= 0.0;
-    let can_levitator = me.statuses.levitator_cd <= 0.0;
-    let can_multiply = me.statuses.multiply_cd <= 0.0;
-    let can_obelisk = me.statuses.obelisk_cd <= 0.0 && !sim.obelisks.iter().any(|o| o.owner == mage_id && o.hp > 0.0);
-    let can_astral_echo = me.statuses.astral_echo_cd <= 0.0 && !sim.astral_echoes.iter().any(|a| a.owner == mage_id);
-    let can_black_hole = me.statuses.black_hole_cd <= 0.0 && !sim.black_holes.iter().any(|b| b.owner == mage_id);
-    let can_maelstrom = me.statuses.maelstrom_cd <= 0.0 && !sim.maelstroms.iter().any(|m| m.owner == mage_id);
-    let can_world_slash = me.statuses.world_slash_cd <= 0.0;
-    let can_portal = me.statuses.portal_cd <= 0.0 && !sim.portals.iter().any(|p| p.owner == mage_id);
-    let can_rewind = me.statuses.rewind_cd <= 0.0;
-    let can_mimic = me.statuses.mimic_cd <= 0.0 && sim.has_enemy_mimic_spell(mage_id);
-    let can_spirit_walk = me.statuses.spirit_walk_cd <= 0.0 && me.statuses.spirit_walk_timer <= 0.0;
-    let can_domain = me.statuses.domain_cd <= 0.0 && !sim.domains.iter().any(|d| d.owner == mage_id);
-    let can_devour = me.statuses.devour_cd <= 0.0 && me.statuses.devour_timer <= 0.0;
-    let can_chrono_haste = me.statuses.chrono_haste_cd <= 0.0 && me.statuses.chrono_haste_timer <= 0.0;
-    let can_golem = me.statuses.golem_cd <= 0.0 && !sim.golems.iter().any(|g| g.owner == mage_id && g.hp > 0.0);
-    let can_architect = me.statuses.architect_cd <= 0.0;
-    let can_solidify = me.statuses.solidify_cd <= 0.0;
+    let can_shield = me.statuses.shield_hp <= 10.0 && me.statuses.shield_cd <= 0.0 && rune_open(Rune::Shield);
+    let can_heal = me.heal_cd <= 0.0 && me.hp < me.max_hp() - 10.0 && rune_open(Rune::Heal);
+    let can_reflect = me.statuses.reflect_timer <= 0.05 && me.statuses.reflect_cd <= 0.0 && rune_open(Rune::Reflect);
+    let can_cleanse = me.statuses.cleanse_cd <= 0.0 && me.statuses.has_any_debuff() && rune_open(Rune::Cleanse);
+    let can_mana_font = me.statuses.mana_font_cd <= 0.0 && me.statuses.overcharge_timer <= 0.0 && rune_open(Rune::ManaFont);
+    let can_dispel = me.statuses.dispel_cd <= 0.0 && rune_open(Rune::Dispel);
+    let can_jinx = me.statuses.jinx_cd <= 0.0 && rune_open(Rune::Jinx);
+    let can_decoy = me.statuses.decoy_cd <= 0.0 && !sim.decoys.iter().any(|d| d.owner == mage_id) && rune_open(Rune::Decoy);
+    let can_anchor = me.statuses.anchor_cd <= 0.0 && rune_open(Rune::Anchor);
+    let can_levitator = me.statuses.levitator_cd <= 0.0 && rune_open(Rune::Levitator);
+    let can_multiply = me.statuses.multiply_cd <= 0.0 && rune_open(Rune::Multiply);
+    let can_obelisk = me.statuses.obelisk_cd <= 0.0 && !sim.obelisks.iter().any(|o| o.owner == mage_id && o.hp > 0.0) && rune_open(Rune::Obelisk);
+    let can_astral_echo = me.statuses.astral_echo_cd <= 0.0 && !sim.astral_echoes.iter().any(|a| a.owner == mage_id) && rune_open(Rune::AstralEcho);
+    let can_black_hole = me.statuses.black_hole_cd <= 0.0 && !sim.black_holes.iter().any(|b| b.owner == mage_id) && rune_open(Rune::BlackHole);
+    let can_maelstrom = me.statuses.maelstrom_cd <= 0.0 && !sim.maelstroms.iter().any(|m| m.owner == mage_id) && rune_open(Rune::Maelstrom);
+    let can_world_slash = me.statuses.world_slash_cd <= 0.0 && rune_open(Rune::WorldSlash);
+    let can_portal = me.statuses.portal_cd <= 0.0 && !sim.portals.iter().any(|p| p.owner == mage_id) && rune_open(Rune::Portal);
+    let can_rewind = me.statuses.rewind_cd <= 0.0 && rune_open(Rune::Rewind);
+    let can_mimic = me.statuses.mimic_cd <= 0.0 && sim.has_enemy_mimic_spell(mage_id) && rune_open(Rune::Mimic);
+    let can_spirit_walk = me.statuses.spirit_walk_cd <= 0.0 && me.statuses.spirit_walk_timer <= 0.0 && rune_open(Rune::SpiritWalk);
+    let can_domain = me.statuses.domain_cd <= 0.0 && !sim.domains.iter().any(|d| d.owner == mage_id) && rune_open(Rune::Domain);
+    let can_devour = me.statuses.devour_cd <= 0.0 && me.statuses.devour_timer <= 0.0 && rune_open(Rune::Devour);
+    let can_chrono_haste = me.statuses.chrono_haste_cd <= 0.0 && me.statuses.chrono_haste_timer <= 0.0 && rune_open(Rune::ChronoHaste);
+    let can_golem = me.statuses.golem_cd <= 0.0 && !sim.golems.iter().any(|g| g.owner == mage_id && g.hp > 0.0) && rune_open(Rune::Golem);
+    let can_architect = me.statuses.architect_cd <= 0.0 && rune_open(Rune::Architect);
+    let can_solidify = me.statuses.solidify_cd <= 0.0 && rune_open(Rune::Solidify);
     let rewind_hp_gain = (me.rewind_sample_ago(149).hp - me.hp).max(0.0) * 0.65;
 
     // --- T2 (Apprentice, MaxRunes 6): moderate pauses, basic Heal/Shield & 2-3 rune combos ---
@@ -1696,7 +1801,7 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
         } else if idle_pause {
             None
         } else if !has_los {
-            if dist < 480.0 && me.mana > 25.0 { Some(&[Rune::Bolt, Rune::Shatter]) } else { None }
+            if me.mana > 25.0 { Some(&[Rune::Bolt, Rune::Shatter]) } else { None }
         } else if enemy_oiled {
             Some(&[Rune::Bolt, Rune::Fire])
         } else if enemy_wet {
@@ -1710,7 +1815,9 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
         } else {
             Some(&[Rune::Bolt, Rune::Fire])
         };
-        let rune_act = recipe.map_or(0, |rec| step_live_recipe_masked(&me.rune_buf, mask, rec, false));
+        let rune_act = step_sensei_recipe_with_fallback(
+            sim, me, mage_id, mask, t, tier_max_len, false, has_los, recipe, false,
+        );
         return SingleHandAction { aim_dx, aim_dy, move_dir, jump, rune_act, is_live_rune_act: true };
     }
 
@@ -1748,8 +1855,10 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
         } else {
             None
         };
-        if let Some(rec) = stuck_recipe {
-            let act = step_live_recipe_masked(&me.rune_buf, mask, rec, true);
+        if stuck_recipe.is_some() {
+            let act = step_sensei_recipe_with_fallback(
+                sim, me, mage_id, mask, t, tier_max_len, false, has_los, stuck_recipe, true,
+            );
             return SingleHandAction { aim_dx, aim_dy, move_dir, jump, rune_act: act, is_live_rune_act: true };
         }
     }
@@ -1877,6 +1986,8 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
     let hazard_interrupt = (in_enemy_zone || in_lava_acid) && me.rune_buf.runes.len() < 11;
     if !me.rune_buf.runes.is_empty() && !lethal_threat && !hazard_interrupt {
         if let Some(committed) = find_committed_spell(
+            sim,
+            me,
             &me.rune_buf.runes,
             t,
             tier_max_len,
@@ -1914,7 +2025,8 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
             let cand = oc_ults[(pick_start + k) % oc_ults.len()];
             if cand.len() <= tier_max_len {
                 let blocked = cand.iter().any(|&r| {
-                    (r == Rune::BlackHole && !can_black_hole)
+                    sim.round_banned_mask[r as usize]
+                        || (r == Rune::BlackHole && !can_black_hole)
                         || (r == Rune::Maelstrom && !can_maelstrom)
                         || (r == Rune::AstralEcho && !can_astral_echo)
                         || (r == Rune::WorldSlash && !can_world_slash)
@@ -1925,11 +2037,20 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
                 }
             }
         }
-        // Fallback to 16R No-Sacrifice EfficientUlt if all Overcharge mythic CDs are busy
-        let ult_rec = chosen_oc.unwrap_or(SENSEI_SPELLBOOK[SENSEI_SPELLBOOK.len() - 8].runes);
-        let act = step_live_recipe_masked(&me.rune_buf, mask, ult_rec, false);
-        if act != 0 || me.rune_buf.channel_cd > 0 {
-            return SingleHandAction { aim_dx, aim_dy, move_dir, jump, rune_act: act, is_live_rune_act: true };
+        // Fallback to 16R No-Sacrifice EfficientUlt only if all its runes are open
+        let eff_ult = SENSEI_SPELLBOOK[SENSEI_SPELLBOOK.len() - 8].runes;
+        let chosen_ult = chosen_oc.or_else(|| {
+            if eff_ult.len() <= tier_max_len && eff_ult.iter().all(|&r| !sim.round_banned_mask[r as usize]) {
+                Some(eff_ult)
+            } else {
+                None
+            }
+        });
+        if let Some(ult_rec) = chosen_ult {
+            let act = step_live_recipe_masked(&me.rune_buf, mask, ult_rec, false);
+            if act != 0 || me.rune_buf.channel_cd > 0 {
+                return SingleHandAction { aim_dx, aim_dy, move_dir, jump, rune_act: act, is_live_rune_act: true };
+            }
         }
     }
 
@@ -2179,7 +2300,7 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
             } else {
                 None
             }
-        } else if t >= 6 && dist <= 590.0 && me.mana >= 25.0 {
+        } else if t >= 6 && dist <= 590.0 && me.mana >= 25.0 && rune_open(Rune::Zone) {
             // Instant through-wall Zone pressure on enemy exact position (T6–T10) with exact mana-gated costs (zero stall!)
             aim_dx = instant_aim_dx;
             aim_dy = instant_aim_dy;
@@ -2407,10 +2528,18 @@ pub fn sensei_action_tier(sim: &SimState, mage_id: usize, tier: SenseiTier) -> S
         }
     };
 
-    let mut rune_act = recipe.map_or(0, |rec| step_live_recipe_masked(&me.rune_buf, mask, rec, urgent_switch));
-    if !mask[rune_act as usize] {
-        rune_act = if mask[1] { 1 } else { 0 };
-    }
+    let rune_act = step_sensei_recipe_with_fallback(
+        sim,
+        me,
+        mage_id,
+        mask,
+        t,
+        tier_max_len,
+        has_overcharge,
+        has_los,
+        recipe,
+        urgent_switch,
+    );
 
     SingleHandAction {
         aim_dx,
@@ -2787,7 +2916,6 @@ pub struct PersistentTrainEnv {
     pub h_critic: [[f32; CRITIC_DIM_V2]; 4],
     pub round_rune_counts: [[u8; crate::rl::spatial::RUNE_VOCAB_SIZE]; 4],
     pub round_clear_counts: [u8; 4],
-    pub round_arch_reward: [f32; 4],
     pub rng: Xoshiro256PlusPlus,
     pub round_ticks: usize,
 }
@@ -2816,7 +2944,6 @@ impl Clone for PersistentTrainEnv {
             h_critic: self.h_critic,
             round_rune_counts: [[0; crate::rl::spatial::RUNE_VOCAB_SIZE]; 4],
             round_clear_counts: [0; 4],
-            round_arch_reward: [0.0; 4],
             rng: self.rng.clone(),
             round_ticks: 0,
         }
@@ -2838,6 +2965,8 @@ pub struct LeagueManager {
     pub rune_usage_totals: [u32; Rune::COUNT],
     pub rounds_played_by_mode: [u64; 4],
     pub rounds_played_by_biome: [u64; 7],
+    pub draft_rounds_played: u64,
+    pub total_rounds_played: u64,
     pub total_pops: u64,
     pub total_live_spell_len: u64,
     pub total_live_casts: u64,
@@ -2925,6 +3054,8 @@ impl LeagueManager {
             rune_usage_totals: [0; Rune::COUNT],
             rounds_played_by_mode: [0; 4],
             rounds_played_by_biome: [0; 7],
+            draft_rounds_played: 0,
+            total_rounds_played: 0,
             total_pops: 0,
             total_live_spell_len: 0,
             total_live_casts: 0,
@@ -3436,9 +3567,69 @@ impl LeagueManager {
             tier_wrs[i] = tier_wins[i] as f32 / 5.0;
         }
 
+        // v4.3.0 DraftWR_14: 14 deterministic Arena-Draft matches (7 biomes x Left/Right vs T5/T8)
+        let draft_wins: usize = (0..14usize)
+            .into_par_iter()
+            .map(|di| {
+                let biome = Biome::ALL[di / 2];
+                let is_right = di % 2 == 1;
+                let tier = if (di / 2) % 2 == 0 {
+                    SenseiTier::T5Elementalist
+                } else {
+                    SenseiTier::from_u8(8)
+                };
+                let seed = 0xD4AF_4300_u64 + (di as u64) * 53;
+                let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed ^ 0x5EED_4301);
+                let mut draft_rng = Xoshiro256PlusPlus::seed_from_u64(seed ^ 0xD4AF_9001);
+                let mut sim = SimState::new(seed, ArenaMode::Duel1v1, biome);
+                sim.max_live_buffer_len = max_runes;
+                sim.enable_arena_draft(&mut draft_rng);
+                if is_right {
+                    Self::swap_spawn_sides(&mut sim);
+                }
+                let mut h = [0.0_f32; GRU_DIM_V2];
+                let mut obs = SpatialObservation::default();
+                for _ in 0..450 {
+                    if sim.round_over {
+                        break;
+                    }
+                    build_spatial_observation_into(&sim, 0, false, 0, 0, &mut obs);
+                    let mask0 = compute_live_action_mask(&sim, 0);
+                    let (act0, hn) = policy.act_eval(&obs, &h, &mask0, &mut rng);
+                    h = hn;
+                    let act1 = sensei_action_tier(&sim, 1, tier);
+                    let mut in0 = act0.to_mage_input(sim.mages[0].x, sim.mages[0].y);
+                    let mut in1 = act1.to_mage_input(sim.mages[1].x, sim.mages[1].y);
+                    for rep in 0..ACTION_REPEAT {
+                        if rep > 0 {
+                            in0.rune_action = 0;
+                            in0.jump = false;
+                            in1.rune_action = 0;
+                            in1.jump = false;
+                        }
+                        sim.step_with_inputs(&[in0, in1]);
+                        if sim.round_over {
+                            break;
+                        }
+                    }
+                }
+                if sim.winner_team == Some(sim.mages[0].team) {
+                    1usize
+                } else if sim.winner_team.is_none()
+                    && sim.mages[0].hp / sim.mages[0].max_hp()
+                        > sim.mages[1].hp / sim.mages[1].max_hp() + 0.02
+                {
+                    1usize
+                } else {
+                    0usize
+                }
+            })
+            .sum();
+
         EvalReport {
             matches: 50,
             sensei_wr_50: (l_w + r_w) as f32 / 50.0,
+            draft_wr_14: draft_wins as f32 / 14.0,
             tier_wrs,
             left_wr: l_w as f32 / 25.0,
             right_wr: r_w as f32 / 25.0,
@@ -3455,7 +3646,7 @@ impl LeagueManager {
             total_warp_casts: warp_by_t.iter().sum(),
             total_manip_casts: manip_by_t.iter().sum(),
             league_active_runes_count: agent_active_runes_count,
-            archetype_top_3: Vec::new(),
+            league_top_3: Vec::new(),
         }
     }
 
@@ -3545,7 +3736,7 @@ impl LeagueManager {
         } else {
             0
         };
-        report.archetype_top_3 = (0..n_agents)
+        report.league_top_3 = (0..n_agents)
             .map(|ai| {
                 let tot: u32 = per_agent_counts[ai].iter().sum();
                 let mut list: Vec<(Rune, u32, f32)> = Rune::ALL
@@ -3560,7 +3751,7 @@ impl LeagueManager {
                     .collect();
                 list.sort_by(|a, b| b.1.cmp(&a.1));
                 list.truncate(3);
-                (self.agents[ai].name.clone(), AgentArchetype::from_slot(ai), list)
+                (self.agents[ai].name.clone(), list)
             })
             .collect();
         report
@@ -3810,141 +4001,117 @@ impl LeagueManager {
     ) -> (f32, f32, f32, f32, f32) {
         let target_samples = target_samples.max(512);
         let max_len = self.curriculum_max_runes();
-        let shared_target = ((target_samples as f32) * 0.60).round() as usize;
-        let school_target = target_samples.saturating_sub(shared_target).max(128);
+        // v4.3.0 100% Universal BC Pretraining (T1-T10, all 88/88 runes):
+        // ~40% of BC episodes run in Arena-Draft mode + 60% full 88-rune pool (all with rotational CDs).
+        let workers = 8usize;
+        let per_worker = (target_samples / workers).max(64);
+        let seeds: Vec<u64> = (0..workers).map(|_| self.rng.gen()).collect();
+        let all_samples: Vec<BcSampleV2> = seeds
+            .into_par_iter()
+            .enumerate()
+            .flat_map(|(wi, seed)| {
+                let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed ^ 0xA11C_E001);
+                let mut out = Vec::with_capacity(per_worker);
+                let mut ep_idx = wi;
+                let mut obs = SpatialObservation::default();
+                let mut pooled = [0.0_f32; crate::rl::SPATIAL_POOL_DIM];
+                while out.len() < per_worker {
+                    let biome = Biome::ALL[ep_idx % Biome::ALL.len()];
+                    let mode = if ep_idx % 4 == 3 {
+                        ArenaMode::Ffa4
+                    } else {
+                        ArenaMode::Duel1v1
+                    };
+                    let mut sim = SimState::new(rng.gen(), mode, biome);
+                    sim.max_live_buffer_len = max_len;
+                    if ep_idx % 5 < 2 {
+                        sim.enable_arena_draft(&mut rng);
+                    }
+                    if ep_idx % 2 == 1 {
+                        Self::swap_spawn_sides(&mut sim);
+                    }
+                    let n_slots = sim.mages.len();
+                    let mut inputs = [MageInput::default(); 4];
+                    let mut ep_buf: Vec<(BcSampleV2, BcSampleV2, f32)> = Vec::with_capacity(240);
 
-        let collect_pool = |pool_target: usize,
-                            workers: usize,
-                            arch_opt: Option<AgentArchetype>,
-                            seeds: Vec<u64>|
-         -> Vec<BcSampleV2> {
-            let per_worker = (pool_target / workers.max(1)).max(32);
-            seeds
-                .into_par_iter()
-                .enumerate()
-                .flat_map(|(wi, seed)| {
-                    let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed ^ 0xA11C_E001);
-                    let mut out = Vec::with_capacity(per_worker);
-                    let mut ep_idx = wi;
-                    let mut obs = SpatialObservation::default();
-                    let mut pooled = [0.0_f32; crate::rl::SPATIAL_POOL_DIM];
-                    while out.len() < per_worker {
-                        let biome = Biome::ALL[ep_idx % Biome::ALL.len()];
-                        let mode = if ep_idx % 4 == 3 {
-                            ArenaMode::Ffa4
-                        } else {
-                            ArenaMode::Duel1v1
-                        };
-                        let mut sim = SimState::new(rng.gen(), mode, biome);
-                        sim.max_live_buffer_len = max_len;
-                        if ep_idx % 2 == 1 {
-                            Self::swap_spawn_sides(&mut sim);
+                    for _ in 0..240 {
+                        if sim.round_over || out.len() + ep_buf.len() * 2 >= per_worker {
+                            break;
                         }
-                        let n_slots = sim.mages.len();
-                        let mut inputs = [MageInput::default(); 4];
-                        let mut ep_buf: Vec<(BcSampleV2, BcSampleV2, f32)> = Vec::with_capacity(240);
-
-                        for _ in 0..240 {
-                            if sim.round_over || out.len() + ep_buf.len() * 2 >= per_worker {
+                        let snap0 = RewardSnapshot::from_sim(&sim, 0);
+                        build_spatial_observation_into(&sim, 0, false, 0, 0, &mut obs);
+                        crate::rl::pool_spatial_features(&obs, &mut pooled);
+                        let priv0 = compute_critic_privileged_features(&sim, 0);
+                        let mask0 = compute_live_action_mask(&sim, 0);
+                        let bc_tier = SenseiTier::from_u8((1 + (ep_idx % 10)) as u8);
+                        sim.max_live_buffer_len = bc_tier.max_runes().max(max_len);
+                        let act0 = sensei_action_tier(&sim, 0, bc_tier);
+                        inputs[0] = act0.to_mage_input(sim.mages[0].x, sim.mages[0].y);
+                        for s in 1..n_slots {
+                            let a = sensei_action_tier(&sim, s, bc_tier);
+                            inputs[s] = a.to_mage_input(sim.mages[s].x, sim.mages[s].y);
+                        }
+                        for rep in 0..ACTION_REPEAT {
+                            if rep > 0 {
+                                for s in 0..n_slots {
+                                    inputs[s].rune_action = 0;
+                                    inputs[s].jump = false;
+                                }
+                            }
+                            sim.step_with_inputs(&inputs[..n_slots]);
+                            if sim.round_over {
                                 break;
                             }
-                            let snap0 = RewardSnapshot::from_sim(&sim, 0);
-                            build_spatial_observation_into(&sim, 0, false, 0, 0, &mut obs);
-                            crate::rl::pool_spatial_features(&obs, &mut pooled);
-                            let priv0 = compute_critic_privileged_features(&sim, 0);
-                            let mask0 = compute_live_action_mask(&sim, 0);
-                            // Cover all 10 tiers (T1-T10) in universal demos, T4-T10 in focused school demos
-                            let bc_tier = if arch_opt.is_some() {
-                                SenseiTier::from_u8((4 + (ep_idx % 7)) as u8)
-                            } else {
-                                SenseiTier::from_u8((1 + (ep_idx % 10)) as u8)
-                            };
-                            sim.max_live_buffer_len = bc_tier.max_runes().max(max_len);
-                            let act0 = if let Some(arch) = arch_opt {
-                                sensei_action_archetype(&sim, 0, bc_tier, arch, ep_idx)
-                            } else {
-                                sensei_action_tier(&sim, 0, bc_tier)
-                            };
-                            inputs[0] = act0.to_mage_input(sim.mages[0].x, sim.mages[0].y);
-                            for s in 1..n_slots {
-                                let a = sensei_action_tier(&sim, s, bc_tier);
-                                inputs[s] = a.to_mage_input(sim.mages[s].x, sim.mages[s].y);
-                            }
-                            for rep in 0..ACTION_REPEAT {
-                                if rep > 0 {
-                                    for s in 0..n_slots {
-                                        inputs[s].rune_action = 0;
-                                        inputs[s].jump = false;
-                                    }
-                                }
-                                sim.step_with_inputs(&inputs[..n_slots]);
-                                if sim.round_over {
-                                    break;
-                                }
-                            }
-                            let cur0 = RewardSnapshot::from_sim(&sim, 0);
-                            let won = sim.winner_team == Some(sim.mages[0].team);
-                            let draw = sim.round_over && sim.winner_team.is_none();
-                            let r = compute_step_reward(&snap0, &cur0, sim.round_over, won, draw);
-                            let orig = BcSampleV2 {
-                                spatial_pool: pooled,
-                                scalar: obs.scalar,
-                                rune_buf_ids: obs.rune_buf_ids,
-                                priv_critic: priv0,
-                                h_prev: [0.0; GRU_DIM_V2],
-                                mask: mask0,
-                                target_action: act0,
-                                target_return: 0.0,
-                            };
-                            // Exact Left<->Right mirror augmentation (zero extra sim cost!)
-                            let obs_m = crate::rl::mirror_spatial_obs(&obs);
-                            let mut pooled_m = [0.0_f32; crate::rl::SPATIAL_POOL_DIM];
-                            crate::rl::pool_spatial_features(&obs_m, &mut pooled_m);
-                            let mirr = BcSampleV2 {
-                                spatial_pool: pooled_m,
-                                scalar: obs_m.scalar,
-                                rune_buf_ids: obs_m.rune_buf_ids,
-                                priv_critic: mirror_priv_critic(priv0),
-                                h_prev: [0.0; GRU_DIM_V2],
-                                mask: mask0,
-                                target_action: crate::rl::mirror_action(act0),
-                                target_return: 0.0,
-                            };
-                            ep_buf.push((orig, mirr, r));
                         }
-                        let mut g = 0.0_f32;
-                        for (orig, mirr, r) in ep_buf.iter_mut().rev() {
-                            g = *r + 0.99 * g;
-                            orig.target_return = g;
-                            mirr.target_return = g;
-                        }
-                        for (orig, mirr, _) in ep_buf {
-                            out.push(orig);
-                            out.push(mirr);
-                        }
-                        ep_idx += 1;
+                        let cur0 = RewardSnapshot::from_sim(&sim, 0);
+                        let won = sim.winner_team == Some(sim.mages[0].team);
+                        let draw = sim.round_over && sim.winner_team.is_none();
+                        let r = compute_step_reward(&snap0, &cur0, sim.round_over, won, draw);
+                        let orig = BcSampleV2 {
+                            spatial_pool: pooled,
+                            scalar: obs.scalar,
+                            rune_buf_ids: obs.rune_buf_ids,
+                            priv_critic: priv0,
+                            h_prev: [0.0; GRU_DIM_V2],
+                            mask: mask0,
+                            target_action: act0,
+                            target_return: 0.0,
+                        };
+                        let obs_m = crate::rl::mirror_spatial_obs(&obs);
+                        let mut pooled_m = [0.0_f32; crate::rl::SPATIAL_POOL_DIM];
+                        crate::rl::pool_spatial_features(&obs_m, &mut pooled_m);
+                        let mirr = BcSampleV2 {
+                            spatial_pool: pooled_m,
+                            scalar: obs_m.scalar,
+                            rune_buf_ids: obs_m.rune_buf_ids,
+                            priv_critic: mirror_priv_critic(priv0),
+                            h_prev: [0.0; GRU_DIM_V2],
+                            mask: mask0,
+                            target_action: crate::rl::mirror_action(act0),
+                            target_return: 0.0,
+                        };
+                        ep_buf.push((orig, mirr, r));
                     }
-                    out
-                })
-                .collect()
-        };
+                    let mut g = 0.0_f32;
+                    for (orig, mirr, r) in ep_buf.iter_mut().rev() {
+                        g = *r + 0.99 * g;
+                        orig.target_return = g;
+                        mirr.target_return = g;
+                    }
+                    for (orig, mirr, _) in ep_buf {
+                        out.push(orig);
+                        out.push(mirr);
+                    }
+                    ep_idx += 1;
+                }
+                out
+            })
+            .collect();
 
-        // 60% shared universal demos (T1-T10, all 88 runes) + 40% per-school focused demos
-        let shared_seeds: Vec<u64> = (0..8).map(|_| self.rng.gen()).collect();
-        let shared_samples = collect_pool(shared_target, 8, None, shared_seeds);
-        let mut school_pools: Vec<Vec<BcSampleV2>> = Vec::with_capacity(4);
-        let mut total_collected = shared_samples.len();
-        for arch in AgentArchetype::ALL {
-            let s_seeds: Vec<u64> = (0..4).map(|_| self.rng.gen()).collect();
-            let pool = collect_pool(school_target, 4, Some(arch), s_seeds);
-            total_collected += pool.len();
-            school_pools.push(pool);
-        }
-
+        let total_collected = all_samples.len();
         self.total_env_steps += total_collected as u64;
         self.total_sim_ticks += (total_collected / 2 * ACTION_REPEAT) as u64;
 
-        // Train ALL 4 independent agents in parallel on 60% shared + 40% school-specific demos (NO cloning!)
         let agent_seeds: Vec<u64> = (0..self.agents.len()).map(|_| self.rng.gen()).collect();
         let ep_cnt = epochs.max(1);
         let bc_stats: Vec<(f32, f32)> = self
@@ -3954,11 +4121,7 @@ impl LeagueManager {
             .map(|(i, ag)| {
                 let mut local_rng = Xoshiro256PlusPlus::seed_from_u64(agent_seeds[i]);
                 let lr_i = 1.5e-3 * [0.90_f32, 1.0, 1.12, 0.82][i % 4];
-                let mut agent_samples = Vec::with_capacity(shared_samples.len() + school_pools[i % 4].len());
-                agent_samples.extend_from_slice(&shared_samples);
-                agent_samples.extend_from_slice(&school_pools[i % 4]);
-                let res = ag.policy.bc_supervised_update(&agent_samples, lr_i, ep_cnt, 128, &mut local_rng);
-                // Reset AdamW moments after supervised BC so PPO starts cleanly without stale CE momentum
+                let res = ag.policy.bc_supervised_update(&all_samples, lr_i, ep_cnt, 128, &mut local_rng);
                 ag.policy.reset_adam();
                 res
             })
@@ -4321,6 +4484,9 @@ impl LeagueManager {
                 sim.time_of_day = ALL_TIMES[a % ALL_TIMES.len()];
                 sim.weather = ALL_WEATHERS[(a / 2) % ALL_WEATHERS.len()];
                 sim.max_live_buffer_len = max_len;
+                if local_rng.gen_bool(0.45) {
+                    sim.enable_arena_draft(&mut local_rng);
+                }
                 if local_rng.gen_bool(0.5) {
                     Self::swap_spawn_sides(&mut sim);
                 }
@@ -4333,7 +4499,6 @@ impl LeagueManager {
                     h_critic: [[0.0_f32; CRITIC_DIM_V2]; 4],
                     round_rune_counts: [[0; crate::rl::spatial::RUNE_VOCAB_SIZE]; 4],
                     round_clear_counts: [0; 4],
-                    round_arch_reward: [0.0; 4],
                     rng: local_rng,
                     round_ticks: 0,
                 });
@@ -4382,6 +4547,8 @@ impl LeagueManager {
             sensei_wins: usize,
             rounds_by_mode: [u64; 4],
             rounds_by_biome: [u64; 7],
+            draft_rounds: u64,
+            total_rounds: u64,
             pops: u64,
             env_steps: u64,
             agent_steps: u64,
@@ -4418,6 +4585,8 @@ impl LeagueManager {
                 sensei_wins: 0,
                 rounds_by_mode: [0; 4],
                 rounds_by_biome: [0; 7],
+                draft_rounds: 0,
+                total_rounds: 0,
                 pops: 0,
                 env_steps: 0,
                 agent_steps: 0,
@@ -4442,6 +4611,8 @@ impl LeagueManager {
             sensei_wins: usize,
             rounds_by_mode: [u64; 4],
             rounds_by_biome: [u64; 7],
+            draft_rounds: u64,
+            total_rounds: u64,
             pops: u64,
             env_steps: u64,
             agent_steps: u64,
@@ -4694,13 +4865,6 @@ impl LeagueManager {
                         let won = env.sim.winner_team == Some(env.sim.mages[slot].team);
                         let draw = round_ended && env.sim.winner_team.is_none();
                         let mut reward = compute_step_reward(&st.snaps[slot], &cur, round_ended, won, draw);
-                        // v4.2.0 Soft, combat-verified specialization mastery reward (<= +1.80/round, 0.0 for air casts)
-                        reward += compute_archetype_mastery_reward(
-                            &st.snaps[slot],
-                            &cur,
-                            AgentArchetype::from_slot(env.ids[slot]),
-                            &mut env.round_arch_reward[slot],
-                        );
                         if cur.total_pops > st.snaps[slot].total_pops {
                             st.pops += (cur.total_pops - st.snaps[slot].total_pops) as u64;
                         }
@@ -4837,6 +5001,10 @@ impl LeagueManager {
                         };
                         st.rounds_by_mode[mode_idx] += 1;
                         st.rounds_by_biome[env.sim.biome.index()] += 1;
+                        st.total_rounds += 1;
+                        if env.sim.draft_mode {
+                            st.draft_rounds += 1;
+                        }
 
                         let next_seed: u64 = env.rng.gen();
                         let cur_b = env.sim.biome.index();
@@ -4865,6 +5033,9 @@ impl LeagueManager {
                         env.sim.time_of_day = ALL_TIMES[env.rng.gen_range(0..ALL_TIMES.len())];
                         env.sim.weather = ALL_WEATHERS[env.rng.gen_range(0..ALL_WEATHERS.len())];
                         env.sim.max_live_buffer_len = max_len;
+                        if env.rng.gen_bool(0.45) {
+                            env.sim.enable_arena_draft(&mut env.rng);
+                        }
                         if env.rng.gen_bool(0.5) {
                             Self::swap_spawn_sides(&mut env.sim);
                         }
@@ -4872,7 +5043,6 @@ impl LeagueManager {
                         env.h_critic = [[0.0_f32; CRITIC_DIM_V2]; 4];
                         env.round_rune_counts = [[0; crate::rl::spatial::RUNE_VOCAB_SIZE]; 4];
                         env.round_clear_counts = [0; 4];
-                        env.round_arch_reward = [0.0; 4];
                         env.round_ticks = 0;
                     }
                 });
@@ -4925,6 +5095,8 @@ impl LeagueManager {
                     sensei_wins: st.sensei_wins,
                     rounds_by_mode: st.rounds_by_mode,
                     rounds_by_biome: st.rounds_by_biome,
+                    draft_rounds: st.draft_rounds,
+                    total_rounds: st.total_rounds,
                     pops: st.pops,
                     env_steps: st.env_steps,
                     agent_steps: st.agent_steps,
@@ -4961,6 +5133,8 @@ impl LeagueManager {
             for k in 0..7 {
                 self.rounds_played_by_biome[k] += res.rounds_by_biome[k];
             }
+            self.draft_rounds_played += res.draft_rounds;
+            self.total_rounds_played += res.total_rounds;
             self.total_pops += res.pops;
             for k in 0..6 {
                 self.weave_totals[k] += res.weave_counts[k];

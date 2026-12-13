@@ -213,6 +213,14 @@ pub fn compute_live_action_mask(sim: &SimState, mage_id: usize) -> LiveActionMas
     if sim.enemy_null_field_tier(mage_id, m.x, m.y) >= 3 {
         block_rune(Rune::Shield);
     }
+    // v4.3.0 Symmetric Arena-Draft bans & Per-Rune Rotational Cooldowns (Self/Bolt always exempt from CD)
+    for (r_idx, &r) in Rune::ALL.iter().enumerate() {
+        if sim.round_banned_mask[r_idx] {
+            block_rune(r);
+        } else if !matches!(r, Rune::SelfCast | Rune::Bolt) && m.rune_cooldowns[r_idx] > 0.0 {
+            block_rune(r);
+        }
+    }
     drop(block_rune);
     if block_heal {
         rune[3 + Rune::Heal as usize] = false;

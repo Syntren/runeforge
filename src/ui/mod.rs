@@ -1,11 +1,11 @@
 use crate::rl::{
     build_spatial_observation_into, format_sim_time, format_sim_time_long, local_idx,
-    AgentArchetype, CheckpointKind, CheckpointMeta, CurriculumOverride, FighterController,
+    CheckpointKind, CheckpointMeta, CurriculumOverride, FighterController,
     LeagueManager, LiveTournament, ModelSnapshot, SenseiTier, SpatialObservation, TrainMode,
     LOCAL_H, LOCAL_W, OPP_BASE, PROJ_BASE,
 };
 use std::path::PathBuf;
-use crate::runes::{valid_rune_mask, Rune, RuneCategory, WeaveType};
+use crate::runes::{Rune, RuneCategory, WeaveType};
 use crate::sim::{
     ArenaMode, Biome, Material, ParticleKind, SimState, TimeOfDay, VisualEvent, Weather, GRID_H,
     GRID_W, WORLD_H, WORLD_W,
@@ -69,6 +69,7 @@ pub struct UiState {
     pub reset_requested: bool,
     pub selected_biome: Biome,
     pub selected_mode: ArenaMode,
+    pub draft_mode: bool,
     pub run_training_gen: bool,
     pub run_sensei_warmup: bool,
     pub quick_sensei_tier: SenseiTier,
@@ -145,6 +146,7 @@ impl Default for UiState {
             reset_requested: false,
             selected_biome: Biome::GrandMageSpire,
             selected_mode: ArenaMode::Duel1v1, // Default startup mode: 1v1 Duel!
+            draft_mode: false,
             run_training_gen: false,
             run_sensei_warmup: false,
             quick_sensei_tier: SenseiTier::T10Sovereign,
@@ -854,7 +856,7 @@ pub fn draw_ui(
     egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
         // ROW 1: Navigation tabs + always-visible Save/Load buttons + Active Trainer Badge
         ui.horizontal_wrapped(|ui| {
-            ui.strong(egui::RichText::new("RuneForge v4.2.0").color(egui::Color32::from_rgb(235, 224, 255)));
+            ui.strong(egui::RichText::new("RuneForge v4.3.0").color(egui::Color32::from_rgb(235, 224, 255)));
             ui.separator();
 
             for (tab, label) in [
@@ -973,6 +975,31 @@ pub fn draw_ui(
                         }
                     }
                 });
+
+            // v4.3.0 Compact Arena-Draft toggle + active pool badge (GUI-only, 0% headless overhead)
+            let draft_btn_txt = if ui_state.draft_mode {
+                egui::RichText::new("Draft")
+                    .strong()
+                    .color(egui::Color32::from_rgb(255, 212, 110))
+            } else {
+                egui::RichText::new("Draft")
+                    .color(egui::Color32::from_rgb(175, 185, 210))
+            };
+            if ui
+                .selectable_label(ui_state.draft_mode, draft_btn_txt)
+                .on_hover_text("Arena-Draft: symmetric random ~60% rune bans (32-36/88 legal runes per round)")
+                .clicked()
+            {
+                ui_state.draft_mode = !ui_state.draft_mode;
+                ui_state.reset_requested = true;
+            }
+            if sim.draft_mode {
+                ui.colored_label(
+                    egui::Color32::from_rgb(255, 206, 98),
+                    egui::RichText::new(format!("DRAFT {}/{}", sim.draft_active_count, Rune::COUNT)).strong(),
+                );
+            }
+            ui.separator();
 
             // Quick mode buttons: 1v1 | 2v2 | FFA | 3v1
             for (lbl, qm) in [
@@ -1369,16 +1396,7 @@ pub fn draw_ui(
                                 ))
                                 .color(egui::Color32::from_rgb(155, 225, 255)),
                             );
-                            if !mvp_m.is_sensei {
-                                if let Some(arch) = AgentArchetype::from_mage_name(&mvp_m.name) {
-                                    let [r, g, b] = arch.badge_rgb();
-                                    ui.small(
-                                        egui::RichText::new(format!("[{}]", arch.agent_badge()))
-                                            .color(egui::Color32::from_rgb(r, g, b))
-                                            .strong(),
-                                    );
-                                }
-                            }
+
                         });
                     }
                     if !sim.round_best_combo_runes.is_empty() {
@@ -1694,13 +1712,7 @@ fn draw_arena_overlay(
     // Compact Live 69-Rune Single-Hand Weaving Bar for Play P1 & Sandbox (category tabs + 2-row scroll palette)
     if show_live_bar && !sim.mages.is_empty() {
         let p1 = &sim.mages[0];
-        let mask = valid_rune_mask(
-            &p1.rune_buf,
-            p1.mana,
-            p1.max_mana(),
-            p1.statuses.silenced > 0.0 || p1.statuses.jinx_timer > 0.0,
-            sim.max_live_buffer_len,
-        );
+        let mask = crate::rl::compute_live_action_mask(sim, 0).rune;
         egui::TopBottomPanel::bottom("live_weave_bar").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.strong(
@@ -1752,28 +1764,54 @@ fn draw_arena_overlay(
                             if !cat_match {
                                 continue;
                             }
-                            let allowed = mask[3 + i];
+                            let is_banned = sim.round_banned_mask[i];
+                            let cd_rem = p1.effective_rune_cd(r);
+                            let allowed = mask[3 + i] && !is_banned;
                             let c = r.color();
-                            let col = if allowed {
-                                egui::Color32::from_rgb(
-                                    (c[0] * 255.0) as u8,
-                                    (c[1] * 255.0) as u8,
-                                    (c[2] * 255.0) as u8,
+                            let (label_txt, col, fill_col, border_col) = if is_banned {
+                                (
+                                    format!("✕ {}", r.name()),
+                                    egui::Color32::from_rgb(105, 72, 76),
+                                    egui::Color32::from_rgb(26, 16, 20),
+                                    egui::Color32::from_rgb(76, 42, 48),
+                                )
+                            } else if cd_rem > 0.05 {
+                                (
+                                    format!("{} {:.1}s", r.name(), cd_rem),
+                                    egui::Color32::from_rgb(138, 152, 178),
+                                    egui::Color32::from_rgb(18, 22, 34),
+                                    egui::Color32::from_rgb(64, 78, 108),
+                                )
+                            } else if allowed {
+                                (
+                                    r.name().to_string(),
+                                    egui::Color32::from_rgb(
+                                        (c[0] * 255.0) as u8,
+                                        (c[1] * 255.0) as u8,
+                                        (c[2] * 255.0) as u8,
+                                    ),
+                                    egui::Color32::from_rgb(20, 23, 35),
+                                    rune_cat_border(r.category()),
                                 )
                             } else {
-                                egui::Color32::from_gray(85)
+                                (
+                                    r.name().to_string(),
+                                    egui::Color32::from_gray(85),
+                                    egui::Color32::from_rgb(20, 23, 35),
+                                    egui::Color32::from_gray(45),
+                                )
                             };
-                            let border_col = if allowed {
-                                rune_cat_border(r.category())
-                            } else {
-                                egui::Color32::from_gray(45)
-                            };
-                            let btn = egui::Button::new(egui::RichText::new(r.name()).size(11.0).color(col))
-                                .fill(egui::Color32::from_rgb(20, 23, 35))
+                            let btn = egui::Button::new(egui::RichText::new(label_txt).size(11.0).color(col))
+                                .fill(fill_col)
                                 .stroke(egui::Stroke::new(1.0_f32, border_col))
                                 .rounding(egui::Rounding::same(4.0))
                                 .min_size(egui::vec2(0.0, 19.0));
-                            if ui.add_enabled(allowed, btn).clicked() {
+                            let resp = ui.add_enabled(allowed, btn);
+                            if is_banned {
+                                resp.on_disabled_hover_text("Banned in Arena-Draft this round");
+                            } else if cd_rem > 0.05 {
+                                resp.on_disabled_hover_text(format!("On rotational/spell cooldown ({:.1}s)", cd_rem));
+                            } else if resp.clicked() {
                                 ui_state.p1_pending_rune_act = Some((i as u8) + 3);
                             }
                         }
@@ -1845,24 +1883,9 @@ fn draw_arena_overlay(
                         frame.show(ui, |ui| {
                             ui.spacing_mut().item_spacing.y = 2.0;
                             ui.horizontal(|ui| {
-                                let mage_label = if !m.is_sensei {
-                                    if let Some(arch) = AgentArchetype::from_mage_name(&m.name) {
-                                        format!(
-                                            "{}{}",
-                                            arch.agent_badge(),
-                                            if m.alive { "" } else { " (KO)" }
-                                        )
-                                    } else {
-                                        format!("{}{}", m.name, if m.alive { "" } else { " (KO)" })
-                                    }
-                                } else {
-                                    format!("{}{}", m.name, if m.alive { "" } else { " (KO)" })
-                                };
+                                let mage_label = format!("{}{}", m.name, if m.alive { "" } else { " (KO)" });
                                 let label_col = if m.is_sensei {
                                     egui::Color32::from_rgb(255, 242, 192)
-                                } else if let Some(arch) = AgentArchetype::from_mage_name(&m.name) {
-                                    let [r, g, b] = arch.badge_rgb();
-                                    egui::Color32::from_rgb(r, g, b)
                                 } else {
                                     col
                                 };
@@ -2254,7 +2277,6 @@ fn draw_league_tab(ctx: &egui::Context, league: &mut LeagueManager, ui_state: &m
                 egui::Grid::new("elo_grid").striped(true).show(ui, |ui| {
                     ui.strong("Rank");
                     ui.strong("Mage");
-                    ui.strong("Style Tag");
                     ui.strong("Elo");
                     ui.strong("W/M");
                     ui.strong("Weaves");
@@ -2266,12 +2288,8 @@ fn draw_league_tab(ctx: &egui::Context, league: &mut LeagueManager, ui_state: &m
                             (a.color[1] * 255.0) as u8,
                             (a.color[2] * 255.0) as u8,
                         );
-                        let arch = AgentArchetype::from_slot(aid);
-                        let [ar, ag, ab] = arch.badge_rgb();
-                        let arch_col = egui::Color32::from_rgb(ar, ag, ab);
                         ui.label(format!("#{}", rank + 1));
                         ui.colored_label(col, &a.name);
-                        ui.colored_label(arch_col, arch.agent_badge());
                         ui.label(format!("{:.0}", a.elo));
                         ui.label(format!("{}/{}", a.wins, a.matches));
                         ui.label(format!("{}", a.total_weaves));
@@ -2303,20 +2321,20 @@ fn draw_league_tab(ctx: &egui::Context, league: &mut LeagueManager, ui_state: &m
                                     format!("· {}", tm.biome.name()),
                                 );
                             });
-                            let arch_a = AgentArchetype::from_slot(tm.a_id);
-                            let arch_b = AgentArchetype::from_slot(tm.b_id);
-                            let [ar, ag, ab] = arch_a.badge_rgb();
-                            let [br, bg, bb] = arch_b.badge_rgb();
+                            let col_a = egui::Color32::from_rgb(
+                                (a.color[0] * 255.0) as u8,
+                                (a.color[1] * 255.0) as u8,
+                                (a.color[2] * 255.0) as u8,
+                            );
+                            let col_b = egui::Color32::from_rgb(
+                                (b.color[0] * 255.0) as u8,
+                                (b.color[1] * 255.0) as u8,
+                                (b.color[2] * 255.0) as u8,
+                            );
                             ui.horizontal(|ui| {
-                                ui.colored_label(
-                                    egui::Color32::from_rgb(ar, ag, ab),
-                                    format!("{} ({:.0})", arch_a.agent_badge(), a.elo),
-                                );
+                                ui.colored_label(col_a, format!("{} ({:.0})", a.name, a.elo));
                                 ui.label("vs");
-                                ui.colored_label(
-                                    egui::Color32::from_rgb(br, bg, bb),
-                                    format!("{} ({:.0})", arch_b.agent_badge(), b.elo),
-                                );
+                                ui.colored_label(col_b, format!("{} ({:.0})", b.name, b.elo));
                             });
                             if let Some(wid) = tm.winner_id {
                                 ui.colored_label(

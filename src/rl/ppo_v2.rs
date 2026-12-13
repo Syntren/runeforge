@@ -42,6 +42,7 @@ pub const BUF_TOKEN_DIM: usize = 8;
 pub const BUF_TAIL_SLOTS: usize = 4;
 pub const BUF_TAIL_DIM: usize = BUF_TAIL_SLOTS * BUF_TOKEN_DIM; // 32
 pub const BUF_POOL_DIM: usize = 16;
+pub const BUF_CONV_KERNEL: usize = 3; // Exp 6: 1D causal depthwise conv over active buffer slots
 pub const BUF_EMBED_DIM: usize = BUF_TAIL_DIM + 2 * BUF_POOL_DIM; // 64 (32 tail + 16 MaxPool + 16 MeanPool)
 pub const RUNE_STATE_ENC_DIM: usize = 32; // Exp 1: 88-rune rotational CD + Draft ban projection
 pub const ATTN_HEADS: usize = 4;
@@ -513,6 +514,8 @@ fn encode_buf_tokens(
     buf_pos_emb: &[f32],
     buf_res_emb: &[f32],
     buf_pool_res_emb: &[f32],
+    buf_conv_w: &[f32],
+    buf_conv_b: &[f32],
     ids: &[u8; RUNE_BUF_SLOTS],
     argmax_out: &mut [u8],
     out: &mut [f32],
@@ -554,22 +557,42 @@ fn encode_buf_tokens(
         return;
     }
 
-    max_dst.fill(f32::NEG_INFINITY);
-    mean_dst.fill(0.0);
-    argmax_out[..BUF_POOL_DIM].fill(u8::MAX);
-    for &slot_u8 in &active[..n_act] {
-        let slot = slot_u8 as usize;
+    let mut e_seq = [0.0_f32; RUNE_BUF_SLOTS * BUF_POOL_DIM];
+    for t in 0..n_act {
+        let slot = active[t] as usize;
         let tok = (ids[slot] as usize).min(RUNE_VOCAB_SIZE - 1);
         let tier = (tiers[slot] as usize).min(BUF_RES_TIERS - 1);
         let te = &buf_pool_emb[tok * BUF_POOL_DIM..(tok + 1) * BUF_POOL_DIM];
         let pe = &buf_pos_emb[slot * BUF_POOL_DIM..(slot + 1) * BUF_POOL_DIM];
         let re = &buf_pool_res_emb[tier * BUF_POOL_DIM..(tier + 1) * BUF_POOL_DIM];
+        let dst = &mut e_seq[t * BUF_POOL_DIM..(t + 1) * BUF_POOL_DIM];
         for c in 0..BUF_POOL_DIM {
-            let v = te[c] + pe[c] + re[c];
-            mean_dst[c] += v;
-            if v > max_dst[c] {
-                max_dst[c] = v;
-                argmax_out[c] = slot_u8;
+            dst[c] = te[c] + pe[c] + re[c];
+        }
+    }
+
+    let w0 = &buf_conv_w[0..BUF_POOL_DIM];
+    let w1 = &buf_conv_w[BUF_POOL_DIM..2 * BUF_POOL_DIM];
+    let w2 = &buf_conv_w[2 * BUF_POOL_DIM..3 * BUF_POOL_DIM];
+
+    max_dst.fill(f32::NEG_INFINITY);
+    mean_dst.fill(0.0);
+    argmax_out[..BUF_POOL_DIM].fill(u8::MAX);
+    for t in 0..n_act {
+        let e_cur = &e_seq[t * BUF_POOL_DIM..(t + 1) * BUF_POOL_DIM];
+        for c in 0..BUF_POOL_DIM {
+            let mut z = buf_conv_b[c] + w2[c] * e_cur[c];
+            if t >= 1 {
+                z += w1[c] * e_seq[(t - 1) * BUF_POOL_DIM + c];
+            }
+            if t >= 2 {
+                z += w0[c] * e_seq[(t - 2) * BUF_POOL_DIM + c];
+            }
+            let y = e_cur[c] + silu(z);
+            mean_dst[c] += y;
+            if y > max_dst[c] {
+                max_dst[c] = y;
+                argmax_out[c] = t as u8;
             }
         }
     }
@@ -580,15 +603,23 @@ fn encode_buf_tokens(
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn bwd_buf_tokens(
     d_buf: &[f32],
     ids: &[u8; RUNE_BUF_SLOTS],
     argmax_in: &[u8],
+    buf_pool_emb: &[f32],
+    buf_pos_emb: &[f32],
+    buf_pool_res_emb: &[f32],
+    buf_conv_w: &[f32],
+    buf_conv_b: &[f32],
     grad_emb: &mut [f32],
     grad_pool_emb: &mut [f32],
     grad_pos_emb: &mut [f32],
     grad_res_emb: &mut [f32],
     grad_pool_res_emb: &mut [f32],
+    grad_conv_w: &mut [f32],
+    grad_conv_b: &mut [f32],
 ) {
     let mut active = [0u8; RUNE_BUF_SLOTS];
     let mut n_act = 0usize;
@@ -626,29 +657,70 @@ fn bwd_buf_tokens(
         return;
     }
 
-    let d_max = &d_buf[BUF_TAIL_DIM..BUF_TAIL_DIM + BUF_POOL_DIM];
-    let d_mean = &d_buf[BUF_TAIL_DIM + BUF_POOL_DIM..BUF_EMBED_DIM];
-    for c in 0..BUF_POOL_DIM {
-        let slot_u8 = argmax_in[c];
-        if slot_u8 != u8::MAX {
-            let slot = slot_u8 as usize;
-            let tok = (ids[slot] as usize).min(RUNE_VOCAB_SIZE - 1);
-            let tier = (tiers[slot] as usize).min(BUF_RES_TIERS - 1);
-            grad_pool_emb[tok * BUF_POOL_DIM + c] += d_max[c];
-            grad_pos_emb[slot * BUF_POOL_DIM + c] += d_max[c];
-            grad_pool_res_emb[tier * BUF_POOL_DIM + c] += d_max[c];
+    let mut e_seq = [0.0_f32; RUNE_BUF_SLOTS * BUF_POOL_DIM];
+    for t in 0..n_act {
+        let slot = active[t] as usize;
+        let tok = (ids[slot] as usize).min(RUNE_VOCAB_SIZE - 1);
+        let tier = (tiers[slot] as usize).min(BUF_RES_TIERS - 1);
+        let te = &buf_pool_emb[tok * BUF_POOL_DIM..(tok + 1) * BUF_POOL_DIM];
+        let pe = &buf_pos_emb[slot * BUF_POOL_DIM..(slot + 1) * BUF_POOL_DIM];
+        let re = &buf_pool_res_emb[tier * BUF_POOL_DIM..(tier + 1) * BUF_POOL_DIM];
+        let dst = &mut e_seq[t * BUF_POOL_DIM..(t + 1) * BUF_POOL_DIM];
+        for c in 0..BUF_POOL_DIM {
+            dst[c] = te[c] + pe[c] + re[c];
         }
     }
+
+    let w0 = &buf_conv_w[0..BUF_POOL_DIM];
+    let w1 = &buf_conv_w[BUF_POOL_DIM..2 * BUF_POOL_DIM];
+    let w2 = &buf_conv_w[2 * BUF_POOL_DIM..3 * BUF_POOL_DIM];
+    let d_max = &d_buf[BUF_TAIL_DIM..BUF_TAIL_DIM + BUF_POOL_DIM];
+    let d_mean = &d_buf[BUF_TAIL_DIM + BUF_POOL_DIM..BUF_EMBED_DIM];
     let inv_n = 1.0 / (n_act as f32);
-    for &slot_u8 in &active[..n_act] {
-        let slot = slot_u8 as usize;
+
+    let mut d_e = [0.0_f32; RUNE_BUF_SLOTS * BUF_POOL_DIM];
+    for t in 0..n_act {
+        let e_cur = &e_seq[t * BUF_POOL_DIM..(t + 1) * BUF_POOL_DIM];
+        for c in 0..BUF_POOL_DIM {
+            let mut dy = d_mean[c] * inv_n;
+            if argmax_in[c] as usize == t {
+                dy += d_max[c];
+            }
+            if dy == 0.0 {
+                continue;
+            }
+            let mut z = buf_conv_b[c] + w2[c] * e_cur[c];
+            if t >= 1 {
+                z += w1[c] * e_seq[(t - 1) * BUF_POOL_DIM + c];
+            }
+            if t >= 2 {
+                z += w0[c] * e_seq[(t - 2) * BUF_POOL_DIM + c];
+            }
+            let dz = dy * silu_grad(z);
+            grad_conv_b[c] += dz;
+            grad_conv_w[2 * BUF_POOL_DIM + c] += dz * e_cur[c];
+            d_e[t * BUF_POOL_DIM + c] += dy + dz * w2[c];
+            if t >= 1 {
+                grad_conv_w[BUF_POOL_DIM + c] += dz * e_seq[(t - 1) * BUF_POOL_DIM + c];
+                d_e[(t - 1) * BUF_POOL_DIM + c] += dz * w1[c];
+            }
+            if t >= 2 {
+                grad_conv_w[c] += dz * e_seq[(t - 2) * BUF_POOL_DIM + c];
+                d_e[(t - 2) * BUF_POOL_DIM + c] += dz * w0[c];
+            }
+        }
+    }
+
+    for t in 0..n_act {
+        let slot = active[t] as usize;
         let tok = (ids[slot] as usize).min(RUNE_VOCAB_SIZE - 1);
         let tier = (tiers[slot] as usize).min(BUF_RES_TIERS - 1);
         let gp = &mut grad_pool_emb[tok * BUF_POOL_DIM..(tok + 1) * BUF_POOL_DIM];
         let gpos = &mut grad_pos_emb[slot * BUF_POOL_DIM..(slot + 1) * BUF_POOL_DIM];
         let gres = &mut grad_pool_res_emb[tier * BUF_POOL_DIM..(tier + 1) * BUF_POOL_DIM];
+        let de_t = &d_e[t * BUF_POOL_DIM..(t + 1) * BUF_POOL_DIM];
         for c in 0..BUF_POOL_DIM {
-            let g = d_mean[c] * inv_n;
+            let g = de_t[c];
             gp[c] += g;
             gpos[c] += g;
             gres[c] += g;
@@ -1058,6 +1130,8 @@ struct EncOffsets {
     buf_pos_emb: usize,
     buf_res_emb: usize,
     buf_pool_res_emb: usize,
+    buf_conv_w: usize,
+    buf_conv_b: usize,
     rune_state_enc: usize,
     attn_q: usize,
     proj_kv: usize,
@@ -1089,6 +1163,10 @@ impl EncOffsets {
         c += enc.buf_res_emb.len();
         let buf_pool_res_emb = c;
         c += enc.buf_pool_res_emb.len();
+        let buf_conv_w = c;
+        c += enc.buf_conv_w.len();
+        let buf_conv_b = c;
+        c += enc.buf_conv_b.len();
         let rune_state_enc = c;
         c += enc.rune_state_enc.w.len() + enc.rune_state_enc.b.len();
         let attn_q = c;
@@ -1110,6 +1188,8 @@ impl EncOffsets {
             buf_pos_emb,
             buf_res_emb,
             buf_pool_res_emb,
+            buf_conv_w,
+            buf_conv_b,
             rune_state_enc,
             attn_q,
             proj_kv,
@@ -1134,6 +1214,8 @@ pub struct StructuredEncoder {
     pub buf_pos_emb: Vec<f32>,    // 16 * 16 = 256 (positional enrichment across slots 0..16)
     pub buf_res_emb: Vec<f32>,      // 4 * 8 = 32 (1x..4x consecutive resonance tier emb for tail)
     pub buf_pool_res_emb: Vec<f32>, // 4 * 16 = 64 (1x..4x consecutive resonance tier emb for 16-slot pool)
+    pub buf_conv_w: Vec<f32>,       // 3 * 16 = 48 (Exp 6: 1D causal depthwise conv kernel)
+    pub buf_conv_b: Vec<f32>,       // 16 (Exp 6: 1D causal depthwise conv bias)
     pub rune_state_enc: LinearLayer, // 88 -> 32 (rotational CD + Arena-Draft ban state)
     pub attn_q: LinearLayer,         // 76 -> 32 (Self-Query from mage state + abyss sensors)
     pub proj_kv: LinearLayer,        // 16 -> 64 (K[32] || V[32] for active projectiles)
@@ -1154,6 +1236,8 @@ impl StructuredEncoder {
             buf_pos_emb: init_buf_vec(RUNE_BUF_SLOTS * BUF_POOL_DIM, rng),
             buf_res_emb: vec![0.0_f32; BUF_RES_TIERS * BUF_TOKEN_DIM],
             buf_pool_res_emb: vec![0.0_f32; BUF_RES_TIERS * BUF_POOL_DIM],
+            buf_conv_w: init_buf_vec(BUF_CONV_KERNEL * BUF_POOL_DIM, rng),
+            buf_conv_b: vec![0.0_f32; BUF_POOL_DIM],
             rune_state_enc: LinearLayer::new(RUNE_STATE_DIM, RUNE_STATE_ENC_DIM, 1.0, rng),
             attn_q: LinearLayer::new(CORE_SCALAR_DIM, ATTN_DIM, 1.0, rng),
             proj_kv: LinearLayer::new(PROJ_ENC_DIM, 2 * ATTN_DIM, 1.0, rng),
@@ -1450,6 +1534,8 @@ impl StructuredEncoder {
                 &self.buf_pos_emb,
                 &self.buf_res_emb,
                 &self.buf_pool_res_emb,
+                &self.buf_conv_w,
+                &self.buf_conv_b,
                 &rune_bufs[s],
                 &mut ws.buf_pool_argmax[s * BUF_POOL_DIM..(s + 1) * BUF_POOL_DIM],
                 &mut dst[off..off + BUF_EMBED_DIM],
@@ -1498,11 +1584,22 @@ impl StructuredEncoder {
         let buf_pool_len = self.buf_pool_emb.len();
         let buf_pos_len = self.buf_pos_emb.len();
         let buf_res_len = self.buf_res_emb.len();
+        let buf_pool_res_len = self.buf_pool_res_emb.len();
+        let buf_conv_w_len = self.buf_conv_w.len();
         let (buf_grad_slice, rest1) = grads[offs.buf_emb..offs.rune_state_enc].split_at_mut(buf_emb_len);
         let (buf_pool_grad, rest2) = rest1.split_at_mut(buf_pool_len);
         let (buf_pos_grad, rest3) = rest2.split_at_mut(buf_pos_len);
-        let (buf_res_grad, buf_pool_res_grad) = rest3.split_at_mut(buf_res_len);
-        let _ = (offs.buf_pool_emb, offs.buf_pos_emb, offs.buf_res_emb, offs.buf_pool_res_emb);
+        let (buf_res_grad, rest4) = rest3.split_at_mut(buf_res_len);
+        let (buf_pool_res_grad, rest5) = rest4.split_at_mut(buf_pool_res_len);
+        let (buf_conv_w_grad, buf_conv_b_grad) = rest5.split_at_mut(buf_conv_w_len);
+        let _ = (
+            offs.buf_pool_emb,
+            offs.buf_pos_emb,
+            offs.buf_res_emb,
+            offs.buf_pool_res_emb,
+            offs.buf_conv_w,
+            offs.buf_conv_b,
+        );
         for s in 0..m {
             let src = &d_fused[s * stride..(s + 1) * stride];
             let mut off = CORE_SCALAR_DIM + TARGET0_RAW_DIM;
@@ -1520,11 +1617,18 @@ impl StructuredEncoder {
                 &src[off..off + BUF_EMBED_DIM],
                 &rune_bufs[s],
                 &ws.buf_pool_argmax[s * BUF_POOL_DIM..(s + 1) * BUF_POOL_DIM],
+                &self.buf_pool_emb,
+                &self.buf_pos_emb,
+                &self.buf_pool_res_emb,
+                &self.buf_conv_w,
+                &self.buf_conv_b,
                 buf_grad_slice,
                 buf_pool_grad,
                 buf_pos_grad,
                 buf_res_grad,
                 buf_pool_res_grad,
+                buf_conv_w_grad,
+                buf_conv_b_grad,
             );
             off += BUF_EMBED_DIM;
             ws.d_rune_state[s * RUNE_STATE_ENC_DIM..(s + 1) * RUNE_STATE_ENC_DIM]
@@ -2324,6 +2428,8 @@ impl CriticNet {
                 (&mut self.enc.buf_pos_emb, true),
                 (&mut self.enc.buf_res_emb, true),
                 (&mut self.enc.buf_pool_res_emb, true),
+                (&mut self.enc.buf_conv_w, true),
+                (&mut self.enc.buf_conv_b, false),
                 (&mut self.enc.rune_state_enc.w, true),
                 (&mut self.enc.rune_state_enc.b, false),
                 (&mut self.enc.attn_q.w, true),
@@ -4891,6 +4997,8 @@ impl SpatialGRUActorCritic {
                 (&mut self.enc.buf_pos_emb, true),
                 (&mut self.enc.buf_res_emb, true),
                 (&mut self.enc.buf_pool_res_emb, true),
+                (&mut self.enc.buf_conv_w, true),
+                (&mut self.enc.buf_conv_b, false),
                 (&mut self.enc.rune_state_enc.w, true),
                 (&mut self.enc.rune_state_enc.b, false),
                 (&mut self.enc.attn_q.w, true),
@@ -5827,6 +5935,8 @@ pub fn debug_verify_finite_diff_gradients() -> Result<(), String> {
     fd_field!("enc.buf_pos_emb[6*16+2]", ga[a_offs.enc.buf_pos_emb + 6 * BUF_POOL_DIM + 2], net.enc.buf_pos_emb[6 * BUF_POOL_DIM + 2], false);
     fd_field!("enc.buf_res_emb[1*8+3]", ga[a_offs.enc.buf_res_emb + 1 * BUF_TOKEN_DIM + 3], net.enc.buf_res_emb[1 * BUF_TOKEN_DIM + 3], false);
     fd_field!("enc.buf_pool_res_emb[1*16+2]", ga[a_offs.enc.buf_pool_res_emb + 1 * BUF_POOL_DIM + 2], net.enc.buf_pool_res_emb[1 * BUF_POOL_DIM + 2], false);
+    fd_field!("enc.buf_conv_w[1*16+2]", ga[a_offs.enc.buf_conv_w + 1 * BUF_POOL_DIM + 2], net.enc.buf_conv_w[1 * BUF_POOL_DIM + 2], false);
+    fd_field!("enc.buf_conv_b[2]", ga[a_offs.enc.buf_conv_b + 2], net.enc.buf_conv_b[2], false);
     fd_field!("enc.rune_state_enc.w[17]", ga[a_offs.enc.rune_state_enc + 17], net.enc.rune_state_enc.w[17], false);
     fd_field!("enc.attn_q.w[19]", ga[a_offs.enc.attn_q + 19], net.enc.attn_q.w[19], false);
     fd_field!("enc.proj_kv.w[11]", ga[a_offs.enc.proj_kv + 11], net.enc.proj_kv.w[11], false);
@@ -6542,6 +6652,8 @@ impl From<V48StructuredEncoder> for StructuredEncoder {
             buf_pos_emb: v.buf_pos_emb,
             buf_res_emb: vec![0.0_f32; BUF_RES_TIERS * BUF_TOKEN_DIM],
             buf_pool_res_emb: vec![0.0_f32; BUF_RES_TIERS * BUF_POOL_DIM],
+            buf_conv_w: vec![0.0_f32; BUF_CONV_KERNEL * BUF_POOL_DIM],
+            buf_conv_b: vec![0.0_f32; BUF_POOL_DIM],
             rune_state_enc: LinearLayer {
                 in_dim: RUNE_STATE_DIM,
                 out_dim: RUNE_STATE_ENC_DIM,
@@ -6696,4 +6808,5 @@ impl From<V48SpatialGRUActorCritic> for SpatialGRUActorCritic {
         }
     }
 }
+
 

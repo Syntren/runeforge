@@ -59,6 +59,7 @@ pub const ACTOR_GRU_DIM: usize = 128;
 pub const ACTOR_GRU_LAYERS: usize = 2;
 pub const GRU_DIM_V2: usize = ACTOR_GRU_DIM * ACTOR_GRU_LAYERS; // 256 packed [h1(128), h2(128)]
 pub const CRITIC_DIM_V2: usize = 128;
+pub const CRITIC_RES_DIM: usize = 192; // Exp 8: SimBa Pre-RMSNorm Residual FFN hidden width
 pub const AIM_HIDDEN_DIM: usize = 64;
 pub const TBPTT_HORIZON: usize = 32;
 
@@ -2136,8 +2137,10 @@ impl MinGruBatchWorkspace {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CriticNet {
     pub enc: StructuredEncoder,
-    pub fc_fused: LinearLayer,   // CRITIC_FUSED_IN_DIM (444) -> 128
+    pub fc_fused: LinearLayer,   // CRITIC_FUSED_IN_DIM -> 128
     pub gru: MinGruCell,         // 128 -> 128
+    pub res_fc1: LinearLayer,    // 128 -> 192 (Exp 8: SimBa Pre-RMSNorm Residual FFN)
+    pub res_fc2: LinearLayer,    // 192 -> 128
     pub head_value: LinearLayer, // 128 -> 31
     #[serde(skip)]
     pub adam_m: Vec<f32>,
@@ -2152,6 +2155,8 @@ struct CriticOffsets {
     fc_fused: usize,
     gru_wz: usize,
     gru_wn: usize,
+    res_fc1: usize,
+    res_fc2: usize,
     head_value: usize,
     total: usize,
 }
@@ -2166,6 +2171,10 @@ impl CriticOffsets {
         p += c.gru.w_z.w.len() + c.gru.w_z.b.len();
         let gru_wn = p;
         p += c.gru.w_n.w.len() + c.gru.w_n.b.len();
+        let res_fc1 = p;
+        p += c.res_fc1.w.len() + c.res_fc1.b.len();
+        let res_fc2 = p;
+        p += c.res_fc2.w.len() + c.res_fc2.b.len();
         let head_value = p;
         p += c.head_value.w.len() + c.head_value.b.len();
         Self {
@@ -2173,6 +2182,8 @@ impl CriticOffsets {
             fc_fused,
             gru_wz,
             gru_wn,
+            res_fc1,
+            res_fc2,
             head_value,
             total: p,
         }
@@ -2190,10 +2201,20 @@ struct CriticWorkspace {
     mlp_out: Vec<f32>,
     h_prev: Vec<f32>,
     h_new: Vec<f32>,
+    feat_gru: Vec<f32>,
+    res_norm: Vec<f32>,
+    res_rms: Vec<f32>,
+    res_h_pre: Vec<f32>,
+    res_h: Vec<f32>,
+    res_delta: Vec<f32>,
     feat: Vec<f32>,
     val_raw: Vec<f32>,
     d_val: Vec<f32>,
     d_feat: Vec<f32>,
+    d_res_h: Vec<f32>,
+    d_res_h_pre: Vec<f32>,
+    d_res_norm: Vec<f32>,
+    d_feat_gru: Vec<f32>,
     d_mlp: Vec<f32>,
     d_mlp_norm: Vec<f32>,
     d_mlp_pre: Vec<f32>,
@@ -2220,6 +2241,12 @@ impl CriticWorkspace {
         ensure_len_f32(&mut self.mlp_out, m * CRITIC_DIM_V2);
         ensure_len_f32(&mut self.h_prev, m * CRITIC_DIM_V2);
         ensure_len_f32(&mut self.h_new, m * CRITIC_DIM_V2);
+        ensure_len_f32(&mut self.feat_gru, m * CRITIC_DIM_V2);
+        ensure_len_f32(&mut self.res_norm, m * CRITIC_DIM_V2);
+        ensure_len_f32(&mut self.res_rms, m);
+        ensure_len_f32(&mut self.res_h_pre, m * CRITIC_RES_DIM);
+        ensure_len_f32(&mut self.res_h, m * CRITIC_RES_DIM);
+        ensure_len_f32(&mut self.res_delta, m * CRITIC_DIM_V2);
         ensure_len_f32(&mut self.feat, m * CRITIC_DIM_V2);
         ensure_len_f32(&mut self.val_raw, m * N_VALUE_BINS);
 
@@ -2261,8 +2288,39 @@ impl CriticWorkspace {
             seq_cont,
             m,
             &mut self.h_new,
-            &mut self.feat,
+            &mut self.feat_gru,
         );
+        for s in 0..m {
+            let off = s * CRITIC_DIM_V2;
+            self.res_rms[s] = rms_norm_copy(
+                &self.feat_gru[off..off + CRITIC_DIM_V2],
+                &mut self.res_norm[off..off + CRITIC_DIM_V2],
+            );
+        }
+        gemm_fwd_bias(
+            &self.res_norm,
+            m,
+            CRITIC_DIM_V2,
+            &critic.res_fc1.w,
+            &critic.res_fc1.b,
+            CRITIC_RES_DIM,
+            &mut self.res_h_pre,
+        );
+        for i in 0..m * CRITIC_RES_DIM {
+            self.res_h[i] = silu(self.res_h_pre[i]);
+        }
+        gemm_fwd_bias(
+            &self.res_h,
+            m,
+            CRITIC_RES_DIM,
+            &critic.res_fc2.w,
+            &critic.res_fc2.b,
+            CRITIC_DIM_V2,
+            &mut self.res_delta,
+        );
+        for i in 0..m * CRITIC_DIM_V2 {
+            self.feat[i] = self.feat_gru[i] + self.res_delta[i];
+        }
         gemm_fwd_bias(
             &self.feat,
             m,
@@ -2285,6 +2343,10 @@ impl CriticWorkspace {
         grads: &mut [f32],
     ) {
         ensure_len_f32(&mut self.d_feat, m * CRITIC_DIM_V2);
+        ensure_len_f32(&mut self.d_res_h, m * CRITIC_RES_DIM);
+        ensure_len_f32(&mut self.d_res_h_pre, m * CRITIC_RES_DIM);
+        ensure_len_f32(&mut self.d_res_norm, m * CRITIC_DIM_V2);
+        ensure_len_f32(&mut self.d_feat_gru, m * CRITIC_DIM_V2);
         ensure_len_f32(&mut self.d_mlp, m * CRITIC_DIM_V2);
         ensure_len_f32(&mut self.d_mlp_norm, m * CRITIC_DIM_V2);
         ensure_len_f32(&mut self.d_mlp_pre, m * CRITIC_DIM_V2);
@@ -2306,7 +2368,52 @@ impl CriticWorkspace {
             );
         }
         {
-            let (slice_wz, slice_wn) = grads[offs.gru_wz..offs.head_value]
+            let wl = critic.res_fc2.w.len();
+            let (gw, gb) = grads[offs.res_fc2..offs.head_value].split_at_mut(wl);
+            gemm_bwd_accum(
+                &self.res_h,
+                &self.d_feat,
+                m,
+                CRITIC_RES_DIM,
+                &critic.res_fc2.w,
+                CRITIC_DIM_V2,
+                Some((&mut self.d_res_h, Accum::Replace)),
+                gw,
+                gb,
+            );
+        }
+        mul_silu_grad_slice(
+            &self.d_res_h[..m * CRITIC_RES_DIM],
+            &self.res_h_pre[..m * CRITIC_RES_DIM],
+            &mut self.d_res_h_pre[..m * CRITIC_RES_DIM],
+        );
+        {
+            let wl = critic.res_fc1.w.len();
+            let (gw, gb) = grads[offs.res_fc1..offs.res_fc2].split_at_mut(wl);
+            gemm_bwd_accum(
+                &self.res_norm,
+                &self.d_res_h_pre,
+                m,
+                CRITIC_DIM_V2,
+                &critic.res_fc1.w,
+                CRITIC_RES_DIM,
+                Some((&mut self.d_res_norm, Accum::Replace)),
+                gw,
+                gb,
+            );
+        }
+        for s in 0..m {
+            let off = s * CRITIC_DIM_V2;
+            rms_norm_bwd_res(
+                &self.res_norm[off..off + CRITIC_DIM_V2],
+                self.res_rms[s],
+                &self.d_res_norm[off..off + CRITIC_DIM_V2],
+                &self.d_feat[off..off + CRITIC_DIM_V2],
+                &mut self.d_feat_gru[off..off + CRITIC_DIM_V2],
+            );
+        }
+        {
+            let (slice_wz, slice_wn) = grads[offs.gru_wz..offs.res_fc1]
                 .split_at_mut(offs.gru_wn - offs.gru_wz);
             let (gw_z, gb_z) = slice_wz.split_at_mut(critic.gru.w_z.w.len());
             let (gw_n, gb_n) = slice_wn.split_at_mut(critic.gru.w_n.w.len());
@@ -2314,7 +2421,7 @@ impl CriticWorkspace {
                 &critic.gru,
                 CRITIC_DIM_V2,
                 &self.mlp_out,
-                &self.d_feat,
+                &self.d_feat_gru,
                 bptt_reset,
                 m,
                 &mut self.d_mlp,
@@ -2331,7 +2438,7 @@ impl CriticWorkspace {
             let mut i = 0;
             while i < simd {
                 let vdm = f32x8::new(self.d_mlp[i..i + 8].try_into().unwrap())
-                    + f32x8::new(self.d_feat[i..i + 8].try_into().unwrap());
+                    + f32x8::new(self.d_feat_gru[i..i + 8].try_into().unwrap());
                 let vmn = f32x8::new(self.mlp_norm[i..i + 8].try_into().unwrap());
                 let vs = sigmoid_x8(vmn);
                 let vsgrad = vs * (one + vmn * (one - vs));
@@ -2339,7 +2446,7 @@ impl CriticWorkspace {
                 i += 8;
             }
             while i < n {
-                let dm = self.d_mlp[i] + self.d_feat[i];
+                let dm = self.d_mlp[i] + self.d_feat_gru[i];
                 self.d_mlp_norm[i] = dm * silu_grad(self.mlp_norm[i]);
                 i += 1;
             }
@@ -2387,6 +2494,8 @@ impl CriticNet {
             enc: StructuredEncoder::new(rng),
             fc_fused: LinearLayer::new(CRITIC_FUSED_IN_DIM, CRITIC_DIM_V2, 1.414, rng),
             gru: MinGruCell::new_dim(CRITIC_DIM_V2, rng),
+            res_fc1: LinearLayer::new(CRITIC_DIM_V2, CRITIC_RES_DIM, 1.0, rng),
+            res_fc2: LinearLayer::new(CRITIC_RES_DIM, CRITIC_DIM_V2, 0.20, rng),
             head_value: LinearLayer::new(CRITIC_DIM_V2, N_VALUE_BINS, 0.05, rng),
             adam_m: Vec::new(),
             adam_v: Vec::new(),
@@ -2446,6 +2555,10 @@ impl CriticNet {
                 (&mut self.gru.w_z.b, false),
                 (&mut self.gru.w_n.w, true),
                 (&mut self.gru.w_n.b, false),
+                (&mut self.res_fc1.w, true),
+                (&mut self.res_fc1.b, false),
+                (&mut self.res_fc2.w, true),
+                (&mut self.res_fc2.b, false),
                 (&mut self.head_value.w, true),
                 (&mut self.head_value.b, false),
             ],
@@ -5968,6 +6081,8 @@ pub fn debug_verify_finite_diff_gradients() -> Result<(), String> {
     fd_field!("critic.fc_fused.w[20]", gc[c_offs.fc_fused + 20], net.critic.fc_fused.w[20], true);
     fd_field!("critic.gru.w_z.w[9]", gc[c_offs.gru_wz + 9], net.critic.gru.w_z.w[9], true);
     fd_field!("critic.gru.w_n.w[9]", gc[c_offs.gru_wn + 9], net.critic.gru.w_n.w[9], true);
+    fd_field!("critic.res_fc1.w[11]", gc[c_offs.res_fc1 + 11], net.critic.res_fc1.w[11], true);
+    fd_field!("critic.res_fc2.w[13]", gc[c_offs.res_fc2 + 13], net.critic.res_fc2.w[13], true);
     fd_field!("critic.head_value.w[5]", gc[c_offs.head_value + 5], net.critic.head_value.w[5], true);
     if !errs.is_empty() {
         return Err(errs.join(" | "));
@@ -6707,6 +6822,18 @@ impl From<V48CriticNet> for CriticNet {
             enc: v.enc.into(),
             fc_fused: v.fc_fused,
             gru: v.gru,
+            res_fc1: LinearLayer {
+                in_dim: CRITIC_DIM_V2,
+                out_dim: CRITIC_RES_DIM,
+                w: vec![0.0_f32; CRITIC_DIM_V2 * CRITIC_RES_DIM],
+                b: vec![0.0_f32; CRITIC_RES_DIM],
+            },
+            res_fc2: LinearLayer {
+                in_dim: CRITIC_RES_DIM,
+                out_dim: CRITIC_DIM_V2,
+                w: vec![0.0_f32; CRITIC_RES_DIM * CRITIC_DIM_V2],
+                b: vec![0.0_f32; CRITIC_DIM_V2],
+            },
             head_value: v.head_value,
             adam_m: Vec::new(),
             adam_v: Vec::new(),

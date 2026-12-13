@@ -1153,7 +1153,10 @@ impl SimState {
                         }
                     }
                 }
-                self.apply_damage(tid, Some(owner), total_det_dmg);
+                let det_d = self.apply_damage(tid, Some(owner), total_det_dmg);
+                if det_d > 0.0 && tid != owner {
+                    self.record_arch_event(owner, 0, 1);
+                }
                 if kb_scale > 0.0 {
                     let dx = mx - x;
                     let dy = my - y;
@@ -1340,7 +1343,10 @@ impl SimState {
                     } else {
                         2.5
                     };
-                    self.apply_damage(tid, Some(bp.owner), tick_dmg);
+                    let bd = self.apply_damage(tid, Some(bp.owner), tick_dmg);
+                    if bd > 0.0 && tid != bp.owner {
+                        self.record_arch_event(bp.owner, 0, 1);
+                    }
                     if let Some(m) = self.mages.get_mut(tid) {
                         if m.alive && m.statuses.cleanse_immunity <= 0.0 && m.statuses.shield_hp <= 0.0 {
                             if burning {
@@ -1475,7 +1481,14 @@ impl SimState {
                 }
                 for tid in hits {
                     let mult = if self.mages[tid].statuses.wet > 0.0 { 1.45 } else { 1.0 };
-                    self.apply_damage(tid, att, 14.0 * mult);
+                    let td = self.apply_damage(tid, att, 14.0 * mult);
+                    if td > 0.0 {
+                        if let Some(a_id) = att {
+                            if a_id != tid {
+                                self.record_arch_event(a_id, 2, 1);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1627,7 +1640,10 @@ impl SimState {
                 }
                 if let Some((tid, tx, ty)) = best_target {
                     let mult = if self.mages[tid].statuses.wet > 0.0 { 1.4 } else { 1.0 };
-                    self.apply_damage(tid, Some(sc.owner), 13.0 * mult);
+                    let sd = self.apply_damage(tid, Some(sc.owner), 13.0 * mult);
+                    if sd > 0.0 && tid != sc.owner {
+                        self.record_arch_event(sc.owner, 0, 1);
+                    }
                     self.fields.lightning_arcs.push(LightningArc {
                         x0: sc.x,
                         y0: sc.y,

@@ -860,6 +860,8 @@ pub struct SpellSegment {
     pub astral_echo_tier: u8,
     #[serde(default)]
     pub seg_idx: u8,
+    #[serde(default)]
+    pub spell_len: u8,
     pub effects: Vec<Rune>,
     #[serde(default)]
     pub effect_tiers: Vec<u8>,
@@ -936,7 +938,7 @@ impl SpellSegment {
     }
 
     #[inline]
-    pub fn sacrifice_hp_cost(&self) -> f32 {
+    pub fn sacrifice_hp_pct(&self) -> f32 {
         let t = if self.sacrifice_tier > 0 {
             self.sacrifice_tier
         } else if self.sacrifice {
@@ -944,13 +946,17 @@ impl SpellSegment {
         } else {
             0
         };
-        match t {
-            0 => 0.0,
-            1 => 15.0,
-            2 => 28.0,
-            3 => 40.0,
-            _ => 50.0,
-        }
+        sacrifice_hp_pct_for_tier(t)
+    }
+
+    #[inline]
+    pub fn sacrifice_hp_cost_for(&self, max_hp: f32) -> f32 {
+        self.sacrifice_hp_pct() * max_hp
+    }
+
+    #[inline]
+    pub fn sacrifice_hp_cost(&self) -> f32 {
+        self.sacrifice_hp_cost_for(crate::sim::MAGE_MAX_HP)
     }
 
     pub fn power_mult(&self) -> f32 {
@@ -968,10 +974,10 @@ impl SpellSegment {
         };
         let sac_mult = match sac_t {
             0 => 1.0,
-            1 => 1.35,
-            2 => 1.55,
-            3 => 1.75,
-            _ => 1.95,
+            1 => 1.28,
+            2 => 1.45,
+            3 => 1.62,
+            _ => 1.80,
         };
         amp_mult * sac_mult
     }
@@ -1068,14 +1074,76 @@ pub const fn segment_mana_mult(seg_idx: usize) -> f32 {
 }
 
 #[inline]
+pub const fn sacrifice_hp_pct_for_tier(tier: u8) -> f32 {
+    match tier {
+        0 => 0.0,
+        1 => 0.09,
+        2 => 0.14,
+        3 => 0.18,
+        _ => 0.22,
+    }
+}
+
+#[inline]
 const fn sacrifice_discount_for_tier(tier: u8) -> f32 {
     match tier {
         0 => 0.0,
-        1 => 0.45,
-        2 => 0.55,
-        3 => 0.65,
-        _ => 0.72,
+        1 => 0.32,
+        2 => 0.42,
+        3 => 0.50,
+        _ => 0.58,
     }
+}
+
+/// Estimates total Sacrifice HP cost across all segments of `runes` (plus optional `extra` rune),
+/// scaled proportionally to `max_hp` (v4.2.0).
+#[inline]
+pub fn estimate_sacrifice_hp_cost(runes: &[Rune], extra: Option<Rune>, max_hp: f32) -> f32 {
+    let mut total_pct = 0.0_f32;
+    let mut seg_sac_tier = 0u8;
+    let mut prev_rune: Option<Rune> = None;
+    let mut seg_has_effect = false;
+    let mut has_warp_mod = false;
+    let mut step = |r: Rune| {
+        let is_consec = prev_rune == Some(r);
+        match r.category() {
+            RuneCategory::Trigger => {
+                if !(is_consec && !seg_has_effect && !has_warp_mod && seg_sac_tier == 0) {
+                    if seg_sac_tier > 0 {
+                        total_pct += sacrifice_hp_pct_for_tier(seg_sac_tier);
+                        seg_sac_tier = 0;
+                    }
+                    seg_has_effect = false;
+                    has_warp_mod = false;
+                }
+            }
+            RuneCategory::Modifier => {
+                if r == Rune::Sacrifice {
+                    seg_sac_tier = (seg_sac_tier + 1).min(MAX_RESONANCE_TIER);
+                }
+            }
+            RuneCategory::Delivery => {}
+            RuneCategory::Elemental | RuneCategory::Arcane | RuneCategory::Manipulation => {
+                if r == Rune::Warp && !seg_has_effect {
+                    has_warp_mod = true;
+                } else {
+                    has_warp_mod = false;
+                    seg_has_effect = true;
+                }
+            }
+        }
+        prev_rune = Some(r);
+    };
+    for &r in runes {
+        step(r);
+    }
+    if let Some(r) = extra {
+        step(r);
+    }
+    if seg_sac_tier > 0 {
+        total_pct += sacrifice_hp_pct_for_tier(seg_sac_tier);
+    }
+    total_pct * max_hp
 }
 
 #[inline]
@@ -1235,6 +1303,7 @@ fn new_empty_segment(trigger: Option<Rune>, delivery: Option<Rune>, seg_idx: u8)
         astral_echo: false,
         astral_echo_tier: 0,
         seg_idx,
+        spell_len: 0,
         effects: Vec::new(),
         effect_tiers: Vec::new(),
     }
@@ -1412,6 +1481,11 @@ pub fn compile_spell(runes: &[Rune]) -> Result<CompiledSpell, GrammarError> {
         recoil += 90.0;
     }
     recoil *= segments[0].power_mult().min(2.2);
+
+    let total_len = runes.len() as u8;
+    for seg in &mut segments {
+        seg.spell_len = total_len;
+    }
 
     let embedding = compute_embedding(runes, &segments, mana_cost, cooldown);
 
@@ -2241,7 +2315,7 @@ impl Rune {
             Rune::Proximity => "T2: 75px sensor, faster arm | T3: 95px + dash toward target | T4: 115px + focused directional blast",
             Rune::Phase => "T2: 0.88x wall dmg | T3: 1.00x full wall dmg | T4: Phantom Pierce (1.12x dmg after passing solid wall)",
             Rune::Cluster => "T2: 5 bomblets | T3: 6 wider bomblets | T4: 8 double-bouncing bomblets",
-            Rune::Sacrifice => "T2: -26 HP/-55% MP/+55% pwr | T3: -36 HP/-65% MP/+75% pwr | T4: Blood Pact (-45 HP/-72% MP/+95% pwr + haste)",
+            Rune::Sacrifice => "T2: 14% max HP/-42% MP/+45% pwr | T3: 18% max HP/-50% MP/+62% pwr | T4: Blood Pact (22% max HP/-58% MP/+80% pwr + haste)",
             Rune::AstralEcho => "T2: 0.85s echo (+20% pwr) | T3: 1.0x full power + aim adjust | T4: Twin Astral Echo (0.65s & 1.15s)",
             // 4. Elemental & Force (18)
             Rune::Fire => "T2: intense Burn | T3: Blue Fire (fast melt/ignite) | T4: White-Violet Starfire Plasma (flash steam & melt)",
@@ -2482,8 +2556,8 @@ impl Rune {
             },
             Rune::Sacrifice => RuneMeta {
                 cooldown: "-",
-                description: "Pays 15 HP (ignores Shield, blocked at HP <= 30) for -45% mana cost & +35% power.",
-                synergy: "High-risk burst enabler; counters mana starvation in long duels.",
+                description: "Pays 9% max HP (14%/18%/22% at T2-T4, ignores Shield, anti-suicide guard at +12% max HP) for -32%/-42%/-50%/-58% mana & +28%/+45%/+62%/+80% power.",
+                synergy: "Honest HP-scaled burst enabler for long combos; T4 Blood Pact adds a brief haste surge.",
             },
 
             // 4. Elemental & Force (15)

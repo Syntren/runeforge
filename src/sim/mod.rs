@@ -490,6 +490,15 @@ impl SimState {
         }
     }
 
+    #[inline]
+    pub fn record_arch_event(&mut self, mage_id: usize, arch_slot: usize, count: u32) {
+        if arch_slot < 4 {
+            if let Some(m) = self.mages.get_mut(mage_id) {
+                m.arch_events[arch_slot] = m.arch_events[arch_slot].saturating_add(count);
+            }
+        }
+    }
+
     pub fn apply_damage(
         &mut self,
         target_id: usize,
@@ -515,6 +524,13 @@ impl SimState {
             || target.statuses.dodge_timer > 0.0
             || target.statuses.shield_break_iframe > 0.0
         {
+            if target.alive
+                && target.statuses.dodge_timer > 0.0
+                && raw_damage > 0.0
+                && attacker_id.is_some_and(|a| a != target_id)
+            {
+                target.arch_events[1] = target.arch_events[1].saturating_add(1);
+            }
             return 0.0;
         }
         let mut dmg = raw_damage * mult;
@@ -560,6 +576,12 @@ impl SimState {
         if target.statuses.shield_hp > 0.0 {
             let prev_shield = target.statuses.shield_hp;
             let absorbed = prev_shield.min(dmg);
+            if target.shield_tier >= 2
+                && absorbed >= 6.0
+                && attacker_id.is_some_and(|a| a != target_id)
+            {
+                target.arch_events[1] = target.arch_events[1].saturating_add(1);
+            }
             target.statuses.shield_hp -= absorbed;
             dmg -= absorbed;
             if target.statuses.shield_hp <= 0.0 {
@@ -718,7 +740,10 @@ impl SimState {
                 for i in 0..t_cnt {
                     let (dst, own, tdmg) = transfers[i];
                     if tdmg > 0.25 {
-                        self.apply_damage_ext(dst, Some(own), tdmg, true);
+                        let dealt_sl = self.apply_damage_ext(dst, Some(own), tdmg, true);
+                        if dealt_sl > 0.0 && dst != own {
+                            self.record_arch_event(own, 1, 1);
+                        }
                     }
                 }
                 self.in_soul_link_transfer = false;
@@ -801,6 +826,7 @@ impl SimState {
                         m.statuses.overcharge_max_bonus = m.statuses.overcharge_max_bonus.max(10.0);
                         m.mana = (m.mana + 45.0).min(m.max_mana());
                         m.crystals_shattered += 1;
+                        m.arch_events[2] = m.arch_events[2].saturating_add(1);
                     }
                 }
             }
@@ -1826,6 +1852,7 @@ impl SimState {
                 if b.is_hurled && dealt > 0.0 {
                     if let Some(a_id) = att {
                         self.mages[a_id].manip_hits += 1;
+                        self.mages[a_id].arch_events[2] = self.mages[a_id].arch_events[2].saturating_add(1);
                     }
                 }
                 if was_shielded {
@@ -2388,6 +2415,11 @@ impl SimState {
                 }
             }
             if dealt >= 1.0 {
+                if let Some(a_id) = att {
+                    if a_id != tid {
+                        self.record_arch_event(a_id, 2, 1);
+                    }
+                }
                 self.add_shake(10.0);
             }
         }
@@ -2397,6 +2429,7 @@ impl SimState {
                 if let Some(k) = self.mages.get_mut(kid) {
                     k.kills += 1;
                     k.ringout_kills += 1;
+                    k.arch_events[2] = k.arch_events[2].saturating_add(2);
                 }
             }
             if self.record_visual_events {
@@ -2458,6 +2491,7 @@ impl SimState {
             let dealt = self.apply_damage(tid, Some(oid), dmg);
             if dealt > 0.0 && oid < self.mages.len() && oid < 4 && !manip_credited[oid] {
                 self.mages[oid].manip_hits += 1;
+                self.mages[oid].arch_events[2] = self.mages[oid].arch_events[2].saturating_add(1);
                 manip_credited[oid] = true;
             }
             if let Some(m) = self.mages.get_mut(tid) {
@@ -2557,6 +2591,7 @@ impl SimState {
                 if let Some(k) = self.mages.get_mut(kid) {
                     k.kills += 1;
                     k.ringout_kills += 1;
+                    k.arch_events[2] = k.arch_events[2].saturating_add(2);
                 }
             }
             if self.record_visual_events {
@@ -3919,20 +3954,22 @@ x: 1000.0, y: 700.0, vx: 200.0, vy: 0.0, radius: 18.0, mass: 2.0,
             }
             assert!(saw_4_sub, "Cluster detonation must spawn 4 falling sub-munitions");
 
-            // Sacrifice: -15 HP ignoring Shield, -45% segment mana, +35% power, AND blocked at HP <= 30.0!
+            // Sacrifice (v4.2.0): -9% max_hp ignoring Shield, -32% segment mana, +28% power, AND anti-suicide at HP <= cost + 12% max_hp!
             let normal = compile_spell(&[Rune::Bolt, Rune::Fire]).unwrap();
             let sac = compile_spell(&[Rune::Bolt, Rune::Sacrifice, Rune::Fire]).unwrap();
-            assert!((sac.mana_cost - normal.mana_cost * 0.55).abs() < 1e-3, "Sacrifice must cut segment mana by -45%");
-            assert!((sac.segments[0].power_mult() - 1.35).abs() < 1e-4, "Sacrifice must boost power by +35%");
-            sim_cl.mages[0].hp = 100.0;
+            assert!((sac.mana_cost - normal.mana_cost * 0.68).abs() < 1e-3, "Sacrifice must cut segment mana by -32%");
+            assert!((sac.segments[0].power_mult() - 1.28).abs() < 1e-4, "Sacrifice must boost power by +28%");
+            let max_hp = sim_cl.mages[0].max_hp();
+            let sac_t1 = 0.09 * max_hp;
+            sim_cl.mages[0].hp = 200.0;
             sim_cl.mages[0].statuses.shield_hp = 50.0;
             sim_cl.mages[0].statuses.shield_timer = 3.0;
             sim_cl.mages[0].mana = 150.0;
             assert!(cast_runes(&mut sim_cl, 0, &[Rune::Bolt, Rune::Sacrifice, Rune::Fire]));
-            assert!((sim_cl.mages[0].hp - 85.0).abs() < 1e-3, "Sacrifice must remove 15 HP ignoring Shield");
+            assert!((sim_cl.mages[0].hp - (200.0 - sac_t1)).abs() < 1e-2, "Sacrifice must remove 9% max_hp ignoring Shield");
             assert!((sim_cl.mages[0].statuses.shield_hp - 50.0).abs() < 1e-3);
-            sim_cl.mages[0].hp = 29.0;
-            assert!(!cast_runes(&mut sim_cl, 0, &[Rune::Bolt, Rune::Sacrifice, Rune::Fire]), "Anti-suicide must block Sacrifice at HP <= 30");
+            sim_cl.mages[0].hp = sac_t1 + max_hp * 0.10;
+            assert!(!cast_runes(&mut sim_cl, 0, &[Rune::Bolt, Rune::Sacrifice, Rune::Fire]), "Anti-suicide must block Sacrifice at HP <= cost + 12% max_hp");
 
             // OnShieldBreak: triggers ONLY when parent hits enemy Shield / BarrierDome / Reflect!
             let mut sim_sb = make_flat(35010);
@@ -5056,9 +5093,10 @@ x: 1000.0, y: 700.0, vx: 200.0, vy: 0.0, radius: 18.0, mass: 2.0,
         sim_b.mages[0].shield_tier = 4;
         sim_b.mages[0].mana = 150.0;
         let hp_sac_before = sim_b.mages[0].hp;
+        let sac_t1 = 0.09 * sim_b.mages[0].max_hp();
         sim_b.mages[0].rune_buf.runes = vec![Rune::Bolt, Rune::Sacrifice, Rune::Fire];
         assert!(sim_b.apply_live_rune_action(0, 1, crate::runes::MAX_SPELL_RUNES), "Sacrifice cast should succeed");
-        assert!((sim_b.mages[0].hp - (hp_sac_before - 15.0)).abs() < 1e-3, "Sacrifice must ignore Shield");
+        assert!((sim_b.mages[0].hp - (hp_sac_before - sac_t1)).abs() < 1e-2, "Sacrifice must ignore Shield");
         assert!((sim_b.mages[0].statuses.shield_hp - 150.0).abs() < 1e-3, "Sacrifice must not drain Shield");
 
         // Void KO ignores Shield

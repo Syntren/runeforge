@@ -1,5 +1,6 @@
 use crate::rl::obs::{
-    compute_critic_privileged_features, compute_step_reward, mirror_priv_critic, RewardSnapshot,
+    compute_archetype_mastery_reward, compute_critic_privileged_features, compute_step_reward,
+    mirror_priv_critic, AgentArchetype, RewardSnapshot,
     SingleHandAction, PRIV_CRITIC_DIM,
 };
 use crate::rl::ppo::{PpoStats, RlConfig};
@@ -267,6 +268,8 @@ pub struct EvalReport {
     pub t2_tel: TierTelemetry,
     pub total_warp_casts: u32,
     pub total_manip_casts: u32,
+    pub league_active_runes_count: usize,
+    pub archetype_top_3: Vec<(String, AgentArchetype, Vec<(Rune, u32, f32)>)>,
 }
 
 impl EvalReport {
@@ -322,6 +325,29 @@ impl EvalReport {
             "  Sim Top-10       : {}",
             if top_str.is_empty() { "none".to_string() } else { top_str.join(", ") }
         );
+        if !self.archetype_top_3.is_empty() {
+            println!(
+                "  LeagueActiveRunes (>1%): {}/{}",
+                self.league_active_runes_count,
+                Rune::COUNT
+            );
+            let arch_parts: Vec<String> = self
+                .archetype_top_3
+                .iter()
+                .map(|(name, arch, top3)| {
+                    let rstr = if top3.is_empty() {
+                        "none".to_string()
+                    } else {
+                        top3.iter()
+                            .map(|(r, _, pct)| format!("{}({:.0}%)", r.name(), pct * 100.0))
+                            .collect::<Vec<_>>()
+                            .join("/")
+                    };
+                    format!("{}·{}: {}", name, arch.badge_short(), rstr)
+                })
+                .collect();
+            println!("  Archetype Top-3  : {}", arch_parts.join(" | "));
+        }
         println!(
             "  T1 Telemetry (5m): aim_err={:.1}° | hit_rate={:.1}% | Wait={:.1}/m | CLEAR={:.2}/m | CAST_Off={:.1}/m | Warp={} | Manip={}",
             self.t1_tel.mean_ang_err_deg,
@@ -791,6 +817,160 @@ fn find_committed_spell(
         }
     }
     None
+}
+
+/// Curated school-focused Sensei action for thematic BC pretraining (v4.2.0):
+/// Reuses Sensei's movement, dodging, aiming, and deadlock escape while biasing live spell
+/// weaving toward `SENSEI_SPELLBOOK` recipes (and 2x-4x resonance / reaction / counter / combo
+/// spells) belonging to `archetype`.
+fn sensei_action_archetype(
+    sim: &SimState,
+    mage_id: usize,
+    tier: SenseiTier,
+    archetype: AgentArchetype,
+    ep_seed: usize,
+) -> SingleHandAction {
+    let mut act = sensei_action_tier(sim, mage_id, tier);
+    let Some(me) = sim.mages.get(mage_id) else {
+        return act;
+    };
+    if !me.alive || me.statuses.silenced > 0.0 || me.statuses.frozen > 0.0 || me.statuses.jinx_timer > 0.0 {
+        return act;
+    }
+    let est_cost = me.rune_buf.estimated_mana();
+    if !me.rune_buf.runes.is_empty() && est_cost > me.max_mana() {
+        return act;
+    }
+    let mask = compute_live_action_mask(sim, mage_id).rune;
+    let tier_u8 = tier.as_u8();
+    let tier_max_len = sim.max_live_buffer_len.min(tier.max_runes());
+    let has_oc = me.statuses.overcharge_timer > 0.0;
+
+    // Signature school recipes (including 2x-4x resonances, deep reactions, arcane counters, constructs & 6-16R combos)
+    const SCHOOL_SIGNATURES: [&[&[Rune]]; 4] = [
+        // Slot 0: Vaelor — ElementalCatalyst
+        &[
+            &[Rune::Beam, Rune::Fire, Rune::Fire],
+            &[Rune::Nova, Rune::Oil, Rune::Fire, Rune::Catalyst],
+            &[Rune::Bolt, Rune::Briar, Rune::Fire, Rune::Catalyst],
+            &[Rune::Beam, Rune::Water, Rune::Lightning, Rune::Lightning],
+            &[Rune::Bolt, Rune::Ice, Rune::Ice, Rune::Amplify],
+            &[Rune::Bolt, Rune::Acid, Rune::Acid, Rune::Aoe],
+        ],
+        // Slot 1: Nyxis — ArcaneControl
+        &[
+            &[Rune::SelfCast, Rune::Shield, Rune::Shield],
+            &[Rune::Bolt, Rune::Dispel, Rune::ManaDrain],
+            &[Rune::Bolt, Rune::Jinx, Rune::Siphon],
+            &[Rune::Zone, Rune::NullField, Rune::SoulLink],
+            &[Rune::SelfCast, Rune::Heal, Rune::Heal],
+            &[Rune::Bolt, Rune::Stasis, Rune::Rewind],
+        ],
+        // Slot 2: Kaelen — ArchitectPhysics
+        &[
+            &[Rune::Zone, Rune::Earth, Rune::Quake],
+            &[Rune::Obelisk, Rune::Lightning, Rune::ForcePush],
+            &[Rune::Zone, Rune::Golem, Rune::Earth],
+            &[Rune::Bolt, Rune::BlackHole, Rune::Shatter],
+            &[Rune::Zone, Rune::Domain, Rune::GravityWell],
+            &[Rune::Bolt, Rune::WorldSlash, Rune::ForcePush],
+        ],
+        // Slot 3: Sorin — ArchmageCombo
+        &[
+            &[Rune::Bolt, Rune::Split, Rune::Fire, Rune::OnHit, Rune::Bolt, Rune::Lightning],
+            &[Rune::Orb, Rune::Homing, Rune::Ice, Rune::Chain, Rune::Bolt, Rune::Shatter],
+            &[Rune::Meteor, Rune::Cluster, Rune::Fire, Rune::OnExpire, Rune::Nova, Rune::Lightning],
+            &[Rune::Bolt, Rune::Pierce, Rune::Acid, Rune::Pulse, Rune::Bolt, Rune::Fire, Rune::OnHit, Rune::Shatter],
+            &[Rune::RuneTrap, Rune::Proximity, Rune::Ice, Rune::OnHit, Rune::Bolt, Rune::ForcePush],
+            &[Rune::Boomerang, Rune::Accelerate, Rune::Lightning, Rune::OnHit, Rune::Bolt, Rune::Fire],
+        ],
+    ];
+
+    // If current buffer already prefixes a valid school recipe, keep weaving it cleanly!
+    let cur = &me.rune_buf.runes;
+    let sigs = SCHOOL_SIGNATURES[archetype as usize];
+    let mut chosen: Option<&'static [Rune]> = None;
+    if !cur.is_empty() {
+        for &rec in sigs {
+            if rec.len() <= tier_max_len
+                && cur.len() <= rec.len()
+                && cur.iter().zip(rec.iter()).all(|(a, b)| a == b)
+            {
+                chosen = Some(rec);
+                break;
+            }
+        }
+        if chosen.is_none() {
+            for entry in SENSEI_SPELLBOOK {
+                if entry.min_tier <= tier_u8
+                    && entry.runes.len() <= tier_max_len
+                    && (!entry.requires_overcharge || has_oc)
+                    && cur.len() <= entry.runes.len()
+                    && cur.iter().zip(entry.runes.iter()).all(|(a, b)| a == b)
+                    && entry.runes.iter().any(|&r| AgentArchetype::for_rune(r) == archetype)
+                {
+                    chosen = Some(entry.runes);
+                    break;
+                }
+            }
+        }
+    }
+
+    if chosen.is_none() {
+        // Rotate between curated school signatures (50%) and matching SENSEI_SPELLBOOK entries (50%)
+        let sel_hash = ep_seed
+            .wrapping_mul(31)
+            .wrapping_add((sim.time * 0.45) as usize)
+            .wrapping_add(mage_id * 7);
+        if sel_hash % 2 == 0 {
+            let mut valid_sigs: [Option<&'static [Rune]>; 6] = [None; 6];
+            let mut vc = 0usize;
+            for &rec in sigs {
+                if rec.len() <= tier_max_len
+                    && crate::runes::estimate_mana_with_extra(rec, None) <= me.max_mana()
+                {
+                    let first_ok = mask[(rec[0] as usize) + 3];
+                    if first_ok && vc < valid_sigs.len() {
+                        valid_sigs[vc] = Some(rec);
+                        vc += 1;
+                    }
+                }
+            }
+            if vc > 0 {
+                chosen = valid_sigs[sel_hash % vc];
+            }
+        }
+        if chosen.is_none() {
+            let mut matches_found = 0usize;
+            for entry in SENSEI_SPELLBOOK {
+                if entry.min_tier <= tier_u8
+                    && entry.runes.len() <= tier_max_len
+                    && (!entry.requires_overcharge || has_oc)
+                    && crate::runes::estimate_mana_with_extra(entry.runes, None) <= me.max_mana()
+                {
+                    let school_cnt = entry
+                        .runes
+                        .iter()
+                        .filter(|&&r| AgentArchetype::for_rune(r) == archetype)
+                        .count();
+                    if school_cnt * 2 >= entry.runes.len() {
+                        matches_found += 1;
+                        if chosen.is_none() || (sel_hash % matches_found == 0) {
+                            chosen = Some(entry.runes);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(rec) = chosen {
+        let ra = step_live_recipe_masked(&me.rune_buf, &mask, rec, false);
+        if ra != 0 || me.rune_buf.channel_cd > 0 {
+            act.rune_act = ra;
+        }
+    }
+    act
 }
 
 /// Point-to-segment squared distance helper for ActiveBeam telegraph & ray dodge.
@@ -2607,6 +2787,7 @@ pub struct PersistentTrainEnv {
     pub h_critic: [[f32; CRITIC_DIM_V2]; 4],
     pub round_rune_counts: [[u8; crate::rl::spatial::RUNE_VOCAB_SIZE]; 4],
     pub round_clear_counts: [u8; 4],
+    pub round_arch_reward: [f32; 4],
     pub rng: Xoshiro256PlusPlus,
     pub round_ticks: usize,
 }
@@ -2635,6 +2816,7 @@ impl Clone for PersistentTrainEnv {
             h_critic: self.h_critic,
             round_rune_counts: [[0; crate::rl::spatial::RUNE_VOCAB_SIZE]; 4],
             round_clear_counts: [0; 4],
+            round_arch_reward: [0.0; 4],
             rng: self.rng.clone(),
             round_ticks: 0,
         }
@@ -3272,16 +3454,116 @@ impl LeagueManager {
             t2_tel: mk_tel(1),
             total_warp_casts: warp_by_t.iter().sum(),
             total_manip_casts: manip_by_t.iter().sum(),
+            league_active_runes_count: agent_active_runes_count,
+            archetype_top_3: Vec::new(),
         }
     }
 
+    /// Evaluates the top agent across the full 50-match T1-T10 gauntlet AND runs a fast uniform
+    /// 10-match-per-agent parallel diversity sweep across all 4 agents to measure
+    /// `LeagueActiveRunes (>1%)` and `Archetype Top-3` for Vaelor, Nyxis, Kaelen, and Sorin.
     pub fn evaluate_top_30_matches(&self) -> EvalReport {
         let top = self.top_agent_index();
-        Self::evaluate_policy_30_matches(
+        let max_len = self.curriculum_max_runes();
+        let mut report = Self::evaluate_policy_30_matches(
             &self.agents[top].policy,
-            self.curriculum_max_runes(),
+            max_len,
             self.agents[top].elo,
-        )
+        );
+        if self.agents.is_empty() {
+            return report;
+        }
+        // Uniform 10-match-per-agent sweep (T1..T10, alternating Left/Right, rotating all 7 biomes)
+        let n_agents = self.agents.len().min(4);
+        let jobs: Vec<(usize, usize)> = (0..n_agents)
+            .flat_map(|ai| (0..10usize).map(move |ti| (ai, ti)))
+            .collect();
+        let per_job: Vec<(usize, [u32; Rune::COUNT])> = jobs
+            .into_par_iter()
+            .map(|(ai, ti)| {
+                let pol = &self.agents[ai].policy;
+                let tier = SenseiTier::from_u8((ti + 1) as u8);
+                let biome = Biome::ALL[(ti + ai) % Biome::ALL.len()];
+                let is_right = (ti + ai) % 2 == 1;
+                let seed = 0x4200_0000_u64 + (ai as u64) * 1000 + (ti as u64) * 37;
+                let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed ^ 0xA4C4_4201);
+                let mut sim = SimState::new(seed, ArenaMode::Duel1v1, biome);
+                sim.max_live_buffer_len = max_len;
+                if is_right {
+                    Self::swap_spawn_sides(&mut sim);
+                }
+                let mut h = [0.0_f32; GRU_DIM_V2];
+                let mut obs = SpatialObservation::default();
+                let mut ag_ru = [0u32; Rune::COUNT];
+                for _ in 0..450 {
+                    if sim.round_over {
+                        break;
+                    }
+                    build_spatial_observation_into(&sim, 0, false, 0, 0, &mut obs);
+                    let mask0 = compute_live_action_mask(&sim, 0);
+                    let (act0, hn) = pol.act_eval(&obs, &h, &mask0, &mut rng);
+                    h = hn;
+                    let act1 = sensei_action_tier(&sim, 1, tier);
+                    let mut in0 = act0.to_mage_input(sim.mages[0].x, sim.mages[0].y);
+                    let mut in1 = act1.to_mage_input(sim.mages[1].x, sim.mages[1].y);
+                    if act0.rune_act == 1 && mask0.rune[1] {
+                        for &r in &sim.mages[0].rune_buf.runes {
+                            ag_ru[r as usize] += 1;
+                        }
+                    }
+                    for rep in 0..ACTION_REPEAT {
+                        if rep > 0 {
+                            in0.rune_action = 0;
+                            in0.jump = false;
+                            in1.rune_action = 0;
+                            in1.jump = false;
+                        }
+                        sim.step_with_inputs(&[in0, in1]);
+                        if sim.round_over {
+                            break;
+                        }
+                    }
+                }
+                (ai, ag_ru)
+            })
+            .collect();
+
+        let mut per_agent_counts = vec![[0u32; Rune::COUNT]; n_agents];
+        let mut league_totals = [0u32; Rune::COUNT];
+        for (ai, ru) in per_job {
+            for k in 0..Rune::COUNT {
+                per_agent_counts[ai][k] += ru[k];
+                league_totals[k] += ru[k];
+            }
+        }
+        let ltot: u32 = league_totals.iter().sum();
+        report.league_active_runes_count = if ltot > 0 {
+            league_totals
+                .iter()
+                .filter(|&&c| (c as f32 / ltot as f32) >= 0.01)
+                .count()
+        } else {
+            0
+        };
+        report.archetype_top_3 = (0..n_agents)
+            .map(|ai| {
+                let tot: u32 = per_agent_counts[ai].iter().sum();
+                let mut list: Vec<(Rune, u32, f32)> = Rune::ALL
+                    .iter()
+                    .enumerate()
+                    .map(|(k, &r)| {
+                        let c = per_agent_counts[ai][k];
+                        let pct = if tot > 0 { c as f32 / tot as f32 } else { 0.0 };
+                        (r, c, pct)
+                    })
+                    .filter(|(_, c, _)| *c > 0)
+                    .collect();
+                list.sort_by(|a, b| b.1.cmp(&a.1));
+                list.truncate(3);
+                (self.agents[ai].name.clone(), AgentArchetype::from_slot(ai), list)
+            })
+            .collect();
+        report
     }
 
 
@@ -3528,122 +3810,141 @@ impl LeagueManager {
     ) -> (f32, f32, f32, f32, f32) {
         let target_samples = target_samples.max(512);
         let max_len = self.curriculum_max_runes();
-        let workers = 8usize;
-        let per_worker = (target_samples / workers).max(64);
-        let seeds: Vec<u64> = (0..workers).map(|_| self.rng.gen()).collect();
+        let shared_target = ((target_samples as f32) * 0.60).round() as usize;
+        let school_target = target_samples.saturating_sub(shared_target).max(128);
 
-        // Collect Sensei v2 demonstrations in parallel (50% Left, 50% Right, all 5 biomes)
-        let all_samples: Vec<BcSampleV2> = seeds
-            .into_par_iter()
-            .enumerate()
-            .flat_map(|(wi, seed)| {
-                let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed ^ 0xA11C_E001);
-                let mut out = Vec::with_capacity(per_worker);
-                let mut ep_idx = wi;
-                let mut obs = SpatialObservation::default();
-                let mut pooled = [0.0_f32; crate::rl::SPATIAL_POOL_DIM];
-                while out.len() < per_worker {
-                    let biome = Biome::ALL[ep_idx % Biome::ALL.len()];
-                    let mode = if ep_idx % 4 == 3 {
-                        ArenaMode::Ffa4
-                    } else {
-                        ArenaMode::Duel1v1
-                    };
-                    let mut sim = SimState::new(rng.gen(), mode, biome);
-                    sim.max_live_buffer_len = max_len;
-                    if ep_idx % 2 == 1 {
-                        Self::swap_spawn_sides(&mut sim);
-                    }
-                    let n_slots = sim.mages.len();
-                    let mut inputs = [MageInput::default(); 4];
-                    let mut ep_buf: Vec<(BcSampleV2, BcSampleV2, f32)> = Vec::with_capacity(240);
-
-                    for _ in 0..240 {
-                        if sim.round_over || out.len() + ep_buf.len() * 2 >= per_worker {
-                            break;
-                        }
-                        let snap0 = RewardSnapshot::from_sim(&sim, 0);
-                        build_spatial_observation_into(&sim, 0, false, 0, 0, &mut obs);
-                        crate::rl::pool_spatial_features(&obs, &mut pooled);
-                        let priv0 = compute_critic_privileged_features(&sim, 0);
-                        let mask0 = compute_live_action_mask(&sim, 0);
-                        let bc_tier = match ep_idx % 8 {
-                            0 => SenseiTier::T4Battlemage,
-                            1 => SenseiTier::T5Elementalist,
-                            2 => SenseiTier::T6Tactician,
-                            3 => SenseiTier::T7Archmage,
-                            4 => SenseiTier::T8MythicWeaver,
-                            5 => SenseiTier::T9Grandmaster,
-                            _ => SenseiTier::T10Sovereign,
+        let collect_pool = |pool_target: usize,
+                            workers: usize,
+                            arch_opt: Option<AgentArchetype>,
+                            seeds: Vec<u64>|
+         -> Vec<BcSampleV2> {
+            let per_worker = (pool_target / workers.max(1)).max(32);
+            seeds
+                .into_par_iter()
+                .enumerate()
+                .flat_map(|(wi, seed)| {
+                    let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed ^ 0xA11C_E001);
+                    let mut out = Vec::with_capacity(per_worker);
+                    let mut ep_idx = wi;
+                    let mut obs = SpatialObservation::default();
+                    let mut pooled = [0.0_f32; crate::rl::SPATIAL_POOL_DIM];
+                    while out.len() < per_worker {
+                        let biome = Biome::ALL[ep_idx % Biome::ALL.len()];
+                        let mode = if ep_idx % 4 == 3 {
+                            ArenaMode::Ffa4
+                        } else {
+                            ArenaMode::Duel1v1
                         };
-                        sim.max_live_buffer_len = bc_tier.max_runes().max(max_len);
-                        let act0 = sensei_action_tier(&sim, 0, bc_tier);
-                        inputs[0] = act0.to_mage_input(sim.mages[0].x, sim.mages[0].y);
-                        for s in 1..n_slots {
-                            let a = sensei_action_tier(&sim, s, bc_tier);
-                            inputs[s] = a.to_mage_input(sim.mages[s].x, sim.mages[s].y);
+                        let mut sim = SimState::new(rng.gen(), mode, biome);
+                        sim.max_live_buffer_len = max_len;
+                        if ep_idx % 2 == 1 {
+                            Self::swap_spawn_sides(&mut sim);
                         }
-                        for rep in 0..ACTION_REPEAT {
-                            if rep > 0 {
-                                for s in 0..n_slots {
-                                    inputs[s].rune_action = 0;
-                                    inputs[s].jump = false;
+                        let n_slots = sim.mages.len();
+                        let mut inputs = [MageInput::default(); 4];
+                        let mut ep_buf: Vec<(BcSampleV2, BcSampleV2, f32)> = Vec::with_capacity(240);
+
+                        for _ in 0..240 {
+                            if sim.round_over || out.len() + ep_buf.len() * 2 >= per_worker {
+                                break;
+                            }
+                            let snap0 = RewardSnapshot::from_sim(&sim, 0);
+                            build_spatial_observation_into(&sim, 0, false, 0, 0, &mut obs);
+                            crate::rl::pool_spatial_features(&obs, &mut pooled);
+                            let priv0 = compute_critic_privileged_features(&sim, 0);
+                            let mask0 = compute_live_action_mask(&sim, 0);
+                            // Cover all 10 tiers (T1-T10) in universal demos, T4-T10 in focused school demos
+                            let bc_tier = if arch_opt.is_some() {
+                                SenseiTier::from_u8((4 + (ep_idx % 7)) as u8)
+                            } else {
+                                SenseiTier::from_u8((1 + (ep_idx % 10)) as u8)
+                            };
+                            sim.max_live_buffer_len = bc_tier.max_runes().max(max_len);
+                            let act0 = if let Some(arch) = arch_opt {
+                                sensei_action_archetype(&sim, 0, bc_tier, arch, ep_idx)
+                            } else {
+                                sensei_action_tier(&sim, 0, bc_tier)
+                            };
+                            inputs[0] = act0.to_mage_input(sim.mages[0].x, sim.mages[0].y);
+                            for s in 1..n_slots {
+                                let a = sensei_action_tier(&sim, s, bc_tier);
+                                inputs[s] = a.to_mage_input(sim.mages[s].x, sim.mages[s].y);
+                            }
+                            for rep in 0..ACTION_REPEAT {
+                                if rep > 0 {
+                                    for s in 0..n_slots {
+                                        inputs[s].rune_action = 0;
+                                        inputs[s].jump = false;
+                                    }
+                                }
+                                sim.step_with_inputs(&inputs[..n_slots]);
+                                if sim.round_over {
+                                    break;
                                 }
                             }
-                            sim.step_with_inputs(&inputs[..n_slots]);
-                            if sim.round_over { break; }
+                            let cur0 = RewardSnapshot::from_sim(&sim, 0);
+                            let won = sim.winner_team == Some(sim.mages[0].team);
+                            let draw = sim.round_over && sim.winner_team.is_none();
+                            let r = compute_step_reward(&snap0, &cur0, sim.round_over, won, draw);
+                            let orig = BcSampleV2 {
+                                spatial_pool: pooled,
+                                scalar: obs.scalar,
+                                rune_buf_ids: obs.rune_buf_ids,
+                                priv_critic: priv0,
+                                h_prev: [0.0; GRU_DIM_V2],
+                                mask: mask0,
+                                target_action: act0,
+                                target_return: 0.0,
+                            };
+                            // Exact Left<->Right mirror augmentation (zero extra sim cost!)
+                            let obs_m = crate::rl::mirror_spatial_obs(&obs);
+                            let mut pooled_m = [0.0_f32; crate::rl::SPATIAL_POOL_DIM];
+                            crate::rl::pool_spatial_features(&obs_m, &mut pooled_m);
+                            let mirr = BcSampleV2 {
+                                spatial_pool: pooled_m,
+                                scalar: obs_m.scalar,
+                                rune_buf_ids: obs_m.rune_buf_ids,
+                                priv_critic: mirror_priv_critic(priv0),
+                                h_prev: [0.0; GRU_DIM_V2],
+                                mask: mask0,
+                                target_action: crate::rl::mirror_action(act0),
+                                target_return: 0.0,
+                            };
+                            ep_buf.push((orig, mirr, r));
                         }
-                        let cur0 = RewardSnapshot::from_sim(&sim, 0);
-                        let won = sim.winner_team == Some(sim.mages[0].team);
-                        let draw = sim.round_over && sim.winner_team.is_none();
-                        let r = compute_step_reward(&snap0, &cur0, sim.round_over, won, draw);
-                        let orig = BcSampleV2 {
-                            spatial_pool: pooled,
-                            scalar: obs.scalar,
-                            rune_buf_ids: obs.rune_buf_ids,
-                            priv_critic: priv0,
-                            h_prev: [0.0; GRU_DIM_V2],
-                            mask: mask0,
-                            target_action: act0,
-                            target_return: 0.0,
-                        };
-                        // RL-Exp 5: Exact Left<->Right mirror augmentation (zero extra sim cost!)
-                        let obs_m = crate::rl::mirror_spatial_obs(&obs);
-                        let mut pooled_m = [0.0_f32; crate::rl::SPATIAL_POOL_DIM];
-                        crate::rl::pool_spatial_features(&obs_m, &mut pooled_m);
-                        let mirr = BcSampleV2 {
-                            spatial_pool: pooled_m,
-                            scalar: obs_m.scalar,
-                            rune_buf_ids: obs_m.rune_buf_ids,
-                            priv_critic: mirror_priv_critic(priv0),
-                            h_prev: [0.0; GRU_DIM_V2],
-                            mask: mask0,
-                            target_action: crate::rl::mirror_action(act0),
-                            target_return: 0.0,
-                        };
-                        ep_buf.push((orig, mirr, r));
+                        let mut g = 0.0_f32;
+                        for (orig, mirr, r) in ep_buf.iter_mut().rev() {
+                            g = *r + 0.99 * g;
+                            orig.target_return = g;
+                            mirr.target_return = g;
+                        }
+                        for (orig, mirr, _) in ep_buf {
+                            out.push(orig);
+                            out.push(mirr);
+                        }
+                        ep_idx += 1;
                     }
-                    // Compute exact 1x discounted returns backwards once per simulation step
-                    let mut g = 0.0_f32;
-                    for (orig, mirr, r) in ep_buf.iter_mut().rev() {
-                        g = *r + 0.99 * g;
-                        orig.target_return = g;
-                        mirr.target_return = g;
-                    }
-                    for (orig, mirr, _) in ep_buf {
-                        out.push(orig);
-                        out.push(mirr);
-                    }
-                    ep_idx += 1;
-                }
-                out
-            })
-            .collect();
+                    out
+                })
+                .collect()
+        };
 
-        self.total_env_steps += all_samples.len() as u64;
-        self.total_sim_ticks += (all_samples.len() / 2 * ACTION_REPEAT) as u64;
+        // 60% shared universal demos (T1-T10, all 88 runes) + 40% per-school focused demos
+        let shared_seeds: Vec<u64> = (0..8).map(|_| self.rng.gen()).collect();
+        let shared_samples = collect_pool(shared_target, 8, None, shared_seeds);
+        let mut school_pools: Vec<Vec<BcSampleV2>> = Vec::with_capacity(4);
+        let mut total_collected = shared_samples.len();
+        for arch in AgentArchetype::ALL {
+            let s_seeds: Vec<u64> = (0..4).map(|_| self.rng.gen()).collect();
+            let pool = collect_pool(school_target, 4, Some(arch), s_seeds);
+            total_collected += pool.len();
+            school_pools.push(pool);
+        }
 
-        // Train ALL 4 independent agents in parallel from their own orthogonal initializations & minibatch orders (NO cloning!)
+        self.total_env_steps += total_collected as u64;
+        self.total_sim_ticks += (total_collected / 2 * ACTION_REPEAT) as u64;
+
+        // Train ALL 4 independent agents in parallel on 60% shared + 40% school-specific demos (NO cloning!)
         let agent_seeds: Vec<u64> = (0..self.agents.len()).map(|_| self.rng.gen()).collect();
         let ep_cnt = epochs.max(1);
         let bc_stats: Vec<(f32, f32)> = self
@@ -3653,7 +3954,10 @@ impl LeagueManager {
             .map(|(i, ag)| {
                 let mut local_rng = Xoshiro256PlusPlus::seed_from_u64(agent_seeds[i]);
                 let lr_i = 1.5e-3 * [0.90_f32, 1.0, 1.12, 0.82][i % 4];
-                let res = ag.policy.bc_supervised_update(&all_samples, lr_i, ep_cnt, 128, &mut local_rng);
+                let mut agent_samples = Vec::with_capacity(shared_samples.len() + school_pools[i % 4].len());
+                agent_samples.extend_from_slice(&shared_samples);
+                agent_samples.extend_from_slice(&school_pools[i % 4]);
+                let res = ag.policy.bc_supervised_update(&agent_samples, lr_i, ep_cnt, 128, &mut local_rng);
                 // Reset AdamW moments after supervised BC so PPO starts cleanly without stale CE momentum
                 ag.policy.reset_adam();
                 res
@@ -3772,11 +4076,19 @@ impl LeagueManager {
                 SenseiSetting::Fixed(t) => OppPool::Sensei(t),
                 SenseiSetting::Auto => {
                     let cur_u8 = sensei_tier.clamp(1, SENSEI_MAX_TIER);
-                    // Past-tier replay prevents catastrophic forgetting as curriculum climbs T1->T10
-                    let past_p = if cur_u8 >= 5 { 0.45 } else if cur_u8 >= 3 { 0.40 } else { 0.35 };
-                    if cur_u8 > 1 && r.gen_bool(past_p) {
-                        let low = cur_u8.saturating_sub(4).max(1);
-                        OppPool::Sensei(SenseiTier::from_u8(r.gen_range(low..cur_u8)))
+                    // v4.2.0 Anti-forgetting: guaranteed >= 15% (18%) fast T1-T3 rush replay even at T8-T10!
+                    if cur_u8 >= 4 {
+                        let roll: f32 = r.gen();
+                        if roll < 0.18 {
+                            OppPool::Sensei(SenseiTier::from_u8(r.gen_range(1..=3)))
+                        } else if roll < 0.48 {
+                            let low = cur_u8.saturating_sub(4).max(1);
+                            OppPool::Sensei(SenseiTier::from_u8(r.gen_range(low..cur_u8)))
+                        } else {
+                            OppPool::Sensei(SenseiTier::from_u8(cur_u8))
+                        }
+                    } else if cur_u8 > 1 && r.gen_bool(0.38) {
+                        OppPool::Sensei(SenseiTier::from_u8(r.gen_range(1..cur_u8)))
                     } else {
                         OppPool::Sensei(SenseiTier::from_u8(cur_u8))
                     }
@@ -4021,6 +4333,7 @@ impl LeagueManager {
                     h_critic: [[0.0_f32; CRITIC_DIM_V2]; 4],
                     round_rune_counts: [[0; crate::rl::spatial::RUNE_VOCAB_SIZE]; 4],
                     round_clear_counts: [0; 4],
+                    round_arch_reward: [0.0; 4],
                     rng: local_rng,
                     round_ticks: 0,
                 });
@@ -4381,15 +4694,13 @@ impl LeagueManager {
                         let won = env.sim.winner_team == Some(env.sim.mages[slot].team);
                         let draw = round_ended && env.sim.winner_team.is_none();
                         let mut reward = compute_step_reward(&st.snaps[slot], &cur, round_ended, won, draw);
-                        // Repeated CLEAR spam within the same round adds progressive training cost (-0.70 total on 3rd+)
-                        // while leaving 1st-2nd genuine resets untouched at -0.35.
-                        if cur.clear_cd > st.snaps[slot].clear_cd + 0.25 && !st.snaps[slot].buf_over_max_mana {
-                            let c_clr = env.round_clear_counts[slot];
-                            env.round_clear_counts[slot] = c_clr.saturating_add(1);
-                            if c_clr >= 2 {
-                                reward -= 0.35;
-                            }
-                        }
+                        // v4.2.0 Soft, combat-verified specialization mastery reward (<= +1.80/round, 0.0 for air casts)
+                        reward += compute_archetype_mastery_reward(
+                            &st.snaps[slot],
+                            &cur,
+                            AgentArchetype::from_slot(env.ids[slot]),
+                            &mut env.round_arch_reward[slot],
+                        );
                         if cur.total_pops > st.snaps[slot].total_pops {
                             st.pops += (cur.total_pops - st.snaps[slot].total_pops) as u64;
                         }
@@ -4561,6 +4872,7 @@ impl LeagueManager {
                         env.h_critic = [[0.0_f32; CRITIC_DIM_V2]; 4];
                         env.round_rune_counts = [[0; crate::rl::spatial::RUNE_VOCAB_SIZE]; 4];
                         env.round_clear_counts = [0; 4];
+                        env.round_arch_reward = [0.0; 4];
                         env.round_ticks = 0;
                     }
                 });

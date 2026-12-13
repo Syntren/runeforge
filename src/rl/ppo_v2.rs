@@ -3232,24 +3232,33 @@ impl SpatialGRUActorCritic {
             &[true, true, true],
         );
         let p_jump = softmax2([out.logits_jump[0] * inv_t_mov, out.logits_jump[1] * inv_t_mov]);
-        let mut max_rl = -1e9_f32;
-        for i in 0..RUNE_ACTION_COUNT {
-            if mask.rune[i] && out.logits_rune[i] > max_rl {
-                max_rl = out.logits_rune[i];
-            }
-        }
         let inv_t_ctrl = 1.0 / 0.54;
         let inv_t_rune = 1.0 / 0.64;
         let over_max_mana = obs.scalar[crate::rl::spatial::SELF_V38_BASE] > 1e-4;
-        let inv_t_clear = if over_max_mana { inv_t_ctrl } else { 1.0 / 0.025 };
         let pop_idx = crate::runes::RUNE_ACTION_POP as usize;
+        let mut adj_logits = out.logits_rune;
+        // v4.2.0: Healthy CLEAR & POP logit damping outside mana deadlock (full amnesty in deadlock!)
+        if !over_max_mana {
+            adj_logits[2] -= 1.25;
+            adj_logits[pop_idx] -= 1.10;
+        }
+        let mut max_rl = -1e9_f32;
+        for i in 0..RUNE_ACTION_COUNT {
+            if mask.rune[i] && adj_logits[i] > max_rl {
+                max_rl = adj_logits[i];
+            }
+        }
+        let inv_t_clear = if over_max_mana { inv_t_ctrl } else { 1.0 / 0.12 };
+        let inv_t_pop = if over_max_mana { inv_t_ctrl } else { 1.0 / 0.25 };
         let mut lr_scaled = [0.0_f32; RUNE_ACTION_COUNT];
         for i in 0..RUNE_ACTION_COUNT {
-            let gap = out.logits_rune[i] - max_rl;
-            let inv_t_i = if i == 0 || i == 1 || i == pop_idx {
+            let gap = adj_logits[i] - max_rl;
+            let inv_t_i = if i == 0 || i == 1 {
                 inv_t_ctrl
             } else if i == 2 {
                 inv_t_clear
+            } else if i == pop_idx {
+                inv_t_pop
             } else {
                 inv_t_rune
             };

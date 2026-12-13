@@ -406,7 +406,7 @@ pub struct MageState {
     pub max_buf_len_since_cast: u8,
     pub total_pops: u32,
     pub non_deadlock_clears: u16,
-    pub arch_events: [u32; 4],
+    pub rune_cooldowns: [f32; crate::runes::Rune::COUNT],
     pub heal_casts: u32,
     pub healed_hp_total: f32,
     pub ally_healed_hp_total: f32,
@@ -493,7 +493,7 @@ impl MageState {
             max_buf_len_since_cast: 0,
             total_pops: 0,
             non_deadlock_clears: 0,
-            arch_events: [0; 4],
+            rune_cooldowns: [0.0; crate::runes::Rune::COUNT],
             heal_casts: 0,
             healed_hp_total: 0.0,
             ally_healed_hp_total: 0.0,
@@ -548,6 +548,50 @@ impl MageState {
                 _ => 0.65,
             }
         }
+    }
+
+    /// Effective remaining cooldown (seconds) for a rune, combining rotational CD and special CDs (GUI helper).
+    #[inline]
+    pub fn effective_rune_cd(&self, r: crate::runes::Rune) -> f32 {
+        use crate::runes::Rune;
+        if matches!(r, Rune::SelfCast | Rune::Bolt) {
+            return 0.0;
+        }
+        let rot = self.rune_cooldowns[r as usize];
+        let sp = match r {
+            Rune::Heal => self.heal_cd,
+            Rune::Reflect => self.statuses.reflect_cd,
+            Rune::Shield => self.statuses.shield_cd.max(self.statuses.shield_lockout),
+            Rune::Cleanse => self.statuses.cleanse_cd,
+            Rune::ManaFont => self.statuses.mana_font_cd,
+            Rune::Dispel => self.statuses.dispel_cd,
+            Rune::Stasis => self.statuses.stasis_cd,
+            Rune::Jinx => self.statuses.jinx_cd,
+            Rune::Decoy => self.statuses.decoy_cd,
+            Rune::Anchor => self.statuses.anchor_cd,
+            Rune::Levitator => self.statuses.levitator_cd,
+            Rune::Multiply => self.statuses.multiply_cd,
+            Rune::Obelisk => self.statuses.obelisk_cd,
+            Rune::AstralEcho => self.statuses.astral_echo_cd,
+            Rune::BlackHole => self.statuses.black_hole_cd,
+            Rune::Maelstrom => self.statuses.maelstrom_cd,
+            Rune::WorldSlash => self.statuses.world_slash_cd,
+            Rune::Portal => self.statuses.portal_cd,
+            Rune::Rewind => self.statuses.rewind_cd,
+            Rune::Mimic => self.statuses.mimic_cd,
+            Rune::SpiritWalk => self.statuses.spirit_walk_cd,
+            Rune::Domain => self.statuses.domain_cd,
+            Rune::Devour => self.statuses.devour_cd,
+            Rune::ChronoHaste => self.statuses.chrono_haste_cd,
+            Rune::Golem => self.statuses.golem_cd,
+            Rune::Architect => self.statuses.architect_cd,
+            Rune::Solidify => self.statuses.solidify_cd,
+            Rune::Briar => self.statuses.briar_cd,
+            Rune::SoulLink => self.statuses.soul_link_cd,
+            Rune::NullField => self.statuses.null_field_cd,
+            _ => 0.0,
+        };
+        rot.max(sp)
     }
 
     pub fn max_mana(&self) -> f32 {

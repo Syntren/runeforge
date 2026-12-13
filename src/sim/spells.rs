@@ -575,6 +575,14 @@ impl SimState {
         }
         if action >= 3 && (action as usize) < 3 + Rune::COUNT {
             let rune = Rune::ALL[(action - 3) as usize];
+            if self.round_banned_mask[rune as usize] {
+                return false;
+            }
+            if !matches!(rune, Rune::SelfCast | Rune::Bolt)
+                && self.mages[mage_id].rune_cooldowns[rune as usize] > 0.0
+            {
+                return false;
+            }
             if rune == Rune::Sacrifice {
                 let m = &self.mages[mage_id];
                 let max_hp = m.max_hp();
@@ -643,6 +651,14 @@ impl SimState {
             };
             if m.mana < comp.mana_cost {
                 return false;
+            }
+            for &r in &comp.runes {
+                if self.round_banned_mask[r as usize] {
+                    return false;
+                }
+                if !matches!(r, Rune::SelfCast | Rune::Bolt) && m.rune_cooldowns[r as usize] > 0.0 {
+                    return false;
+                }
             }
             if comp.runes.contains(&Rune::Sacrifice) {
                 let max_hp = m.max_hp();
@@ -860,6 +876,14 @@ impl SimState {
                 0
             };
 
+            // v4.3.0 Per-Rune Rotational Cooldown applied ONLY on successful CAST (max with existing so longer special CDs never shrink)
+            for &r in &compiled.runes {
+                let rot_cd = r.cast_rotation_cd();
+                if rot_cd > 0.0 {
+                    let slot = r as usize;
+                    m.rune_cooldowns[slot] = m.rune_cooldowns[slot].max(rot_cd);
+                }
+            }
             let has_reflect = compiled.runes.contains(&Rune::Reflect);
             let has_shield = compiled.runes.contains(&Rune::Shield);
             let mut gcd = (compiled.cooldown * 0.65).clamp(0.18, 3.0);
@@ -2750,7 +2774,6 @@ x: ox + dx * 32.0,
                 if !hit_world_done {
                     if let Some(m) = self.mages.get_mut(ref_id) {
                         m.reflects += 1;
-                        m.arch_events[1] = m.arch_events[1].saturating_add(1);
                     }
                     if self.record_visual_events {
                         let rname = self
@@ -3336,8 +3359,6 @@ x: ox + dx * 32.0,
         let dur = seg.duration_mult();
         let is_blue = seg.is_blue_fire();
         let has_siphon = seg.effects.contains(&Rune::Siphon);
-        let dmg_dealt_before = self.mages.get(owner).map(|m| m.damage_dealt).unwrap_or(0.0);
-        let heal_before = self.mages.get(owner).map(|m| m.healed_hp_total + m.ally_healed_hp_total).unwrap_or(0.0);
         let mut total_elem_dmg = 0.0_f32;
         let mut hit_defense = false;
         // Check if any direct/AOE enemy target has active Shield / Reflect before damage reduces it!
@@ -5825,69 +5846,6 @@ x: ox + dx * 32.0,
         if has_siphon && total_elem_dmg > 0.0 {
             self.apply_heal(owner, total_elem_dmg * 0.45);
         }
-        // v4.2.0 Honest Archetype Mastery combat event attribution (ZERO air-farming: requires verified enemy hit/heal/counter!)
-        let dealt_here = self.mages.get(owner).map(|m| m.damage_dealt - dmg_dealt_before).unwrap_or(0.0);
-        let healed_here = self.mages.get(owner).map(|m| (m.healed_hp_total + m.ally_healed_hp_total) - heal_before).unwrap_or(0.0);
-        if dealt_here > 0.0 {
-            // Slot 0: ElementalCatalyst (resonant tier>=2 or elemental catalyst/reaction school hit)
-            let is_elem_school = seg.max_tier() >= 2
-                || matches!(seg.delivery, Some(Rune::Beam) | Some(Rune::Nova))
-                || seg.amplify_count > 0
-                || seg.aoe_count > 0
-                || seg.effects.iter().any(|r| matches!(
-                    r,
-                    Rune::Fire | Rune::Water | Rune::Ice | Rune::Lightning
-                        | Rune::Acid | Rune::Oil | Rune::Smoke | Rune::Briar | Rune::Catalyst
-                ));
-            if is_elem_school {
-                self.record_arch_event(owner, 0, 1);
-            }
-            // Slot 1: ArcaneControl (offensive control/disruptor hit)
-            let is_arcane_hit = seg.effects.iter().any(|r| matches!(
-                r,
-                Rune::Dispel | Rune::NullField | Rune::SoulLink | Rune::Jinx
-                    | Rune::Stasis | Rune::Rewind | Rune::Swap | Rune::ManaDrain | Rune::Siphon
-            ));
-            if is_arcane_hit {
-                self.record_arch_event(owner, 1, 1);
-            }
-            // Slot 2: ArchitectPhysics (constructs, terrain, physics forces)
-            let is_arch_hit = matches!(seg.delivery, Some(Rune::Obelisk) | Some(Rune::Zone) | Some(Rune::Prism))
-                || seg.effects.iter().any(|r| matches!(
-                    r,
-                    Rune::Golem | Rune::Domain | Rune::Earth | Rune::Quake
-                        | Rune::FrostSpike | Rune::Shatter | Rune::Pulverize
-                        | Rune::BlackHole | Rune::Maelstrom | Rune::WorldSlash
-                        | Rune::ForcePush | Rune::GravityWell | Rune::Wind | Rune::Magnet
-                ));
-            if is_arch_hit {
-                self.record_arch_event(owner, 2, 1);
-            }
-            // Slot 3: ArchmageCombo (triggers, long combos >=6 / >=10 runes, or ManaFont Overcharge hit)
-            let mut combo_ev = 0u32;
-            if seg.seg_idx > 0 || seg.trigger.is_some() || seg.astral_echo {
-                combo_ev += 1;
-            }
-            if seg.spell_len >= 10 {
-                combo_ev += 2;
-            } else if seg.spell_len >= 6 {
-                combo_ev += 1;
-            }
-            if self.mages.get(owner).is_some_and(|m| m.statuses.overcharge_timer > 0.0) {
-                combo_ev += 1;
-            }
-            if combo_ev > 0 {
-                self.record_arch_event(owner, 3, combo_ev);
-            }
-        }
-        // Slot 1: Effective 2x-4x Heal or Rewind HP restoration in combat
-        if healed_here >= 12.0 {
-            let has_res_heal_or_rewind = seg.effects.contains(&Rune::Rewind)
-                || seg.effects.iter().zip(seg.effect_tiers.iter()).any(|(&r, &t)| r == Rune::Heal && t >= 2);
-            if has_res_heal_or_rewind {
-                self.record_arch_event(owner, 1, 1);
-            }
-        }
         hit_defense
     }
 
@@ -6759,7 +6717,6 @@ x: ox + dx * 32.0,
                 p.life = p.max_life;
                 if let Some(m) = self.mages.get_mut(ref_id) {
                     m.reflects += 1;
-                    m.arch_events[1] = m.arch_events[1].saturating_add(1);
                 }
                 if self.record_visual_events {
                     self.clash_flashes.push(ClashFlash {

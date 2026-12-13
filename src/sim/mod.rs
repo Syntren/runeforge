@@ -263,6 +263,10 @@ pub struct SimState {
     pub visual_events: Vec<VisualEvent>,
     pub pending_shake: f32,
     pub active_cast_seq: u32,
+    // v4.3.0 Symmetric Arena-Draft runtime state (zero checkpoint v49 change!)
+    pub draft_mode: bool,
+    pub round_banned_mask: [bool; crate::runes::Rune::COUNT],
+    pub draft_active_count: u8,
 }
 
 impl SimState {
@@ -345,6 +349,9 @@ impl SimState {
             visual_events: Vec::new(),
             pending_shake: 0.0,
             active_cast_seq: 0,
+            draft_mode: false,
+            round_banned_mask: [false; crate::runes::Rune::COUNT],
+            draft_active_count: crate::runes::Rune::COUNT as u8,
         };
         let spawns = sim.terrain.build_biome(biome);
         sim.populate_biome_fluids();
@@ -490,13 +497,112 @@ impl SimState {
         }
     }
 
-    #[inline]
-    pub fn record_arch_event(&mut self, mage_id: usize, arch_slot: usize, count: u32) {
-        if arch_slot < 4 {
-            if let Some(m) = self.mages.get_mut(mage_id) {
-                m.arch_events[arch_slot] = m.arch_events[arch_slot].saturating_add(count);
+    /// v4.3.0 Balanced symmetric Arena-Draft pool generator (~60% banned, 32-36 legal runes):
+    /// Always keeps `Self` and `Bolt` open plus strict category minimums so gameplay stays fluid
+    /// under rotational cooldowns while forcing mastery of all 88 runes.
+    pub fn generate_draft_pool(rng: &mut impl Rng) -> ([bool; crate::runes::Rune::COUNT], u8) {
+        use crate::runes::{Rune, RuneCategory};
+        let target_open: u8 = rng.gen_range(32..=36);
+        let mut banned = [true; Rune::COUNT];
+        let mut open_cnt: u8 = 0;
+
+        let unlock = |r: Rune, banned: &mut [bool; Rune::COUNT], open_cnt: &mut u8| {
+            let idx = r as usize;
+            if banned[idx] {
+                banned[idx] = false;
+                *open_cnt += 1;
             }
+        };
+
+        // 1. Self and Bolt are ALWAYS open (never banned)
+        unlock(Rune::SelfCast, &mut banned, &mut open_cnt);
+        unlock(Rune::Bolt, &mut banned, &mut open_cnt);
+
+        let shuffle_pick = |pool: &mut Vec<Rune>, need: usize, rng: &mut dyn rand::RngCore, banned: &mut [bool; Rune::COUNT], open_cnt: &mut u8| {
+            for i in (1..pool.len()).rev() {
+                let j = (rng.next_u64() as usize) % (i + 1);
+                pool.swap(i, j);
+            }
+            for &r in pool.iter().take(need) {
+                let idx = r as usize;
+                if banned[idx] {
+                    banned[idx] = false;
+                    *open_cnt += 1;
+                }
+            }
+        };
+
+        // 2. Guaranteed category minimums (total 30 runes <= 32):
+        // 4 other Delivery
+        let mut deliveries: Vec<Rune> = Rune::ALL
+            .iter()
+            .copied()
+            .filter(|&r| r.category() == RuneCategory::Delivery && !matches!(r, Rune::SelfCast | Rune::Bolt))
+            .collect();
+        shuffle_pick(&mut deliveries, 4, rng, &mut banned, &mut open_cnt);
+
+        // 2 Triggers
+        let mut triggers: Vec<Rune> = Rune::ALL
+            .iter()
+            .copied()
+            .filter(|&r| r.category() == RuneCategory::Trigger)
+            .collect();
+        shuffle_pick(&mut triggers, 2, rng, &mut banned, &mut open_cnt);
+
+        // 5 Modifiers
+        let mut modifiers: Vec<Rune> = Rune::ALL
+            .iter()
+            .copied()
+            .filter(|&r| r.category() == RuneCategory::Modifier)
+            .collect();
+        shuffle_pick(&mut modifiers, 5, rng, &mut banned, &mut open_cnt);
+
+        // 7 Elemental & Force
+        let mut elementals: Vec<Rune> = Rune::ALL
+            .iter()
+            .copied()
+            .filter(|&r| r.category() == RuneCategory::Elemental)
+            .collect();
+        shuffle_pick(&mut elementals, 7, rng, &mut banned, &mut open_cnt);
+
+        // 6 Arcane & Sustain (including >= 2 from {Shield, Heal, Warp, Cleanse})
+        let mut core_sustain = vec![Rune::Shield, Rune::Heal, Rune::Warp, Rune::Cleanse];
+        shuffle_pick(&mut core_sustain, 2, rng, &mut banned, &mut open_cnt);
+        let mut remaining_arcane: Vec<Rune> = Rune::ALL
+            .iter()
+            .copied()
+            .filter(|&r| r.category() == RuneCategory::Arcane && banned[r as usize])
+            .collect();
+        shuffle_pick(&mut remaining_arcane, 4, rng, &mut banned, &mut open_cnt);
+
+        // 4 Physical Manipulation
+        let mut manips: Vec<Rune> = Rune::ALL
+            .iter()
+            .copied()
+            .filter(|&r| r.category() == RuneCategory::Manipulation)
+            .collect();
+        shuffle_pick(&mut manips, 4, rng, &mut banned, &mut open_cnt);
+
+        // 3. Fill remaining slots up to target_open (32..=36) uniformly at random from all 88 runes
+        if open_cnt < target_open {
+            let need = (target_open - open_cnt) as usize;
+            let mut rest: Vec<Rune> = Rune::ALL
+                .iter()
+                .copied()
+                .filter(|&r| banned[r as usize])
+                .collect();
+            shuffle_pick(&mut rest, need, rng, &mut banned, &mut open_cnt);
         }
+
+        (banned, open_cnt)
+    }
+
+    /// Enables symmetric Arena-Draft for the current round (identical banned mask for all mages).
+    pub fn enable_arena_draft(&mut self, rng: &mut impl Rng) {
+        let (banned, active) = Self::generate_draft_pool(rng);
+        self.draft_mode = true;
+        self.round_banned_mask = banned;
+        self.draft_active_count = active;
     }
 
     pub fn apply_damage(
@@ -524,13 +630,6 @@ impl SimState {
             || target.statuses.dodge_timer > 0.0
             || target.statuses.shield_break_iframe > 0.0
         {
-            if target.alive
-                && target.statuses.dodge_timer > 0.0
-                && raw_damage > 0.0
-                && attacker_id.is_some_and(|a| a != target_id)
-            {
-                target.arch_events[1] = target.arch_events[1].saturating_add(1);
-            }
             return 0.0;
         }
         let mut dmg = raw_damage * mult;
@@ -576,12 +675,6 @@ impl SimState {
         if target.statuses.shield_hp > 0.0 {
             let prev_shield = target.statuses.shield_hp;
             let absorbed = prev_shield.min(dmg);
-            if target.shield_tier >= 2
-                && absorbed >= 6.0
-                && attacker_id.is_some_and(|a| a != target_id)
-            {
-                target.arch_events[1] = target.arch_events[1].saturating_add(1);
-            }
             target.statuses.shield_hp -= absorbed;
             dmg -= absorbed;
             if target.statuses.shield_hp <= 0.0 {
@@ -740,10 +833,7 @@ impl SimState {
                 for i in 0..t_cnt {
                     let (dst, own, tdmg) = transfers[i];
                     if tdmg > 0.25 {
-                        let dealt_sl = self.apply_damage_ext(dst, Some(own), tdmg, true);
-                        if dealt_sl > 0.0 && dst != own {
-                            self.record_arch_event(own, 1, 1);
-                        }
+                        let _ = self.apply_damage_ext(dst, Some(own), tdmg, true);
                     }
                 }
                 self.in_soul_link_transfer = false;
@@ -826,7 +916,6 @@ impl SimState {
                         m.statuses.overcharge_max_bonus = m.statuses.overcharge_max_bonus.max(10.0);
                         m.mana = (m.mana + 45.0).min(m.max_mana());
                         m.crystals_shattered += 1;
-                        m.arch_events[2] = m.arch_events[2].saturating_add(1);
                     }
                 }
             }
@@ -1852,7 +1941,6 @@ impl SimState {
                 if b.is_hurled && dealt > 0.0 {
                     if let Some(a_id) = att {
                         self.mages[a_id].manip_hits += 1;
-                        self.mages[a_id].arch_events[2] = self.mages[a_id].arch_events[2].saturating_add(1);
                     }
                 }
                 if was_shielded {
@@ -1989,6 +2077,11 @@ impl SimState {
             }
             for cd in &mut m.cooldowns {
                 *cd = (*cd - cd_dt).max(0.0);
+            }
+            for rcd in &mut m.rune_cooldowns {
+                if *rcd > 0.0 {
+                    *rcd = (*rcd - cd_dt).max(0.0);
+                }
             }
             let had_runes = !m.rune_buf.runes.is_empty();
             m.rune_buf.tick(cd_dt);
@@ -2415,11 +2508,6 @@ impl SimState {
                 }
             }
             if dealt >= 1.0 {
-                if let Some(a_id) = att {
-                    if a_id != tid {
-                        self.record_arch_event(a_id, 2, 1);
-                    }
-                }
                 self.add_shake(10.0);
             }
         }
@@ -2429,7 +2517,6 @@ impl SimState {
                 if let Some(k) = self.mages.get_mut(kid) {
                     k.kills += 1;
                     k.ringout_kills += 1;
-                    k.arch_events[2] = k.arch_events[2].saturating_add(2);
                 }
             }
             if self.record_visual_events {
@@ -2491,7 +2578,6 @@ impl SimState {
             let dealt = self.apply_damage(tid, Some(oid), dmg);
             if dealt > 0.0 && oid < self.mages.len() && oid < 4 && !manip_credited[oid] {
                 self.mages[oid].manip_hits += 1;
-                self.mages[oid].arch_events[2] = self.mages[oid].arch_events[2].saturating_add(1);
                 manip_credited[oid] = true;
             }
             if let Some(m) = self.mages.get_mut(tid) {
@@ -2591,7 +2677,6 @@ impl SimState {
                 if let Some(k) = self.mages.get_mut(kid) {
                     k.kills += 1;
                     k.ringout_kills += 1;
-                    k.arch_events[2] = k.arch_events[2].saturating_add(2);
                 }
             }
             if self.record_visual_events {
@@ -3683,6 +3768,7 @@ x: 1000.0, y: 700.0, vx: 200.0, vy: 0.0, radius: 18.0, mass: 2.0,
         let cast_runes = |sim: &mut SimState, mid: usize, runes: &[Rune]| -> bool {
             sim.mages[mid].rune_buf.clear();
             sim.mages[mid].rune_buf.global_cd = 0.0;
+            sim.mages[mid].rune_cooldowns = [0.0; Rune::COUNT];
             for &r in runes {
                 sim.mages[mid].rune_buf.channel_cd = 0;
                 if !sim.apply_live_rune_action(mid, (r as u8) + 3, 16) {

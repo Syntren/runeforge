@@ -19,11 +19,10 @@ pub use league::{
     TrainMode,
 };
 pub use obs::{
-    build_observation, build_observation_into, compute_action_mask, compute_archetype_mastery_reward,
+    build_observation, build_observation_into, compute_action_mask,
     compute_critic_privileged_features, compute_step_reward, mirror_priv_critic, ActionMask,
-    AgentArchetype, DualHandAction, RewardSnapshot, SingleHandAction,
-    ARCHETYPE_EVENT_REWARD, ARCHETYPE_REWARD_CAP_PER_ROUND, OBS_DIM, OBS_MAGE_BASE,
-    OBS_MAGE_LOS_OFFSET, OBS_RAYS_BASE, OBS_RAY_MAX_DIST, PRIV_CRITIC_DIM,
+    DualHandAction, RewardSnapshot, SingleHandAction,
+    OBS_DIM, OBS_MAGE_BASE, OBS_MAGE_LOS_OFFSET, OBS_RAYS_BASE, OBS_RAY_MAX_DIST, PRIV_CRITIC_DIM,
 };
 pub use ppo_v2::{
     compute_gae_segment, is_directional_cast, migrate_policy_v44_to_v45, softmax_masked_43, softmax_masked_47, BcSampleV2,
@@ -1663,6 +1662,7 @@ mod tests {
         let cast_runes = |sim: &mut SimState, mid: usize, runes: &[Rune]| -> bool {
             sim.mages[mid].rune_buf.clear();
             sim.mages[mid].rune_buf.global_cd = 0.0;
+            sim.mages[mid].rune_cooldowns = [0.0; Rune::COUNT];
             for &r in runes {
                 sim.mages[mid].rune_buf.channel_cd = 0;
                 if !sim.apply_live_rune_action(mid, (r as u8) + 3, 16) {
@@ -4527,79 +4527,235 @@ mod tests {
     }
 
     #[test]
-    fn test_v420_archetypes_cover_all_88_runes_capped_and_no_air_farm() {
-        use crate::rl::obs::{
-            compute_archetype_mastery_reward, AgentArchetype, RewardSnapshot,
-            ARCHETYPE_REWARD_CAP_PER_ROUND,
-        };
-        use crate::runes::{Rune, MAX_SPELL_RUNES};
-        use crate::sim::{ArenaMode, Biome, SimState};
+    fn test_v430_per_rune_cast_cooldown_resonance_and_mask() {
+        use crate::rl::spatial::compute_live_action_mask;
+        use crate::runes::{Rune, MAX_SPELL_RUNES, RUNE_ACTION_POP};
+        use crate::sim::{ArenaMode, Biome, MageInput, SimState, FIXED_DT};
 
-        // 1. All 88/88 runes partitioned across slots 0..3 with non-empty schools
-        let mut counts = [0usize; 4];
-        for &r in &Rune::ALL {
-            let arch = AgentArchetype::for_rune(r);
-            counts[arch as usize] += 1;
-            assert!(arch.matches_rune(r));
-        }
-        assert_eq!(counts.iter().sum::<usize>(), Rune::COUNT);
-        assert_eq!(Rune::COUNT, 88);
-        assert!(counts.iter().all(|&c| c >= 16), "All 4 schools must have >=16 runes: {counts:?}");
+        let mut sim = SimState::new(4301, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+        sim.mages[0].mana = 200.0;
+        sim.mages[0].max_hp_mult = 1.0;
 
-        // 2. Empty casts into thin air must yield strictly 0.0 mastery reward (no air-farming!)
-        let mut sim = SimState::new(4201, ArenaMode::Duel1v1, Biome::GrandMageSpire);
-        sim.mages[0].x = 400.0;
-        sim.mages[1].x = 2800.0;
-        sim.mages[0].aim_angle = std::f32::consts::PI; // aim away from enemy into empty air
-        sim.mages[0].mana = 150.0;
-        let snap0 = RewardSnapshot::from_sim(&sim, 0);
-        sim.mages[0].rune_buf.runes = vec![Rune::Beam, Rune::Fire, Rune::Fire];
+        // 1. Weaving 3x Resonance (Zone -> Fire -> Fire -> Fire) + POP + CLEAR must NOT apply rotational CD!
+        assert!(sim.apply_live_rune_action(0, 3 + Rune::Zone as u8, MAX_SPELL_RUNES));
+        sim.mages[0].rune_buf.channel_cd = 0;
+        assert!(sim.apply_live_rune_action(0, 3 + Rune::Fire as u8, MAX_SPELL_RUNES));
+        sim.mages[0].rune_buf.channel_cd = 0;
+        assert!(sim.apply_live_rune_action(0, 3 + Rune::Fire as u8, MAX_SPELL_RUNES));
+        sim.mages[0].rune_buf.channel_cd = 0;
+        assert!(compute_live_action_mask(&sim, 0).rune[3 + Rune::Fire as usize]);
+        assert!(sim.apply_live_rune_action(0, 3 + Rune::Fire as u8, MAX_SPELL_RUNES));
+        assert_eq!(sim.mages[0].rune_cooldowns[Rune::Zone as usize], 0.0);
+        assert_eq!(sim.mages[0].rune_cooldowns[Rune::Fire as usize], 0.0);
+
+        // POP and CLEAR must NOT trigger rotational cooldowns
+        assert!(sim.apply_live_rune_action(0, RUNE_ACTION_POP, MAX_SPELL_RUNES));
+        assert_eq!(sim.mages[0].rune_cooldowns[Rune::Fire as usize], 0.0);
+        assert!(sim.apply_live_rune_action(0, 2, MAX_SPELL_RUNES)); // CLEAR
+        assert_eq!(sim.mages[0].rune_cooldowns[Rune::Zone as usize], 0.0);
+        assert_eq!(sim.mages[0].rune_cooldowns[Rune::Fire as usize], 0.0);
+
+        // 2. Successful CAST applies exact flat rotational CDs:
+        //    Delivery(Zone)=3.2s, Elemental(Water/Lightning)=3.0s, Manipulation(Hurl)=3.0s, Modifier(Amplify)=2.2s
+        //    and Self/Bolt ALWAYS stay 0.0s!
+        sim.mages[0].mana = 200.0;
+        sim.mages[0].rune_buf.runes = vec![
+            Rune::Zone,
+            Rune::Amplify,
+            Rune::Water,
+            Rune::Lightning,
+            Rune::Lightning,
+            Rune::Hurl,
+        ];
+        sim.mages[0].rune_buf.global_cd = 0.0;
         assert!(sim.apply_live_rune_action(0, 1, MAX_SPELL_RUNES));
-        for _ in 0..20 {
-            sim.step_with_inputs(&[crate::sim::MageInput::default(); 2]);
-        }
-        let snap1 = RewardSnapshot::from_sim(&sim, 0);
-        for arch in AgentArchetype::ALL {
-            let mut acc = 0.0_f32;
-            let r_air = compute_archetype_mastery_reward(&snap0, &snap1, arch, &mut acc);
-            assert_eq!(r_air, 0.0, "Air cast must give strictly 0.0 mastery reward for {arch:?}");
-        }
+        assert!((sim.mages[0].rune_cooldowns[Rune::Zone as usize] - 3.2).abs() < 1e-4);
+        assert!((sim.mages[0].rune_cooldowns[Rune::Amplify as usize] - 2.2).abs() < 1e-4);
+        assert!((sim.mages[0].rune_cooldowns[Rune::Water as usize] - 3.0).abs() < 1e-4);
+        assert!((sim.mages[0].rune_cooldowns[Rune::Lightning as usize] - 3.0).abs() < 1e-4);
+        assert!((sim.mages[0].rune_cooldowns[Rune::Hurl as usize] - 3.0).abs() < 1e-4);
 
-        // 3. Verified combat events earn mastery reward strictly capped at <= 1.80 per round
-        //    and preserve exact Left <-> Right symmetry.
-        let mut prev_l = snap0;
-        let mut curr_l = snap0;
-        curr_l.arch_events[0] = 20; // flood 20 events -> must cap at 1.80!
-        let mut acc_l = 0.0_f32;
-        let r_cap_l = compute_archetype_mastery_reward(&prev_l, &curr_l, AgentArchetype::ElementalCatalyst, &mut acc_l);
-        assert!((r_cap_l - ARCHETYPE_REWARD_CAP_PER_ROUND).abs() < 1e-5, "Must cap at 1.80, got {r_cap_l}");
-        assert!((acc_l - ARCHETYPE_REWARD_CAP_PER_ROUND).abs() < 1e-5);
-        // Subsequent events after cap yield 0.0
-        prev_l.arch_events[0] = 20;
-        curr_l.arch_events[0] = 25;
-        assert_eq!(
-            compute_archetype_mastery_reward(&prev_l, &curr_l, AgentArchetype::ElementalCatalyst, &mut acc_l),
-            0.0
+        // Self & Bolt cast -> must remain strictly 0.0s CD
+        sim.mages[0].mana = 200.0;
+        sim.mages[0].rune_buf.global_cd = 0.0;
+        sim.mages[0].rune_buf.runes = vec![Rune::Bolt, Rune::Fire];
+        assert!(sim.apply_live_rune_action(0, 1, MAX_SPELL_RUNES));
+        assert_eq!(sim.mages[0].rune_cooldowns[Rune::Bolt as usize], 0.0);
+        assert!((sim.mages[0].rune_cooldowns[Rune::Fire as usize] - 3.0).abs() < 1e-4);
+
+        sim.mages[0].mana = 200.0;
+        sim.mages[0].rune_buf.global_cd = 0.0;
+        sim.mages[0].rune_buf.runes = vec![Rune::SelfCast, Rune::Shield, Rune::Shield, Rune::Shield, Rune::Shield];
+        assert!(sim.apply_live_rune_action(0, 1, MAX_SPELL_RUNES));
+        assert_eq!(sim.mages[0].rune_cooldowns[Rune::SelfCast as usize], 0.0);
+        assert!(
+            sim.mages[0].statuses.shield_cd >= 3.69,
+            "Shield T4 special CD must stay 3.7s, got {}",
+            sim.mages[0].statuses.shield_cd
+        );
+        assert!(
+            sim.mages[0].effective_rune_cd(Rune::Shield) >= 3.69,
+            "effective_rune_cd(Shield) must reflect longer 3.7s special CD"
         );
 
-        // Exact Left <-> Right mirror symmetry check on archetype reward
-        let mut sim_r = SimState::new(4201, ArenaMode::Duel1v1, Biome::GrandMageSpire);
-        let x0 = sim_r.mages[0].x;
-        let x1 = sim_r.mages[1].x;
-        sim_r.mages[0].x = x1;
-        sim_r.mages[1].x = x0;
-        let mut snap_l0 = RewardSnapshot::from_sim(&sim, 0);
-        let mut snap_r0 = RewardSnapshot::from_sim(&sim_r, 0);
-        snap_l0.arch_events = [0; 4];
-        snap_r0.arch_events = [0; 4];
-        let mut snap_l1 = snap_l0;
-        let mut snap_r1 = snap_r0;
-        snap_l1.arch_events[2] = 3;
-        snap_r1.arch_events[2] = 3;
-        let (mut al, mut ar) = (0.0_f32, 0.0_f32);
-        let rl = compute_archetype_mastery_reward(&snap_l0, &snap_l1, AgentArchetype::ArchitectPhysics, &mut al);
-        let rr = compute_archetype_mastery_reward(&snap_r0, &snap_r1, AgentArchetype::ArchitectPhysics, &mut ar);
-        assert!((rl - rr).abs() < 1e-6 && rl > 0.0, "Archetype reward must be exact Left<->Right symmetric");
+        sim.mages[0].mana = 200.0;
+        sim.mages[0].rune_buf.global_cd = 0.0;
+        sim.mages[0].rune_buf.runes = vec![Rune::SelfCast, Rune::NullField];
+        assert!(sim.apply_live_rune_action(0, 1, MAX_SPELL_RUNES));
+        assert!(
+            sim.mages[0].statuses.null_field_cd >= 5.4,
+            "NullField special CD must remain >= 5.5s, got {}",
+            sim.mages[0].statuses.null_field_cd
+        );
+
+        // 3. compute_live_action_mask immediately blocks on-CD runes while keeping Self/Bolt open
+        sim.mages[0].mana = 200.0;
+        sim.mages[0].rune_buf.channel_cd = 0;
+        sim.mages[0].rune_buf.global_cd = 0.0;
+        let mask_cd = compute_live_action_mask(&sim, 0);
+        assert!(mask_cd.rune[3 + Rune::SelfCast as usize], "Self must stay open");
+        assert!(mask_cd.rune[3 + Rune::Bolt as usize], "Bolt must stay open");
+        assert!(!mask_cd.rune[3 + Rune::Zone as usize], "Zone must be masked while on CD");
+        assert!(!mask_cd.rune[3 + Rune::Hurl as usize], "Hurl must be masked while on CD");
+        assert!(!mask_cd.rune[3 + Rune::Water as usize], "Water must be masked while on CD");
+        assert!(!mask_cd.rune[3 + Rune::Amplify as usize], "Amplify must be masked while on CD");
+
+        // 4. ChronoHaste accelerates rotational CD decay by 2x
+        let mut sim_norm = SimState::new(4302, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+        let mut sim_haste = SimState::new(4302, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+        sim_norm.mages[0].rune_cooldowns[Rune::Zone as usize] = 3.2;
+        sim_haste.mages[0].rune_cooldowns[Rune::Zone as usize] = 3.2;
+        sim_haste.mages[0].statuses.chrono_haste_timer = 3.0;
+        for _ in 0..30 {
+            sim_norm.step_with_inputs(&[MageInput::default(); 2]);
+            sim_haste.step_with_inputs(&[MageInput::default(); 2]);
+        }
+        let cd_norm = sim_norm.mages[0].rune_cooldowns[Rune::Zone as usize];
+        let cd_haste = sim_haste.mages[0].rune_cooldowns[Rune::Zone as usize];
+        assert!(
+            cd_haste < cd_norm - 0.35,
+            "ChronoHaste must accelerate rotational CD decay (norm={cd_norm:.3}, haste={cd_haste:.3})"
+        );
+
+        // 5. After full timer expiry, compute_live_action_mask re-opens the rune
+        let ticks_to_clear = ((3.2 / FIXED_DT).ceil() as usize) + 5;
+        for _ in 0..ticks_to_clear {
+            sim_norm.step_with_inputs(&[MageInput::default(); 2]);
+        }
+        assert_eq!(sim_norm.mages[0].rune_cooldowns[Rune::Zone as usize], 0.0);
+        assert!(compute_live_action_mask(&sim_norm, 0).rune[3 + Rune::Zone as usize]);
+    }
+
+    #[test]
+    fn test_v430_arena_draft_balance_symmetry_and_sensei_fallback() {
+        use crate::rl::league::{sensei_action_tier, SenseiTier};
+        use crate::rl::spatial::compute_live_action_mask;
+        use crate::runes::{Rune, RuneCategory, MAX_SPELL_RUNES};
+        use crate::sim::{ArenaMode, Biome, SimState};
+        use rand::SeedableRng;
+        use rand_xoshiro::Xoshiro256PlusPlus;
+
+        for s in 0..100u64 {
+            let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x4300_0000 + s * 97);
+            let (banned, active) = SimState::generate_draft_pool(&mut rng);
+            let counted_open = banned.iter().filter(|&&b| !b).count();
+            assert_eq!(counted_open, active as usize);
+            assert!(
+                (32..=36).contains(&active),
+                "Seed {s}: draft active count must be in 32..=36, got {active}"
+            );
+            assert!(!banned[Rune::SelfCast as usize], "Self must never be banned");
+            assert!(!banned[Rune::Bolt as usize], "Bolt must never be banned");
+
+            let mut other_del = 0usize;
+            let mut trig = 0usize;
+            let mut modi = 0usize;
+            let mut elem = 0usize;
+            let mut arc = 0usize;
+            let mut core_sust = 0usize;
+            let mut manip = 0usize;
+            for &r in &Rune::ALL {
+                if banned[r as usize] {
+                    continue;
+                }
+                match r.category() {
+                    RuneCategory::Delivery => {
+                        if !matches!(r, Rune::SelfCast | Rune::Bolt) {
+                            other_del += 1;
+                        }
+                    }
+                    RuneCategory::Trigger => trig += 1,
+                    RuneCategory::Modifier => modi += 1,
+                    RuneCategory::Elemental => elem += 1,
+                    RuneCategory::Arcane => {
+                        arc += 1;
+                        if matches!(r, Rune::Shield | Rune::Heal | Rune::Warp | Rune::Cleanse) {
+                            core_sust += 1;
+                        }
+                    }
+                    RuneCategory::Manipulation => manip += 1,
+                }
+            }
+            assert!(other_del >= 4, "Seed {s}: other_del={other_del} < 4");
+            assert!(trig >= 2, "Seed {s}: trig={trig} < 2");
+            assert!(modi >= 5, "Seed {s}: modi={modi} < 5");
+            assert!(elem >= 7, "Seed {s}: elem={elem} < 7");
+            assert!(arc >= 6, "Seed {s}: arc={arc} < 6");
+            assert!(core_sust >= 2, "Seed {s}: core_sust={core_sust} < 2");
+            assert!(manip >= 4, "Seed {s}: manip={manip} < 4");
+        }
+
+        // Exact Left <-> Right mirror symmetry in Arena-Draft
+        let mut sim_draft = SimState::new(4310, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+        let mut drng = Xoshiro256PlusPlus::seed_from_u64(0xD4AF_4310);
+        sim_draft.enable_arena_draft(&mut drng);
+        let mask_l = compute_live_action_mask(&sim_draft, 0);
+        let mask_r = compute_live_action_mask(&sim_draft, 1);
+        assert_eq!(mask_l.rune, mask_r.rune, "Draft action mask must be identical for Left & Right");
+        for &r in &Rune::ALL {
+            if sim_draft.round_banned_mask[r as usize] {
+                assert!(!mask_l.rune[3 + r as usize], "Banned rune {:?} must be masked", r);
+            }
+        }
+
+        // SenseiBrain (T1..T10) in Arena-Draft + rotational CDs never deadlocks and casts legal spells
+        for t in 1..=10u8 {
+            let tier = SenseiTier::from_u8(t);
+            let mut sim = SimState::new(4320 + t as u64, ArenaMode::Duel1v1, Biome::ALL[t as usize % Biome::ALL.len()]);
+            sim.max_live_buffer_len = MAX_SPELL_RUNES;
+            let mut rng = Xoshiro256PlusPlus::seed_from_u64(0xD4AF_5000 + t as u64);
+            sim.enable_arena_draft(&mut rng);
+            let casts_before = sim.total_live_casts;
+            for _ in 0..420 {
+                if sim.round_over || sim.total_live_casts >= casts_before + 4 {
+                    break;
+                }
+                let a0 = sensei_action_tier(&sim, 0, tier);
+                let a1 = sensei_action_tier(&sim, 1, tier);
+                let m0 = compute_live_action_mask(&sim, 0);
+                let m1 = compute_live_action_mask(&sim, 1);
+                assert!(m0.rune[a0.rune_act as usize], "T{t} P0 emitted illegal action {} in Draft", a0.rune_act);
+                assert!(m1.rune[a1.rune_act as usize], "T{t} P1 emitted illegal action {} in Draft", a1.rune_act);
+                let mut in0 = a0.to_mage_input(sim.mages[0].x, sim.mages[0].y);
+                let mut in1 = a1.to_mage_input(sim.mages[1].x, sim.mages[1].y);
+                for rep in 0..crate::rl::league::ACTION_REPEAT {
+                    if rep > 0 {
+                        in0.rune_action = 0;
+                        in0.jump = false;
+                        in1.rune_action = 0;
+                        in1.jump = false;
+                    }
+                    sim.step_with_inputs(&[in0, in1]);
+                    if sim.round_over {
+                        break;
+                    }
+                }
+            }
+            assert!(
+                sim.total_live_casts > casts_before,
+                "Sensei T{t} must cast legal spells in Arena-Draft with rotational CDs without deadlocking"
+            );
+        }
     }
 
     #[test]
@@ -4646,6 +4802,7 @@ mod tests {
         );
 
         // 3. Anti-suicide mask blocks adding Sacrifice when hp <= next_sac_hp_cost + 0.12 * max_hp
+        sim_3v1.mages[0].rune_cooldowns = [0.0; Rune::COUNT];
         sim_3v1.mages[0].rune_buf.clear();
         sim_3v1.mages[0].rune_buf.runes = vec![Rune::Bolt];
         let next_cost = estimate_sacrifice_hp_cost(&sim_3v1.mages[0].rune_buf.runes, Some(Rune::Sacrifice), max_solo);
@@ -4662,6 +4819,7 @@ mod tests {
         for _ in 0..4 {
             sim_zh.mages[0].mana = 150.0;
             sim_zh.mages[0].rune_buf.global_cd = 0.0;
+            sim_zh.mages[0].rune_cooldowns = [0.0; Rune::COUNT];
             sim_zh.mages[0].rune_buf.runes = vec![Rune::Zone, Rune::Fire];
             assert!(sim_zh.apply_live_rune_action(0, 1, MAX_SPELL_RUNES), "Zone must have no count cap or CD");
         }

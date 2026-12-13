@@ -3742,6 +3742,10 @@ impl RuneForgeApp {
         self.ui_state.tourney_round = 1;
         self.sim = SimState::new(self.seed, ArenaMode::Tournament, match_biome);
         self.sim.record_visual_events = true;
+        if self.ui_state.draft_mode {
+            let mut drng = Xoshiro256PlusPlus::seed_from_u64(self.seed ^ 0xD4AF_4300);
+            self.sim.enable_arena_draft(&mut drng);
+        }
         self.sync_sim_fighters();
         self.ui_state.auto_camera = true;
     }
@@ -4100,6 +4104,10 @@ impl RuneForgeApp {
                         let saved_h = self.gru_h;
                         self.sim = SimState::new(self.seed, ArenaMode::Tournament, next_biome);
                         self.sim.record_visual_events = true;
+                        if self.ui_state.draft_mode {
+                            let mut drng = Xoshiro256PlusPlus::seed_from_u64(self.seed ^ 0xD4AF_4300);
+                            self.sim.enable_arena_draft(&mut drng);
+                        }
                         self.sync_sim_fighters();
                         self.gru_h = saved_h;
                     }
@@ -4137,6 +4145,10 @@ impl RuneForgeApp {
                 self.ui_state.selected_biome,
             );
             self.sim.record_visual_events = true;
+            if self.ui_state.draft_mode {
+                let mut drng = Xoshiro256PlusPlus::seed_from_u64(self.seed ^ 0xD4AF_4300);
+                self.sim.enable_arena_draft(&mut drng);
+            }
             self.sync_sim_fighters();
         }
     }
@@ -4935,7 +4947,7 @@ impl ApplicationHandler for RuneForgeApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gpu.is_none() {
             let attrs = Window::default_attributes()
-                .with_title("RuneForge v4.2.0 — 4 League Archetypes, Honest Sacrifice & Resonance-Aware Brain (v49)")
+                .with_title("RuneForge v4.3.0 — Per-Rune Rotation CD, Arena-Draft & Universal League (v49)")
                 .with_inner_size(LogicalSize::new(1440.0, 860.0));
             let window = Arc::new(
                 event_loop

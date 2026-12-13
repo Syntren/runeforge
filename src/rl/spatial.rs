@@ -98,10 +98,16 @@ pub fn compute_live_action_mask(sim: &SimState, mage_id: usize) -> LiveActionMas
         silenced,
         sim.max_live_buffer_len,
     );
-    let current_sac_count = m.rune_buf.runes.iter().filter(|&&r| r == Rune::Sacrifice).count();
-    if m.hp <= 30.0 + 15.0 * (current_sac_count as f32) {
+    let max_hp = m.max_hp();
+    let next_sac_hp_cost =
+        crate::runes::estimate_sacrifice_hp_cost(&m.rune_buf.runes, Some(Rune::Sacrifice), max_hp);
+    if m.hp <= next_sac_hp_cost + max_hp * 0.12 {
         rune[3 + Rune::Sacrifice as usize] = false;
-        if m.hp <= 30.0 && m.rune_buf.runes.contains(&Rune::Sacrifice) {
+    }
+    if m.rune_buf.runes.contains(&Rune::Sacrifice) {
+        let cur_sac_hp_cost =
+            crate::runes::estimate_sacrifice_hp_cost(&m.rune_buf.runes, None, max_hp);
+        if m.hp <= cur_sac_hp_cost + max_hp * 0.12 {
             rune[1] = false;
         }
     }
@@ -222,9 +228,8 @@ pub fn compute_live_action_mask(sim: &SimState, mage_id: usize) -> LiveActionMas
     let over_max_mana = !m.rune_buf.runes.is_empty() && est_cost > m.max_mana();
     rune[crate::runes::RUNE_ACTION_POP as usize] = m.alive
         && !m.rune_buf.runes.is_empty()
-        && m.pop_cd <= 0.0
         && m.statuses.jinx_timer <= 0.0
-        && (m.pops_since_cast < 4 || over_max_mana);
+        && (over_max_mana || (m.pop_cd <= 0.0 && m.pops_since_cast < 4));
     LiveActionMask { rune }
 }
 
@@ -903,9 +908,8 @@ fn build_spatial_observation_inner(
     };
     let pop_ok = me.alive
         && !me.rune_buf.runes.is_empty()
-        && me.pop_cd <= 0.0
         && me.statuses.jinx_timer <= 0.0
-        && (me.pops_since_cast < 4 || over_max);
+        && (over_max || (me.pop_cd <= 0.0 && me.pops_since_cast < 4));
     s[SELF_V38_BASE + 1] = if pop_ok {
         if over_max {
             1.0

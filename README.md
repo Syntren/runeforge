@@ -1,10 +1,19 @@
-# RuneForge (v4.0.0)
+# RuneForge (v4.2.0)
 
 **RuneForge** is a high-performance 2D Deep RL elemental mage combat arena built from scratch in **100% stable Rust**. Mages weave custom **2–16 rune** spells **live during combat from all 88 physical runes** in a single focused weaving buffer, aim with **direct bounded 2D cursor control**, cancel spells instantaneously with tactical `CLEAR`, pour continuous PIC/FLIP-lite fluids rendered via **Screen-Space Metaball Iso-Surfaces**, hide behind stealth `Smoke` screens, shatter platforms into **real material `TerrainChunk`s**, fight across a **10-Tier Sensei Ladder (`T1 Novice` → `T10 Sovereign`)**, and render inside a **Dark Arcane** custom `wgpu` WGSL pipeline with ornate SDF crystal staves and 58 procedural rune glyphs.
 
 ---
 
-## Highlights (v2.0.0 – v4.0.0)
+## Highlights (v2.0.0 – v4.2.0)
+
+- **v4.2.0 4 League Archetypes (`88/88` Runes), Proportional `Sacrifice` Rebalance, Anti-`POP`/`CLEAR` & `T1–T3` Anti-Forgetting (`100% v49` Compatible, `116/116` Tests, `0` Warnings, `0` `unsafe`)**:
+  - **4 Non-Restrictive League Specializations (`Vaelor · Catalyst`, `Nyxis · Arcane`, `Kaelen · Architect`, `Sorin · Combo`)**: Deterministic slot-bound `AgentArchetype` partitioning all `88/88` runes across 4 schools (`16 + 22 + 24 + 26`) with **zero forbidden runes**. Awards combat-verified mastery bonuses (`0.0` for empty air casts, hard round cap `<= +1.80`, exact `Left ↔ Right` symmetry), thematic `--fresh` BC pretraining (`60%` universal `T1–T10` + `40%` school-focused), expanded `--eval` telemetry (`LeagueActiveRunes (>1%): X/88` + per-archetype `Archetype Top-3`), and GUI-only colored specialization badges (`Live Mages`, `Round Summary`, `Tournament`).
+  - **Proportional `Sacrifice` Rebalance & Unrestricted `Zone`/`Hurl`**: `Sacrifice` now scales honestly with `m.max_hp()` across `425 HP` and `3v1` Solo (`~659 HP`): `T1: 9% HP (-32% MP, +28% pwr)`, `T2: 14% HP (-42% MP, +45% pwr)`, `T3: 18% HP (-50% MP, +62% pwr)`, `T4: 22% HP (-58% MP, +80% pwr + haste surge)` with proportional anti-suicide masking (`hp <= next_sac_hp_cost + 0.12 * max_hp`). Neither `Zone` nor `Hurl` is restricted or nerfed.
+  - **Anti-`POP`/`CLEAR` Frenzy + `T1–T3` Anti-Forgetting**: Non-deadlock `POP` (`0.40s` CD, `-0.12` / `-0.22` progressive penalty) and `CLEAR` (`-0.35` base + `-0.35` on 3rd–4th / `-0.50` on 5th+) retain instant `0.0s` CD and `0.0` penalty amnesty in Overcharge mana deadlock; `act_eval` applies `-1.25` CLEAR / `-1.10` POP logit damping outside deadlock (reaching `0.00/m` eval CLEAR). `pick_sensei` enforces an `18%` fast `T1–T3` anti-forgetting floor at `tier >= 4`.
+  - **Verified `v4.2.0` Results**: `116/116` tests in `3.55 s`, `0` warnings, `0` `unsafe`, `v49` compatible (`--eval models/autosave_latest.rfv2`: `76.0% SenseiWR_50`), 3-min fresh run: `37,757 agent_steps/s` e2e (`40,271` active), `0` NaN, **`LeagueActiveRunes (>1%): 27/88`** (up from `7/88`), `CLEAR = 0.00/m`, clean GUI launch.
+
+- **v4.1.0 AlphaStar PFSP, Resonance-Aware `RuneBufSeq` (`v49`) & `--arena` 1v1 Sparring (`113/113` Tests, `0` Warnings, `0` `unsafe`)**:
+  - **AlphaStar PFSP (`src/rl/league.rs`) & Resonance-Aware Encoder (`src/rl/ppo_v2.rs`, `CHECKPOINT_VERSION_V2/V3 = 49`)**: Hard-opponent sampling `p ∝ (1 - wr)^2` with 15% uniform tail and explicit `1×–4×` consecutive run-length tier embeddings (`buf_res_emb`, `buf_pool_res_emb`), plus deterministic 42-match `--arena <model_a> <model_b>` CLI sparring across all 7 biomes.
 
 - **v4.0.0 88 Runes (`Briar`, `SoulLink`, `NullField`, `Catalyst` with `1×–4×` Resonance), 7 Living Interactive Biomes, Deep Elemental Reactions & Void-Suicide Fix (`v48`, `110/110` Tests, `0` Warnings, `0` `unsafe`)**:
   - **4 New Physical Runes (`84 → 88`, `RUNE_VOCAB_SIZE = 89`, `RUNE_ACTION_COUNT = 92`, `POP = 91`, `CHECKPOINT_VERSION_V2/V3 = 48`)**:

@@ -19,10 +19,11 @@ pub use league::{
     TrainMode,
 };
 pub use obs::{
-    build_observation, build_observation_into, compute_action_mask, compute_critic_privileged_features,
-    compute_step_reward, mirror_priv_critic, ActionMask, DualHandAction, RewardSnapshot,
-    SingleHandAction, OBS_DIM, OBS_MAGE_BASE, OBS_MAGE_LOS_OFFSET, OBS_RAYS_BASE,
-    OBS_RAY_MAX_DIST, PRIV_CRITIC_DIM,
+    build_observation, build_observation_into, compute_action_mask, compute_archetype_mastery_reward,
+    compute_critic_privileged_features, compute_step_reward, mirror_priv_critic, ActionMask,
+    AgentArchetype, DualHandAction, RewardSnapshot, SingleHandAction,
+    ARCHETYPE_EVENT_REWARD, ARCHETYPE_REWARD_CAP_PER_ROUND, OBS_DIM, OBS_MAGE_BASE,
+    OBS_MAGE_LOS_OFFSET, OBS_RAYS_BASE, OBS_RAY_MAX_DIST, PRIV_CRITIC_DIM,
 };
 pub use ppo_v2::{
     compute_gae_segment, is_directional_cast, migrate_policy_v44_to_v45, softmax_masked_43, softmax_masked_47, BcSampleV2,
@@ -2759,12 +2760,12 @@ mod tests {
         assert_eq!(sim.mages[0].rune_buf.runes.len(), 1);
         assert_eq!(sim.mages[0].pops_since_cast, 1);
         assert_eq!(sim.mages[0].total_pops, 1);
-        assert!(sim.mages[0].pop_cd > 0.20, "POP must enforce 0.25s cooldown");
+        assert!(sim.mages[0].pop_cd > 0.35, "POP must enforce 0.40s non-deadlock cooldown");
         let after_pop = RewardSnapshot::from_sim(&sim, 0);
         let r_pop = compute_step_reward(&prev_snap, &after_pop, false, false, false);
         assert!(
-            (r_pop - (-0.06)).abs() < 0.02,
-            "Normal POP must apply mild -0.06 penalty, got {r_pop}"
+            (r_pop - (-0.12)).abs() < 0.02,
+            "Normal 1st-2nd POP must apply -0.12 penalty, got {r_pop}"
         );
 
         // Immediately after POP, pop_cd blocks spamming POP
@@ -4523,6 +4524,220 @@ mod tests {
         assert_eq!(rep1.a_wins, rep2.a_wins, "--arena must be 100% deterministic");
         assert_eq!(rep1.biome_a_wins, rep2.biome_a_wins);
         assert_eq!(rep1.a_wins + rep1.b_wins, 42);
+    }
+
+    #[test]
+    fn test_v420_archetypes_cover_all_88_runes_capped_and_no_air_farm() {
+        use crate::rl::obs::{
+            compute_archetype_mastery_reward, AgentArchetype, RewardSnapshot,
+            ARCHETYPE_REWARD_CAP_PER_ROUND,
+        };
+        use crate::runes::{Rune, MAX_SPELL_RUNES};
+        use crate::sim::{ArenaMode, Biome, SimState};
+
+        // 1. All 88/88 runes partitioned across slots 0..3 with non-empty schools
+        let mut counts = [0usize; 4];
+        for &r in &Rune::ALL {
+            let arch = AgentArchetype::for_rune(r);
+            counts[arch as usize] += 1;
+            assert!(arch.matches_rune(r));
+        }
+        assert_eq!(counts.iter().sum::<usize>(), Rune::COUNT);
+        assert_eq!(Rune::COUNT, 88);
+        assert!(counts.iter().all(|&c| c >= 16), "All 4 schools must have >=16 runes: {counts:?}");
+
+        // 2. Empty casts into thin air must yield strictly 0.0 mastery reward (no air-farming!)
+        let mut sim = SimState::new(4201, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+        sim.mages[0].x = 400.0;
+        sim.mages[1].x = 2800.0;
+        sim.mages[0].aim_angle = std::f32::consts::PI; // aim away from enemy into empty air
+        sim.mages[0].mana = 150.0;
+        let snap0 = RewardSnapshot::from_sim(&sim, 0);
+        sim.mages[0].rune_buf.runes = vec![Rune::Beam, Rune::Fire, Rune::Fire];
+        assert!(sim.apply_live_rune_action(0, 1, MAX_SPELL_RUNES));
+        for _ in 0..20 {
+            sim.step_with_inputs(&[crate::sim::MageInput::default(); 2]);
+        }
+        let snap1 = RewardSnapshot::from_sim(&sim, 0);
+        for arch in AgentArchetype::ALL {
+            let mut acc = 0.0_f32;
+            let r_air = compute_archetype_mastery_reward(&snap0, &snap1, arch, &mut acc);
+            assert_eq!(r_air, 0.0, "Air cast must give strictly 0.0 mastery reward for {arch:?}");
+        }
+
+        // 3. Verified combat events earn mastery reward strictly capped at <= 1.80 per round
+        //    and preserve exact Left <-> Right symmetry.
+        let mut prev_l = snap0;
+        let mut curr_l = snap0;
+        curr_l.arch_events[0] = 20; // flood 20 events -> must cap at 1.80!
+        let mut acc_l = 0.0_f32;
+        let r_cap_l = compute_archetype_mastery_reward(&prev_l, &curr_l, AgentArchetype::ElementalCatalyst, &mut acc_l);
+        assert!((r_cap_l - ARCHETYPE_REWARD_CAP_PER_ROUND).abs() < 1e-5, "Must cap at 1.80, got {r_cap_l}");
+        assert!((acc_l - ARCHETYPE_REWARD_CAP_PER_ROUND).abs() < 1e-5);
+        // Subsequent events after cap yield 0.0
+        prev_l.arch_events[0] = 20;
+        curr_l.arch_events[0] = 25;
+        assert_eq!(
+            compute_archetype_mastery_reward(&prev_l, &curr_l, AgentArchetype::ElementalCatalyst, &mut acc_l),
+            0.0
+        );
+
+        // Exact Left <-> Right mirror symmetry check on archetype reward
+        let mut sim_r = SimState::new(4201, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+        let x0 = sim_r.mages[0].x;
+        let x1 = sim_r.mages[1].x;
+        sim_r.mages[0].x = x1;
+        sim_r.mages[1].x = x0;
+        let mut snap_l0 = RewardSnapshot::from_sim(&sim, 0);
+        let mut snap_r0 = RewardSnapshot::from_sim(&sim_r, 0);
+        snap_l0.arch_events = [0; 4];
+        snap_r0.arch_events = [0; 4];
+        let mut snap_l1 = snap_l0;
+        let mut snap_r1 = snap_r0;
+        snap_l1.arch_events[2] = 3;
+        snap_r1.arch_events[2] = 3;
+        let (mut al, mut ar) = (0.0_f32, 0.0_f32);
+        let rl = compute_archetype_mastery_reward(&snap_l0, &snap_l1, AgentArchetype::ArchitectPhysics, &mut al);
+        let rr = compute_archetype_mastery_reward(&snap_r0, &snap_r1, AgentArchetype::ArchitectPhysics, &mut ar);
+        assert!((rl - rr).abs() < 1e-6 && rl > 0.0, "Archetype reward must be exact Left<->Right symmetric");
+    }
+
+    #[test]
+    fn test_v420_sacrifice_hp_percent_scaling_and_zone_hurl_untouched() {
+        use crate::rl::spatial::compute_live_action_mask;
+        use crate::runes::{compile_spell, estimate_sacrifice_hp_cost, Rune, MAX_SPELL_RUNES};
+        use crate::sim::{ArenaMode, Biome, SimState};
+
+        // 1. Verify T1-T4 Sacrifice mana discounts (-32/-42/-50/-58%) & power boosts (+28/+45/+62/+80%)
+        let base = compile_spell(&[Rune::Bolt, Rune::Fire]).unwrap();
+        let tiers = [
+            (vec![Rune::Bolt, Rune::Sacrifice, Rune::Fire], 0.09_f32, 0.68_f32, 1.28_f32),
+            (vec![Rune::Bolt, Rune::Sacrifice, Rune::Sacrifice, Rune::Fire], 0.14_f32, 0.58_f32, 1.45_f32),
+            (vec![Rune::Bolt, Rune::Sacrifice, Rune::Sacrifice, Rune::Sacrifice, Rune::Fire], 0.18_f32, 0.50_f32, 1.62_f32),
+            (vec![Rune::Bolt, Rune::Sacrifice, Rune::Sacrifice, Rune::Sacrifice, Rune::Sacrifice, Rune::Fire], 0.22_f32, 0.42_f32, 1.80_f32),
+        ];
+        for (idx, (seq, exp_pct, exp_mana_mult, exp_pwr)) in tiers.iter().enumerate() {
+            let c = compile_spell(seq).unwrap();
+            assert!((c.segments[0].sacrifice_hp_pct() - exp_pct).abs() < 1e-5, "T{} hp pct mismatch", idx + 1);
+            assert!((c.mana_cost - base.mana_cost * exp_mana_mult).abs() < 1e-2, "T{} mana mismatch", idx + 1);
+            assert!((c.segments[0].power_mult() - exp_pwr).abs() < 1e-4, "T{} power mismatch", idx + 1);
+        }
+
+        // 2. Verify proportional scaling on standard 425 HP AND Boss3v1 Solo (~659 HP)
+        let mut sim_1v1 = SimState::new(4202, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+        let max_1v1 = sim_1v1.mages[0].max_hp();
+        assert!((max_1v1 - 425.0).abs() < 1.0);
+        sim_1v1.mages[0].hp = max_1v1;
+        sim_1v1.mages[0].mana = 150.0;
+        sim_1v1.mages[0].rune_buf.runes = vec![Rune::Bolt, Rune::Sacrifice, Rune::Fire];
+        assert!(sim_1v1.apply_live_rune_action(0, 1, MAX_SPELL_RUNES));
+        assert!((sim_1v1.mages[0].hp - (max_1v1 - 0.09 * max_1v1)).abs() < 0.05);
+
+        let mut sim_3v1 = SimState::new(4203, ArenaMode::Boss3v1, Biome::GrandMageSpire);
+        let max_solo = sim_3v1.mages[0].max_hp();
+        assert!(max_solo > 600.0, "Boss3v1 solo max_hp must be ~659 HP, got {max_solo}");
+        sim_3v1.mages[0].hp = max_solo;
+        sim_3v1.mages[0].mana = 150.0;
+        sim_3v1.mages[0].rune_buf.runes = vec![Rune::Bolt, Rune::Sacrifice, Rune::Sacrifice, Rune::Fire];
+        assert!(sim_3v1.apply_live_rune_action(0, 1, MAX_SPELL_RUNES));
+        assert!(
+            (sim_3v1.mages[0].hp - (max_solo - 0.14 * max_solo)).abs() < 0.1,
+            "3v1 Solo T2 Sacrifice must cost 14% of ~659 max_hp"
+        );
+
+        // 3. Anti-suicide mask blocks adding Sacrifice when hp <= next_sac_hp_cost + 0.12 * max_hp
+        sim_3v1.mages[0].rune_buf.clear();
+        sim_3v1.mages[0].rune_buf.runes = vec![Rune::Bolt];
+        let next_cost = estimate_sacrifice_hp_cost(&sim_3v1.mages[0].rune_buf.runes, Some(Rune::Sacrifice), max_solo);
+        sim_3v1.mages[0].hp = next_cost + max_solo * 0.11;
+        let mask_low = compute_live_action_mask(&sim_3v1, 0);
+        assert!(!mask_low.rune[3 + Rune::Sacrifice as usize], "Anti-suicide mask must block Sacrifice below threshold");
+        sim_3v1.mages[0].hp = next_cost + max_solo * 0.20;
+        let mask_ok = compute_live_action_mask(&sim_3v1, 0);
+        assert!(mask_ok.rune[3 + Rune::Sacrifice as usize], "Sacrifice must be legal above safety threshold");
+
+        // 4. Verify Zone & Hurl remain completely untouched (no active-Zone cap, no Zone CD, Hurl legal)
+        let mut sim_zh = SimState::new(4204, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+        sim_zh.mages[0].mana = 150.0;
+        for _ in 0..4 {
+            sim_zh.mages[0].mana = 150.0;
+            sim_zh.mages[0].rune_buf.global_cd = 0.0;
+            sim_zh.mages[0].rune_buf.runes = vec![Rune::Zone, Rune::Fire];
+            assert!(sim_zh.apply_live_rune_action(0, 1, MAX_SPELL_RUNES), "Zone must have no count cap or CD");
+        }
+        assert!(sim_zh.zones.len() >= 4, "All 4 cast Zones must remain active without cap");
+        sim_zh.mages[0].rune_buf.clear();
+        sim_zh.mages[0].rune_buf.runes = vec![Rune::Bolt];
+        let mask_h = compute_live_action_mask(&sim_zh, 0);
+        assert!(mask_h.rune[3 + Rune::Hurl as usize], "Hurl must remain fully unnerfed and legal");
+    }
+
+    #[test]
+    fn test_v420_pop_clear_anti_frenzy_and_deadlock_amnesty() {
+        use crate::rl::obs::{compute_step_reward, RewardSnapshot};
+        use crate::rl::spatial::compute_live_action_mask;
+        use crate::runes::{Rune, MAX_SPELL_RUNES, RUNE_ACTION_POP};
+        use crate::sim::{ArenaMode, Biome, SimState};
+
+        let mut sim = SimState::new(4205, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+        sim.max_live_buffer_len = MAX_SPELL_RUNES;
+        sim.mages[0].mana = 150.0;
+        sim.mages[0].rune_buf.runes = vec![Rune::Bolt, Rune::Fire, Rune::Ice, Rune::Lightning];
+
+        // 1. Progressive non-deadlock POP penalties: -0.12 (1st-2nd), -0.22 (3rd+), 0.40s CD
+        for i in 1..=3u8 {
+            sim.mages[0].pop_cd = 0.0;
+            let prev = RewardSnapshot::from_sim(&sim, 0);
+            assert!(sim.apply_live_rune_action(0, RUNE_ACTION_POP, MAX_SPELL_RUNES));
+            assert!((sim.mages[0].pop_cd - 0.40).abs() < 1e-4, "Non-deadlock POP must enforce 0.40s CD");
+            let curr = RewardSnapshot::from_sim(&sim, 0);
+            let r = compute_step_reward(&prev, &curr, false, false, false);
+            let exp = if i <= 2 { -0.12 } else { -0.22 };
+            assert!((r - exp).abs() < 0.02, "POP #{i} expected ~{exp}, got {r}");
+        }
+
+        // 2. Progressive non-deadlock CLEAR penalties: -0.35 (1st-2nd), -0.70 (3rd-4th), -0.85 (5th+)
+        for i in 1..=5u16 {
+            sim.mages[0].statuses.clear_cd = 0.0;
+            sim.mages[0].rune_buf.runes = vec![Rune::Bolt, Rune::Fire];
+            let prev = RewardSnapshot::from_sim(&sim, 0);
+            assert!(sim.apply_live_rune_action(0, 2, MAX_SPELL_RUNES));
+            let curr = RewardSnapshot::from_sim(&sim, 0);
+            let r = compute_step_reward(&prev, &curr, false, false, false);
+            let exp = if i <= 2 { -0.35 } else if i <= 4 { -0.70 } else { -0.85 };
+            assert!((r - exp).abs() < 0.02, "CLEAR #{i} expected ~{exp}, got {r}");
+        }
+
+        // 3. Deadlock amnesty after Overcharge fades: instant POP (pop_cd == 0.0, bypasses pops_since_cast=4),
+        //    0.0 penalty for both POP and CLEAR!
+        sim.mages[0].statuses.overcharge_timer = 0.0;
+        sim.mages[0].statuses.overcharge_max_bonus = 0.0;
+        sim.mages[0].pops_since_cast = 4;
+        sim.mages[0].pop_cd = 0.35; // even with active pop_cd, deadlock POP must be instant!
+        sim.mages[0].rune_buf.runes = vec![
+            Rune::Beam, Rune::Amplify, Rune::WorldSlash, Rune::Fire,
+            Rune::OnHit, Rune::Zone, Rune::Amplify, Rune::BlackHole,
+            Rune::Lightning, Rune::OnExpire, Rune::Orb, Rune::Amplify,
+            Rune::Domain, Rune::Ice,
+        ];
+        assert!(sim.mages[0].rune_buf.estimated_mana() > sim.mages[0].max_mana());
+        let mask_dl = compute_live_action_mask(&sim, 0);
+        assert!(mask_dl.rune[RUNE_ACTION_POP as usize], "Deadlock POP must bypass pop_cd and pops_since_cast=4");
+        let prev_dl = RewardSnapshot::from_sim(&sim, 0);
+        assert!(sim.apply_live_rune_action(0, RUNE_ACTION_POP, MAX_SPELL_RUNES));
+        assert_eq!(sim.mages[0].pop_cd, 0.0, "Deadlock POP must leave pop_cd == 0.0");
+        let curr_dl = RewardSnapshot::from_sim(&sim, 0);
+        let r_pop_dl = compute_step_reward(&prev_dl, &curr_dl, false, false, false);
+        assert!(r_pop_dl.abs() < 0.02, "Deadlock POP must receive 0.0 amnesty, got {r_pop_dl}");
+
+        // Deadlock CLEAR also receives 0.0 amnesty
+        sim.mages[0].statuses.clear_cd = 0.0;
+        let prev_cdl = RewardSnapshot::from_sim(&sim, 0);
+        assert!(prev_cdl.buf_over_max_mana);
+        assert!(sim.apply_live_rune_action(0, 2, MAX_SPELL_RUNES));
+        let curr_cdl = RewardSnapshot::from_sim(&sim, 0);
+        let r_clr_dl = compute_step_reward(&prev_cdl, &curr_cdl, false, false, false);
+        assert!(r_clr_dl.abs() < 0.02, "Deadlock CLEAR must receive 0.0 amnesty, got {r_clr_dl}");
     }
 
 }

@@ -1,8 +1,8 @@
 use crate::rl::{
     build_spatial_observation_into, format_sim_time, format_sim_time_long, local_idx,
-    CheckpointKind, CheckpointMeta, CurriculumOverride, FighterController, LeagueManager,
-    LiveTournament, ModelSnapshot, SenseiTier, SpatialObservation, TrainMode, LOCAL_H, LOCAL_W, OPP_BASE,
-    PROJ_BASE,
+    AgentArchetype, CheckpointKind, CheckpointMeta, CurriculumOverride, FighterController,
+    LeagueManager, LiveTournament, ModelSnapshot, SenseiTier, SpatialObservation, TrainMode,
+    LOCAL_H, LOCAL_W, OPP_BASE, PROJ_BASE,
 };
 use std::path::PathBuf;
 use crate::runes::{valid_rune_mask, Rune, RuneCategory, WeaveType};
@@ -854,7 +854,7 @@ pub fn draw_ui(
     egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
         // ROW 1: Navigation tabs + always-visible Save/Load buttons + Active Trainer Badge
         ui.horizontal_wrapped(|ui| {
-            ui.strong(egui::RichText::new("RuneForge v4.1.0").color(egui::Color32::from_rgb(235, 224, 255)));
+            ui.strong(egui::RichText::new("RuneForge v4.2.0").color(egui::Color32::from_rgb(235, 224, 255)));
             ui.separator();
 
             for (tab, label) in [
@@ -1361,13 +1361,25 @@ pub fn draw_ui(
                         });
                     });
                     if let Some(mvp_m) = mvp {
-                        ui.small(
-                            egui::RichText::new(format!(
-                                "MVP: {} ({:.0} dmg · {} KO)",
-                                mvp_m.name, mvp_m.damage_dealt, mvp_m.kills
-                            ))
-                            .color(egui::Color32::from_rgb(155, 225, 255)),
-                        );
+                        ui.horizontal(|ui| {
+                            ui.small(
+                                egui::RichText::new(format!(
+                                    "MVP: {} ({:.0} dmg · {} KO)",
+                                    mvp_m.name, mvp_m.damage_dealt, mvp_m.kills
+                                ))
+                                .color(egui::Color32::from_rgb(155, 225, 255)),
+                            );
+                            if !mvp_m.is_sensei {
+                                if let Some(arch) = AgentArchetype::from_mage_name(&mvp_m.name) {
+                                    let [r, g, b] = arch.badge_rgb();
+                                    ui.small(
+                                        egui::RichText::new(format!("[{}]", arch.agent_badge()))
+                                            .color(egui::Color32::from_rgb(r, g, b))
+                                            .strong(),
+                                    );
+                                }
+                            }
+                        });
                     }
                     if !sim.round_best_combo_runes.is_empty() {
                         ui.add_space(3.0);
@@ -1833,20 +1845,33 @@ fn draw_arena_overlay(
                         frame.show(ui, |ui| {
                             ui.spacing_mut().item_spacing.y = 2.0;
                             ui.horizontal(|ui| {
+                                let mage_label = if !m.is_sensei {
+                                    if let Some(arch) = AgentArchetype::from_mage_name(&m.name) {
+                                        format!(
+                                            "{}{}",
+                                            arch.agent_badge(),
+                                            if m.alive { "" } else { " (KO)" }
+                                        )
+                                    } else {
+                                        format!("{}{}", m.name, if m.alive { "" } else { " (KO)" })
+                                    }
+                                } else {
+                                    format!("{}{}", m.name, if m.alive { "" } else { " (KO)" })
+                                };
+                                let label_col = if m.is_sensei {
+                                    egui::Color32::from_rgb(255, 242, 192)
+                                } else if let Some(arch) = AgentArchetype::from_mage_name(&m.name) {
+                                    let [r, g, b] = arch.badge_rgb();
+                                    egui::Color32::from_rgb(r, g, b)
+                                } else {
+                                    col
+                                };
                                 if ui
                                     .selectable_label(
                                         is_followed,
-                                        egui::RichText::new(format!(
-                                            "{}{}",
-                                            m.name,
-                                            if m.alive { "" } else { " (KO)" }
-                                        ))
-                                        .color(if m.is_sensei {
-                                            egui::Color32::from_rgb(255, 242, 192)
-                                        } else {
-                                            col
-                                        })
-                                        .strong(),
+                                        egui::RichText::new(mage_label)
+                                            .color(label_col)
+                                            .strong(),
                                     )
                                     .clicked()
                                 {
@@ -2241,9 +2266,12 @@ fn draw_league_tab(ctx: &egui::Context, league: &mut LeagueManager, ui_state: &m
                             (a.color[1] * 255.0) as u8,
                             (a.color[2] * 255.0) as u8,
                         );
+                        let arch = AgentArchetype::from_slot(aid);
+                        let [ar, ag, ab] = arch.badge_rgb();
+                        let arch_col = egui::Color32::from_rgb(ar, ag, ab);
                         ui.label(format!("#{}", rank + 1));
                         ui.colored_label(col, &a.name);
-                        ui.small(a.grimoire.dynamic_style_tag());
+                        ui.colored_label(arch_col, arch.agent_badge());
                         ui.label(format!("{:.0}", a.elo));
                         ui.label(format!("{}/{}", a.wins, a.matches));
                         ui.label(format!("{}", a.total_weaves));
@@ -2275,10 +2303,21 @@ fn draw_league_tab(ctx: &egui::Context, league: &mut LeagueManager, ui_state: &m
                                     format!("· {}", tm.biome.name()),
                                 );
                             });
-                            ui.label(format!(
-                                "{} ({:.0})  vs  {} ({:.0})",
-                                a.name, a.elo, b.name, b.elo
-                            ));
+                            let arch_a = AgentArchetype::from_slot(tm.a_id);
+                            let arch_b = AgentArchetype::from_slot(tm.b_id);
+                            let [ar, ag, ab] = arch_a.badge_rgb();
+                            let [br, bg, bb] = arch_b.badge_rgb();
+                            ui.horizontal(|ui| {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(ar, ag, ab),
+                                    format!("{} ({:.0})", arch_a.agent_badge(), a.elo),
+                                );
+                                ui.label("vs");
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(br, bg, bb),
+                                    format!("{} ({:.0})", arch_b.agent_badge(), b.elo),
+                                );
+                            });
                             if let Some(wid) = tm.winner_id {
                                 ui.colored_label(
                                     egui::Color32::LIGHT_GREEN,

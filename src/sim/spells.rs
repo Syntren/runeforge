@@ -499,12 +499,18 @@ impl SimState {
                 return false;
             }
             let was_len = self.mages[mage_id].rune_buf.runes.len();
+            let over_max_mana = was_len > 0
+                && self.mages[mage_id].rune_buf.estimated_mana() > self.mages[mage_id].max_mana();
             let (mx, my) = (self.mages[mage_id].x, self.mages[mage_id].y);
             self.mages[mage_id].rune_buf.clear();
             self.mages[mage_id].rune_buf.channel_cd = 0;
             self.mages[mage_id].statuses.clear_cd = 0.55;
             self.mages[mage_id].max_buf_len_since_cast = 0;
             self.mages[mage_id].pops_since_cast = 0;
+            if !over_max_mana {
+                self.mages[mage_id].non_deadlock_clears =
+                    self.mages[mage_id].non_deadlock_clears.saturating_add(1);
+            }
             if was_len > 0 && self.record_visual_events {
                 self.push_vfx(crate::sim::VisualEvent::SpellClear {
                     mage_id,
@@ -529,20 +535,22 @@ impl SimState {
         }
         if action == crate::runes::RUNE_ACTION_POP {
             let m = &mut self.mages[mage_id];
-            if m.rune_buf.runes.is_empty() || m.pop_cd > 0.0 || m.statuses.jinx_timer > 0.0 {
+            if m.rune_buf.runes.is_empty() || m.statuses.jinx_timer > 0.0 {
                 return false;
             }
             let est_cost = m.rune_buf.estimated_mana();
             let over_max_mana = est_cost > m.max_mana();
-            if m.pops_since_cast >= 4 && !over_max_mana {
+            if !over_max_mana && (m.pop_cd > 0.0 || m.pops_since_cast >= 4) {
                 return false;
             }
             let Some(popped) = m.rune_buf.runes.pop() else {
                 return false;
             };
             m.rune_buf.stale_timer = 0.0;
-            m.pop_cd = 0.25;
-            m.pops_since_cast = m.pops_since_cast.saturating_add(1);
+            m.pop_cd = if over_max_mana { 0.0 } else { 0.40 };
+            if !over_max_mana {
+                m.pops_since_cast = m.pops_since_cast.saturating_add(1);
+            }
             m.total_pops = m.total_pops.saturating_add(1);
             let (mx, my, buf_after) = (m.x, m.y, m.rune_buf.runes.len() as u8);
             if self.record_visual_events {
@@ -567,8 +575,17 @@ impl SimState {
         }
         if action >= 3 && (action as usize) < 3 + Rune::COUNT {
             let rune = Rune::ALL[(action - 3) as usize];
-            if rune == Rune::Sacrifice && self.mages[mage_id].hp <= 30.0 {
-                return false;
+            if rune == Rune::Sacrifice {
+                let m = &self.mages[mage_id];
+                let max_hp = m.max_hp();
+                let next_sac_cost = crate::runes::estimate_sacrifice_hp_cost(
+                    &m.rune_buf.runes,
+                    Some(Rune::Sacrifice),
+                    max_hp,
+                );
+                if m.hp <= next_sac_cost + max_hp * 0.12 {
+                    return false;
+                }
             }
             if rune == Rune::Heal {
                 let m = &self.mages[mage_id];
@@ -627,8 +644,12 @@ impl SimState {
             if m.mana < comp.mana_cost {
                 return false;
             }
-            if comp.runes.contains(&Rune::Sacrifice) && m.hp <= 30.0 {
-                return false;
+            if comp.runes.contains(&Rune::Sacrifice) {
+                let max_hp = m.max_hp();
+                let sac_hp_total: f32 = comp.segments.iter().map(|s| s.sacrifice_hp_cost_for(max_hp)).sum();
+                if m.hp <= sac_hp_total + max_hp * 0.12 {
+                    return false;
+                }
             }
             if comp.runes.contains(&Rune::Reflect)
                 && (m.statuses.reflect_timer > 0.0 || m.statuses.reflect_cd > 0.0)
@@ -820,7 +841,8 @@ impl SimState {
         let (fusion_triggered, cast_seq) = {
             let m = &mut self.mages[mage_id];
             m.mana -= compiled.mana_cost;
-            let sac_hp_total: f32 = compiled.segments.iter().map(|s| s.sacrifice_hp_cost()).sum();
+            let max_hp = m.max_hp();
+            let sac_hp_total: f32 = compiled.segments.iter().map(|s| s.sacrifice_hp_cost_for(max_hp)).sum();
             if sac_hp_total > 0.0 {
                 let before_hp = m.hp;
                 m.hp = (m.hp - sac_hp_total).max(1.0);
@@ -2728,6 +2750,7 @@ x: ox + dx * 32.0,
                 if !hit_world_done {
                     if let Some(m) = self.mages.get_mut(ref_id) {
                         m.reflects += 1;
+                        m.arch_events[1] = m.arch_events[1].saturating_add(1);
                     }
                     if self.record_visual_events {
                         let rname = self
@@ -3313,6 +3336,8 @@ x: ox + dx * 32.0,
         let dur = seg.duration_mult();
         let is_blue = seg.is_blue_fire();
         let has_siphon = seg.effects.contains(&Rune::Siphon);
+        let dmg_dealt_before = self.mages.get(owner).map(|m| m.damage_dealt).unwrap_or(0.0);
+        let heal_before = self.mages.get(owner).map(|m| m.healed_hp_total + m.ally_healed_hp_total).unwrap_or(0.0);
         let mut total_elem_dmg = 0.0_f32;
         let mut hit_defense = false;
         // Check if any direct/AOE enemy target has active Shield / Reflect before damage reduces it!
@@ -5800,6 +5825,69 @@ x: ox + dx * 32.0,
         if has_siphon && total_elem_dmg > 0.0 {
             self.apply_heal(owner, total_elem_dmg * 0.45);
         }
+        // v4.2.0 Honest Archetype Mastery combat event attribution (ZERO air-farming: requires verified enemy hit/heal/counter!)
+        let dealt_here = self.mages.get(owner).map(|m| m.damage_dealt - dmg_dealt_before).unwrap_or(0.0);
+        let healed_here = self.mages.get(owner).map(|m| (m.healed_hp_total + m.ally_healed_hp_total) - heal_before).unwrap_or(0.0);
+        if dealt_here > 0.0 {
+            // Slot 0: ElementalCatalyst (resonant tier>=2 or elemental catalyst/reaction school hit)
+            let is_elem_school = seg.max_tier() >= 2
+                || matches!(seg.delivery, Some(Rune::Beam) | Some(Rune::Nova))
+                || seg.amplify_count > 0
+                || seg.aoe_count > 0
+                || seg.effects.iter().any(|r| matches!(
+                    r,
+                    Rune::Fire | Rune::Water | Rune::Ice | Rune::Lightning
+                        | Rune::Acid | Rune::Oil | Rune::Smoke | Rune::Briar | Rune::Catalyst
+                ));
+            if is_elem_school {
+                self.record_arch_event(owner, 0, 1);
+            }
+            // Slot 1: ArcaneControl (offensive control/disruptor hit)
+            let is_arcane_hit = seg.effects.iter().any(|r| matches!(
+                r,
+                Rune::Dispel | Rune::NullField | Rune::SoulLink | Rune::Jinx
+                    | Rune::Stasis | Rune::Rewind | Rune::Swap | Rune::ManaDrain | Rune::Siphon
+            ));
+            if is_arcane_hit {
+                self.record_arch_event(owner, 1, 1);
+            }
+            // Slot 2: ArchitectPhysics (constructs, terrain, physics forces)
+            let is_arch_hit = matches!(seg.delivery, Some(Rune::Obelisk) | Some(Rune::Zone) | Some(Rune::Prism))
+                || seg.effects.iter().any(|r| matches!(
+                    r,
+                    Rune::Golem | Rune::Domain | Rune::Earth | Rune::Quake
+                        | Rune::FrostSpike | Rune::Shatter | Rune::Pulverize
+                        | Rune::BlackHole | Rune::Maelstrom | Rune::WorldSlash
+                        | Rune::ForcePush | Rune::GravityWell | Rune::Wind | Rune::Magnet
+                ));
+            if is_arch_hit {
+                self.record_arch_event(owner, 2, 1);
+            }
+            // Slot 3: ArchmageCombo (triggers, long combos >=6 / >=10 runes, or ManaFont Overcharge hit)
+            let mut combo_ev = 0u32;
+            if seg.seg_idx > 0 || seg.trigger.is_some() || seg.astral_echo {
+                combo_ev += 1;
+            }
+            if seg.spell_len >= 10 {
+                combo_ev += 2;
+            } else if seg.spell_len >= 6 {
+                combo_ev += 1;
+            }
+            if self.mages.get(owner).is_some_and(|m| m.statuses.overcharge_timer > 0.0) {
+                combo_ev += 1;
+            }
+            if combo_ev > 0 {
+                self.record_arch_event(owner, 3, combo_ev);
+            }
+        }
+        // Slot 1: Effective 2x-4x Heal or Rewind HP restoration in combat
+        if healed_here >= 12.0 {
+            let has_res_heal_or_rewind = seg.effects.contains(&Rune::Rewind)
+                || seg.effects.iter().zip(seg.effect_tiers.iter()).any(|(&r, &t)| r == Rune::Heal && t >= 2);
+            if has_res_heal_or_rewind {
+                self.record_arch_event(owner, 1, 1);
+            }
+        }
         hit_defense
     }
 
@@ -6671,6 +6759,7 @@ x: ox + dx * 32.0,
                 p.life = p.max_life;
                 if let Some(m) = self.mages.get_mut(ref_id) {
                     m.reflects += 1;
+                    m.arch_events[1] = m.arch_events[1].saturating_add(1);
                 }
                 if self.record_visual_events {
                     self.clash_flashes.push(ClashFlash {

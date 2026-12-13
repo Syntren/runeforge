@@ -1,4 +1,4 @@
-use crate::runes::SPELL_EMBED_DIM;
+use crate::runes::{Rune, SPELL_EMBED_DIM};
 use crate::sim::{
     ArenaMode, MageInput, SimState, CURSOR_MAX_RADIUS, MAGE_MAX_MANA,
     SUDDEN_DEATH_START, WORLD_H, WORLD_W,
@@ -11,6 +11,192 @@ pub const OBS_MAGE_STRIDE: usize = 10;
 pub const OBS_MAGE_LOS_OFFSET: usize = 9;
 pub const OBS_RAYS_BASE: usize = 48;
 pub const OBS_RAY_MAX_DIST: f32 = 336.0;
+
+pub const ARCHETYPE_REWARD_CAP_PER_ROUND: f32 = 1.80;
+pub const ARCHETYPE_EVENT_REWARD: f32 = 0.30;
+
+/// Four deterministic League agent specializations bound to slots `0..3` (v4.2.0, 100% v49-compatible).
+/// Zero runes are forbidden to any agent: all 4 agents may weave all 88 runes, while earning
+/// a soft, combat-verified mastery bonus (capped at <= +1.80/round, strictly 0.0 for air casts).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum AgentArchetype {
+    ElementalCatalyst = 0, // Slot 0 — Vaelor
+    ArcaneControl = 1,     // Slot 1 — Nyxis
+    ArchitectPhysics = 2,  // Slot 2 — Kaelen
+    ArchmageCombo = 3,     // Slot 3 — Sorin
+}
+
+impl AgentArchetype {
+    pub const ALL: [AgentArchetype; 4] = [
+        AgentArchetype::ElementalCatalyst,
+        AgentArchetype::ArcaneControl,
+        AgentArchetype::ArchitectPhysics,
+        AgentArchetype::ArchmageCombo,
+    ];
+
+    #[inline]
+    pub const fn from_slot(slot: usize) -> Self {
+        match slot % 4 {
+            0 => AgentArchetype::ElementalCatalyst,
+            1 => AgentArchetype::ArcaneControl,
+            2 => AgentArchetype::ArchitectPhysics,
+            _ => AgentArchetype::ArchmageCombo,
+        }
+    }
+
+    #[inline]
+    pub fn from_mage_name(name: &str) -> Option<Self> {
+        if name.starts_with("Vaelor") {
+            Some(AgentArchetype::ElementalCatalyst)
+        } else if name.starts_with("Nyxis") {
+            Some(AgentArchetype::ArcaneControl)
+        } else if name.starts_with("Kaelen") {
+            Some(AgentArchetype::ArchitectPhysics)
+        } else if name.starts_with("Sorin") {
+            Some(AgentArchetype::ArchmageCombo)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub const fn badge_short(self) -> &'static str {
+        match self {
+            AgentArchetype::ElementalCatalyst => "Catalyst",
+            AgentArchetype::ArcaneControl => "Arcane",
+            AgentArchetype::ArchitectPhysics => "Architect",
+            AgentArchetype::ArchmageCombo => "Combo",
+        }
+    }
+
+    #[inline]
+    pub const fn agent_badge(self) -> &'static str {
+        match self {
+            AgentArchetype::ElementalCatalyst => "Vaelor · Catalyst",
+            AgentArchetype::ArcaneControl => "Nyxis · Arcane",
+            AgentArchetype::ArchitectPhysics => "Kaelen · Architect",
+            AgentArchetype::ArchmageCombo => "Sorin · Combo",
+        }
+    }
+
+    #[inline]
+    pub const fn badge_rgb(self) -> [u8; 3] {
+        match self {
+            AgentArchetype::ElementalCatalyst => [246, 186, 86],  // amber-cyan accent
+            AgentArchetype::ArcaneControl => [198, 174, 248],     // violet-silver
+            AgentArchetype::ArchitectPhysics => [88, 214, 148],   // emerald-stone
+            AgentArchetype::ArchmageCombo => [245, 118, 96],      // gold-crimson
+        }
+    }
+
+    /// Exhaustive 88/88 rune partition across the 4 League specializations (zero runes omitted).
+    #[inline]
+    pub const fn for_rune(rune: Rune) -> Self {
+        match rune {
+            // Slot 0 — Vaelor (ElementalCatalyst, 16 runes)
+            Rune::Fire
+            | Rune::Water
+            | Rune::Ice
+            | Rune::Lightning
+            | Rune::Acid
+            | Rune::Oil
+            | Rune::Smoke
+            | Rune::Briar
+            | Rune::Catalyst
+            | Rune::Amplify
+            | Rune::Aoe
+            | Rune::Duration
+            | Rune::Multiply
+            | Rune::Transmute
+            | Rune::Beam
+            | Rune::Nova => AgentArchetype::ElementalCatalyst,
+
+            // Slot 1 — Nyxis (ArcaneControl, 22 runes)
+            Rune::Dispel
+            | Rune::NullField
+            | Rune::SoulLink
+            | Rune::Reflect
+            | Rune::Devour
+            | Rune::Jinx
+            | Rune::Stasis
+            | Rune::Rewind
+            | Rune::Portal
+            | Rune::Warp
+            | Rune::Anchor
+            | Rune::Swap
+            | Rune::SpiritWalk
+            | Rune::Cleanse
+            | Rune::ChronoHaste
+            | Rune::ManaDrain
+            | Rune::Siphon
+            | Rune::Shield
+            | Rune::Heal
+            | Rune::Mimic
+            | Rune::SelfCast
+            | Rune::Touch => AgentArchetype::ArcaneControl,
+
+            // Slot 2 — Kaelen (ArchitectPhysics, 24 runes)
+            Rune::Golem
+            | Rune::Obelisk
+            | Rune::Architect
+            | Rune::Solidify
+            | Rune::Prism
+            | Rune::Decoy
+            | Rune::Domain
+            | Rune::Earth
+            | Rune::Quake
+            | Rune::FrostSpike
+            | Rune::Shatter
+            | Rune::Pulverize
+            | Rune::Levitator
+            | Rune::Magnet
+            | Rune::Wind
+            | Rune::ForcePush
+            | Rune::GravityWell
+            | Rune::BlackHole
+            | Rune::Maelstrom
+            | Rune::WorldSlash
+            | Rune::Gather
+            | Rune::Hurl
+            | Rune::Redirect
+            | Rune::Zone => AgentArchetype::ArchitectPhysics,
+
+            // Slot 3 — Sorin (ArchmageCombo, 26 runes)
+            Rune::ManaFont
+            | Rune::OnHit
+            | Rune::OnExpire
+            | Rune::Delay
+            | Rune::Pulse
+            | Rune::Chain
+            | Rune::OnShieldBreak
+            | Rune::AstralEcho
+            | Rune::Meteor
+            | Rune::Boomerang
+            | Rune::Tether
+            | Rune::RuneTrap
+            | Rune::Orbit
+            | Rune::Bolt
+            | Rune::Orb
+            | Rune::Split
+            | Rune::Accelerate
+            | Rune::Homing
+            | Rune::Bounce
+            | Rune::Pierce
+            | Rune::HeavyArc
+            | Rune::Sticky
+            | Rune::Proximity
+            | Rune::Phase
+            | Rune::Cluster
+            | Rune::Sacrifice => AgentArchetype::ArchmageCombo,
+        }
+    }
+
+    #[inline]
+    pub const fn matches_rune(self, rune: Rune) -> bool {
+        (Self::for_rune(rune) as u8) == (self as u8)
+    }
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct SingleHandAction {
@@ -243,6 +429,9 @@ pub struct RewardSnapshot {
     pub has_los: bool,
     pub clear_cd: f32,
     pub total_pops: u32,
+    pub pops_since_cast: u8,
+    pub non_deadlock_clears: u16,
+    pub arch_events: [u32; 4],
     pub buf_over_max_mana: bool,
     pub is_boss3v1: bool,
     pub is_boss_solo: bool,
@@ -294,6 +483,9 @@ impl RewardSnapshot {
             has_los,
             clear_cd: m.statuses.clear_cd,
             total_pops: m.total_pops,
+            pops_since_cast: m.pops_since_cast,
+            non_deadlock_clears: m.non_deadlock_clears,
+            arch_events: m.arch_events,
             buf_over_max_mana: !m.rune_buf.runes.is_empty() && m.rune_buf.estimated_mana() > m.max_mana(),
             is_boss3v1: sim.mode == ArenaMode::Boss3v1,
             is_boss_solo: sim.mode == ArenaMode::Boss3v1 && m.team == 0,
@@ -349,13 +541,24 @@ pub fn compute_step_reward(
         if curr.clear_cd > prev.clear_cd + 0.25 {
             // Deadlock amnesty: 0.0 penalty if buffer became uncastable after Overcharge expired
             if !prev.buf_over_max_mana {
+                // Base -0.35 contract preserved; progressive anti-frenzy on 3rd-4th (-0.35 extra) and 5th+ (-0.50 extra)
                 r -= 0.35;
+                if curr.non_deadlock_clears >= 5 {
+                    r -= 0.50;
+                } else if curr.non_deadlock_clears >= 3 {
+                    r -= 0.35;
+                }
             }
         }
         if curr.total_pops > prev.total_pops {
-            // Soft POP penalty (-0.06), or 0.0 amnesty when trimming an Overcharge-deadlocked buffer
+            // v4.2.0 Anti-POP-frenzy: -0.12 for 1st-2nd non-deadlock POP per cast, -0.22 for 3rd+,
+            // with full 0.0 amnesty when trimming an Overcharge-deadlocked buffer!
             if !prev.buf_over_max_mana {
-                r -= 0.06;
+                if curr.pops_since_cast >= 3 {
+                    r -= 0.22;
+                } else {
+                    r -= 0.12;
+                }
             }
         }
         if curr.has_los && curr.aim_alignment > 0.92 {
@@ -395,6 +598,27 @@ pub fn compute_step_reward(
         }
     }
     r
+}
+
+/// Soft, combat-verified specialization mastery reward (v4.2.0):
+/// Strictly 0.0 for air casts, mirror-invariant (Left <-> Right), hard-capped at `<= +1.80` per round.
+#[inline]
+pub fn compute_archetype_mastery_reward(
+    prev: &RewardSnapshot,
+    curr: &RewardSnapshot,
+    archetype: AgentArchetype,
+    round_accum: &mut f32,
+) -> f32 {
+    let slot = archetype as usize;
+    let delta = curr.arch_events[slot].saturating_sub(prev.arch_events[slot]);
+    if delta == 0 || *round_accum >= ARCHETYPE_REWARD_CAP_PER_ROUND {
+        return 0.0;
+    }
+    let raw = (delta as f32) * ARCHETYPE_EVENT_REWARD;
+    let rem = (ARCHETYPE_REWARD_CAP_PER_ROUND - *round_accum).max(0.0);
+    let grant = raw.min(rem);
+    *round_accum += grant;
+    grant
 }
 
 pub const PRIV_CRITIC_DIM: usize = 18;

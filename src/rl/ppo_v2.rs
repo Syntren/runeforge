@@ -19,7 +19,7 @@ use std::path::Path;
 use wide::{f32x8, CmpEq};
 
 pub const CHECKPOINT_VERSION_V2: u32 = 50; // v4.0.0: 88 runes (Briar, SoulLink, NullField, Catalyst), 92 actions (POP=91), interactive 7 biomes & deep reactions
-pub const AUX_DIM: usize = 5; // [Δopp_x, Δopp_y, next_opp_vx, next_opp_vy, net_step_dmg_signal]
+pub const AUX_DIM: usize = 9; // Exp 7: [Δopp_x, Δopp_y, next_opp_vx, next_opp_vy, net_step_dmg, next_self_vx, next_self_vy, next_abyss_danger, Δself_hp]
 pub const LOCAL_POOL_H: usize = 6;
 pub const LOCAL_POOL_W: usize = 8;
 pub const LOCAL_POOL_POS: usize = LOCAL_POOL_H * LOCAL_POOL_W; // 48
@@ -4701,6 +4701,10 @@ impl SpatialGRUActorCritic {
                                     nxt.scalar[OPP_BASE + 2],
                                     nxt.scalar[OPP_BASE + 3],
                                     tr.step_dmg_signal,
+                                    nxt.scalar[2],
+                                    nxt.scalar[3],
+                                    0.5 * (nxt.scalar[74] + nxt.scalar[75]),
+                                    ((nxt.scalar[7] - tr.scalar[7]) * 5.0).clamp(-1.5, 1.5),
                                 ];
                                 let pred = &a_ws.l_aux[s * AUX_DIM..(s + 1) * AUX_DIM];
                                 for k in 0..AUX_DIM {
@@ -5843,7 +5847,7 @@ pub fn debug_verify_finite_diff_gradients() -> Result<(), String> {
             aw.d_rune.fill(0.0);
             aw.d_aux.fill(0.0);
         }
-        let aux_tgt = [0.1_f32, -0.2, 0.3, -0.1, 0.4];
+        let aux_tgt = [0.1_f32, -0.2, 0.3, -0.1, 0.4, -0.15, 0.25, 0.5, -0.3];
         for s in 0..m {
             let lm = softmax2([aw.l_aim_mode[s * 2], aw.l_aim_mode[s * 2 + 1]]);
             let lr = softmax_fixed::<N_REL_ANG_BINS>(&aw.l_rel_ang[s * N_REL_ANG_BINS..(s + 1) * N_REL_ANG_BINS]);
@@ -5954,6 +5958,7 @@ pub fn debug_verify_finite_diff_gradients() -> Result<(), String> {
     fd_field!("head_aim_ang.w[4]", ga[a_offs.head_aim_ang + 4], net.head_aim_ang.w[4], false);
     fd_field!("head_rune.w[3]", ga[a_offs.head_rune + 3], net.head_rune.w[3], false);
     fd_field!("head_aux.w[3]", ga[a_offs.head_aux + 3], net.head_aux.w[3], false);
+    fd_field!("head_aux.w[8]", ga[a_offs.head_aux + 8], net.head_aux.w[8], false);
 
     fd_field!("critic.local_conv.w[7]", gc[c_offs.enc.local_conv + 7], net.critic.enc.local_conv.w[7], true);
     fd_field!("critic.proj_enc.w[13]", gc[c_offs.enc.proj_enc + 13], net.critic.enc.proj_enc.w[13], true);

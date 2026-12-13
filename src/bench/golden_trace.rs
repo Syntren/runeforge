@@ -431,6 +431,7 @@ mod tests {
                 spatial_pool: sp,
                 scalar: sc,
                 rune_buf_ids: rids,
+                rune_state: [0.0; crate::rl::RUNE_STATE_DIM],
                 priv_critic: pc,
                 h_prev: [0.01_f32 * ((t % 5) as f32); GRU_DIM_V2],
                 h_prev_critic: [-0.01_f32 * ((t % 4) as f32); CRITIC_DIM_V2],

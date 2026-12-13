@@ -22,6 +22,7 @@ pub const SPATIAL_POOL_DIM: usize = 624;
 
 pub const RUNE_BUF_SLOTS: usize = 16;
 pub const RUNE_VOCAB_SIZE: usize = 89; // 0 = Empty, 1..88 = Rune as u8 + 1
+pub const RUNE_STATE_DIM: usize = crate::runes::Rune::COUNT; // 88
 
 pub const MAX_OBS_PROJ: usize = 8;
 pub const PROJ_STRIDE: usize = 8;
@@ -46,6 +47,7 @@ pub struct SpatialObservation {
     pub global_grid: [f32; GLOBAL_FLAT],
     pub scalar: [f32; SCALAR_OBS_DIM],
     pub rune_buf_ids: [u8; RUNE_BUF_SLOTS],
+    pub rune_state: [f32; RUNE_STATE_DIM],
 }
 
 impl Default for SpatialObservation {
@@ -55,6 +57,7 @@ impl Default for SpatialObservation {
             global_grid: [0.0; GLOBAL_FLAT],
             scalar: [0.0; SCALAR_OBS_DIM],
             rune_buf_ids: [0; RUNE_BUF_SLOTS],
+            rune_state: [0.0; RUNE_STATE_DIM],
         }
     }
 }
@@ -372,11 +375,21 @@ fn build_spatial_observation_inner(
     out.local_grid.fill(0.0);
     out.scalar.fill(0.0);
     out.rune_buf_ids.fill(0);
+    out.rune_state.fill(0.0);
 
     let Some(me) = sim.mages.get(mage_id) else {
         out.global_grid.fill(0.0);
         return;
     };
+    for r_idx in 0..RUNE_STATE_DIM {
+        out.rune_state[r_idx] = if sim.round_banned_mask[r_idx] {
+            -1.0
+        } else if me.rune_cooldowns[r_idx] > 0.0 {
+            (me.rune_cooldowns[r_idx] / 3.5).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+    }
 
     if let Some(cache) = cached_global {
         out.global_grid.copy_from_slice(cache);
@@ -1602,6 +1615,7 @@ pub fn pool_spatial_features(obs: &SpatialObservation, out: &mut [f32; SPATIAL_P
 pub fn mirror_spatial_obs(obs: &SpatialObservation) -> SpatialObservation {
     let mut out = SpatialObservation::default();
     out.rune_buf_ids = obs.rune_buf_ids;
+    out.rune_state = obs.rune_state;
     for ch in 0..LOCAL_CH {
         for y in 0..LOCAL_H {
             let row = (ch * LOCAL_H + y) * LOCAL_W;

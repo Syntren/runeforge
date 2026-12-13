@@ -5,7 +5,7 @@ use crate::rl::spatial::{
     decode_discrete_polar_aim, encode_discrete_polar_aim_target, pool_spatial_features,
     LiveActionMask, SpatialObservation, FIELD_ENT_BASE, FIELD_ENT_STRIDE, GLOBAL_CH, LOCAL_CH,
     MAX_OBS_FIELD_ENT, MAX_OBS_PROJ, N_DIST_BINS, N_EGO_ANG_BINS, N_REL_ANG_BINS, OPP_BASE,
-    OPP_STRIDE, PROJ_BASE, PROJ_STRIDE, RUNE_BUF_SLOTS, RUNE_VOCAB_SIZE, SCALAR_OBS_DIM,
+    OPP_STRIDE, PROJ_BASE, PROJ_STRIDE, RUNE_BUF_SLOTS, RUNE_STATE_DIM, RUNE_VOCAB_SIZE, SCALAR_OBS_DIM,
     SPATIAL_POOL_DIM,
 };
 use crate::runes::RUNE_ACTION_COUNT;
@@ -43,8 +43,9 @@ pub const BUF_TAIL_SLOTS: usize = 4;
 pub const BUF_TAIL_DIM: usize = BUF_TAIL_SLOTS * BUF_TOKEN_DIM; // 32
 pub const BUF_POOL_DIM: usize = 16;
 pub const BUF_EMBED_DIM: usize = BUF_TAIL_DIM + 2 * BUF_POOL_DIM; // 64 (32 tail + 16 MaxPool + 16 MeanPool)
+pub const RUNE_STATE_ENC_DIM: usize = 32; // Exp 1: 88-rune rotational CD + Draft ban projection
 pub const FUSED_IN_DIM: usize =
-    CORE_SCALAR_DIM + TARGET0_RAW_DIM + SPATIAL_CONV_DIM + ENTITY_POOL_DIM + BUF_EMBED_DIM; // 388
+    CORE_SCALAR_DIM + TARGET0_RAW_DIM + SPATIAL_CONV_DIM + ENTITY_POOL_DIM + BUF_EMBED_DIM + RUNE_STATE_ENC_DIM; // 436
 pub const CRITIC_FUSED_IN_DIM: usize = FUSED_IN_DIM + PRIV_CRITIC_DIM; // 406
 
 pub const MLP_DIM_V2: usize = 128;
@@ -1007,12 +1008,16 @@ struct EncWorkspace {
     proj_out: Vec<f32>,
     field_out: Vec<f32>,
     opp_out: Vec<f32>,
+    rune_state_pre: Vec<f32>,
+    rune_state_out: Vec<f32>,
     buf_pool_argmax: Vec<u8>,
     d_local: Vec<f32>,
     d_global: Vec<f32>,
     d_proj: Vec<f32>,
     d_field: Vec<f32>,
     d_opp: Vec<f32>,
+    d_rune_state: Vec<f32>,
+    d_rune_state_pre: Vec<f32>,
 }
 
 struct EncOffsets {
@@ -1026,6 +1031,7 @@ struct EncOffsets {
     buf_pos_emb: usize,
     buf_res_emb: usize,
     buf_pool_res_emb: usize,
+    rune_state_enc: usize,
     end: usize,
 }
 
@@ -1052,6 +1058,8 @@ impl EncOffsets {
         c += enc.buf_res_emb.len();
         let buf_pool_res_emb = c;
         c += enc.buf_pool_res_emb.len();
+        let rune_state_enc = c;
+        c += enc.rune_state_enc.w.len() + enc.rune_state_enc.b.len();
         Self {
             local_conv,
             global_conv,
@@ -1063,6 +1071,7 @@ impl EncOffsets {
             buf_pos_emb,
             buf_res_emb,
             buf_pool_res_emb,
+            rune_state_enc,
             end: c,
         }
     }
@@ -1082,6 +1091,7 @@ pub struct StructuredEncoder {
     pub buf_pos_emb: Vec<f32>,    // 16 * 16 = 256 (positional enrichment across slots 0..16)
     pub buf_res_emb: Vec<f32>,      // 4 * 8 = 32 (1x..4x consecutive resonance tier emb for tail)
     pub buf_pool_res_emb: Vec<f32>, // 4 * 16 = 64 (1x..4x consecutive resonance tier emb for 16-slot pool)
+    pub rune_state_enc: LinearLayer, // 88 -> 32 (rotational CD + Arena-Draft ban state)
 }
 
 impl StructuredEncoder {
@@ -1097,6 +1107,7 @@ impl StructuredEncoder {
             buf_pos_emb: init_buf_vec(RUNE_BUF_SLOTS * BUF_POOL_DIM, rng),
             buf_res_emb: vec![0.0_f32; BUF_RES_TIERS * BUF_TOKEN_DIM],
             buf_pool_res_emb: vec![0.0_f32; BUF_RES_TIERS * BUF_POOL_DIM],
+            rune_state_enc: LinearLayer::new(RUNE_STATE_DIM, RUNE_STATE_ENC_DIM, 1.0, rng),
         }
     }
 
@@ -1109,6 +1120,7 @@ impl StructuredEncoder {
         pools: &[f32],
         scalars: &[f32],
         rune_bufs: &[[u8; RUNE_BUF_SLOTS]],
+        rune_states: &[f32],
         privs_opt: Option<&[[f32; PRIV_CRITIC_DIM]]>,
         m: usize,
         ws: &mut EncWorkspace,
@@ -1126,6 +1138,8 @@ impl StructuredEncoder {
         ensure_len_f32(&mut ws.proj_out, m * P_DIM);
         ensure_len_f32(&mut ws.field_out, m * F_DIM);
         ensure_len_f32(&mut ws.opp_out, m * O_DIM);
+        ensure_len_f32(&mut ws.rune_state_pre, m * RUNE_STATE_ENC_DIM);
+        ensure_len_f32(&mut ws.rune_state_out, m * RUNE_STATE_ENC_DIM);
         let bpa_len = m * BUF_POOL_DIM;
         if ws.buf_pool_argmax.len() < bpa_len {
             ws.buf_pool_argmax.resize(bpa_len, u8::MAX);
@@ -1189,6 +1203,29 @@ impl StructuredEncoder {
             &self.opp_enc,
             &mut ws.opp_out,
         );
+        gemm_fwd_bias(
+            rune_states,
+            m,
+            RUNE_STATE_DIM,
+            &self.rune_state_enc.w,
+            &self.rune_state_enc.b,
+            RUNE_STATE_ENC_DIM,
+            &mut ws.rune_state_pre,
+        );
+        {
+            let rn = m * RUNE_STATE_ENC_DIM;
+            let simd = rn & !7;
+            let mut i = 0;
+            while i < simd {
+                let vx = f32x8::new(ws.rune_state_pre[i..i + 8].try_into().unwrap());
+                ws.rune_state_out[i..i + 8].copy_from_slice(&(vx * sigmoid_x8(vx)).to_array());
+                i += 8;
+            }
+            while i < rn {
+                ws.rune_state_out[i] = silu(ws.rune_state_pre[i]);
+                i += 1;
+            }
+        }
 
         let stride = if privs_opt.is_some() {
             CRITIC_FUSED_IN_DIM
@@ -1225,6 +1262,9 @@ impl StructuredEncoder {
                 &mut dst[off..off + BUF_EMBED_DIM],
             );
             off += BUF_EMBED_DIM;
+            dst[off..off + RUNE_STATE_ENC_DIM]
+                .copy_from_slice(&ws.rune_state_out[s * RUNE_STATE_ENC_DIM..(s + 1) * RUNE_STATE_ENC_DIM]);
+            off += RUNE_STATE_ENC_DIM;
             debug_assert_eq!(off, FUSED_IN_DIM);
             if let Some(privs) = privs_opt {
                 dst[FUSED_IN_DIM..CRITIC_FUSED_IN_DIM].copy_from_slice(&privs[s]);
@@ -1237,6 +1277,7 @@ impl StructuredEncoder {
         d_fused: &[f32],
         stride: usize,
         rune_bufs: &[[u8; RUNE_BUF_SLOTS]],
+        rune_states: &[f32],
         m: usize,
         ws: &mut EncWorkspace,
         offs: &EncOffsets,
@@ -1253,12 +1294,14 @@ impl StructuredEncoder {
         ensure_len_f32(&mut ws.d_proj, m * P_DIM);
         ensure_len_f32(&mut ws.d_field, m * F_DIM);
         ensure_len_f32(&mut ws.d_opp, m * O_DIM);
+        ensure_len_f32(&mut ws.d_rune_state, m * RUNE_STATE_ENC_DIM);
+        ensure_len_f32(&mut ws.d_rune_state_pre, m * RUNE_STATE_ENC_DIM);
 
         let buf_emb_len = self.buf_emb.len();
         let buf_pool_len = self.buf_pool_emb.len();
         let buf_pos_len = self.buf_pos_emb.len();
         let buf_res_len = self.buf_res_emb.len();
-        let (buf_grad_slice, rest1) = grads[offs.buf_emb..offs.end].split_at_mut(buf_emb_len);
+        let (buf_grad_slice, rest1) = grads[offs.buf_emb..offs.rune_state_enc].split_at_mut(buf_emb_len);
         let (buf_pool_grad, rest2) = rest1.split_at_mut(buf_pool_len);
         let (buf_pos_grad, rest3) = rest2.split_at_mut(buf_pos_len);
         let (buf_res_grad, buf_pool_res_grad) = rest3.split_at_mut(buf_res_len);
@@ -1285,6 +1328,29 @@ impl StructuredEncoder {
                 buf_pos_grad,
                 buf_res_grad,
                 buf_pool_res_grad,
+            );
+            off += BUF_EMBED_DIM;
+            ws.d_rune_state[s * RUNE_STATE_ENC_DIM..(s + 1) * RUNE_STATE_ENC_DIM]
+                .copy_from_slice(&src[off..off + RUNE_STATE_ENC_DIM]);
+        }
+        mul_silu_grad_slice(
+            &ws.d_rune_state[..m * RUNE_STATE_ENC_DIM],
+            &ws.rune_state_pre[..m * RUNE_STATE_ENC_DIM],
+            &mut ws.d_rune_state_pre[..m * RUNE_STATE_ENC_DIM],
+        );
+        {
+            let wl = self.rune_state_enc.w.len();
+            let (gw, gb) = grads[offs.rune_state_enc..offs.end].split_at_mut(wl);
+            gemm_bwd_accum(
+                rune_states,
+                &ws.d_rune_state_pre,
+                m,
+                RUNE_STATE_DIM,
+                &self.rune_state_enc.w,
+                RUNE_STATE_ENC_DIM,
+                None,
+                gw,
+                gb,
             );
         }
 
@@ -1660,6 +1726,7 @@ impl CriticWorkspace {
         pools: &[f32],
         scalars: &[f32],
         rune_bufs: &[[u8; RUNE_BUF_SLOTS]],
+        rune_states: &[f32],
         privs: &[[f32; PRIV_CRITIC_DIM]],
         h_prevs: &[f32], // [m * CRITIC_DIM_V2]
         seq_cont: Option<&[bool]>,
@@ -1679,6 +1746,7 @@ impl CriticWorkspace {
             pools,
             scalars,
             rune_bufs,
+            rune_states,
             Some(privs),
             m,
             &mut self.enc_ws,
@@ -1729,6 +1797,7 @@ impl CriticWorkspace {
         &mut self,
         critic: &CriticNet,
         rune_bufs: &[[u8; RUNE_BUF_SLOTS]],
+        rune_states: &[f32],
         bptt_reset: Option<&[bool]>,
         m: usize,
         offs: &CriticOffsets,
@@ -1822,6 +1891,7 @@ impl CriticWorkspace {
             &self.d_fused,
             CRITIC_FUSED_IN_DIM,
             rune_bufs,
+            rune_states,
             m,
             &mut self.enc_ws,
             &offs.enc,
@@ -1877,6 +1947,8 @@ impl CriticNet {
                 (&mut self.enc.buf_pos_emb, true),
                 (&mut self.enc.buf_res_emb, true),
                 (&mut self.enc.buf_pool_res_emb, true),
+                (&mut self.enc.rune_state_enc.w, true),
+                (&mut self.enc.rune_state_enc.b, false),
                 (&mut self.fc_fused.w, true),
                 (&mut self.fc_fused.b, false),
                 (&mut self.gru.w_z.w, true),
@@ -2174,6 +2246,7 @@ struct RolloutBatchScratch {
     pools: Vec<f32>,
     scalars: Vec<f32>,
     rune_bufs: Vec<[u8; RUNE_BUF_SLOTS]>,
+    rune_states: Vec<f32>,
     h_act: Vec<f32>,
     h_crit: Vec<f32>,
     actor_ws: ActorWorkspace,
@@ -2189,6 +2262,7 @@ struct PpoScratch {
     pools: Vec<f32>,
     scalars: Vec<f32>,
     rune_bufs: Vec<[u8; RUNE_BUF_SLOTS]>,
+    rune_states: Vec<f32>,
     privs: Vec<[f32; PRIV_CRITIC_DIM]>,
     h_prev: Vec<f32>,
     h_prev_c: Vec<f32>,
@@ -2215,6 +2289,7 @@ impl ActorWorkspace {
         pools: &[f32],
         scalars: &[f32],
         rune_bufs: &[[u8; RUNE_BUF_SLOTS]],
+        rune_states: &[f32],
         h_prevs_packed: &[f32], // [m * GRU_DIM_V2] -> slice [h1(160), h2(160)] per sample
         seq_cont: Option<&[bool]>,
         m: usize,
@@ -2255,6 +2330,7 @@ impl ActorWorkspace {
             pools,
             scalars,
             rune_bufs,
+            rune_states,
             None,
             m,
             &mut self.enc_ws,
@@ -2494,6 +2570,7 @@ impl ActorWorkspace {
         &mut self,
         actor: &SpatialGRUActorCritic,
         rune_bufs: &[[u8; RUNE_BUF_SLOTS]],
+        rune_states: &[f32],
         aim_rune_acts: impl Fn(usize) -> u8,
         aim_active_fn: impl Fn(usize) -> bool,
         bptt_reset: Option<&[bool]>,
@@ -2771,6 +2848,7 @@ impl ActorWorkspace {
             &self.d_fused,
             FUSED_IN_DIM,
             rune_bufs,
+            rune_states,
             m,
             &mut self.enc_ws,
             &offs.enc,
@@ -2811,6 +2889,7 @@ pub struct BcSampleV2 {
     pub spatial_pool: [f32; SPATIAL_POOL_DIM],
     pub scalar: [f32; SCALAR_OBS_DIM],
     pub rune_buf_ids: [u8; RUNE_BUF_SLOTS],
+    pub rune_state: [f32; RUNE_STATE_DIM],
     pub priv_critic: [f32; PRIV_CRITIC_DIM],
     pub h_prev: [f32; GRU_DIM_V2],
     pub mask: LiveActionMask,
@@ -2844,6 +2923,7 @@ pub struct TransitionV2 {
     pub spatial_pool: [f32; SPATIAL_POOL_DIM],
     pub scalar: [f32; SCALAR_OBS_DIM],
     pub rune_buf_ids: [u8; RUNE_BUF_SLOTS],
+    pub rune_state: [f32; RUNE_STATE_DIM],
     pub priv_critic: [f32; PRIV_CRITIC_DIM],
     pub h_prev: [f32; GRU_DIM_V2],
     pub h_prev_critic: [f32; CRITIC_DIM_V2],
@@ -3098,6 +3178,7 @@ impl SpatialGRUActorCritic {
         spatial_pool: &[f32; SPATIAL_POOL_DIM],
         scalar: &[f32; SCALAR_OBS_DIM],
         rune_buf_ids: &[u8; RUNE_BUF_SLOTS],
+        rune_state: &[f32; RUNE_STATE_DIM],
         h_prev: &[f32; GRU_DIM_V2],
     ) -> ForwardOutV2 {
         INFER_SCRATCH.with(|cell| {
@@ -3108,6 +3189,7 @@ impl SpatialGRUActorCritic {
                 spatial_pool,
                 scalar,
                 std::slice::from_ref(rune_buf_ids),
+                rune_state,
                 h_prev,
                 None,
                 1,
@@ -3153,9 +3235,10 @@ impl SpatialGRUActorCritic {
         spatial_pool: &[f32; SPATIAL_POOL_DIM],
         scalar: &[f32; SCALAR_OBS_DIM],
         rune_buf_ids: &[u8; RUNE_BUF_SLOTS],
+        rune_state: &[f32; RUNE_STATE_DIM],
         h_prev: &[f32; GRU_DIM_V2],
     ) -> ForwardOutV2 {
-        let mut out = self.forward_actor_from_pooled(spatial_pool, scalar, rune_buf_ids, h_prev);
+        let mut out = self.forward_actor_from_pooled(spatial_pool, scalar, rune_buf_ids, rune_state, h_prev);
         let privs = [[0.0_f32; PRIV_CRITIC_DIM]];
         let h_c = [0.0_f32; CRITIC_DIM_V2];
         out.value = INFER_SCRATCH.with(|cell| {
@@ -3165,6 +3248,7 @@ impl SpatialGRUActorCritic {
                 spatial_pool,
                 scalar,
                 std::slice::from_ref(rune_buf_ids),
+                rune_state,
                 &privs,
                 &h_c,
                 None,
@@ -3179,13 +3263,13 @@ impl SpatialGRUActorCritic {
     pub fn forward(&self, obs: &SpatialObservation, h_prev: &[f32; GRU_DIM_V2]) -> ForwardOutV2 {
         let mut pooled = [0.0; SPATIAL_POOL_DIM];
         pool_spatial_features(obs, &mut pooled);
-        self.forward_from_pooled(&pooled, &obs.scalar, &obs.rune_buf_ids, h_prev)
+        self.forward_from_pooled(&pooled, &obs.scalar, &obs.rune_buf_ids, &obs.rune_state, h_prev)
     }
 
     pub fn forward_actor(&self, obs: &SpatialObservation, h_prev: &[f32; GRU_DIM_V2]) -> ForwardOutV2 {
         let mut pooled = [0.0; SPATIAL_POOL_DIM];
         pool_spatial_features(obs, &mut pooled);
-        self.forward_actor_from_pooled(&pooled, &obs.scalar, &obs.rune_buf_ids, h_prev)
+        self.forward_actor_from_pooled(&pooled, &obs.scalar, &obs.rune_buf_ids, &obs.rune_state, h_prev)
     }
 
     pub fn critic_value_priv(
@@ -3204,6 +3288,7 @@ impl SpatialGRUActorCritic {
                 &pooled,
                 &obs.scalar,
                 std::slice::from_ref(&obs.rune_buf_ids),
+                &obs.rune_state,
                 &privs,
                 h_prev,
                 None,
@@ -3299,7 +3384,7 @@ impl SpatialGRUActorCritic {
     ) -> (SingleHandAction, f32, f32, [f32; GRU_DIM_V2], [f32; SPATIAL_POOL_DIM]) {
         let mut pooled = [0.0; SPATIAL_POOL_DIM];
         pool_spatial_features(obs, &mut pooled);
-        let out = self.forward_actor_from_pooled(&pooled, &obs.scalar, &obs.rune_buf_ids, h_prev);
+        let out = self.forward_actor_from_pooled(&pooled, &obs.scalar, &obs.rune_buf_ids, &obs.rune_state, h_prev);
         let p_move = softmax3(out.logits_move, &[true, true, true]);
         let p_jump = softmax2(out.logits_jump);
         let p_rune = softmax_masked_47(&out.logits_rune, &mask.rune);
@@ -3347,6 +3432,7 @@ impl SpatialGRUActorCritic {
                 pools,
                 scalars,
                 rune_bufs,
+                rune_states,
                 h_act,
                 h_crit,
                 actor_ws,
@@ -3359,6 +3445,7 @@ impl SpatialGRUActorCritic {
             if rune_bufs.len() < m {
                 rune_bufs.resize(m, [0; RUNE_BUF_SLOTS]);
             }
+            ensure_len_f32(rune_states, m * RUNE_STATE_DIM);
             ensure_len_f32(h_act, m * GRU_DIM_V2);
             ensure_len_f32(h_crit, m * CRITIC_DIM_V2);
 
@@ -3371,17 +3458,19 @@ impl SpatialGRUActorCritic {
                 scalars[s * SCALAR_OBS_DIM..(s + 1) * SCALAR_OBS_DIM]
                     .copy_from_slice(&obs[s].scalar);
                 rune_bufs[s] = obs[s].rune_buf_ids;
+                rune_states[s * RUNE_STATE_DIM..(s + 1) * RUNE_STATE_DIM].copy_from_slice(&obs[s].rune_state);
                 h_act[s * GRU_DIM_V2..(s + 1) * GRU_DIM_V2].copy_from_slice(&h_actor_prevs[s]);
                 h_crit[s * CRITIC_DIM_V2..(s + 1) * CRITIC_DIM_V2]
                     .copy_from_slice(&h_critic_prevs[s]);
             }
 
-            actor_ws.forward_trunk(self.as_trunk_ref(), pools, scalars, rune_bufs, h_act, None, m);
+            actor_ws.forward_trunk(self.as_trunk_ref(), pools, scalars, rune_bufs, rune_states, h_act, None, m);
             critic_ws.forward_batch(
                 &self.critic,
                 pools,
                 scalars,
                 rune_bufs,
+                rune_states,
                 priv_critics,
                 h_crit,
                 None,
@@ -3627,6 +3716,7 @@ impl SpatialGRUActorCritic {
         let mut pools = vec![0.0_f32; mb * SPATIAL_POOL_DIM];
         let mut scalars = vec![0.0_f32; mb * SCALAR_OBS_DIM];
         let mut rune_bufs = vec![[0u8; RUNE_BUF_SLOTS]; mb];
+        let mut rune_states = vec![0.0_f32; mb * RUNE_STATE_DIM];
         let mut privs = vec![[0.0_f32; PRIV_CRITIC_DIM]; mb];
         let mut h_prev = vec![0.0_f32; mb * GRU_DIM_V2];
         let h_prev_c = vec![0.0_f32; mb * CRITIC_DIM_V2];
@@ -3656,12 +3746,13 @@ impl SpatialGRUActorCritic {
                     scalars[s * SCALAR_OBS_DIM..(s + 1) * SCALAR_OBS_DIM]
                         .copy_from_slice(&smp.scalar);
                     rune_bufs[s] = smp.rune_buf_ids;
+                    rune_states[s * RUNE_STATE_DIM..(s + 1) * RUNE_STATE_DIM].copy_from_slice(&smp.rune_state);
                     privs[s] = smp.priv_critic;
                     h_prev[s * GRU_DIM_V2..(s + 1) * GRU_DIM_V2].copy_from_slice(&smp.h_prev);
                 }
 
                 // Actor forward + backward
-                a_ws.forward_trunk(self.as_trunk_ref(), &pools, &scalars, &rune_bufs, &h_prev, None, m);
+                a_ws.forward_trunk(self.as_trunk_ref(), &pools, &scalars, &rune_bufs, &rune_states, &h_prev, None, m);
                 a_ws.forward_aim_heads(
                     self.as_trunk_ref(),
                     |s| samples[indices[start + s]].target_action.rune_act,
@@ -3776,6 +3867,7 @@ impl SpatialGRUActorCritic {
                 a_ws.backward_trunk(
                     self,
                     &rune_bufs[..m],
+                    &rune_states,
                     |s| samples[indices[start + s]].target_action.rune_act,
                     |_| true,
                     None,
@@ -3798,6 +3890,7 @@ impl SpatialGRUActorCritic {
                     &pools,
                     &scalars,
                     &rune_bufs,
+                    &rune_states,
                     &privs[..m],
                     &h_prev_c[..m * CRITIC_DIM_V2],
                     None,
@@ -3814,6 +3907,7 @@ impl SpatialGRUActorCritic {
                 c_ws.backward_batch(
                     &self.critic,
                     &rune_bufs[..m],
+                    &rune_states,
                     None,
                     m,
                     &c_offs,
@@ -3861,6 +3955,7 @@ impl SpatialGRUActorCritic {
                 pools,
                 scalars,
                 rune_bufs,
+                rune_states,
                 privs,
                 h_prev,
                 h_prev_c,
@@ -3923,6 +4018,7 @@ impl SpatialGRUActorCritic {
 
             ensure_len_f32(pools, mb * SPATIAL_POOL_DIM);
             ensure_len_f32(scalars, mb * SCALAR_OBS_DIM);
+            ensure_len_f32(rune_states, mb * RUNE_STATE_DIM);
             rune_bufs.resize(mb, [0; RUNE_BUF_SLOTS]);
             privs.resize(mb, [0.0_f32; PRIV_CRITIC_DIM]);
             ensure_len_f32(h_prev, mb * GRU_DIM_V2);
@@ -3958,6 +4054,8 @@ impl SpatialGRUActorCritic {
                             scalars[s * SCALAR_OBS_DIM..(s + 1) * SCALAR_OBS_DIM]
                                 .copy_from_slice(&tr.scalar);
                             rune_bufs[s] = tr.rune_buf_ids;
+                        rune_states[s * RUNE_STATE_DIM..(s + 1) * RUNE_STATE_DIM].copy_from_slice(&tr.rune_state);
+                            rune_states[s * RUNE_STATE_DIM..(s + 1) * RUNE_STATE_DIM].copy_from_slice(&tr.rune_state);
                             h_prev[s * GRU_DIM_V2..(s + 1) * GRU_DIM_V2].copy_from_slice(&tr.h_prev);
                             seq_cont[s] = if s > 0 {
                                 let p = &batch[start + s - 1];
@@ -3967,7 +4065,7 @@ impl SpatialGRUActorCritic {
                             };
                         }
                         let tr_ref = anchor.as_trunk_ref();
-                        a_ws.forward_trunk(tr_ref, pools, scalars, rune_bufs, h_prev, Some(&seq_cont[..m]), m);
+                        a_ws.forward_trunk(tr_ref, pools, scalars, rune_bufs, rune_states, h_prev, Some(&seq_cont[..m]), m);
                         a_ws.forward_aim_heads(tr_ref, |s| batch[start + s].action.rune_act, m);
                         for s in 0..m {
                             let idx = start + s;
@@ -4044,6 +4142,7 @@ impl SpatialGRUActorCritic {
                         pools,
                         scalars,
                         rune_bufs,
+                        rune_states,
                         h_prev,
                         Some(&seq_cont[..m]),
                         m,
@@ -4295,6 +4394,7 @@ impl SpatialGRUActorCritic {
                     a_ws.backward_trunk(
                         self,
                         &rune_bufs[..m],
+                        rune_states,
                         |s| batch[start + s].action.rune_act,
                         |s| batch[start + s].aim_active,
                         Some(&bptt_reset[..m]),
@@ -4316,6 +4416,7 @@ impl SpatialGRUActorCritic {
                         pools,
                         scalars,
                         rune_bufs,
+                        rune_states,
                         &privs[..m],
                         h_prev_c,
                         Some(&seq_cont[..m]),
@@ -4336,6 +4437,7 @@ impl SpatialGRUActorCritic {
                     c_ws.backward_batch(
                         &self.critic,
                         &rune_bufs[..m],
+                        rune_states,
                         Some(&bptt_reset[..m]),
                         m,
                         &c_offs,
@@ -4404,6 +4506,8 @@ impl SpatialGRUActorCritic {
                 (&mut self.enc.buf_pos_emb, true),
                 (&mut self.enc.buf_res_emb, true),
                 (&mut self.enc.buf_pool_res_emb, true),
+                (&mut self.enc.rune_state_enc.w, true),
+                (&mut self.enc.rune_state_enc.b, false),
                 (&mut self.fc_fused.w, true),
                 (&mut self.fc_fused.b, false),
                 (&mut self.swi_gate.w, true),
@@ -5083,11 +5187,13 @@ pub fn debug_golden_forward_probe(
     f32,
 ) {
     let mut a_ws = ActorWorkspace::default();
+    let zero_rs = [0.0_f32; RUNE_STATE_DIM];
     a_ws.forward_trunk(
         pol.as_trunk_ref(),
         pool,
         scalar,
         std::slice::from_ref(rune_buf_ids),
+        &zero_rs,
         h_actor,
         None,
         1,
@@ -5122,6 +5228,7 @@ pub fn debug_golden_forward_probe(
         pool,
         scalar,
         std::slice::from_ref(rune_buf_ids),
+        &zero_rs,
         std::slice::from_ref(priv_critic),
         h_critic,
         None,
@@ -5157,6 +5264,7 @@ pub fn debug_verify_finite_diff_gradients() -> Result<(), String> {
     let mut pools = vec![0.0_f32; m * SPATIAL_POOL_DIM];
     let mut scalars = vec![0.0_f32; m * SCALAR_OBS_DIM];
     let mut rune_bufs = vec![[0u8; RUNE_BUF_SLOTS]; m];
+    let mut rune_states = vec![0.0_f32; m * RUNE_STATE_DIM];
     let mut privs = vec![[0.0_f32; PRIV_CRITIC_DIM]; m];
     for s in 0..m {
         for i in 0..SPATIAL_POOL_DIM {
@@ -5164,6 +5272,9 @@ pub fn debug_verify_finite_diff_gradients() -> Result<(), String> {
         }
         for i in 0..CORE_SCALAR_DIM {
             scalars[s * SCALAR_OBS_DIM + i] = ((i % 9) as f32 - 4.0) * 0.1;
+        }
+        for r in 0..RUNE_STATE_DIM {
+            rune_states[s * RUNE_STATE_DIM + r] = if (r + s) % 5 == 0 { -1.0 } else if (r + s) % 3 == 0 { 0.65 } else { 0.0 };
         }
         // Populate 2 projectiles, 1 field entity, 2 opponents (validating DeepSets masking + seq)
         scalars[s * SCALAR_OBS_DIM + PROJ_BASE + 5] = 1.0;
@@ -5208,7 +5319,7 @@ pub fn debug_verify_finite_diff_gradients() -> Result<(), String> {
                        ga: &mut [f32],
                        gc: &mut [f32]|
      -> (f64, f64) {
-        aw.forward_trunk(pol.as_trunk_ref(), &pools, &scalars, &rune_bufs, &h_prev_a, Some(&seq_cont), m);
+        aw.forward_trunk(pol.as_trunk_ref(), &pools, &scalars, &rune_bufs, &rune_states, &h_prev_a, Some(&seq_cont), m);
         aw.forward_aim_heads(pol.as_trunk_ref(), |s| tgt_runes[s], m);
         aw.l_aux.resize(m * AUX_DIM, 0.0);
         gemm_fwd_bias(&aw.feat, m, ACTOR_GRU_DIM, &pol.head_aux.w, &pol.head_aux.b, AUX_DIM, &mut aw.l_aux);
@@ -5264,10 +5375,10 @@ pub fn debug_verify_finite_diff_gradients() -> Result<(), String> {
         }
         if compute_grad {
             ga.fill(0.0);
-            aw.backward_trunk(pol, &rune_bufs, |s| tgt_runes[s], |_| true, Some(&bptt_reset), true, m, &a_offs, ga);
+            aw.backward_trunk(pol, &rune_bufs, &rune_states, |s| tgt_runes[s], |_| true, Some(&bptt_reset), true, m, &a_offs, ga);
         }
 
-        cw.forward_batch(&pol.critic, &pools, &scalars, &rune_bufs, &privs, &h_prev_c, Some(&seq_cont), m);
+        cw.forward_batch(&pol.critic, &pools, &scalars, &rune_bufs, &rune_states, &privs, &h_prev_c, Some(&seq_cont), m);
         cw.d_val.resize(m * N_VALUE_BINS, 0.0);
         let mut c_loss = 0.0_f64;
         for s in 0..m {
@@ -5280,7 +5391,7 @@ pub fn debug_verify_finite_diff_gradients() -> Result<(), String> {
         }
         if compute_grad {
             gc.fill(0.0);
-            cw.backward_batch(&pol.critic, &rune_bufs, Some(&bptt_reset), m, &c_offs, gc);
+            cw.backward_batch(&pol.critic, &rune_bufs, &rune_states, Some(&bptt_reset), m, &c_offs, gc);
         }
         (a_loss, c_loss)
     };
@@ -5323,6 +5434,7 @@ pub fn debug_verify_finite_diff_gradients() -> Result<(), String> {
     fd_field!("enc.buf_pos_emb[6*16+2]", ga[a_offs.enc.buf_pos_emb + 6 * BUF_POOL_DIM + 2], net.enc.buf_pos_emb[6 * BUF_POOL_DIM + 2], false);
     fd_field!("enc.buf_res_emb[1*8+3]", ga[a_offs.enc.buf_res_emb + 1 * BUF_TOKEN_DIM + 3], net.enc.buf_res_emb[1 * BUF_TOKEN_DIM + 3], false);
     fd_field!("enc.buf_pool_res_emb[1*16+2]", ga[a_offs.enc.buf_pool_res_emb + 1 * BUF_POOL_DIM + 2], net.enc.buf_pool_res_emb[1 * BUF_POOL_DIM + 2], false);
+    fd_field!("enc.rune_state_enc.w[17]", ga[a_offs.enc.rune_state_enc + 17], net.enc.rune_state_enc.w[17], false);
     fd_field!("fc_fused.w[25]", ga[a_offs.fc_fused + 25], net.fc_fused.w[25], false);
     fd_field!("swi_gate.w[11]", ga[a_offs.swi_gate + 11], net.swi_gate.w[11], false);
     fd_field!("swi_up.w[11]", ga[a_offs.swi_up + 11], net.swi_up.w[11], false);
@@ -5338,6 +5450,7 @@ pub fn debug_verify_finite_diff_gradients() -> Result<(), String> {
 
     fd_field!("critic.local_conv.w[7]", gc[c_offs.enc.local_conv + 7], net.critic.enc.local_conv.w[7], true);
     fd_field!("critic.proj_enc.w[13]", gc[c_offs.enc.proj_enc + 13], net.critic.enc.proj_enc.w[13], true);
+    fd_field!("critic.rune_state_enc.w[17]", gc[c_offs.enc.rune_state_enc + 17], net.critic.enc.rune_state_enc.w[17], true);
     fd_field!("critic.fc_fused.w[20]", gc[c_offs.fc_fused + 20], net.critic.fc_fused.w[20], true);
     fd_field!("critic.gru.w_z.w[9]", gc[c_offs.gru_wz + 9], net.critic.gru.w_z.w[9], true);
     fd_field!("critic.gru.w_n.w[9]", gc[c_offs.gru_wn + 9], net.critic.gru.w_n.w[9], true);
@@ -6030,6 +6143,12 @@ impl From<V48StructuredEncoder> for StructuredEncoder {
             buf_pos_emb: v.buf_pos_emb,
             buf_res_emb: vec![0.0_f32; BUF_RES_TIERS * BUF_TOKEN_DIM],
             buf_pool_res_emb: vec![0.0_f32; BUF_RES_TIERS * BUF_POOL_DIM],
+            rune_state_enc: LinearLayer {
+                in_dim: RUNE_STATE_DIM,
+                out_dim: RUNE_STATE_ENC_DIM,
+                w: vec![0.0_f32; RUNE_STATE_DIM * RUNE_STATE_ENC_DIM],
+                b: vec![0.0_f32; RUNE_STATE_ENC_DIM],
+            },
         }
     }
 }

@@ -5,7 +5,7 @@ use crate::rl::spatial::{
     decode_discrete_polar_aim, encode_discrete_polar_aim_target, pool_spatial_features,
     LiveActionMask, SpatialObservation, FIELD_ENT_BASE, FIELD_ENT_STRIDE, GLOBAL_CH, LOCAL_CH,
     MAX_OBS_FIELD_ENT, MAX_OBS_PROJ, N_DIST_BINS, N_EGO_ANG_BINS, N_REL_ANG_BINS, OPP_BASE,
-    OPP_STRIDE, PROJ_BASE, PROJ_STRIDE, RUNE_BUF_SLOTS, RUNE_VOCAB_SIZE, SCALAR_OBS_DIM,
+    OPP_STRIDE, PROJ_BASE, PROJ_STRIDE, RUNE_BUF_SLOTS, RUNE_STATE_DIM, RUNE_VOCAB_SIZE, SCALAR_OBS_DIM,
     SPATIAL_POOL_DIM,
 };
 use crate::runes::RUNE_ACTION_COUNT;
@@ -18,8 +18,8 @@ use std::cell::RefCell;
 use std::path::Path;
 use wide::{f32x8, CmpEq};
 
-pub const CHECKPOINT_VERSION_V2: u32 = 49; // v4.0.0: 88 runes (Briar, SoulLink, NullField, Catalyst), 92 actions (POP=91), interactive 7 biomes & deep reactions
-pub const AUX_DIM: usize = 5; // [Δopp_x, Δopp_y, next_opp_vx, next_opp_vy, net_step_dmg_signal]
+pub const CHECKPOINT_VERSION_V2: u32 = 50; // v4.0.0: 88 runes (Briar, SoulLink, NullField, Catalyst), 92 actions (POP=91), interactive 7 biomes & deep reactions
+pub const AUX_DIM: usize = 9; // Exp 7: [Δopp_x, Δopp_y, next_opp_vx, next_opp_vy, net_step_dmg, next_self_vx, next_self_vy, next_abyss_danger, Δself_hp]
 pub const LOCAL_POOL_H: usize = 6;
 pub const LOCAL_POOL_W: usize = 8;
 pub const LOCAL_POOL_POS: usize = LOCAL_POOL_H * LOCAL_POOL_W; // 48
@@ -42,9 +42,15 @@ pub const BUF_TOKEN_DIM: usize = 8;
 pub const BUF_TAIL_SLOTS: usize = 4;
 pub const BUF_TAIL_DIM: usize = BUF_TAIL_SLOTS * BUF_TOKEN_DIM; // 32
 pub const BUF_POOL_DIM: usize = 16;
+pub const BUF_CONV_KERNEL: usize = 3; // Exp 6: 1D causal depthwise conv over active buffer slots
 pub const BUF_EMBED_DIM: usize = BUF_TAIL_DIM + 2 * BUF_POOL_DIM; // 64 (32 tail + 16 MaxPool + 16 MeanPool)
+pub const RUNE_STATE_ENC_DIM: usize = 32; // Exp 1: 88-rune rotational CD + Draft ban projection
+pub const ATTN_HEADS: usize = 4;
+pub const ATTN_HEAD_DIM: usize = 8;
+pub const ATTN_DIM: usize = ATTN_HEADS * ATTN_HEAD_DIM; // 32 (4-head relational cross-entity attention over 21 entities)
+pub const MAX_ATTN_ENT: usize = MAX_OBS_PROJ + MAX_OBS_FIELD_ENT + 3; // 21
 pub const FUSED_IN_DIM: usize =
-    CORE_SCALAR_DIM + TARGET0_RAW_DIM + SPATIAL_CONV_DIM + ENTITY_POOL_DIM + BUF_EMBED_DIM; // 388
+    CORE_SCALAR_DIM + TARGET0_RAW_DIM + SPATIAL_CONV_DIM + ENTITY_POOL_DIM + BUF_EMBED_DIM + RUNE_STATE_ENC_DIM + ATTN_DIM; // 468
 pub const CRITIC_FUSED_IN_DIM: usize = FUSED_IN_DIM + PRIV_CRITIC_DIM; // 406
 
 pub const MLP_DIM_V2: usize = 128;
@@ -53,6 +59,7 @@ pub const ACTOR_GRU_DIM: usize = 128;
 pub const ACTOR_GRU_LAYERS: usize = 2;
 pub const GRU_DIM_V2: usize = ACTOR_GRU_DIM * ACTOR_GRU_LAYERS; // 256 packed [h1(128), h2(128)]
 pub const CRITIC_DIM_V2: usize = 128;
+pub const CRITIC_RES_DIM: usize = 192; // Exp 8: SimBa Pre-RMSNorm Residual FFN hidden width
 pub const AIM_HIDDEN_DIM: usize = 64;
 pub const TBPTT_HORIZON: usize = 32;
 
@@ -508,6 +515,8 @@ fn encode_buf_tokens(
     buf_pos_emb: &[f32],
     buf_res_emb: &[f32],
     buf_pool_res_emb: &[f32],
+    buf_conv_w: &[f32],
+    buf_conv_b: &[f32],
     ids: &[u8; RUNE_BUF_SLOTS],
     argmax_out: &mut [u8],
     out: &mut [f32],
@@ -549,22 +558,42 @@ fn encode_buf_tokens(
         return;
     }
 
-    max_dst.fill(f32::NEG_INFINITY);
-    mean_dst.fill(0.0);
-    argmax_out[..BUF_POOL_DIM].fill(u8::MAX);
-    for &slot_u8 in &active[..n_act] {
-        let slot = slot_u8 as usize;
+    let mut e_seq = [0.0_f32; RUNE_BUF_SLOTS * BUF_POOL_DIM];
+    for t in 0..n_act {
+        let slot = active[t] as usize;
         let tok = (ids[slot] as usize).min(RUNE_VOCAB_SIZE - 1);
         let tier = (tiers[slot] as usize).min(BUF_RES_TIERS - 1);
         let te = &buf_pool_emb[tok * BUF_POOL_DIM..(tok + 1) * BUF_POOL_DIM];
         let pe = &buf_pos_emb[slot * BUF_POOL_DIM..(slot + 1) * BUF_POOL_DIM];
         let re = &buf_pool_res_emb[tier * BUF_POOL_DIM..(tier + 1) * BUF_POOL_DIM];
+        let dst = &mut e_seq[t * BUF_POOL_DIM..(t + 1) * BUF_POOL_DIM];
         for c in 0..BUF_POOL_DIM {
-            let v = te[c] + pe[c] + re[c];
-            mean_dst[c] += v;
-            if v > max_dst[c] {
-                max_dst[c] = v;
-                argmax_out[c] = slot_u8;
+            dst[c] = te[c] + pe[c] + re[c];
+        }
+    }
+
+    let w0 = &buf_conv_w[0..BUF_POOL_DIM];
+    let w1 = &buf_conv_w[BUF_POOL_DIM..2 * BUF_POOL_DIM];
+    let w2 = &buf_conv_w[2 * BUF_POOL_DIM..3 * BUF_POOL_DIM];
+
+    max_dst.fill(f32::NEG_INFINITY);
+    mean_dst.fill(0.0);
+    argmax_out[..BUF_POOL_DIM].fill(u8::MAX);
+    for t in 0..n_act {
+        let e_cur = &e_seq[t * BUF_POOL_DIM..(t + 1) * BUF_POOL_DIM];
+        for c in 0..BUF_POOL_DIM {
+            let mut z = buf_conv_b[c] + w2[c] * e_cur[c];
+            if t >= 1 {
+                z += w1[c] * e_seq[(t - 1) * BUF_POOL_DIM + c];
+            }
+            if t >= 2 {
+                z += w0[c] * e_seq[(t - 2) * BUF_POOL_DIM + c];
+            }
+            let y = e_cur[c] + silu(z);
+            mean_dst[c] += y;
+            if y > max_dst[c] {
+                max_dst[c] = y;
+                argmax_out[c] = t as u8;
             }
         }
     }
@@ -575,15 +604,23 @@ fn encode_buf_tokens(
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn bwd_buf_tokens(
     d_buf: &[f32],
     ids: &[u8; RUNE_BUF_SLOTS],
     argmax_in: &[u8],
+    buf_pool_emb: &[f32],
+    buf_pos_emb: &[f32],
+    buf_pool_res_emb: &[f32],
+    buf_conv_w: &[f32],
+    buf_conv_b: &[f32],
     grad_emb: &mut [f32],
     grad_pool_emb: &mut [f32],
     grad_pos_emb: &mut [f32],
     grad_res_emb: &mut [f32],
     grad_pool_res_emb: &mut [f32],
+    grad_conv_w: &mut [f32],
+    grad_conv_b: &mut [f32],
 ) {
     let mut active = [0u8; RUNE_BUF_SLOTS];
     let mut n_act = 0usize;
@@ -621,29 +658,70 @@ fn bwd_buf_tokens(
         return;
     }
 
-    let d_max = &d_buf[BUF_TAIL_DIM..BUF_TAIL_DIM + BUF_POOL_DIM];
-    let d_mean = &d_buf[BUF_TAIL_DIM + BUF_POOL_DIM..BUF_EMBED_DIM];
-    for c in 0..BUF_POOL_DIM {
-        let slot_u8 = argmax_in[c];
-        if slot_u8 != u8::MAX {
-            let slot = slot_u8 as usize;
-            let tok = (ids[slot] as usize).min(RUNE_VOCAB_SIZE - 1);
-            let tier = (tiers[slot] as usize).min(BUF_RES_TIERS - 1);
-            grad_pool_emb[tok * BUF_POOL_DIM + c] += d_max[c];
-            grad_pos_emb[slot * BUF_POOL_DIM + c] += d_max[c];
-            grad_pool_res_emb[tier * BUF_POOL_DIM + c] += d_max[c];
+    let mut e_seq = [0.0_f32; RUNE_BUF_SLOTS * BUF_POOL_DIM];
+    for t in 0..n_act {
+        let slot = active[t] as usize;
+        let tok = (ids[slot] as usize).min(RUNE_VOCAB_SIZE - 1);
+        let tier = (tiers[slot] as usize).min(BUF_RES_TIERS - 1);
+        let te = &buf_pool_emb[tok * BUF_POOL_DIM..(tok + 1) * BUF_POOL_DIM];
+        let pe = &buf_pos_emb[slot * BUF_POOL_DIM..(slot + 1) * BUF_POOL_DIM];
+        let re = &buf_pool_res_emb[tier * BUF_POOL_DIM..(tier + 1) * BUF_POOL_DIM];
+        let dst = &mut e_seq[t * BUF_POOL_DIM..(t + 1) * BUF_POOL_DIM];
+        for c in 0..BUF_POOL_DIM {
+            dst[c] = te[c] + pe[c] + re[c];
         }
     }
+
+    let w0 = &buf_conv_w[0..BUF_POOL_DIM];
+    let w1 = &buf_conv_w[BUF_POOL_DIM..2 * BUF_POOL_DIM];
+    let w2 = &buf_conv_w[2 * BUF_POOL_DIM..3 * BUF_POOL_DIM];
+    let d_max = &d_buf[BUF_TAIL_DIM..BUF_TAIL_DIM + BUF_POOL_DIM];
+    let d_mean = &d_buf[BUF_TAIL_DIM + BUF_POOL_DIM..BUF_EMBED_DIM];
     let inv_n = 1.0 / (n_act as f32);
-    for &slot_u8 in &active[..n_act] {
-        let slot = slot_u8 as usize;
+
+    let mut d_e = [0.0_f32; RUNE_BUF_SLOTS * BUF_POOL_DIM];
+    for t in 0..n_act {
+        let e_cur = &e_seq[t * BUF_POOL_DIM..(t + 1) * BUF_POOL_DIM];
+        for c in 0..BUF_POOL_DIM {
+            let mut dy = d_mean[c] * inv_n;
+            if argmax_in[c] as usize == t {
+                dy += d_max[c];
+            }
+            if dy == 0.0 {
+                continue;
+            }
+            let mut z = buf_conv_b[c] + w2[c] * e_cur[c];
+            if t >= 1 {
+                z += w1[c] * e_seq[(t - 1) * BUF_POOL_DIM + c];
+            }
+            if t >= 2 {
+                z += w0[c] * e_seq[(t - 2) * BUF_POOL_DIM + c];
+            }
+            let dz = dy * silu_grad(z);
+            grad_conv_b[c] += dz;
+            grad_conv_w[2 * BUF_POOL_DIM + c] += dz * e_cur[c];
+            d_e[t * BUF_POOL_DIM + c] += dy + dz * w2[c];
+            if t >= 1 {
+                grad_conv_w[BUF_POOL_DIM + c] += dz * e_seq[(t - 1) * BUF_POOL_DIM + c];
+                d_e[(t - 1) * BUF_POOL_DIM + c] += dz * w1[c];
+            }
+            if t >= 2 {
+                grad_conv_w[c] += dz * e_seq[(t - 2) * BUF_POOL_DIM + c];
+                d_e[(t - 2) * BUF_POOL_DIM + c] += dz * w0[c];
+            }
+        }
+    }
+
+    for t in 0..n_act {
+        let slot = active[t] as usize;
         let tok = (ids[slot] as usize).min(RUNE_VOCAB_SIZE - 1);
         let tier = (tiers[slot] as usize).min(BUF_RES_TIERS - 1);
         let gp = &mut grad_pool_emb[tok * BUF_POOL_DIM..(tok + 1) * BUF_POOL_DIM];
         let gpos = &mut grad_pos_emb[slot * BUF_POOL_DIM..(slot + 1) * BUF_POOL_DIM];
         let gres = &mut grad_pool_res_emb[tier * BUF_POOL_DIM..(tier + 1) * BUF_POOL_DIM];
+        let de_t = &d_e[t * BUF_POOL_DIM..(t + 1) * BUF_POOL_DIM];
         for c in 0..BUF_POOL_DIM {
-            let g = d_mean[c] * inv_n;
+            let g = de_t[c];
             gp[c] += g;
             gpos[c] += g;
             gres[c] += g;
@@ -834,6 +912,7 @@ impl ConvWorkspace {
 struct EntityWorkspace {
     ent_in: Vec<f32>,
     ent_pre: Vec<f32>,
+    ent_act: Vec<f32>,
     sample_idx: Vec<u32>,
     counts: Vec<u16>,
     argmax: Vec<u32>,
@@ -882,6 +961,7 @@ impl EntityWorkspace {
         }
 
         ensure_len_f32(&mut self.ent_pre, n_act * out_dim);
+        ensure_len_f32(&mut self.ent_act, n_act * out_dim);
         let arg_len = m * out_dim;
         if self.argmax.len() < arg_len {
             self.argmax.resize(arg_len, 0);
@@ -921,6 +1001,7 @@ impl EntityWorkspace {
                 act[e] = silu(self.ent_pre[eb + e]);
                 e += 1;
             }
+            self.ent_act[eb..eb + out_dim].copy_from_slice(&act[..out_dim]);
             for e in 0..out_dim {
                 let a = act[e];
                 out_pool[sb + e] += a;
@@ -949,6 +1030,7 @@ impl EntityWorkspace {
         m: usize,
         layer: &LinearLayer,
         d_out: &[f32],
+        d_ent_act_extra: Option<&[f32]>,
         grad_w_and_b: &mut [f32],
     ) {
         let n_act = self.n_act;
@@ -958,7 +1040,11 @@ impl EntityWorkspace {
         }
         ensure_len_f32(&mut self.d_ent_act, n_act * out_dim);
         ensure_len_f32(&mut self.d_ent_pre, n_act * out_dim);
-        self.d_ent_act[..n_act * out_dim].fill(0.0);
+        if let Some(extra) = d_ent_act_extra {
+            self.d_ent_act[..n_act * out_dim].copy_from_slice(&extra[..n_act * out_dim]);
+        } else {
+            self.d_ent_act[..n_act * out_dim].fill(0.0);
+        }
 
         for s in 0..m {
             if self.counts[s] > 0 {
@@ -1007,12 +1093,31 @@ struct EncWorkspace {
     proj_out: Vec<f32>,
     field_out: Vec<f32>,
     opp_out: Vec<f32>,
+    rune_state_pre: Vec<f32>,
+    rune_state_out: Vec<f32>,
+    attn_q_in: Vec<f32>,
+    attn_q: Vec<f32>,
+    proj_kv: Vec<f32>,
+    field_kv: Vec<f32>,
+    opp_kv: Vec<f32>,
+    attn_alpha: Vec<f32>,
+    attn_out: Vec<f32>,
+    d_attn_out: Vec<f32>,
+    d_attn_q: Vec<f32>,
+    d_proj_kv: Vec<f32>,
+    d_field_kv: Vec<f32>,
+    d_opp_kv: Vec<f32>,
+    d_proj_act_attn: Vec<f32>,
+    d_field_act_attn: Vec<f32>,
+    d_opp_act_attn: Vec<f32>,
     buf_pool_argmax: Vec<u8>,
     d_local: Vec<f32>,
     d_global: Vec<f32>,
     d_proj: Vec<f32>,
     d_field: Vec<f32>,
     d_opp: Vec<f32>,
+    d_rune_state: Vec<f32>,
+    d_rune_state_pre: Vec<f32>,
 }
 
 struct EncOffsets {
@@ -1026,6 +1131,13 @@ struct EncOffsets {
     buf_pos_emb: usize,
     buf_res_emb: usize,
     buf_pool_res_emb: usize,
+    buf_conv_w: usize,
+    buf_conv_b: usize,
+    rune_state_enc: usize,
+    attn_q: usize,
+    proj_kv: usize,
+    field_kv: usize,
+    opp_kv: usize,
     end: usize,
 }
 
@@ -1052,6 +1164,20 @@ impl EncOffsets {
         c += enc.buf_res_emb.len();
         let buf_pool_res_emb = c;
         c += enc.buf_pool_res_emb.len();
+        let buf_conv_w = c;
+        c += enc.buf_conv_w.len();
+        let buf_conv_b = c;
+        c += enc.buf_conv_b.len();
+        let rune_state_enc = c;
+        c += enc.rune_state_enc.w.len() + enc.rune_state_enc.b.len();
+        let attn_q = c;
+        c += enc.attn_q.w.len() + enc.attn_q.b.len();
+        let proj_kv = c;
+        c += enc.proj_kv.w.len() + enc.proj_kv.b.len();
+        let field_kv = c;
+        c += enc.field_kv.w.len() + enc.field_kv.b.len();
+        let opp_kv = c;
+        c += enc.opp_kv.w.len() + enc.opp_kv.b.len();
         Self {
             local_conv,
             global_conv,
@@ -1063,6 +1189,13 @@ impl EncOffsets {
             buf_pos_emb,
             buf_res_emb,
             buf_pool_res_emb,
+            buf_conv_w,
+            buf_conv_b,
+            rune_state_enc,
+            attn_q,
+            proj_kv,
+            field_kv,
+            opp_kv,
             end: c,
         }
     }
@@ -1082,6 +1215,13 @@ pub struct StructuredEncoder {
     pub buf_pos_emb: Vec<f32>,    // 16 * 16 = 256 (positional enrichment across slots 0..16)
     pub buf_res_emb: Vec<f32>,      // 4 * 8 = 32 (1x..4x consecutive resonance tier emb for tail)
     pub buf_pool_res_emb: Vec<f32>, // 4 * 16 = 64 (1x..4x consecutive resonance tier emb for 16-slot pool)
+    pub buf_conv_w: Vec<f32>,       // 3 * 16 = 48 (Exp 6: 1D causal depthwise conv kernel)
+    pub buf_conv_b: Vec<f32>,       // 16 (Exp 6: 1D causal depthwise conv bias)
+    pub rune_state_enc: LinearLayer, // 88 -> 32 (rotational CD + Arena-Draft ban state)
+    pub attn_q: LinearLayer,         // 76 -> 32 (Self-Query from mage state + abyss sensors)
+    pub proj_kv: LinearLayer,        // 16 -> 64 (K[32] || V[32] for active projectiles)
+    pub field_kv: LinearLayer,       // 12 -> 64 (K[32] || V[32] for active field entities)
+    pub opp_kv: LinearLayer,         // 24 -> 64 (K[32] || V[32] for active opponents)
 }
 
 impl StructuredEncoder {
@@ -1097,6 +1237,13 @@ impl StructuredEncoder {
             buf_pos_emb: init_buf_vec(RUNE_BUF_SLOTS * BUF_POOL_DIM, rng),
             buf_res_emb: vec![0.0_f32; BUF_RES_TIERS * BUF_TOKEN_DIM],
             buf_pool_res_emb: vec![0.0_f32; BUF_RES_TIERS * BUF_POOL_DIM],
+            buf_conv_w: init_buf_vec(BUF_CONV_KERNEL * BUF_POOL_DIM, rng),
+            buf_conv_b: vec![0.0_f32; BUF_POOL_DIM],
+            rune_state_enc: LinearLayer::new(RUNE_STATE_DIM, RUNE_STATE_ENC_DIM, 1.0, rng),
+            attn_q: LinearLayer::new(CORE_SCALAR_DIM, ATTN_DIM, 1.0, rng),
+            proj_kv: LinearLayer::new(PROJ_ENC_DIM, 2 * ATTN_DIM, 1.0, rng),
+            field_kv: LinearLayer::new(FIELD_ENC_DIM, 2 * ATTN_DIM, 1.0, rng),
+            opp_kv: LinearLayer::new(OPP_ENC_DIM, 2 * ATTN_DIM, 1.0, rng),
         }
     }
 
@@ -1109,6 +1256,7 @@ impl StructuredEncoder {
         pools: &[f32],
         scalars: &[f32],
         rune_bufs: &[[u8; RUNE_BUF_SLOTS]],
+        rune_states: &[f32],
         privs_opt: Option<&[[f32; PRIV_CRITIC_DIM]]>,
         m: usize,
         ws: &mut EncWorkspace,
@@ -1126,6 +1274,8 @@ impl StructuredEncoder {
         ensure_len_f32(&mut ws.proj_out, m * P_DIM);
         ensure_len_f32(&mut ws.field_out, m * F_DIM);
         ensure_len_f32(&mut ws.opp_out, m * O_DIM);
+        ensure_len_f32(&mut ws.rune_state_pre, m * RUNE_STATE_ENC_DIM);
+        ensure_len_f32(&mut ws.rune_state_out, m * RUNE_STATE_ENC_DIM);
         let bpa_len = m * BUF_POOL_DIM;
         if ws.buf_pool_argmax.len() < bpa_len {
             ws.buf_pool_argmax.resize(bpa_len, u8::MAX);
@@ -1189,6 +1339,171 @@ impl StructuredEncoder {
             &self.opp_enc,
             &mut ws.opp_out,
         );
+        gemm_fwd_bias(
+            rune_states,
+            m,
+            RUNE_STATE_DIM,
+            &self.rune_state_enc.w,
+            &self.rune_state_enc.b,
+            RUNE_STATE_ENC_DIM,
+            &mut ws.rune_state_pre,
+        );
+        {
+            let rn = m * RUNE_STATE_ENC_DIM;
+            let simd = rn & !7;
+            let mut i = 0;
+            while i < simd {
+                let vx = f32x8::new(ws.rune_state_pre[i..i + 8].try_into().unwrap());
+                ws.rune_state_out[i..i + 8].copy_from_slice(&(vx * sigmoid_x8(vx)).to_array());
+                i += 8;
+            }
+            while i < rn {
+                ws.rune_state_out[i] = silu(ws.rune_state_pre[i]);
+                i += 1;
+            }
+        }
+
+        // 4-Head Relational Cross-Entity Attention over all active entities (proj + field + opp <= 21)
+        ensure_len_f32(&mut ws.attn_q_in, m * CORE_SCALAR_DIM);
+        for s in 0..m {
+            let sc = &scalars[s * SCALAR_OBS_DIM..s * SCALAR_OBS_DIM + CORE_SCALAR_DIM];
+            ws.attn_q_in[s * CORE_SCALAR_DIM..(s + 1) * CORE_SCALAR_DIM].copy_from_slice(sc);
+        }
+        ensure_len_f32(&mut ws.attn_q, m * ATTN_DIM);
+        gemm_fwd_bias(
+            &ws.attn_q_in,
+            m,
+            CORE_SCALAR_DIM,
+            &self.attn_q.w,
+            &self.attn_q.b,
+            ATTN_DIM,
+            &mut ws.attn_q,
+        );
+        let n_p = ws.proj_ws.n_act;
+        let n_f = ws.field_ws.n_act;
+        let n_o = ws.opp_ws.n_act;
+        if n_p > 0 {
+            ensure_len_f32(&mut ws.proj_kv, n_p * 2 * ATTN_DIM);
+            gemm_fwd_bias(
+                &ws.proj_ws.ent_act,
+                n_p,
+                PROJ_ENC_DIM,
+                &self.proj_kv.w,
+                &self.proj_kv.b,
+                2 * ATTN_DIM,
+                &mut ws.proj_kv,
+            );
+        }
+        if n_f > 0 {
+            ensure_len_f32(&mut ws.field_kv, n_f * 2 * ATTN_DIM);
+            gemm_fwd_bias(
+                &ws.field_ws.ent_act,
+                n_f,
+                FIELD_ENC_DIM,
+                &self.field_kv.w,
+                &self.field_kv.b,
+                2 * ATTN_DIM,
+                &mut ws.field_kv,
+            );
+        }
+        if n_o > 0 {
+            ensure_len_f32(&mut ws.opp_kv, n_o * 2 * ATTN_DIM);
+            gemm_fwd_bias(
+                &ws.opp_ws.ent_act,
+                n_o,
+                OPP_ENC_DIM,
+                &self.opp_kv.w,
+                &self.opp_kv.b,
+                2 * ATTN_DIM,
+                &mut ws.opp_kv,
+            );
+        }
+        ensure_len_f32(&mut ws.attn_alpha, m * ATTN_HEADS * MAX_ATTN_ENT);
+        ensure_len_f32(&mut ws.attn_out, m * ATTN_DIM);
+        ws.attn_out[..m * ATTN_DIM].fill(0.0);
+        let scale = 1.0_f32 / (ATTN_HEAD_DIM as f32).sqrt();
+        let mut p_cur = 0usize;
+        let mut f_cur = 0usize;
+        let mut o_cur = 0usize;
+        for s in 0..m {
+            let pc = ws.proj_ws.counts[s] as usize;
+            let fc = ws.field_ws.counts[s] as usize;
+            let oc = ws.opp_ws.counts[s] as usize;
+            let total_e = pc + fc + oc;
+            if total_e > 0 {
+                let q_base = s * ATTN_DIM;
+                let out_base = s * ATTN_DIM;
+                let a_sample_base = s * ATTN_HEADS * MAX_ATTN_ENT;
+                let mut scores = [0.0_f32; MAX_ATTN_ENT];
+                for h in 0..ATTN_HEADS {
+                    let hd = h * ATTN_HEAD_DIM;
+                    let qh = &ws.attn_q[q_base + hd..q_base + hd + ATTN_HEAD_DIM];
+                    let mut max_sc = f32::NEG_INFINITY;
+                    let mut e_idx = 0usize;
+                    for i in 0..pc {
+                        let kb = (p_cur + i) * 2 * ATTN_DIM + hd;
+                        let mut dot = 0.0_f32;
+                        for d in 0..ATTN_HEAD_DIM { dot += qh[d] * ws.proj_kv[kb + d]; }
+                        let sc_v = dot * scale;
+                        scores[e_idx] = sc_v;
+                        if sc_v > max_sc { max_sc = sc_v; }
+                        e_idx += 1;
+                    }
+                    for i in 0..fc {
+                        let kb = (f_cur + i) * 2 * ATTN_DIM + hd;
+                        let mut dot = 0.0_f32;
+                        for d in 0..ATTN_HEAD_DIM { dot += qh[d] * ws.field_kv[kb + d]; }
+                        let sc_v = dot * scale;
+                        scores[e_idx] = sc_v;
+                        if sc_v > max_sc { max_sc = sc_v; }
+                        e_idx += 1;
+                    }
+                    for i in 0..oc {
+                        let kb = (o_cur + i) * 2 * ATTN_DIM + hd;
+                        let mut dot = 0.0_f32;
+                        for d in 0..ATTN_HEAD_DIM { dot += qh[d] * ws.opp_kv[kb + d]; }
+                        let sc_v = dot * scale;
+                        scores[e_idx] = sc_v;
+                        if sc_v > max_sc { max_sc = sc_v; }
+                        e_idx += 1;
+                    }
+                    let ah_base = a_sample_base + h * MAX_ATTN_ENT;
+                    let mut sum_exp = 0.0_f32;
+                    for e in 0..total_e {
+                        let ex = (scores[e] - max_sc).exp();
+                        ws.attn_alpha[ah_base + e] = ex;
+                        sum_exp += ex;
+                    }
+                    let inv_sum = 1.0 / sum_exp.max(1e-12);
+                    for e in 0..total_e {
+                        ws.attn_alpha[ah_base + e] *= inv_sum;
+                    }
+                    let out_h = &mut ws.attn_out[out_base + hd..out_base + hd + ATTN_HEAD_DIM];
+                    let mut e_idx = 0usize;
+                    for i in 0..pc {
+                        let al = ws.attn_alpha[ah_base + e_idx];
+                        let vb = (p_cur + i) * 2 * ATTN_DIM + ATTN_DIM + hd;
+                        for d in 0..ATTN_HEAD_DIM { out_h[d] += al * ws.proj_kv[vb + d]; }
+                        e_idx += 1;
+                    }
+                    for i in 0..fc {
+                        let al = ws.attn_alpha[ah_base + e_idx];
+                        let vb = (f_cur + i) * 2 * ATTN_DIM + ATTN_DIM + hd;
+                        for d in 0..ATTN_HEAD_DIM { out_h[d] += al * ws.field_kv[vb + d]; }
+                        e_idx += 1;
+                    }
+                    for i in 0..oc {
+                        let al = ws.attn_alpha[ah_base + e_idx];
+                        let vb = (o_cur + i) * 2 * ATTN_DIM + ATTN_DIM + hd;
+                        for d in 0..ATTN_HEAD_DIM { out_h[d] += al * ws.opp_kv[vb + d]; }
+                        e_idx += 1;
+                    }
+                }
+            }
+            p_cur += pc;
+            f_cur += fc;
+            o_cur += oc;
+        }
 
         let stride = if privs_opt.is_some() {
             CRITIC_FUSED_IN_DIM
@@ -1220,11 +1535,19 @@ impl StructuredEncoder {
                 &self.buf_pos_emb,
                 &self.buf_res_emb,
                 &self.buf_pool_res_emb,
+                &self.buf_conv_w,
+                &self.buf_conv_b,
                 &rune_bufs[s],
                 &mut ws.buf_pool_argmax[s * BUF_POOL_DIM..(s + 1) * BUF_POOL_DIM],
                 &mut dst[off..off + BUF_EMBED_DIM],
             );
             off += BUF_EMBED_DIM;
+            dst[off..off + RUNE_STATE_ENC_DIM]
+                .copy_from_slice(&ws.rune_state_out[s * RUNE_STATE_ENC_DIM..(s + 1) * RUNE_STATE_ENC_DIM]);
+            off += RUNE_STATE_ENC_DIM;
+            dst[off..off + ATTN_DIM]
+                .copy_from_slice(&ws.attn_out[s * ATTN_DIM..(s + 1) * ATTN_DIM]);
+            off += ATTN_DIM;
             debug_assert_eq!(off, FUSED_IN_DIM);
             if let Some(privs) = privs_opt {
                 dst[FUSED_IN_DIM..CRITIC_FUSED_IN_DIM].copy_from_slice(&privs[s]);
@@ -1237,6 +1560,7 @@ impl StructuredEncoder {
         d_fused: &[f32],
         stride: usize,
         rune_bufs: &[[u8; RUNE_BUF_SLOTS]],
+        rune_states: &[f32],
         m: usize,
         ws: &mut EncWorkspace,
         offs: &EncOffsets,
@@ -1253,16 +1577,30 @@ impl StructuredEncoder {
         ensure_len_f32(&mut ws.d_proj, m * P_DIM);
         ensure_len_f32(&mut ws.d_field, m * F_DIM);
         ensure_len_f32(&mut ws.d_opp, m * O_DIM);
+        ensure_len_f32(&mut ws.d_rune_state, m * RUNE_STATE_ENC_DIM);
+        ensure_len_f32(&mut ws.d_rune_state_pre, m * RUNE_STATE_ENC_DIM);
+        ensure_len_f32(&mut ws.d_attn_out, m * ATTN_DIM);
 
         let buf_emb_len = self.buf_emb.len();
         let buf_pool_len = self.buf_pool_emb.len();
         let buf_pos_len = self.buf_pos_emb.len();
         let buf_res_len = self.buf_res_emb.len();
-        let (buf_grad_slice, rest1) = grads[offs.buf_emb..offs.end].split_at_mut(buf_emb_len);
+        let buf_pool_res_len = self.buf_pool_res_emb.len();
+        let buf_conv_w_len = self.buf_conv_w.len();
+        let (buf_grad_slice, rest1) = grads[offs.buf_emb..offs.rune_state_enc].split_at_mut(buf_emb_len);
         let (buf_pool_grad, rest2) = rest1.split_at_mut(buf_pool_len);
         let (buf_pos_grad, rest3) = rest2.split_at_mut(buf_pos_len);
-        let (buf_res_grad, buf_pool_res_grad) = rest3.split_at_mut(buf_res_len);
-        let _ = (offs.buf_pool_emb, offs.buf_pos_emb, offs.buf_res_emb, offs.buf_pool_res_emb);
+        let (buf_res_grad, rest4) = rest3.split_at_mut(buf_res_len);
+        let (buf_pool_res_grad, rest5) = rest4.split_at_mut(buf_pool_res_len);
+        let (buf_conv_w_grad, buf_conv_b_grad) = rest5.split_at_mut(buf_conv_w_len);
+        let _ = (
+            offs.buf_pool_emb,
+            offs.buf_pos_emb,
+            offs.buf_res_emb,
+            offs.buf_pool_res_emb,
+            offs.buf_conv_w,
+            offs.buf_conv_b,
+        );
         for s in 0..m {
             let src = &d_fused[s * stride..(s + 1) * stride];
             let mut off = CORE_SCALAR_DIM + TARGET0_RAW_DIM;
@@ -1280,11 +1618,44 @@ impl StructuredEncoder {
                 &src[off..off + BUF_EMBED_DIM],
                 &rune_bufs[s],
                 &ws.buf_pool_argmax[s * BUF_POOL_DIM..(s + 1) * BUF_POOL_DIM],
+                &self.buf_pool_emb,
+                &self.buf_pos_emb,
+                &self.buf_pool_res_emb,
+                &self.buf_conv_w,
+                &self.buf_conv_b,
                 buf_grad_slice,
                 buf_pool_grad,
                 buf_pos_grad,
                 buf_res_grad,
                 buf_pool_res_grad,
+                buf_conv_w_grad,
+                buf_conv_b_grad,
+            );
+            off += BUF_EMBED_DIM;
+            ws.d_rune_state[s * RUNE_STATE_ENC_DIM..(s + 1) * RUNE_STATE_ENC_DIM]
+                .copy_from_slice(&src[off..off + RUNE_STATE_ENC_DIM]);
+            off += RUNE_STATE_ENC_DIM;
+            ws.d_attn_out[s * ATTN_DIM..(s + 1) * ATTN_DIM]
+                .copy_from_slice(&src[off..off + ATTN_DIM]);
+        }
+        mul_silu_grad_slice(
+            &ws.d_rune_state[..m * RUNE_STATE_ENC_DIM],
+            &ws.rune_state_pre[..m * RUNE_STATE_ENC_DIM],
+            &mut ws.d_rune_state_pre[..m * RUNE_STATE_ENC_DIM],
+        );
+        {
+            let wl = self.rune_state_enc.w.len();
+            let (gw, gb) = grads[offs.rune_state_enc..offs.attn_q].split_at_mut(wl);
+            gemm_bwd_accum(
+                rune_states,
+                &ws.d_rune_state_pre,
+                m,
+                RUNE_STATE_DIM,
+                &self.rune_state_enc.w,
+                RUNE_STATE_ENC_DIM,
+                None,
+                gw,
+                gb,
             );
         }
 
@@ -1308,12 +1679,187 @@ impl StructuredEncoder {
             &ws.d_global,
             &mut grads[offs.global_conv..offs.proj_enc],
         );
+        // Backward through 4-Head Cross-Entity Attention
+        let n_p = ws.proj_ws.n_act;
+        let n_f = ws.field_ws.n_act;
+        let n_o = ws.opp_ws.n_act;
+        ensure_len_f32(&mut ws.d_attn_q, m * ATTN_DIM);
+        ws.d_attn_q[..m * ATTN_DIM].fill(0.0);
+        if n_p > 0 {
+            ensure_len_f32(&mut ws.d_proj_kv, n_p * 2 * ATTN_DIM);
+            ws.d_proj_kv[..n_p * 2 * ATTN_DIM].fill(0.0);
+            ensure_len_f32(&mut ws.d_proj_act_attn, n_p * PROJ_ENC_DIM);
+        }
+        if n_f > 0 {
+            ensure_len_f32(&mut ws.d_field_kv, n_f * 2 * ATTN_DIM);
+            ws.d_field_kv[..n_f * 2 * ATTN_DIM].fill(0.0);
+            ensure_len_f32(&mut ws.d_field_act_attn, n_f * FIELD_ENC_DIM);
+        }
+        if n_o > 0 {
+            ensure_len_f32(&mut ws.d_opp_kv, n_o * 2 * ATTN_DIM);
+            ws.d_opp_kv[..n_o * 2 * ATTN_DIM].fill(0.0);
+            ensure_len_f32(&mut ws.d_opp_act_attn, n_o * OPP_ENC_DIM);
+        }
+        let scale = 1.0_f32 / (ATTN_HEAD_DIM as f32).sqrt();
+        let mut p_cur = 0usize;
+        let mut f_cur = 0usize;
+        let mut o_cur = 0usize;
+        for s in 0..m {
+            let pc = ws.proj_ws.counts[s] as usize;
+            let fc = ws.field_ws.counts[s] as usize;
+            let oc = ws.opp_ws.counts[s] as usize;
+            let total_e = pc + fc + oc;
+            if total_e > 0 {
+                let q_base = s * ATTN_DIM;
+                let a_sample_base = s * ATTN_HEADS * MAX_ATTN_ENT;
+                let mut d_al = [0.0_f32; MAX_ATTN_ENT];
+                for h in 0..ATTN_HEADS {
+                    let hd = h * ATTN_HEAD_DIM;
+                    let ah_base = a_sample_base + h * MAX_ATTN_ENT;
+                    let dout_h = &ws.d_attn_out[q_base + hd..q_base + hd + ATTN_HEAD_DIM];
+                    let mut dot_ad = 0.0_f32;
+                    let mut e_idx = 0usize;
+                    for i in 0..pc {
+                        let al = ws.attn_alpha[ah_base + e_idx];
+                        let vb = (p_cur + i) * 2 * ATTN_DIM + ATTN_DIM + hd;
+                        let mut da = 0.0_f32;
+                        for d in 0..ATTN_HEAD_DIM {
+                            da += dout_h[d] * ws.proj_kv[vb + d];
+                            ws.d_proj_kv[vb + d] += al * dout_h[d];
+                        }
+                        d_al[e_idx] = da;
+                        dot_ad += al * da;
+                        e_idx += 1;
+                    }
+                    for i in 0..fc {
+                        let al = ws.attn_alpha[ah_base + e_idx];
+                        let vb = (f_cur + i) * 2 * ATTN_DIM + ATTN_DIM + hd;
+                        let mut da = 0.0_f32;
+                        for d in 0..ATTN_HEAD_DIM {
+                            da += dout_h[d] * ws.field_kv[vb + d];
+                            ws.d_field_kv[vb + d] += al * dout_h[d];
+                        }
+                        d_al[e_idx] = da;
+                        dot_ad += al * da;
+                        e_idx += 1;
+                    }
+                    for i in 0..oc {
+                        let al = ws.attn_alpha[ah_base + e_idx];
+                        let vb = (o_cur + i) * 2 * ATTN_DIM + ATTN_DIM + hd;
+                        let mut da = 0.0_f32;
+                        for d in 0..ATTN_HEAD_DIM {
+                            da += dout_h[d] * ws.opp_kv[vb + d];
+                            ws.d_opp_kv[vb + d] += al * dout_h[d];
+                        }
+                        d_al[e_idx] = da;
+                        dot_ad += al * da;
+                        e_idx += 1;
+                    }
+                    let mut e_idx = 0usize;
+                    for i in 0..pc {
+                        let al = ws.attn_alpha[ah_base + e_idx];
+                        let ds = al * (d_al[e_idx] - dot_ad) * scale;
+                        let kb = (p_cur + i) * 2 * ATTN_DIM + hd;
+                        for d in 0..ATTN_HEAD_DIM {
+                            ws.d_attn_q[q_base + hd + d] += ds * ws.proj_kv[kb + d];
+                            ws.d_proj_kv[kb + d] += ds * ws.attn_q[q_base + hd + d];
+                        }
+                        e_idx += 1;
+                    }
+                    for i in 0..fc {
+                        let al = ws.attn_alpha[ah_base + e_idx];
+                        let ds = al * (d_al[e_idx] - dot_ad) * scale;
+                        let kb = (f_cur + i) * 2 * ATTN_DIM + hd;
+                        for d in 0..ATTN_HEAD_DIM {
+                            ws.d_attn_q[q_base + hd + d] += ds * ws.field_kv[kb + d];
+                            ws.d_field_kv[kb + d] += ds * ws.attn_q[q_base + hd + d];
+                        }
+                        e_idx += 1;
+                    }
+                    for i in 0..oc {
+                        let al = ws.attn_alpha[ah_base + e_idx];
+                        let ds = al * (d_al[e_idx] - dot_ad) * scale;
+                        let kb = (o_cur + i) * 2 * ATTN_DIM + hd;
+                        for d in 0..ATTN_HEAD_DIM {
+                            ws.d_attn_q[q_base + hd + d] += ds * ws.opp_kv[kb + d];
+                            ws.d_opp_kv[kb + d] += ds * ws.attn_q[q_base + hd + d];
+                        }
+                        e_idx += 1;
+                    }
+                }
+            }
+            p_cur += pc;
+            f_cur += fc;
+            o_cur += oc;
+        }
+        {
+            let wl = self.attn_q.w.len();
+            let (gw, gb) = grads[offs.attn_q..offs.proj_kv].split_at_mut(wl);
+            gemm_bwd_accum(
+                &ws.attn_q_in,
+                &ws.d_attn_q,
+                m,
+                CORE_SCALAR_DIM,
+                &self.attn_q.w,
+                ATTN_DIM,
+                None,
+                gw,
+                gb,
+            );
+        }
+        if n_p > 0 {
+            let wl = self.proj_kv.w.len();
+            let (gw, gb) = grads[offs.proj_kv..offs.field_kv].split_at_mut(wl);
+            gemm_bwd_accum(
+                &ws.proj_ws.ent_act,
+                &ws.d_proj_kv,
+                n_p,
+                PROJ_ENC_DIM,
+                &self.proj_kv.w,
+                2 * ATTN_DIM,
+                Some((&mut ws.d_proj_act_attn, Accum::Replace)),
+                gw,
+                gb,
+            );
+        }
+        if n_f > 0 {
+            let wl = self.field_kv.w.len();
+            let (gw, gb) = grads[offs.field_kv..offs.opp_kv].split_at_mut(wl);
+            gemm_bwd_accum(
+                &ws.field_ws.ent_act,
+                &ws.d_field_kv,
+                n_f,
+                FIELD_ENC_DIM,
+                &self.field_kv.w,
+                2 * ATTN_DIM,
+                Some((&mut ws.d_field_act_attn, Accum::Replace)),
+                gw,
+                gb,
+            );
+        }
+        if n_o > 0 {
+            let wl = self.opp_kv.w.len();
+            let (gw, gb) = grads[offs.opp_kv..offs.end].split_at_mut(wl);
+            gemm_bwd_accum(
+                &ws.opp_ws.ent_act,
+                &ws.d_opp_kv,
+                n_o,
+                OPP_ENC_DIM,
+                &self.opp_kv.w,
+                2 * ATTN_DIM,
+                Some((&mut ws.d_opp_act_attn, Accum::Replace)),
+                gw,
+                gb,
+            );
+        }
+
         ws.proj_ws.backward(
             PROJ_STRIDE,
             PROJ_ENC_DIM,
             m,
             &self.proj_enc,
             &ws.d_proj,
+            if n_p > 0 { Some(&ws.d_proj_act_attn) } else { None },
             &mut grads[offs.proj_enc..offs.field_enc],
         );
         ws.field_ws.backward(
@@ -1322,6 +1868,7 @@ impl StructuredEncoder {
             m,
             &self.field_enc,
             &ws.d_field,
+            if n_f > 0 { Some(&ws.d_field_act_attn) } else { None },
             &mut grads[offs.field_enc..offs.opp_enc],
         );
         ws.opp_ws.backward(
@@ -1330,6 +1877,7 @@ impl StructuredEncoder {
             m,
             &self.opp_enc,
             &ws.d_opp,
+            if n_o > 0 { Some(&ws.d_opp_act_attn) } else { None },
             &mut grads[offs.opp_enc..offs.buf_emb],
         );
     }
@@ -1589,8 +2137,10 @@ impl MinGruBatchWorkspace {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CriticNet {
     pub enc: StructuredEncoder,
-    pub fc_fused: LinearLayer,   // CRITIC_FUSED_IN_DIM (444) -> 128
+    pub fc_fused: LinearLayer,   // CRITIC_FUSED_IN_DIM -> 128
     pub gru: MinGruCell,         // 128 -> 128
+    pub res_fc1: LinearLayer,    // 128 -> 192 (Exp 8: SimBa Pre-RMSNorm Residual FFN)
+    pub res_fc2: LinearLayer,    // 192 -> 128
     pub head_value: LinearLayer, // 128 -> 31
     #[serde(skip)]
     pub adam_m: Vec<f32>,
@@ -1605,6 +2155,8 @@ struct CriticOffsets {
     fc_fused: usize,
     gru_wz: usize,
     gru_wn: usize,
+    res_fc1: usize,
+    res_fc2: usize,
     head_value: usize,
     total: usize,
 }
@@ -1619,6 +2171,10 @@ impl CriticOffsets {
         p += c.gru.w_z.w.len() + c.gru.w_z.b.len();
         let gru_wn = p;
         p += c.gru.w_n.w.len() + c.gru.w_n.b.len();
+        let res_fc1 = p;
+        p += c.res_fc1.w.len() + c.res_fc1.b.len();
+        let res_fc2 = p;
+        p += c.res_fc2.w.len() + c.res_fc2.b.len();
         let head_value = p;
         p += c.head_value.w.len() + c.head_value.b.len();
         Self {
@@ -1626,6 +2182,8 @@ impl CriticOffsets {
             fc_fused,
             gru_wz,
             gru_wn,
+            res_fc1,
+            res_fc2,
             head_value,
             total: p,
         }
@@ -1643,10 +2201,20 @@ struct CriticWorkspace {
     mlp_out: Vec<f32>,
     h_prev: Vec<f32>,
     h_new: Vec<f32>,
+    feat_gru: Vec<f32>,
+    res_norm: Vec<f32>,
+    res_rms: Vec<f32>,
+    res_h_pre: Vec<f32>,
+    res_h: Vec<f32>,
+    res_delta: Vec<f32>,
     feat: Vec<f32>,
     val_raw: Vec<f32>,
     d_val: Vec<f32>,
     d_feat: Vec<f32>,
+    d_res_h: Vec<f32>,
+    d_res_h_pre: Vec<f32>,
+    d_res_norm: Vec<f32>,
+    d_feat_gru: Vec<f32>,
     d_mlp: Vec<f32>,
     d_mlp_norm: Vec<f32>,
     d_mlp_pre: Vec<f32>,
@@ -1660,6 +2228,7 @@ impl CriticWorkspace {
         pools: &[f32],
         scalars: &[f32],
         rune_bufs: &[[u8; RUNE_BUF_SLOTS]],
+        rune_states: &[f32],
         privs: &[[f32; PRIV_CRITIC_DIM]],
         h_prevs: &[f32], // [m * CRITIC_DIM_V2]
         seq_cont: Option<&[bool]>,
@@ -1672,6 +2241,12 @@ impl CriticWorkspace {
         ensure_len_f32(&mut self.mlp_out, m * CRITIC_DIM_V2);
         ensure_len_f32(&mut self.h_prev, m * CRITIC_DIM_V2);
         ensure_len_f32(&mut self.h_new, m * CRITIC_DIM_V2);
+        ensure_len_f32(&mut self.feat_gru, m * CRITIC_DIM_V2);
+        ensure_len_f32(&mut self.res_norm, m * CRITIC_DIM_V2);
+        ensure_len_f32(&mut self.res_rms, m);
+        ensure_len_f32(&mut self.res_h_pre, m * CRITIC_RES_DIM);
+        ensure_len_f32(&mut self.res_h, m * CRITIC_RES_DIM);
+        ensure_len_f32(&mut self.res_delta, m * CRITIC_DIM_V2);
         ensure_len_f32(&mut self.feat, m * CRITIC_DIM_V2);
         ensure_len_f32(&mut self.val_raw, m * N_VALUE_BINS);
 
@@ -1679,6 +2254,7 @@ impl CriticWorkspace {
             pools,
             scalars,
             rune_bufs,
+            rune_states,
             Some(privs),
             m,
             &mut self.enc_ws,
@@ -1712,8 +2288,39 @@ impl CriticWorkspace {
             seq_cont,
             m,
             &mut self.h_new,
-            &mut self.feat,
+            &mut self.feat_gru,
         );
+        for s in 0..m {
+            let off = s * CRITIC_DIM_V2;
+            self.res_rms[s] = rms_norm_copy(
+                &self.feat_gru[off..off + CRITIC_DIM_V2],
+                &mut self.res_norm[off..off + CRITIC_DIM_V2],
+            );
+        }
+        gemm_fwd_bias(
+            &self.res_norm,
+            m,
+            CRITIC_DIM_V2,
+            &critic.res_fc1.w,
+            &critic.res_fc1.b,
+            CRITIC_RES_DIM,
+            &mut self.res_h_pre,
+        );
+        for i in 0..m * CRITIC_RES_DIM {
+            self.res_h[i] = silu(self.res_h_pre[i]);
+        }
+        gemm_fwd_bias(
+            &self.res_h,
+            m,
+            CRITIC_RES_DIM,
+            &critic.res_fc2.w,
+            &critic.res_fc2.b,
+            CRITIC_DIM_V2,
+            &mut self.res_delta,
+        );
+        for i in 0..m * CRITIC_DIM_V2 {
+            self.feat[i] = self.feat_gru[i] + self.res_delta[i];
+        }
         gemm_fwd_bias(
             &self.feat,
             m,
@@ -1729,12 +2336,17 @@ impl CriticWorkspace {
         &mut self,
         critic: &CriticNet,
         rune_bufs: &[[u8; RUNE_BUF_SLOTS]],
+        rune_states: &[f32],
         bptt_reset: Option<&[bool]>,
         m: usize,
         offs: &CriticOffsets,
         grads: &mut [f32],
     ) {
         ensure_len_f32(&mut self.d_feat, m * CRITIC_DIM_V2);
+        ensure_len_f32(&mut self.d_res_h, m * CRITIC_RES_DIM);
+        ensure_len_f32(&mut self.d_res_h_pre, m * CRITIC_RES_DIM);
+        ensure_len_f32(&mut self.d_res_norm, m * CRITIC_DIM_V2);
+        ensure_len_f32(&mut self.d_feat_gru, m * CRITIC_DIM_V2);
         ensure_len_f32(&mut self.d_mlp, m * CRITIC_DIM_V2);
         ensure_len_f32(&mut self.d_mlp_norm, m * CRITIC_DIM_V2);
         ensure_len_f32(&mut self.d_mlp_pre, m * CRITIC_DIM_V2);
@@ -1756,7 +2368,52 @@ impl CriticWorkspace {
             );
         }
         {
-            let (slice_wz, slice_wn) = grads[offs.gru_wz..offs.head_value]
+            let wl = critic.res_fc2.w.len();
+            let (gw, gb) = grads[offs.res_fc2..offs.head_value].split_at_mut(wl);
+            gemm_bwd_accum(
+                &self.res_h,
+                &self.d_feat,
+                m,
+                CRITIC_RES_DIM,
+                &critic.res_fc2.w,
+                CRITIC_DIM_V2,
+                Some((&mut self.d_res_h, Accum::Replace)),
+                gw,
+                gb,
+            );
+        }
+        mul_silu_grad_slice(
+            &self.d_res_h[..m * CRITIC_RES_DIM],
+            &self.res_h_pre[..m * CRITIC_RES_DIM],
+            &mut self.d_res_h_pre[..m * CRITIC_RES_DIM],
+        );
+        {
+            let wl = critic.res_fc1.w.len();
+            let (gw, gb) = grads[offs.res_fc1..offs.res_fc2].split_at_mut(wl);
+            gemm_bwd_accum(
+                &self.res_norm,
+                &self.d_res_h_pre,
+                m,
+                CRITIC_DIM_V2,
+                &critic.res_fc1.w,
+                CRITIC_RES_DIM,
+                Some((&mut self.d_res_norm, Accum::Replace)),
+                gw,
+                gb,
+            );
+        }
+        for s in 0..m {
+            let off = s * CRITIC_DIM_V2;
+            rms_norm_bwd_res(
+                &self.res_norm[off..off + CRITIC_DIM_V2],
+                self.res_rms[s],
+                &self.d_res_norm[off..off + CRITIC_DIM_V2],
+                &self.d_feat[off..off + CRITIC_DIM_V2],
+                &mut self.d_feat_gru[off..off + CRITIC_DIM_V2],
+            );
+        }
+        {
+            let (slice_wz, slice_wn) = grads[offs.gru_wz..offs.res_fc1]
                 .split_at_mut(offs.gru_wn - offs.gru_wz);
             let (gw_z, gb_z) = slice_wz.split_at_mut(critic.gru.w_z.w.len());
             let (gw_n, gb_n) = slice_wn.split_at_mut(critic.gru.w_n.w.len());
@@ -1764,7 +2421,7 @@ impl CriticWorkspace {
                 &critic.gru,
                 CRITIC_DIM_V2,
                 &self.mlp_out,
-                &self.d_feat,
+                &self.d_feat_gru,
                 bptt_reset,
                 m,
                 &mut self.d_mlp,
@@ -1781,7 +2438,7 @@ impl CriticWorkspace {
             let mut i = 0;
             while i < simd {
                 let vdm = f32x8::new(self.d_mlp[i..i + 8].try_into().unwrap())
-                    + f32x8::new(self.d_feat[i..i + 8].try_into().unwrap());
+                    + f32x8::new(self.d_feat_gru[i..i + 8].try_into().unwrap());
                 let vmn = f32x8::new(self.mlp_norm[i..i + 8].try_into().unwrap());
                 let vs = sigmoid_x8(vmn);
                 let vsgrad = vs * (one + vmn * (one - vs));
@@ -1789,7 +2446,7 @@ impl CriticWorkspace {
                 i += 8;
             }
             while i < n {
-                let dm = self.d_mlp[i] + self.d_feat[i];
+                let dm = self.d_mlp[i] + self.d_feat_gru[i];
                 self.d_mlp_norm[i] = dm * silu_grad(self.mlp_norm[i]);
                 i += 1;
             }
@@ -1822,6 +2479,7 @@ impl CriticWorkspace {
             &self.d_fused,
             CRITIC_FUSED_IN_DIM,
             rune_bufs,
+            rune_states,
             m,
             &mut self.enc_ws,
             &offs.enc,
@@ -1836,6 +2494,8 @@ impl CriticNet {
             enc: StructuredEncoder::new(rng),
             fc_fused: LinearLayer::new(CRITIC_FUSED_IN_DIM, CRITIC_DIM_V2, 1.414, rng),
             gru: MinGruCell::new_dim(CRITIC_DIM_V2, rng),
+            res_fc1: LinearLayer::new(CRITIC_DIM_V2, CRITIC_RES_DIM, 1.0, rng),
+            res_fc2: LinearLayer::new(CRITIC_RES_DIM, CRITIC_DIM_V2, 0.20, rng),
             head_value: LinearLayer::new(CRITIC_DIM_V2, N_VALUE_BINS, 0.05, rng),
             adam_m: Vec::new(),
             adam_v: Vec::new(),
@@ -1877,12 +2537,28 @@ impl CriticNet {
                 (&mut self.enc.buf_pos_emb, true),
                 (&mut self.enc.buf_res_emb, true),
                 (&mut self.enc.buf_pool_res_emb, true),
+                (&mut self.enc.buf_conv_w, true),
+                (&mut self.enc.buf_conv_b, false),
+                (&mut self.enc.rune_state_enc.w, true),
+                (&mut self.enc.rune_state_enc.b, false),
+                (&mut self.enc.attn_q.w, true),
+                (&mut self.enc.attn_q.b, false),
+                (&mut self.enc.proj_kv.w, true),
+                (&mut self.enc.proj_kv.b, false),
+                (&mut self.enc.field_kv.w, true),
+                (&mut self.enc.field_kv.b, false),
+                (&mut self.enc.opp_kv.w, true),
+                (&mut self.enc.opp_kv.b, false),
                 (&mut self.fc_fused.w, true),
                 (&mut self.fc_fused.b, false),
                 (&mut self.gru.w_z.w, true),
                 (&mut self.gru.w_z.b, false),
                 (&mut self.gru.w_n.w, true),
                 (&mut self.gru.w_n.b, false),
+                (&mut self.res_fc1.w, true),
+                (&mut self.res_fc1.b, false),
+                (&mut self.res_fc2.w, true),
+                (&mut self.res_fc2.b, false),
                 (&mut self.head_value.w, true),
                 (&mut self.head_value.b, false),
             ],
@@ -2174,6 +2850,7 @@ struct RolloutBatchScratch {
     pools: Vec<f32>,
     scalars: Vec<f32>,
     rune_bufs: Vec<[u8; RUNE_BUF_SLOTS]>,
+    rune_states: Vec<f32>,
     h_act: Vec<f32>,
     h_crit: Vec<f32>,
     actor_ws: ActorWorkspace,
@@ -2189,6 +2866,7 @@ struct PpoScratch {
     pools: Vec<f32>,
     scalars: Vec<f32>,
     rune_bufs: Vec<[u8; RUNE_BUF_SLOTS]>,
+    rune_states: Vec<f32>,
     privs: Vec<[f32; PRIV_CRITIC_DIM]>,
     h_prev: Vec<f32>,
     h_prev_c: Vec<f32>,
@@ -2215,6 +2893,7 @@ impl ActorWorkspace {
         pools: &[f32],
         scalars: &[f32],
         rune_bufs: &[[u8; RUNE_BUF_SLOTS]],
+        rune_states: &[f32],
         h_prevs_packed: &[f32], // [m * GRU_DIM_V2] -> slice [h1(160), h2(160)] per sample
         seq_cont: Option<&[bool]>,
         m: usize,
@@ -2255,6 +2934,7 @@ impl ActorWorkspace {
             pools,
             scalars,
             rune_bufs,
+            rune_states,
             None,
             m,
             &mut self.enc_ws,
@@ -2494,6 +3174,7 @@ impl ActorWorkspace {
         &mut self,
         actor: &SpatialGRUActorCritic,
         rune_bufs: &[[u8; RUNE_BUF_SLOTS]],
+        rune_states: &[f32],
         aim_rune_acts: impl Fn(usize) -> u8,
         aim_active_fn: impl Fn(usize) -> bool,
         bptt_reset: Option<&[bool]>,
@@ -2771,6 +3452,7 @@ impl ActorWorkspace {
             &self.d_fused,
             FUSED_IN_DIM,
             rune_bufs,
+            rune_states,
             m,
             &mut self.enc_ws,
             &offs.enc,
@@ -2811,6 +3493,7 @@ pub struct BcSampleV2 {
     pub spatial_pool: [f32; SPATIAL_POOL_DIM],
     pub scalar: [f32; SCALAR_OBS_DIM],
     pub rune_buf_ids: [u8; RUNE_BUF_SLOTS],
+    pub rune_state: [f32; RUNE_STATE_DIM],
     pub priv_critic: [f32; PRIV_CRITIC_DIM],
     pub h_prev: [f32; GRU_DIM_V2],
     pub mask: LiveActionMask,
@@ -2844,6 +3527,7 @@ pub struct TransitionV2 {
     pub spatial_pool: [f32; SPATIAL_POOL_DIM],
     pub scalar: [f32; SCALAR_OBS_DIM],
     pub rune_buf_ids: [u8; RUNE_BUF_SLOTS],
+    pub rune_state: [f32; RUNE_STATE_DIM],
     pub priv_critic: [f32; PRIV_CRITIC_DIM],
     pub h_prev: [f32; GRU_DIM_V2],
     pub h_prev_critic: [f32; CRITIC_DIM_V2],
@@ -3098,6 +3782,7 @@ impl SpatialGRUActorCritic {
         spatial_pool: &[f32; SPATIAL_POOL_DIM],
         scalar: &[f32; SCALAR_OBS_DIM],
         rune_buf_ids: &[u8; RUNE_BUF_SLOTS],
+        rune_state: &[f32; RUNE_STATE_DIM],
         h_prev: &[f32; GRU_DIM_V2],
     ) -> ForwardOutV2 {
         INFER_SCRATCH.with(|cell| {
@@ -3108,6 +3793,7 @@ impl SpatialGRUActorCritic {
                 spatial_pool,
                 scalar,
                 std::slice::from_ref(rune_buf_ids),
+                rune_state,
                 h_prev,
                 None,
                 1,
@@ -3153,9 +3839,10 @@ impl SpatialGRUActorCritic {
         spatial_pool: &[f32; SPATIAL_POOL_DIM],
         scalar: &[f32; SCALAR_OBS_DIM],
         rune_buf_ids: &[u8; RUNE_BUF_SLOTS],
+        rune_state: &[f32; RUNE_STATE_DIM],
         h_prev: &[f32; GRU_DIM_V2],
     ) -> ForwardOutV2 {
-        let mut out = self.forward_actor_from_pooled(spatial_pool, scalar, rune_buf_ids, h_prev);
+        let mut out = self.forward_actor_from_pooled(spatial_pool, scalar, rune_buf_ids, rune_state, h_prev);
         let privs = [[0.0_f32; PRIV_CRITIC_DIM]];
         let h_c = [0.0_f32; CRITIC_DIM_V2];
         out.value = INFER_SCRATCH.with(|cell| {
@@ -3165,6 +3852,7 @@ impl SpatialGRUActorCritic {
                 spatial_pool,
                 scalar,
                 std::slice::from_ref(rune_buf_ids),
+                rune_state,
                 &privs,
                 &h_c,
                 None,
@@ -3179,13 +3867,13 @@ impl SpatialGRUActorCritic {
     pub fn forward(&self, obs: &SpatialObservation, h_prev: &[f32; GRU_DIM_V2]) -> ForwardOutV2 {
         let mut pooled = [0.0; SPATIAL_POOL_DIM];
         pool_spatial_features(obs, &mut pooled);
-        self.forward_from_pooled(&pooled, &obs.scalar, &obs.rune_buf_ids, h_prev)
+        self.forward_from_pooled(&pooled, &obs.scalar, &obs.rune_buf_ids, &obs.rune_state, h_prev)
     }
 
     pub fn forward_actor(&self, obs: &SpatialObservation, h_prev: &[f32; GRU_DIM_V2]) -> ForwardOutV2 {
         let mut pooled = [0.0; SPATIAL_POOL_DIM];
         pool_spatial_features(obs, &mut pooled);
-        self.forward_actor_from_pooled(&pooled, &obs.scalar, &obs.rune_buf_ids, h_prev)
+        self.forward_actor_from_pooled(&pooled, &obs.scalar, &obs.rune_buf_ids, &obs.rune_state, h_prev)
     }
 
     pub fn critic_value_priv(
@@ -3204,6 +3892,7 @@ impl SpatialGRUActorCritic {
                 &pooled,
                 &obs.scalar,
                 std::slice::from_ref(&obs.rune_buf_ids),
+                &obs.rune_state,
                 &privs,
                 h_prev,
                 None,
@@ -3299,7 +3988,7 @@ impl SpatialGRUActorCritic {
     ) -> (SingleHandAction, f32, f32, [f32; GRU_DIM_V2], [f32; SPATIAL_POOL_DIM]) {
         let mut pooled = [0.0; SPATIAL_POOL_DIM];
         pool_spatial_features(obs, &mut pooled);
-        let out = self.forward_actor_from_pooled(&pooled, &obs.scalar, &obs.rune_buf_ids, h_prev);
+        let out = self.forward_actor_from_pooled(&pooled, &obs.scalar, &obs.rune_buf_ids, &obs.rune_state, h_prev);
         let p_move = softmax3(out.logits_move, &[true, true, true]);
         let p_jump = softmax2(out.logits_jump);
         let p_rune = softmax_masked_47(&out.logits_rune, &mask.rune);
@@ -3347,6 +4036,7 @@ impl SpatialGRUActorCritic {
                 pools,
                 scalars,
                 rune_bufs,
+                rune_states,
                 h_act,
                 h_crit,
                 actor_ws,
@@ -3359,6 +4049,7 @@ impl SpatialGRUActorCritic {
             if rune_bufs.len() < m {
                 rune_bufs.resize(m, [0; RUNE_BUF_SLOTS]);
             }
+            ensure_len_f32(rune_states, m * RUNE_STATE_DIM);
             ensure_len_f32(h_act, m * GRU_DIM_V2);
             ensure_len_f32(h_crit, m * CRITIC_DIM_V2);
 
@@ -3371,17 +4062,19 @@ impl SpatialGRUActorCritic {
                 scalars[s * SCALAR_OBS_DIM..(s + 1) * SCALAR_OBS_DIM]
                     .copy_from_slice(&obs[s].scalar);
                 rune_bufs[s] = obs[s].rune_buf_ids;
+                rune_states[s * RUNE_STATE_DIM..(s + 1) * RUNE_STATE_DIM].copy_from_slice(&obs[s].rune_state);
                 h_act[s * GRU_DIM_V2..(s + 1) * GRU_DIM_V2].copy_from_slice(&h_actor_prevs[s]);
                 h_crit[s * CRITIC_DIM_V2..(s + 1) * CRITIC_DIM_V2]
                     .copy_from_slice(&h_critic_prevs[s]);
             }
 
-            actor_ws.forward_trunk(self.as_trunk_ref(), pools, scalars, rune_bufs, h_act, None, m);
+            actor_ws.forward_trunk(self.as_trunk_ref(), pools, scalars, rune_bufs, rune_states, h_act, None, m);
             critic_ws.forward_batch(
                 &self.critic,
                 pools,
                 scalars,
                 rune_bufs,
+                rune_states,
                 priv_critics,
                 h_crit,
                 None,
@@ -3627,6 +4320,7 @@ impl SpatialGRUActorCritic {
         let mut pools = vec![0.0_f32; mb * SPATIAL_POOL_DIM];
         let mut scalars = vec![0.0_f32; mb * SCALAR_OBS_DIM];
         let mut rune_bufs = vec![[0u8; RUNE_BUF_SLOTS]; mb];
+        let mut rune_states = vec![0.0_f32; mb * RUNE_STATE_DIM];
         let mut privs = vec![[0.0_f32; PRIV_CRITIC_DIM]; mb];
         let mut h_prev = vec![0.0_f32; mb * GRU_DIM_V2];
         let h_prev_c = vec![0.0_f32; mb * CRITIC_DIM_V2];
@@ -3656,12 +4350,13 @@ impl SpatialGRUActorCritic {
                     scalars[s * SCALAR_OBS_DIM..(s + 1) * SCALAR_OBS_DIM]
                         .copy_from_slice(&smp.scalar);
                     rune_bufs[s] = smp.rune_buf_ids;
+                    rune_states[s * RUNE_STATE_DIM..(s + 1) * RUNE_STATE_DIM].copy_from_slice(&smp.rune_state);
                     privs[s] = smp.priv_critic;
                     h_prev[s * GRU_DIM_V2..(s + 1) * GRU_DIM_V2].copy_from_slice(&smp.h_prev);
                 }
 
                 // Actor forward + backward
-                a_ws.forward_trunk(self.as_trunk_ref(), &pools, &scalars, &rune_bufs, &h_prev, None, m);
+                a_ws.forward_trunk(self.as_trunk_ref(), &pools, &scalars, &rune_bufs, &rune_states, &h_prev, None, m);
                 a_ws.forward_aim_heads(
                     self.as_trunk_ref(),
                     |s| samples[indices[start + s]].target_action.rune_act,
@@ -3776,6 +4471,7 @@ impl SpatialGRUActorCritic {
                 a_ws.backward_trunk(
                     self,
                     &rune_bufs[..m],
+                    &rune_states,
                     |s| samples[indices[start + s]].target_action.rune_act,
                     |_| true,
                     None,
@@ -3798,6 +4494,7 @@ impl SpatialGRUActorCritic {
                     &pools,
                     &scalars,
                     &rune_bufs,
+                    &rune_states,
                     &privs[..m],
                     &h_prev_c[..m * CRITIC_DIM_V2],
                     None,
@@ -3814,6 +4511,7 @@ impl SpatialGRUActorCritic {
                 c_ws.backward_batch(
                     &self.critic,
                     &rune_bufs[..m],
+                    &rune_states,
                     None,
                     m,
                     &c_offs,
@@ -3861,6 +4559,7 @@ impl SpatialGRUActorCritic {
                 pools,
                 scalars,
                 rune_bufs,
+                rune_states,
                 privs,
                 h_prev,
                 h_prev_c,
@@ -3923,6 +4622,7 @@ impl SpatialGRUActorCritic {
 
             ensure_len_f32(pools, mb * SPATIAL_POOL_DIM);
             ensure_len_f32(scalars, mb * SCALAR_OBS_DIM);
+            ensure_len_f32(rune_states, mb * RUNE_STATE_DIM);
             rune_bufs.resize(mb, [0; RUNE_BUF_SLOTS]);
             privs.resize(mb, [0.0_f32; PRIV_CRITIC_DIM]);
             ensure_len_f32(h_prev, mb * GRU_DIM_V2);
@@ -3958,6 +4658,8 @@ impl SpatialGRUActorCritic {
                             scalars[s * SCALAR_OBS_DIM..(s + 1) * SCALAR_OBS_DIM]
                                 .copy_from_slice(&tr.scalar);
                             rune_bufs[s] = tr.rune_buf_ids;
+                        rune_states[s * RUNE_STATE_DIM..(s + 1) * RUNE_STATE_DIM].copy_from_slice(&tr.rune_state);
+                            rune_states[s * RUNE_STATE_DIM..(s + 1) * RUNE_STATE_DIM].copy_from_slice(&tr.rune_state);
                             h_prev[s * GRU_DIM_V2..(s + 1) * GRU_DIM_V2].copy_from_slice(&tr.h_prev);
                             seq_cont[s] = if s > 0 {
                                 let p = &batch[start + s - 1];
@@ -3967,7 +4669,7 @@ impl SpatialGRUActorCritic {
                             };
                         }
                         let tr_ref = anchor.as_trunk_ref();
-                        a_ws.forward_trunk(tr_ref, pools, scalars, rune_bufs, h_prev, Some(&seq_cont[..m]), m);
+                        a_ws.forward_trunk(tr_ref, pools, scalars, rune_bufs, rune_states, h_prev, Some(&seq_cont[..m]), m);
                         a_ws.forward_aim_heads(tr_ref, |s| batch[start + s].action.rune_act, m);
                         for s in 0..m {
                             let idx = start + s;
@@ -4044,6 +4746,7 @@ impl SpatialGRUActorCritic {
                         pools,
                         scalars,
                         rune_bufs,
+                        rune_states,
                         h_prev,
                         Some(&seq_cont[..m]),
                         m,
@@ -4111,6 +4814,10 @@ impl SpatialGRUActorCritic {
                                     nxt.scalar[OPP_BASE + 2],
                                     nxt.scalar[OPP_BASE + 3],
                                     tr.step_dmg_signal,
+                                    nxt.scalar[2],
+                                    nxt.scalar[3],
+                                    0.5 * (nxt.scalar[74] + nxt.scalar[75]),
+                                    ((nxt.scalar[7] - tr.scalar[7]) * 5.0).clamp(-1.5, 1.5),
                                 ];
                                 let pred = &a_ws.l_aux[s * AUX_DIM..(s + 1) * AUX_DIM];
                                 for k in 0..AUX_DIM {
@@ -4295,6 +5002,7 @@ impl SpatialGRUActorCritic {
                     a_ws.backward_trunk(
                         self,
                         &rune_bufs[..m],
+                        rune_states,
                         |s| batch[start + s].action.rune_act,
                         |s| batch[start + s].aim_active,
                         Some(&bptt_reset[..m]),
@@ -4316,6 +5024,7 @@ impl SpatialGRUActorCritic {
                         pools,
                         scalars,
                         rune_bufs,
+                        rune_states,
                         &privs[..m],
                         h_prev_c,
                         Some(&seq_cont[..m]),
@@ -4336,6 +5045,7 @@ impl SpatialGRUActorCritic {
                     c_ws.backward_batch(
                         &self.critic,
                         &rune_bufs[..m],
+                        rune_states,
                         Some(&bptt_reset[..m]),
                         m,
                         &c_offs,
@@ -4404,6 +5114,18 @@ impl SpatialGRUActorCritic {
                 (&mut self.enc.buf_pos_emb, true),
                 (&mut self.enc.buf_res_emb, true),
                 (&mut self.enc.buf_pool_res_emb, true),
+                (&mut self.enc.buf_conv_w, true),
+                (&mut self.enc.buf_conv_b, false),
+                (&mut self.enc.rune_state_enc.w, true),
+                (&mut self.enc.rune_state_enc.b, false),
+                (&mut self.enc.attn_q.w, true),
+                (&mut self.enc.attn_q.b, false),
+                (&mut self.enc.proj_kv.w, true),
+                (&mut self.enc.proj_kv.b, false),
+                (&mut self.enc.field_kv.w, true),
+                (&mut self.enc.field_kv.b, false),
+                (&mut self.enc.opp_kv.w, true),
+                (&mut self.enc.opp_kv.b, false),
                 (&mut self.fc_fused.w, true),
                 (&mut self.fc_fused.b, false),
                 (&mut self.swi_gate.w, true),
@@ -5083,11 +5805,13 @@ pub fn debug_golden_forward_probe(
     f32,
 ) {
     let mut a_ws = ActorWorkspace::default();
+    let zero_rs = [0.0_f32; RUNE_STATE_DIM];
     a_ws.forward_trunk(
         pol.as_trunk_ref(),
         pool,
         scalar,
         std::slice::from_ref(rune_buf_ids),
+        &zero_rs,
         h_actor,
         None,
         1,
@@ -5122,6 +5846,7 @@ pub fn debug_golden_forward_probe(
         pool,
         scalar,
         std::slice::from_ref(rune_buf_ids),
+        &zero_rs,
         std::slice::from_ref(priv_critic),
         h_critic,
         None,
@@ -5157,6 +5882,7 @@ pub fn debug_verify_finite_diff_gradients() -> Result<(), String> {
     let mut pools = vec![0.0_f32; m * SPATIAL_POOL_DIM];
     let mut scalars = vec![0.0_f32; m * SCALAR_OBS_DIM];
     let mut rune_bufs = vec![[0u8; RUNE_BUF_SLOTS]; m];
+    let mut rune_states = vec![0.0_f32; m * RUNE_STATE_DIM];
     let mut privs = vec![[0.0_f32; PRIV_CRITIC_DIM]; m];
     for s in 0..m {
         for i in 0..SPATIAL_POOL_DIM {
@@ -5164,6 +5890,9 @@ pub fn debug_verify_finite_diff_gradients() -> Result<(), String> {
         }
         for i in 0..CORE_SCALAR_DIM {
             scalars[s * SCALAR_OBS_DIM + i] = ((i % 9) as f32 - 4.0) * 0.1;
+        }
+        for r in 0..RUNE_STATE_DIM {
+            rune_states[s * RUNE_STATE_DIM + r] = if (r + s) % 5 == 0 { -1.0 } else if (r + s) % 3 == 0 { 0.65 } else { 0.0 };
         }
         // Populate 2 projectiles, 1 field entity, 2 opponents (validating DeepSets masking + seq)
         scalars[s * SCALAR_OBS_DIM + PROJ_BASE + 5] = 1.0;
@@ -5208,7 +5937,7 @@ pub fn debug_verify_finite_diff_gradients() -> Result<(), String> {
                        ga: &mut [f32],
                        gc: &mut [f32]|
      -> (f64, f64) {
-        aw.forward_trunk(pol.as_trunk_ref(), &pools, &scalars, &rune_bufs, &h_prev_a, Some(&seq_cont), m);
+        aw.forward_trunk(pol.as_trunk_ref(), &pools, &scalars, &rune_bufs, &rune_states, &h_prev_a, Some(&seq_cont), m);
         aw.forward_aim_heads(pol.as_trunk_ref(), |s| tgt_runes[s], m);
         aw.l_aux.resize(m * AUX_DIM, 0.0);
         gemm_fwd_bias(&aw.feat, m, ACTOR_GRU_DIM, &pol.head_aux.w, &pol.head_aux.b, AUX_DIM, &mut aw.l_aux);
@@ -5231,7 +5960,7 @@ pub fn debug_verify_finite_diff_gradients() -> Result<(), String> {
             aw.d_rune.fill(0.0);
             aw.d_aux.fill(0.0);
         }
-        let aux_tgt = [0.1_f32, -0.2, 0.3, -0.1, 0.4];
+        let aux_tgt = [0.1_f32, -0.2, 0.3, -0.1, 0.4, -0.15, 0.25, 0.5, -0.3];
         for s in 0..m {
             let lm = softmax2([aw.l_aim_mode[s * 2], aw.l_aim_mode[s * 2 + 1]]);
             let lr = softmax_fixed::<N_REL_ANG_BINS>(&aw.l_rel_ang[s * N_REL_ANG_BINS..(s + 1) * N_REL_ANG_BINS]);
@@ -5264,10 +5993,10 @@ pub fn debug_verify_finite_diff_gradients() -> Result<(), String> {
         }
         if compute_grad {
             ga.fill(0.0);
-            aw.backward_trunk(pol, &rune_bufs, |s| tgt_runes[s], |_| true, Some(&bptt_reset), true, m, &a_offs, ga);
+            aw.backward_trunk(pol, &rune_bufs, &rune_states, |s| tgt_runes[s], |_| true, Some(&bptt_reset), true, m, &a_offs, ga);
         }
 
-        cw.forward_batch(&pol.critic, &pools, &scalars, &rune_bufs, &privs, &h_prev_c, Some(&seq_cont), m);
+        cw.forward_batch(&pol.critic, &pools, &scalars, &rune_bufs, &rune_states, &privs, &h_prev_c, Some(&seq_cont), m);
         cw.d_val.resize(m * N_VALUE_BINS, 0.0);
         let mut c_loss = 0.0_f64;
         for s in 0..m {
@@ -5280,7 +6009,7 @@ pub fn debug_verify_finite_diff_gradients() -> Result<(), String> {
         }
         if compute_grad {
             gc.fill(0.0);
-            cw.backward_batch(&pol.critic, &rune_bufs, Some(&bptt_reset), m, &c_offs, gc);
+            cw.backward_batch(&pol.critic, &rune_bufs, &rune_states, Some(&bptt_reset), m, &c_offs, gc);
         }
         (a_loss, c_loss)
     };
@@ -5323,6 +6052,13 @@ pub fn debug_verify_finite_diff_gradients() -> Result<(), String> {
     fd_field!("enc.buf_pos_emb[6*16+2]", ga[a_offs.enc.buf_pos_emb + 6 * BUF_POOL_DIM + 2], net.enc.buf_pos_emb[6 * BUF_POOL_DIM + 2], false);
     fd_field!("enc.buf_res_emb[1*8+3]", ga[a_offs.enc.buf_res_emb + 1 * BUF_TOKEN_DIM + 3], net.enc.buf_res_emb[1 * BUF_TOKEN_DIM + 3], false);
     fd_field!("enc.buf_pool_res_emb[1*16+2]", ga[a_offs.enc.buf_pool_res_emb + 1 * BUF_POOL_DIM + 2], net.enc.buf_pool_res_emb[1 * BUF_POOL_DIM + 2], false);
+    fd_field!("enc.buf_conv_w[1*16+2]", ga[a_offs.enc.buf_conv_w + 1 * BUF_POOL_DIM + 2], net.enc.buf_conv_w[1 * BUF_POOL_DIM + 2], false);
+    fd_field!("enc.buf_conv_b[2]", ga[a_offs.enc.buf_conv_b + 2], net.enc.buf_conv_b[2], false);
+    fd_field!("enc.rune_state_enc.w[17]", ga[a_offs.enc.rune_state_enc + 17], net.enc.rune_state_enc.w[17], false);
+    fd_field!("enc.attn_q.w[19]", ga[a_offs.enc.attn_q + 19], net.enc.attn_q.w[19], false);
+    fd_field!("enc.proj_kv.w[11]", ga[a_offs.enc.proj_kv + 11], net.enc.proj_kv.w[11], false);
+    fd_field!("enc.field_kv.w[9]", ga[a_offs.enc.field_kv + 9], net.enc.field_kv.w[9], false);
+    fd_field!("enc.opp_kv.w[15]", ga[a_offs.enc.opp_kv + 15], net.enc.opp_kv.w[15], false);
     fd_field!("fc_fused.w[25]", ga[a_offs.fc_fused + 25], net.fc_fused.w[25], false);
     fd_field!("swi_gate.w[11]", ga[a_offs.swi_gate + 11], net.swi_gate.w[11], false);
     fd_field!("swi_up.w[11]", ga[a_offs.swi_up + 11], net.swi_up.w[11], false);
@@ -5335,12 +6071,18 @@ pub fn debug_verify_finite_diff_gradients() -> Result<(), String> {
     fd_field!("head_aim_ang.w[4]", ga[a_offs.head_aim_ang + 4], net.head_aim_ang.w[4], false);
     fd_field!("head_rune.w[3]", ga[a_offs.head_rune + 3], net.head_rune.w[3], false);
     fd_field!("head_aux.w[3]", ga[a_offs.head_aux + 3], net.head_aux.w[3], false);
+    fd_field!("head_aux.w[8]", ga[a_offs.head_aux + 8], net.head_aux.w[8], false);
 
     fd_field!("critic.local_conv.w[7]", gc[c_offs.enc.local_conv + 7], net.critic.enc.local_conv.w[7], true);
     fd_field!("critic.proj_enc.w[13]", gc[c_offs.enc.proj_enc + 13], net.critic.enc.proj_enc.w[13], true);
+    fd_field!("critic.rune_state_enc.w[17]", gc[c_offs.enc.rune_state_enc + 17], net.critic.enc.rune_state_enc.w[17], true);
+    fd_field!("critic.attn_q.w[19]", gc[c_offs.enc.attn_q + 19], net.critic.enc.attn_q.w[19], true);
+    fd_field!("critic.proj_kv.w[11]", gc[c_offs.enc.proj_kv + 11], net.critic.enc.proj_kv.w[11], true);
     fd_field!("critic.fc_fused.w[20]", gc[c_offs.fc_fused + 20], net.critic.fc_fused.w[20], true);
     fd_field!("critic.gru.w_z.w[9]", gc[c_offs.gru_wz + 9], net.critic.gru.w_z.w[9], true);
     fd_field!("critic.gru.w_n.w[9]", gc[c_offs.gru_wn + 9], net.critic.gru.w_n.w[9], true);
+    fd_field!("critic.res_fc1.w[11]", gc[c_offs.res_fc1 + 11], net.critic.res_fc1.w[11], true);
+    fd_field!("critic.res_fc2.w[13]", gc[c_offs.res_fc2 + 13], net.critic.res_fc2.w[13], true);
     fd_field!("critic.head_value.w[5]", gc[c_offs.head_value + 5], net.critic.head_value.w[5], true);
     if !errs.is_empty() {
         return Err(errs.join(" | "));
@@ -6030,6 +6772,38 @@ impl From<V48StructuredEncoder> for StructuredEncoder {
             buf_pos_emb: v.buf_pos_emb,
             buf_res_emb: vec![0.0_f32; BUF_RES_TIERS * BUF_TOKEN_DIM],
             buf_pool_res_emb: vec![0.0_f32; BUF_RES_TIERS * BUF_POOL_DIM],
+            buf_conv_w: vec![0.0_f32; BUF_CONV_KERNEL * BUF_POOL_DIM],
+            buf_conv_b: vec![0.0_f32; BUF_POOL_DIM],
+            rune_state_enc: LinearLayer {
+                in_dim: RUNE_STATE_DIM,
+                out_dim: RUNE_STATE_ENC_DIM,
+                w: vec![0.0_f32; RUNE_STATE_DIM * RUNE_STATE_ENC_DIM],
+                b: vec![0.0_f32; RUNE_STATE_ENC_DIM],
+            },
+            attn_q: LinearLayer {
+                in_dim: CORE_SCALAR_DIM,
+                out_dim: ATTN_DIM,
+                w: vec![0.0_f32; CORE_SCALAR_DIM * ATTN_DIM],
+                b: vec![0.0_f32; ATTN_DIM],
+            },
+            proj_kv: LinearLayer {
+                in_dim: PROJ_ENC_DIM,
+                out_dim: 2 * ATTN_DIM,
+                w: vec![0.0_f32; PROJ_ENC_DIM * 2 * ATTN_DIM],
+                b: vec![0.0_f32; 2 * ATTN_DIM],
+            },
+            field_kv: LinearLayer {
+                in_dim: FIELD_ENC_DIM,
+                out_dim: 2 * ATTN_DIM,
+                w: vec![0.0_f32; FIELD_ENC_DIM * 2 * ATTN_DIM],
+                b: vec![0.0_f32; 2 * ATTN_DIM],
+            },
+            opp_kv: LinearLayer {
+                in_dim: OPP_ENC_DIM,
+                out_dim: 2 * ATTN_DIM,
+                w: vec![0.0_f32; OPP_ENC_DIM * 2 * ATTN_DIM],
+                b: vec![0.0_f32; 2 * ATTN_DIM],
+            },
         }
     }
 }
@@ -6048,6 +6822,18 @@ impl From<V48CriticNet> for CriticNet {
             enc: v.enc.into(),
             fc_fused: v.fc_fused,
             gru: v.gru,
+            res_fc1: LinearLayer {
+                in_dim: CRITIC_DIM_V2,
+                out_dim: CRITIC_RES_DIM,
+                w: vec![0.0_f32; CRITIC_DIM_V2 * CRITIC_RES_DIM],
+                b: vec![0.0_f32; CRITIC_RES_DIM],
+            },
+            res_fc2: LinearLayer {
+                in_dim: CRITIC_RES_DIM,
+                out_dim: CRITIC_DIM_V2,
+                w: vec![0.0_f32; CRITIC_RES_DIM * CRITIC_DIM_V2],
+                b: vec![0.0_f32; CRITIC_DIM_V2],
+            },
             head_value: v.head_value,
             adam_m: Vec::new(),
             adam_v: Vec::new(),
@@ -6154,3 +6940,5 @@ impl From<V48SpatialGRUActorCritic> for SpatialGRUActorCritic {
         }
     }
 }
+
+

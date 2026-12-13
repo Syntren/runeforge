@@ -412,7 +412,7 @@ pub fn compute_step_reward(
     r
 }
 
-pub const PRIV_CRITIC_DIM: usize = 18;
+pub const PRIV_CRITIC_DIM: usize = 26; // Exp 8: +8 (opp CD frac/mean/max, draft active/ban_frac, opp abyss L/R, own CD frac)
 
 /// Privileged ground-truth combat state visible ONLY to the Asymmetric Critic during training/BC
 /// (zero inference/GUI reliance; mirrors cleanly under `mirror_priv_critic`).
@@ -471,6 +471,32 @@ pub fn compute_critic_privileged_features(sim: &SimState, mage_id: usize) -> [f3
     out[15] = (threats as f32 / 8.0).clamp(0.0, 2.0);
     out[16] = (me.max_mana() / MAGE_MAX_MANA).clamp(0.0, 2.5);
     out[17] = (me.statuses.overcharge_timer / 8.0).clamp(0.0, 1.5);
+    // Exp 8: Enemy rotational CD summary, Arena-Draft state, Enemy abyss sensors, Own CD summary
+    if let Some(e) = opp {
+        let mut opp_on_cd = 0u32;
+        let mut opp_cd_sum = 0.0_f32;
+        let mut opp_cd_max = 0.0_f32;
+        for &cd in &e.rune_cooldowns {
+            if cd > 0.0 {
+                let norm = (cd / 3.5).clamp(0.0, 1.0);
+                opp_on_cd += 1;
+                opp_cd_sum += norm;
+                if norm > opp_cd_max {
+                    opp_cd_max = norm;
+                }
+            }
+        }
+        out[18] = opp_on_cd as f32 / (e.rune_cooldowns.len() as f32);
+        out[19] = if opp_on_cd > 0 { opp_cd_sum / opp_on_cd as f32 } else { 0.0 };
+        out[20] = opp_cd_max;
+        out[23] = if sim.terrain.has_abyss_below(e.x - 42.0, e.y) { 1.0 } else { 0.0 };
+        out[24] = if sim.terrain.has_abyss_below(e.x + 42.0, e.y) { 1.0 } else { 0.0 };
+    }
+    let n_banned = sim.round_banned_mask.iter().filter(|&&b| b).count();
+    out[21] = if n_banned > 0 { 1.0 } else { 0.0 };
+    out[22] = n_banned as f32 / (sim.round_banned_mask.len() as f32);
+    let own_on_cd = me.rune_cooldowns.iter().filter(|&&cd| cd > 0.0).count();
+    out[25] = own_on_cd as f32 / (me.rune_cooldowns.len() as f32);
     out
 }
 
@@ -478,5 +504,7 @@ pub fn compute_critic_privileged_features(sim: &SimState, mage_id: usize) -> [f3
 pub fn mirror_priv_critic(mut p: [f32; PRIV_CRITIC_DIM]) -> [f32; PRIV_CRITIC_DIM] {
     p[10] = -p[10];
     p[12] = -p[12];
+    p.swap(23, 24);
     p
 }
+

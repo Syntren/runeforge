@@ -5,6 +5,7 @@ pub mod obs;
 pub mod ppo;
 pub mod ppo_v2;
 pub mod spatial;
+pub mod v49_compat;
 
 pub use checkpoint::{
     find_best_checkpoint_in_dir, load_checkpoint_any, load_playable_snapshot, migrate_checkpoint_v44_to_v45, read_checkpoint_meta,
@@ -37,7 +38,7 @@ pub use spatial::{
     LiveActionMask, SpatialObservation, AIM_RADIAL_REL_SPAN, CURSOR_BASE, EGO_DIST_FRACS,
     FIELD_ENT_BASE, GLOBAL_CH, GLOBAL_FLAT, GLOBAL_H, GLOBAL_W, LOCAL_CELL_WORLD, LOCAL_CH,
     LOCAL_H, LOCAL_W, MATTER_BASE, MAX_REL_AIM_RAD, N_DIST_BINS, N_EGO_ANG_BINS, N_REL_ANG_BINS,
-    OPP_BASE, OPP_STRIDE, PROJ_BASE, REL_ANG_BINS_DEG, REL_DIST_MULTS, RUNE_BUF_SLOTS,
+    OPP_BASE, OPP_STRIDE, PROJ_BASE, REL_ANG_BINS_DEG, REL_DIST_MULTS, RUNE_BUF_SLOTS, RUNE_STATE_DIM,
     SCALAR_OBS_DIM, SPATIAL_POOL_DIM,
 };
 pub use ppo::{
@@ -155,6 +156,7 @@ mod tests {
                 spatial_pool: pool,
                 scalar: obs.scalar,
                 rune_buf_ids: obs.rune_buf_ids,
+                rune_state: obs.rune_state,
                 priv_critic: [0.0; PRIV_CRITIC_DIM],
                 h_prev: h,
                 h_prev_critic: [0.0; CRITIC_DIM_V2],
@@ -867,6 +869,7 @@ mod tests {
             spatial_pool: [0.0; SPATIAL_POOL_DIM],
             scalar: [0.0; SCALAR_OBS_DIM],
             rune_buf_ids: [0; RUNE_BUF_SLOTS],
+                rune_state: [0.0; RUNE_STATE_DIM],
             priv_critic: [0.0; PRIV_CRITIC_DIM],
             h_prev: [0.0; GRU_DIM_V2],
             h_prev_critic: [0.0; CRITIC_DIM_V2],
@@ -966,6 +969,7 @@ mod tests {
                 spatial_pool: pool,
                 scalar: obs.scalar,
                 rune_buf_ids: obs.rune_buf_ids,
+                rune_state: obs.rune_state,
                 priv_critic: [0.0; PRIV_CRITIC_DIM],
                 h_prev: h,
                 h_prev_critic: [0.0; CRITIC_DIM_V2],
@@ -1251,6 +1255,7 @@ mod tests {
                 spatial_pool: pool,
                 scalar: obs0.scalar,
                 rune_buf_ids: obs0.rune_buf_ids,
+                rune_state: obs0.rune_state,
                 priv_critic: [0.0; PRIV_CRITIC_DIM],
                 h_prev: h,
                 h_prev_critic: hc,
@@ -1324,6 +1329,7 @@ mod tests {
                 spatial_pool: st.spatial_pool,
                 scalar: obs.scalar,
                 rune_buf_ids: obs.rune_buf_ids,
+                rune_state: obs.rune_state,
                 priv_critic: [0.0; PRIV_CRITIC_DIM],
                 h_prev: h,
                 h_prev_critic: hc,
@@ -1427,6 +1433,7 @@ mod tests {
             spatial_pool: [0.0; SPATIAL_POOL_DIM],
             scalar: obs.scalar,
             rune_buf_ids: obs.rune_buf_ids,
+                rune_state: obs.rune_state,
             priv_critic: [0.0; PRIV_CRITIC_DIM],
             h_prev: [0.0; GRU_DIM_V2],
             mask,
@@ -1456,7 +1463,7 @@ mod tests {
 
         assert_eq!(MAX_SPELL_RUNES, 16);
         assert_eq!(RUNE_BUF_SLOTS, 16);
-        assert_eq!(FUSED_IN_DIM, 404);
+        assert_eq!(FUSED_IN_DIM, 468);
 
         // 16-rune valid multi-segment combo using 3 triggers (4 segments)
         let spell16 = [
@@ -4441,7 +4448,7 @@ mod tests {
         use crate::rl::ppo_v2::CHECKPOINT_VERSION_V2;
         use crate::runes::{compile_spell, Rune, RUNE_ACTION_COUNT, RUNE_ACTION_POP};
 
-        assert_eq!(CHECKPOINT_VERSION_V2, 49);
+        assert_eq!(CHECKPOINT_VERSION_V2, 50);
         assert_eq!(Rune::COUNT, 88);
         assert_eq!(RUNE_ACTION_COUNT, 92);
         assert_eq!(RUNE_ACTION_POP, 91);
@@ -4507,8 +4514,8 @@ mod tests {
 
     #[test]
     fn test_v410_resonance_aware_buf_encoder_and_gradients() {
-        assert_eq!(CHECKPOINT_VERSION_V2, 49);
-        assert_eq!(CHECKPOINT_VERSION_V3, 49);
+        assert_eq!(CHECKPOINT_VERSION_V2, 50);
+        assert_eq!(CHECKPOINT_VERSION_V3, 50);
         crate::rl::ppo_v2::debug_verify_finite_diff_gradients()
             .expect("v4.1.0 Resonance-Aware StructuredEncoder finite-diff gradients must pass");
     }
@@ -4898,4 +4905,44 @@ mod tests {
         assert!(r_clr_dl.abs() < 0.02, "Deadlock CLEAR must receive 0.0 amnesty, got {r_clr_dl}");
     }
 
+    #[test]
+    fn test_v440_v50_modules_symmetry_fd_and_v49_cross_arena() {
+        use crate::rl::checkpoint::{load_arena_policy_any_version, CHECKPOINT_VERSION_V3};
+        use crate::rl::league::ArenaPolicy;
+        use crate::rl::obs::PRIV_CRITIC_DIM;
+        use crate::rl::ppo_v2::{
+            AUX_DIM, ATTN_DIM, BUF_CONV_KERNEL, BUF_POOL_DIM, CRITIC_DIM_V2, CRITIC_RES_DIM,
+            FUSED_IN_DIM, RUNE_STATE_ENC_DIM, SpatialGRUActorCritic,
+        };
+        use rand::SeedableRng;
+        use rand::rngs::StdRng;
+
+        assert_eq!(CHECKPOINT_VERSION_V3, 50);
+        assert_eq!(RUNE_STATE_ENC_DIM, 32);
+        assert_eq!(ATTN_DIM, 32);
+        assert_eq!(BUF_CONV_KERNEL, 3);
+        assert_eq!(AUX_DIM, 9);
+        assert_eq!(PRIV_CRITIC_DIM, 26);
+        assert_eq!(CRITIC_RES_DIM, 192);
+        assert_eq!(FUSED_IN_DIM, 468);
+
+        let mut rng = StdRng::seed_from_u64(44001);
+        let pol = SpatialGRUActorCritic::new(&mut rng);
+        assert_eq!(pol.enc.buf_conv_w.len(), BUF_CONV_KERNEL * BUF_POOL_DIM);
+        assert_eq!(pol.enc.buf_conv_b.len(), BUF_POOL_DIM);
+        assert_eq!(pol.enc.rune_state_enc.out_dim, RUNE_STATE_ENC_DIM);
+        assert_eq!(pol.enc.attn_q.out_dim, ATTN_DIM);
+        assert_eq!(pol.head_aux.out_dim, AUX_DIM);
+        assert_eq!(pol.critic.res_fc1.out_dim, CRITIC_RES_DIM);
+        assert_eq!(pol.critic.res_fc2.out_dim, CRITIC_DIM_V2);
+
+        // Verify v49 checkpoint loads cleanly via cross-version ArenaPolicy::LegacyV49 if present
+        let autosave = std::path::Path::new("models/autosave_latest.rfv2");
+        if autosave.exists() {
+            let loaded = load_arena_policy_any_version(autosave).expect("v49 autosave must load for cross-version arena");
+            assert!(matches!(loaded.0, ArenaPolicy::LegacyV49(_)), "autosave_latest.rfv2 must decode as LegacyV49");
+        }
+    }
+
 }
+

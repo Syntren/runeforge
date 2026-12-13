@@ -478,3 +478,18 @@ Measured on the target workstation (`RUSTFLAGS="-C target-cpu=native" cargo buil
 - **4-Min Wall-Clock A/B (`v4.1.0` `v49` vs `v4.0.0` `v48`, `--fresh --bc-steps 6000 --bc-epochs 8 --minutes 4 --mode all`)**:
   - **Baseline `v4.0.0` (`Exp 0`):** `SenseiWR_50 = 28.0%` (`T6–T10 = 16.0%`), `Mean Dmg = 152.9 / 220.0` (`0.70×`), `36,595 agent_steps/s` (`470` upd).
   - **`v4.1.0` (`PFSP + Resonance-Aware RuneBufSeq`):** `SenseiWR_50 = 48.0%` (**+20.0 pp**, `T6–T10 = 52.0%`), `Mean Dmg = 250.4 / 148.8` (**1.68×**), `37,100 agent_steps/s` (`472` upd), **`--arena` = `64.3%` (27/42) vs `v4.0.0`** (`Mean Dmg 193.8 vs 115.2`).
+
+---
+
+## v4.4.0 Brain & Capacity Architecture Benchmarks (`v50`, `RUSTFLAGS="-C target-cpu=native"`)
+
+Measured via `./target/release/runeforge --bench --runs 5` after accepting `RuneStateEnc (88→32)`, 4-Head Relational Cross-Entity Attention (`21` entities), 1D Causal Depthwise Conv (`k=3`) in `RuneBufSeq`, expanded `head_aux` (`AUX_DIM 5→9`), and Asymmetric Critic `PRIV_CRITIC_DIM 18→26` + Critic SimBa Pre-RMSNorm ResFFN (`128→192→128`):
+
+| Scenario | `v4.3.0` (`e714a19`, `v49`) median / p95 | `v4.4.0` (`v50`) median / p95 | `v4.4.0` Throughput |
+| :--- | ---: | ---: | ---: |
+| **Arena_Chaos_4M** (4,000 ticks) | 124.93 ms / 129.32 ms | 159.48 ms / 172.16 ms | 25,082 steps/s (`0.0399 ms/step`) |
+| **Elemental_Stress** (3,000 ticks) | 140.11 ms / 144.18 ms | 168.90 ms / 169.89 ms | 17,762 steps/s (`0.0563 ms/step`) |
+| **Parallel_Rollout_Bo3** (2,000 steps) | 75.24 ms / 213.67 ms | 149.97 ms / 153.76 ms | 13,336 steps/s (`0.0750 ms/step`) |
+| **PPO_Update_v2** (8,192 trans) | 278.57 ms / 285.37 ms | 369.93 ms / 385.72 ms | 369.93 ms/update |
+
+Real 10-minute `--train --fresh --mode all --profile-train` throughput on `v4.4.0`: **33,842 agent_steps/s e2e** (**36,815 active**), **1,086 updates / 6.26M env steps** (`1d 5h` simulated combat), **0 NaN**, lifting 10-minute `SenseiWR_50` from **34.0% → 56.0%** (`+22.0 pp`), `DraftWR_14` from **21.4% → 35.7%** (`+14.3 pp`), and winning direct 42-match `--arena` **52.4% (22/42)** with **+47.1%** damage advantage (`217.4` vs `147.8`). See `RL_V44_RESEARCH_REPORT.md` for all 9 isolated A/B experiments.

@@ -1,10 +1,20 @@
-# RuneForge (v4.3.0)
+# RuneForge (v4.4.0)
 
 **RuneForge** is a high-performance 2D Deep RL elemental mage combat arena built from scratch in **100% stable Rust**. Mages weave custom **2–16 rune** spells **live during combat from all 88 physical runes** in a single focused weaving buffer, aim with **direct bounded 2D cursor control**, cancel spells instantaneously with tactical `CLEAR`, pour continuous PIC/FLIP-lite fluids rendered via **Screen-Space Metaball Iso-Surfaces**, hide behind stealth `Smoke` screens, shatter platforms into **real material `TerrainChunk`s**, fight across a **10-Tier Sensei Ladder (`T1 Novice` → `T10 Sovereign`)**, and render inside a **Dark Arcane** custom `wgpu` WGSL pipeline with ornate SDF crystal staves and 58 procedural rune glyphs.
 
 ---
 
-## Highlights (v2.0.0 – v4.3.0)
+## Highlights (v2.0.0 – v4.4.0)
+
+- **v4.4.0 Brain, Relational Attention & World-Model Upgrade (`v50` Schema + `v49` Cross-Version `--arena`, `118/118` Tests, `0` Warnings, `0` `unsafe`)**:
+  - **5 Accepted R&D Modules (from 9 Isolated 4-Minute Wall-Clock A/B Experiments, see `RL_V44_RESEARCH_REPORT.md`)**:
+    - **`RuneStateEnc` (`88 → 32` SiLU)**: Explicit continuous encoding of all 88 rotational cooldowns and Arena-Draft bans directly into the encoder (`FUSED_IN_DIM = 468`).
+    - **4-Head Relational Cross-Entity Attention (`21` Entities)**: Multi-head self-query attention over `8` projectiles + `10` field entities + `3` opponents, replacing blind DeepSets pooling alone.
+    - **1D Causal Depthwise Conv (`k=3`) in `RuneBufSeq`**: Lightweight residual causal convolution over active 16-slot buffer embeddings to capture adjacent rune interactions during multi-rune weaving.
+    - **Expanded World-Model `head_aux` (`AUX_DIM 5 → 9`)**: Zero-inference-cost prediction of next-step `self_vx`, `self_vy`, `abyss_danger`, and `Δself_hp` alongside opponent kinematics.
+    - **Asymmetric Privileged Critic (`PRIV_CRITIC_DIM 18 → 26`) + Critic SimBa Pre-RMSNorm ResFFN (`128 → 192 → 128`)**: Adds opponent CD summary, Arena-Draft status/ban fraction, opponent abyss sensors, and residual critic capacity with zero actor-inference cost.
+  - **Cross-Version `v50 vs v49` `--arena` (`src/rl/v49_compat.rs`)**: `CHECKPOINT_VERSION_V2/V3 = 50` with a full `v49` legacy evaluator so `v50` models spar directly against frozen `v49` baselines.
+  - **Verified 10m vs 10m Wall-Clock Duel (`v4.4.0` vs `v4.3.0` `e714a19`)**: **`SenseiWR_50 = 56.0%`** vs `34.0%` (**+22.0 pp**, `T6–10 48%`, `T9 20% / T10 40%`), **`DraftWR_14 = 35.7%`** vs `21.4%` (**+14.3 pp**), **`Mean Dmg = 261.0 / 156.8`** vs `233.4 / 285.9`, direct `--arena` win **52.4% (22/42)** with **+47.1%** damage (`217.4` vs `147.8`), cross-version `--arena` vs `models/autosave_latest.rfv2` **33.3% (14/42)** (`L 33.3% / R 33.3%`), `33,842 agent_steps/s` e2e, `CLEAR = 0.00/m`, `0 NaN`, `118/118` tests passing in `3.81 s`, clean GUI launch.
 
 - **v4.3.0 Per-Rune Cast Rotational Cooldowns, Symmetric Arena-Draft (`~45%` Train + GUI Toggle) & Pure Universal Agents (`100% v49` Compatible, `117/117` Tests, `0` Warnings, `0` `unsafe`)**:
   - **Per-Rune Cast Rotational Cooldowns (`Self`/`Bolt = 0.0s`, other `Delivery = 3.2s`, `Elemental`/`Manipulation`/`Arcane = 3.0s`, `Trigger`/`Modifier = 2.2s`)**: Applied via `max(existing, cd)` solely on successful `CAST` (never during `1×–4×` resonance weaving, `POP`, or `CLEAR`), accelerated by `ChronoHaste`, and surfaced instantaneously through `compute_live_action_mask` with zero `v49` checkpoint changes. Eliminates 2–3 rune spam loops while keeping `Zone` and `Hurl` completely unnerfed.
@@ -194,3 +204,4 @@ MIT License — see [LICENSE](LICENSE).
 - **AlphaStar PFSP (`src/rl/league.rs`):** Per-agent EMA winrate matrices against live peers & Hall of Fame with `p(opp) ∝ (1 - wr)^2` hard-opponent prioritization + 15% uniform anti-forgetting tail (`SenseiWR_50`: `28.0% → 44.0%`, `--arena`: `61.9%` vs `v4.0.0`).
 - **Resonance-Aware 16-Slot `RuneBufSeq` (`src/rl/ppo_v2.rs`, `v49`):** Explicit `1×–4×` consecutive resonance tier embeddings (`buf_res_emb`, `buf_pool_res_emb`) verified with `f64` finite-diff gradients (`SenseiWR_50`: `48.0%`, `T6–T10`: `52.0%`, `Mean Dmg`: `250.4 / 148.8`, `--arena`: `64.3%` vs `v4.0.0`).
 - **Direct 1v1 Sparring CLI (`--arena <model_a> <model_b>`):** Deterministic 42-match paired-seed arena across all 7 biomes (3L + 3R per biome) with bit-exact legacy `v48` decoding. See [`RL_V41_RESEARCH_REPORT.md`](RL_V41_RESEARCH_REPORT.md).
+

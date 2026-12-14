@@ -1,10 +1,15 @@
-# RuneForge (v4.4.0)
+# RuneForge (v4.4.1)
 
 **RuneForge** is a high-performance 2D Deep RL elemental mage combat arena built from scratch in **100% stable Rust**. Mages weave custom **2–16 rune** spells **live during combat from all 88 physical runes** in a single focused weaving buffer, aim with **direct bounded 2D cursor control**, cancel spells instantaneously with tactical `CLEAR`, pour continuous PIC/FLIP-lite fluids rendered via **Screen-Space Metaball Iso-Surfaces**, hide behind stealth `Smoke` screens, shatter platforms into **real material `TerrainChunk`s**, fight across a **10-Tier Sensei Ladder (`T1 Novice` → `T10 Sovereign`)**, and render inside a **Dark Arcane** custom `wgpu` WGSL pipeline with ornate SDF crystal staves and 58 procedural rune glyphs.
 
 ---
 
-## Highlights (v2.0.0 – v4.4.0)
+## Highlights (v2.0.0 – v4.4.1)
+
+- **v4.4.1 Fast `Heal`/`Shield` Sustain, 2-Stage `72 px` Abyss Sensor, Cast-Only Novelty & GUI/Docs Polish (`100% v50` Compatible, `120/120` Tests, `0` Warnings, `0` `unsafe`)**:
+  - **Dedicated `Heal`/`Shield` Cooldowns & Anti-Exploit Sustain Reward (`src/runes/mod.rs`, `src/sim/spells.rs`, `src/rl/spatial.rs`, `src/rl/obs.rs`)**: Excluded `Rune::Heal` (`1.5–2.55s`) and `Rune::Shield` (`2.5–3.7s`) from the flat `3.0s` rotational cooldown override (`cast_rotation_cd() == 0.0`), surfaced normalized `heal_cd / 2.55` and `shield_cd / 3.7` directly inside `v50` `RuneStateEnc`, and tuned healing rewards to `0.022` (self) / `0.024` (ally) while preserving the strict `0.022 < 0.025` anti-exploit inequality.
+  - **2-Stage `72 px` Abyss Lookahead, Cast-Only Novelty & Tighter PBT (`src/rl/spatial.rs`, `src/rl/obs.rs`, `src/rl/league.rs`)**: Upgraded channels `74`/`75` (`abyss_left`/`abyss_right`) to a symmetric 2-stage sensor (`1.0` at `36 px`, `0.5` at `72 px`), moved `+0.17` per-round rune novelty strictly onto successful `CAST` (`apply_cast_rune_novelty`, eliminating weave-then-`POP`/`CLEAR` farming while preserving `round_rune_counts[slot][0] == 0`), and tightened `pbt_evolve_step` `entropy_coef` to `[0.004, 0.0085]`.
+  - **GUI/Docs Polish & Verified `v50` Champion Live Check**: Synced GUI window/top-bar titles to `v4.4.1` (`Brain v50`), updated `README.md` rune table to `88-Rune`, fixed `AGENTS.md` `priv_critic` (`[f32; 26]`) & `v4.1.0` (`v49`) notes. Verified `120/120` release tests in `3.84 s`, `0` warnings, `0` `unsafe`, 100% `v50` compatibility on `models/v440_86d_84wr_champion.rfv2` (`SenseiWR_50 = 84.0%`, `Left 84% / Right 84%`, `DraftWR_14 = 57.1%`), 2-min resume check (`221` updates, `34,386 agent_steps/s` e2e / `36,667` active, `0 NaN`, **`DraftWR_14 = 92.9%`**, **`LeagueActiveRunes 23/88`**), and clean GUI launch (`GUI_EXIT = 124`).
 
 - **v4.4.0 Brain, Relational Attention & World-Model Upgrade (`v50` Schema + `v49` Cross-Version `--arena`, `118/118` Tests, `0` Warnings, `0` `unsafe`)**:
   - **5 Accepted R&D Modules (from 9 Isolated 4-Minute Wall-Clock A/B Experiments, see `RL_V44_RESEARCH_REPORT.md`)**:
@@ -153,17 +158,17 @@
 
 ---
 
-## Complete 84-Rune Specification
+## Complete 88-Rune Specification
 
-Grammar: `[Delivery] -> [Modifiers*] -> [Effect+ | Manipulation+] -> ([Trigger] -> [Delivery? -> Modifiers* -> Effect+ | Manipulation+])*` (`2–16` runes, `RUNE_ACTION_COUNT = 88` (`87 = POP`))
+Grammar: `[Delivery] -> [Modifiers*] -> [Effect+ | Manipulation+] -> ([Trigger] -> [Delivery? -> Modifiers* -> Effect+ | Manipulation+])*` (`2–16` runes, `RUNE_ACTION_COUNT = 92` (`91 = POP`))
 
 | Category | Count | Runes |
 | :--- | :---: | :--- |
 | **1. Delivery** | 14 | `Self`, `Touch`, `Bolt`, `Beam`, `Orb`, `Zone`, `Orbit`, `RuneTrap`, `Meteor`, `Tether`, `Nova`, `Boomerang`, `Prism`, `Obelisk` |
 | **2. Triggers** | 6 | `OnHit`, `OnExpire`, `Delay`, `Pulse`, `Chain`, `OnShieldBreak` |
 | **3. Modifiers** | 15 | `Amplify`, `Aoe`, `Split`, `Accelerate`, `Homing`, `Bounce`, `Pierce`, `HeavyArc`, `Duration`, `Sticky`, `Proximity`, `Phase`, `Cluster`, `Sacrifice`, `AstralEcho` |
-| **4. Elemental & Force** | 18 | `Fire`, `Water`, `Ice`, `Lightning`, `Earth`, `Wind`, `GravityWell`, `Acid`, `Shatter`, `ForcePush`, `Oil`, `Smoke`, `Magnet`, `Quake`, `FrostSpike`, `BlackHole`, `Maelstrom`, `WorldSlash` |
-| **5. Arcane & Sustain** | 21 | `Heal`, `Siphon`, `Shield`, `Reflect`, `Cleanse`, `Warp`, `Swap`, `ManaDrain`, `ManaFont`, `Dispel`, `Stasis`, `Jinx`, `Decoy`, `Anchor`, `Portal`, `Rewind`, `Mimic`, `SpiritWalk`, `Domain`, `Devour`, `ChronoHaste` |
+| **4. Elemental & Force** | 19 | `Fire`, `Water`, `Ice`, `Lightning`, `Earth`, `Wind`, `GravityWell`, `Acid`, `Shatter`, `ForcePush`, `Oil`, `Smoke`, `Magnet`, `Quake`, `FrostSpike`, `BlackHole`, `Maelstrom`, `WorldSlash`, `Briar` |
+| **5. Arcane & Sustain** | 24 | `Heal`, `Siphon`, `Shield`, `Reflect`, `Cleanse`, `Warp`, `Swap`, `ManaDrain`, `ManaFont`, `Dispel`, `Stasis`, `Jinx`, `Decoy`, `Anchor`, `Portal`, `Rewind`, `Mimic`, `SpiritWalk`, `Domain`, `Devour`, `ChronoHaste`, `SoulLink`, `NullField`, `Catalyst` |
 | **6. Physical Manipulation** | 10 | `Gather`, `Hurl`, `Transmute`, `Redirect`, `Levitator`, `Pulverize`, `Multiply`, `Golem`, `Architect`, `Solidify` |
 
 ---

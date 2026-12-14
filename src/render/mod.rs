@@ -4947,7 +4947,7 @@ impl ApplicationHandler for RuneForgeApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gpu.is_none() {
             let attrs = Window::default_attributes()
-                .with_title("RuneForge v4.3.0 — Per-Rune Rotation CD, Arena-Draft & Universal League (v49)")
+                .with_title("RuneForge v4.4.1 — Brain v50 (88 Runes, Rotation CD & Arena-Draft)")
                 .with_inner_size(LogicalSize::new(1440.0, 860.0));
             let window = Arc::new(
                 event_loop

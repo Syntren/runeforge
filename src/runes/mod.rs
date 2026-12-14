@@ -370,12 +370,13 @@ impl Rune {
         )
     }
 
-    /// v4.3.0 Per-Rune Rotational Cooldown applied ONLY on successful `CAST` (flat across 1x-4x Resonance).
-    /// `SelfCast` and `Bolt` are always 0.0s so a mage can never be deadlocked out of basic delivery.
+    /// v4.3.0/v4.4.1 Per-Rune Rotational Cooldown applied ONLY on successful `CAST` (flat across 1x-4x Resonance).
+    /// `SelfCast` and `Bolt` are always 0.0s (never deadlocked out of basic delivery), and `Heal` / `Shield`
+    /// return 0.0s so their dedicated `heal_cd` (1.5-2.55s) and `shield_cd` (2.5-3.7s) are never overridden by 3.0s.
     #[inline]
     pub const fn cast_rotation_cd(self) -> f32 {
         match self {
-            Rune::SelfCast | Rune::Bolt => 0.0,
+            Rune::SelfCast | Rune::Bolt | Rune::Heal | Rune::Shield => 0.0,
             _ => match self.category() {
                 RuneCategory::Delivery => 3.2,
                 RuneCategory::Elemental | RuneCategory::Manipulation | RuneCategory::Arcane => 3.0,

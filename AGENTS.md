@@ -26,12 +26,12 @@
   - `global_grid`: `6 × 8 × 16` (`GLOBAL_FLAT = 768`, `[Solid, Metal, Fire/Acid/Lava, Mages, Water, VoidLevel]`), pooled to `6×4×8` (`SPATIAL_POOL_DIM = 432 + 192 = 624`).
   - `scalar`: `SCALAR_OBS_DIM = 360` (`0..76` core self/cursor/matter/rays + 12 Mythic + 4 v3.8.0 channels `[buf_over_max_mana, pop_ready, abyss_left, abyss_right]`, `PROJ_BASE=76` `8×8`, `FIELD_ENT_BASE=140` `10×10` priority-filled with `team_sign` & Portal exits, `OPP_BASE=240` `3×40` enemy-first sorted).
   - `rune_buf_ids`: `[u8; 16]` (`RUNE_BUF_SLOTS = 16`, `RUNE_VOCAB_SIZE = 89`: `0 = Empty`, `1..=88 = (Rune as u8) + 1`), compactly encoded to `BUF_EMBED_DIM = 64` (`4×8` tail + `MaxPool(16) + MeanPool(16)` -> `FUSED_IN_DIM = 468`).
-  - `priv_critic` (training only): `[f32; 18]` (`PRIV_CRITIC_DIM = 26`, adds normalized `max_mana` & `overcharge_timer` -> `CRITIC_FUSED_IN_DIM = 494`).
+  - `priv_critic` (training only): `[f32; 26]` (`PRIV_CRITIC_DIM = 26`, adds normalized `max_mana`, `overcharge_timer`, opponent CDs, Draft status & opponent abyss sensors -> `CRITIC_FUSED_IN_DIM = 494`).
 - **`SingleHandAction`** & Aim Decoding:
   - Discrete heads: `move_dir (3)`, `jump (2)`, `rune_act (92)`: `0 = Wait`, `1 = CAST`, `2 = CLEAR`, `3..=90 = Rune[0..87]`, `91 = POP` (`Unweave`).
   - Autoregressive polar aim (`aim_ctx(64) + aim_rune_emb[rune_act]`): `mode (2)`, `rel_ang (21)` (`REL_ANG_BINS_DEG`), `ego_ang (16)`, `dist (5)` (`REL_DIST_MULTS` / `EGO_DIST_FRACS`).
 - **Checkpoints (`.rfv2`)**:
-  - Current version: `CHECKPOINT_VERSION_V2 = 50` (v4.4.0; `v49_compat.rs` preserves cross-version `v50 vs v49` `--arena`). Always bump `CHECKPOINT_VERSION_V2` when adding/resizing weights or changing `SpatialObservation` / `PRIV_CRITIC_DIM` layouts (`models/*.rfv2` is gitignored).
+  - Current version: `CHECKPOINT_VERSION_V2 = 50` (v4.4.1; `v49_compat.rs` preserves cross-version `v50 vs v49` `--arena`). Always bump `CHECKPOINT_VERSION_V2` when adding/resizing weights or changing `SpatialObservation` / `PRIV_CRITIC_DIM` layouts (`models/*.rfv2` is gitignored).
 
 ### Non-Negotiable Simulation, Symmetry & Evaluation Rules
 1. **Zero Anti-Goodhart / Cheating Tolerance**: NEVER weaken `SenseiTier` (`T1–T10`) AI, simplify 3-layer physics, reduce the 84 runes or `MAX_SPELL_RUNES = 16`, add aim-bot snapping inside `SimState`, or loosen unit-test assertions to pass checks. Keep `0%` GPU/visual allocation inside headless `--train` and zero `unsafe` code in `src/`.
@@ -230,7 +230,7 @@ Measured on `research/v3.9-rune-resonance` (`104/104` release unit/golden/WGSL t
   - 1-min `--train --fresh --bc-steps 2000 --bc-epochs 3 --minutes 1 --save /tmp/v390_verify.rfv2`: `133` updates (`767,121` env steps), **`38,243 agent_steps/s`** e2e (`12,748 arena_steps/s`), `0` NaN, `600` rounds, `18,992` live casts; GUI smoke test `GUI_EXIT = 124`.
 
 ## v4.1.0 Architecture & Training Notes (v49)
-- `CHECKPOINT_VERSION_V2 = 50`, `CHECKPOINT_VERSION_V3 = 50` (Resonance-Aware `StructuredEncoder`: `buf_res_emb` `[4×8]`, `buf_pool_res_emb` `[4×16]`).
+- `CHECKPOINT_VERSION_V2 = 49`, `CHECKPOINT_VERSION_V3 = 49` (Resonance-Aware `StructuredEncoder`: `buf_res_emb` `[4×8]`, `buf_pool_res_emb` `[4×16]`).
 - AlphaStar PFSP opponent sampling in `LeagueManager` (`pfsp_wr_agents`, `pfsp_wr_hof`, `p ∝ (1 - wr)^2`, 15% uniform tail).
 - `--arena <model_a> <model_b>` CLI runs 42 paired-seed 1v1 matches (7 biomes × 3L/3R) with automatic `v48` compatibility for `v4.1.0` vs `v4.0.0` benchmarking.
 ## v4.2.0 4 League Archetypes (`88/88`), Proportional `Sacrifice`, Anti-`POP`/`CLEAR` & `T1–T3` Anti-Forgetting (`100% v49` Compatible)
@@ -255,3 +255,12 @@ Measured on `research/v4.3-rotation-draft` (`117/117` release unit/golden/WGSL t
   - `--eval models/autosave_latest.rfv2` (`1.44 s`, `v49` compatible): `SenseiWR_50 = 72.0%` (`Left 76.0% | Right 68.0%`, `Elo 1707.9`), `DraftWR_14 = 50.0%`, `AgentActiveRunes (>1%): 15/88`, `LeagueActiveRunes (>1%): 23/88`, `Zone = 11.9%`, `Hurl = 10.6%`, `CLEAR = 0.00/m`.
   - 4-min `--train --fresh --bc-steps 6000 --bc-epochs 8 --minutes 4 --mode all --profile-train`: `513` updates (`2,958,623` env steps), **`39,903 agent_steps/s`** e2e (**`42,788`** profiled active), `0` NaN, `T1 → T3` promoted, `Draft Rounds = 45.7% (690/1509)`, `POP/live_casts = 21,855 / 62,722 (0.35)`; `--eval`: `SenseiWR_50 = 20.0%`, `DraftWR_14 = 42.9%`, **`AgentActiveRunes (>1%): 34/88`**, **`LeagueActiveRunes (>1%): 40/88`**, `AvgSpellLen = 6.11`, `CLEAR = 0.00/m`; GUI smoke test `GUI_EXIT = 124`.
 
+## v4.4.1 Fast `Heal`/`Shield` Sustain, 2-Stage `72 px` Abyss Sensor, Cast-Only Novelty & Polish (`100% v50` Compatible)
+
+Measured on `fix/v4.4.1-sustain-abyss-polish` (`120/120` release unit/golden/WGSL tests passing in `3.84 s`, `0` warnings, `0` `unsafe`, `CHECKPOINT_VERSION_V2/V3 = 50`, `RUNE_COUNT = 88`, `RUNE_ACTION_COUNT = 92`, `PRIV_CRITIC_DIM = 26`, `AUX_DIM = 9`, `0%` headless overhead):
+
+- **Dedicated `Heal`/`Shield` Cooldowns & Sustain Balance (`src/runes/mod.rs`, `src/sim/spells.rs`, `src/rl/spatial.rs`, `src/rl/obs.rs`)**: `cast_rotation_cd()` returns `0.0` for `SelfCast`, `Bolt`, `Heal`, and `Shield` so `heal_cd` (`1.5–2.55s`) and `shield_cd` (`2.5–3.7s`) are never overwritten by the flat `3.0s` rotational CD; `RuneStateEnc` exposes `(me.heal_cd / 2.55).clamp(0.0, 1.0)` and `(me.statuses.shield_cd / 3.7).clamp(0.0, 1.0)`; `compute_step_reward` uses `d_healed * 0.022` and `d_ally_healed * 0.024` (`0.022 < 0.025` anti-exploit preserved).
+- **2-Stage `72 px` Abyss Sensor, Cast-Only Novelty & PBT Clamp (`src/rl/spatial.rs`, `src/rl/obs.rs`, `src/rl/league.rs`)**: Channels `74`/`75` report `1.0` at `x ± 36 px` and `0.5` at `x ± 72 px` with exact `74 ↔ 75` mirror symmetry; `apply_cast_rune_novelty` awards `+0.17` strictly on successful `CAST` (`cur.total_casts > prev.total_casts`) with `round_rune_counts[slot][0] == 0` invariant preserved; `pbt_evolve_step` clamps `entropy_coef` to `[0.004, 0.0085]`.
+- **Verified `v4.4.1` Live Checks (all `models/*.rfv2` SHA-256 unchanged)**:
+  - `--eval models/v440_86d_84wr_champion.rfv2` (`1.74 s`, `v50` compatible): `SenseiWR_50 = 84.0%` (`Left 84.0% | Right 84.0%`, `T6 100% T7 80% T8 100% T9 100% T10 60%`), `DraftWR_14 = 57.1%`, `Mean Dmg = 378.3 / 109.4`.
+  - 2-min `--train --resume models/v440_86d_84wr_champion.rfv2 --bc-steps 0 --minutes 2 --mode all --profile-train --save /tmp/v441_resume_check.rfv2`: `221` updates, `34,386 agent_steps/s` e2e (`36,667` active), `0 NaN`, `Heal Casts = 607,207`, `POP = 1,274 / 10,930,418 live_casts`; post-train `--eval`: `SenseiWR_50 = 84.0%` (`Left 84.0% | Right 84.0%`), **`DraftWR_14 = 92.9%`**, **`LeagueActiveRunes (>1%): 23/88`** (`AgentActiveRunes: 18/88`); GUI smoke test `GUI_EXIT = 124`.

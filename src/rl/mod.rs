@@ -2325,7 +2325,7 @@ mod tests {
         assert!(!mask_cd.rune[heal_idx], "Heal must be masked while heal_cd > 0");
         assert!(!mask_cd.rune[1], "CAST must be masked when Heal is in buffer during heal_cd");
 
-        // 4. Non-exploitable reward check: +d_healed * 0.016 < d_taken * 0.025
+        // 4. Non-exploitable reward check: +d_healed * 0.022 < d_taken * 0.025
         let snap_after = RewardSnapshot::from_sim(&sim, 0);
         let d_healed = snap_after.healed_hp_total - snap_before.healed_hp_total;
         assert!(d_healed > 20.0, "Expected real healing > 20 HP, got {d_healed}");
@@ -2345,7 +2345,7 @@ mod tests {
             "Self-damage + heal exploit must be strictly negative (0.016 < 0.025), got {r_exploit}"
         );
 
-        // 5. 2v2 Team ally healing bonus (+d_ally_healed * 0.018)
+        // 5. 2v2 Team ally healing bonus (+d_ally_healed * 0.024)
         let mut sim2 = SimState::new(88, ArenaMode::Team2v2, Biome::GrandMageSpire);
         let team0 = sim2.mages[0].team;
         let ally_id = sim2
@@ -4937,12 +4937,229 @@ mod tests {
         assert_eq!(pol.critic.res_fc2.out_dim, CRITIC_DIM_V2);
 
         // Verify v49 checkpoint loads cleanly via cross-version ArenaPolicy::LegacyV49 if present
+        let legacy_v49 = std::path::Path::new("models/v430_17d_champion.rfv2");
+        if legacy_v49.exists() {
+            let loaded = load_arena_policy_any_version(legacy_v49).expect("v49 checkpoint must load for cross-version arena");
+            assert!(matches!(loaded.0, ArenaPolicy::LegacyV49(_)), "v430_17d_champion.rfv2 must decode as LegacyV49");
+        }
         let autosave = std::path::Path::new("models/autosave_latest.rfv2");
         if autosave.exists() {
-            let loaded = load_arena_policy_any_version(autosave).expect("v49 autosave must load for cross-version arena");
-            assert!(matches!(loaded.0, ArenaPolicy::LegacyV49(_)), "autosave_latest.rfv2 must decode as LegacyV49");
+            let _ = load_arena_policy_any_version(autosave).expect("autosave_latest.rfv2 must load cleanly");
         }
     }
 
-}
 
+    #[test]
+    fn test_v441_heal_shield_dedicated_cd_and_anti_exploit_reward() {
+        use crate::rl::obs::{compute_step_reward, RewardSnapshot};
+        use crate::rl::spatial::{build_spatial_observation_into, SpatialObservation};
+        use crate::runes::{Rune, MAX_SPELL_RUNES};
+        use crate::sim::{ArenaMode, Biome, SimState};
+
+        // 1. Heal and Shield are excluded from the flat 3.0s rotational CD
+        assert_eq!(Rune::Heal.cast_rotation_cd(), 0.0);
+        assert_eq!(Rune::Shield.cast_rotation_cd(), 0.0);
+        assert_eq!(Rune::SelfCast.cast_rotation_cd(), 0.0);
+        assert_eq!(Rune::Bolt.cast_rotation_cd(), 0.0);
+
+        // 2. Casting 1x Self -> Heal sets heal_cd = 1.5s without 3.0s rotational override,
+        //    and RuneStateEnc exposes heal_cd / 2.55
+        let mut sim = SimState::new(44101, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+        sim.mages[0].hp = 180.0;
+        sim.mages[0].mana = 200.0;
+        sim.mages[0].rune_buf.global_cd = 0.0;
+        sim.mages[0].rune_buf.runes = vec![Rune::SelfCast, Rune::Heal];
+        assert!(sim.apply_live_rune_action(0, 1, MAX_SPELL_RUNES));
+        assert!(
+            (sim.mages[0].heal_cd - 1.5).abs() < 1e-4,
+            "1x Heal must have dedicated 1.5s CD, got {}",
+            sim.mages[0].heal_cd
+        );
+        assert_eq!(
+            sim.mages[0].rune_cooldowns[Rune::Heal as usize], 0.0,
+            "Heal must not receive flat 3.0s rotational CD"
+        );
+        assert!(
+            (sim.mages[0].effective_rune_cd(Rune::Heal) - 1.5).abs() < 1e-4,
+            "effective_rune_cd(Heal) must be 1.5s"
+        );
+
+        let mut obs = SpatialObservation::default();
+        build_spatial_observation_into(&sim, 0, false, 0, 0, &mut obs);
+        let expected_heal_enc = (1.5_f32 / 2.55_f32).clamp(0.0, 1.0);
+        assert!(
+            (obs.rune_state[Rune::Heal as usize] - expected_heal_enc).abs() < 1e-4,
+            "RuneStateEnc[Heal] must equal heal_cd/2.55 ({expected_heal_enc}), got {}",
+            obs.rune_state[Rune::Heal as usize]
+        );
+
+        // 3. Casting 1x Self -> Shield sets shield_cd = 2.5s without 3.0s rotational override,
+        //    and RuneStateEnc exposes shield_cd / 3.7
+        sim.mages[0].mana = 200.0;
+        sim.mages[0].rune_buf.global_cd = 0.0;
+        sim.mages[0].rune_buf.runes = vec![Rune::SelfCast, Rune::Shield];
+        assert!(sim.apply_live_rune_action(0, 1, MAX_SPELL_RUNES));
+        assert!(
+            (sim.mages[0].statuses.shield_cd - 2.5).abs() < 1e-4,
+            "1x Shield must have dedicated 2.5s CD, got {}",
+            sim.mages[0].statuses.shield_cd
+        );
+        assert_eq!(
+            sim.mages[0].rune_cooldowns[Rune::Shield as usize], 0.0,
+            "Shield must not receive flat 3.0s rotational CD"
+        );
+        assert!(
+            (sim.mages[0].effective_rune_cd(Rune::Shield) - 2.5).abs() < 1e-4,
+            "effective_rune_cd(Shield) must be 2.5s"
+        );
+
+        build_spatial_observation_into(&sim, 0, false, 0, 0, &mut obs);
+        let expected_shield_enc = (2.5_f32 / 3.7_f32).clamp(0.0, 1.0);
+        assert!(
+            (obs.rune_state[Rune::Shield as usize] - expected_shield_enc).abs() < 1e-4,
+            "RuneStateEnc[Shield] must equal shield_cd/3.7 ({expected_shield_enc}), got {}",
+            obs.rune_state[Rune::Shield as usize]
+        );
+
+        // 4. Balanced self-heal (0.022) & ally-heal (0.024) rewards with strict anti-exploit (0.022 < 0.025)
+        let mut s0 = RewardSnapshot::default();
+        s0.alive = true;
+        s0.hp = 200.0;
+        let mut s_heal = s0;
+        s_heal.healed_hp_total = 100.0;
+        let r_self_heal = compute_step_reward(&s0, &s_heal, false, false, false);
+        assert!(
+            (r_self_heal - (100.0 * 0.022 - 0.0035)).abs() < 1e-4,
+            "Expected self-heal reward 2.1965, got {r_self_heal}"
+        );
+
+        let mut s_ally = s0;
+        s_ally.ally_healed_hp_total = 100.0;
+        let r_ally_heal = compute_step_reward(&s0, &s_ally, false, false, false);
+        assert!(
+            (r_ally_heal - (100.0 * 0.024 - 0.0035)).abs() < 1e-4,
+            "Expected ally-heal reward 2.3965, got {r_ally_heal}"
+        );
+
+        let mut s_exploit = s0;
+        s_exploit.damage_taken = 100.0;
+        s_exploit.healed_hp_total = 100.0;
+        let r_exploit = compute_step_reward(&s0, &s_exploit, false, false, false);
+        assert!(
+            r_exploit < -0.25,
+            "Equal self-damage + self-heal must stay strictly negative (0.022 < 0.025), got {r_exploit}"
+        );
+    }
+
+    #[test]
+    fn test_v441_abyss_72px_symmetry_and_cast_only_novelty() {
+        use crate::rl::obs::{apply_cast_rune_novelty, RewardSnapshot};
+        use crate::rl::spatial::{
+            build_spatial_observation_into, mirror_spatial_obs, SpatialObservation, RUNE_VOCAB_SIZE,
+            SELF_V38_BASE,
+        };
+        use crate::runes::{Rune, MAX_SPELL_RUNES, RUNE_ACTION_POP};
+        use crate::sim::{ArenaMode, Biome, SimState, WORLD_W};
+
+        // 1. 2-stage graded abyss sensor (36px -> 1.0, 72px -> 0.5, safe -> 0.0) & Left <-> Right symmetry
+        let mut sim = SimState::new(44102, ArenaMode::Duel1v1, Biome::ShatteredSkyIslands);
+        let mut found_half = false;
+        let mut found_one = false;
+        let mut found_zero = false;
+        let y_test = sim.mages[0].y;
+        for xi in (102..((WORLD_W as usize) / 2)).step_by(4) {
+            let x = xi as f32;
+            sim.mages[0].x = x;
+            sim.mages[0].y = y_test;
+            let mut obs_l = SpatialObservation::default();
+            build_spatial_observation_into(&sim, 0, false, 0, 0, &mut obs_l);
+            let al = obs_l.scalar[SELF_V38_BASE + 2];
+            let ar = obs_l.scalar[SELF_V38_BASE + 3];
+            if (al - 0.5).abs() < 1e-6 || (ar - 0.5).abs() < 1e-6 {
+                found_half = true;
+            }
+            if (al - 1.0).abs() < 1e-6 || (ar - 1.0).abs() < 1e-6 {
+                found_one = true;
+            }
+            if al == 0.0 && ar == 0.0 {
+                found_zero = true;
+            }
+            // Mirror observation must swap channel 74 (abyss_left) <-> 75 (abyss_right) exactly
+            let mirrored = mirror_spatial_obs(&obs_l);
+            assert_eq!(mirrored.scalar[SELF_V38_BASE + 2], ar);
+            assert_eq!(mirrored.scalar[SELF_V38_BASE + 3], al);
+
+            // Physical Left <-> Right mirror position on symmetric ShatteredSkyIslands
+            sim.mages[0].x = WORLD_W - x;
+            let mut obs_r = SpatialObservation::default();
+            build_spatial_observation_into(&sim, 0, false, 0, 0, &mut obs_r);
+            assert_eq!(
+                obs_r.scalar[SELF_V38_BASE + 2], ar,
+                "Physical mirror abyss_left at x={} must match abyss_right at x={}",
+                WORLD_W - x, x
+            );
+            assert_eq!(
+                obs_r.scalar[SELF_V38_BASE + 3], al,
+                "Physical mirror abyss_right at x={} must match abyss_left at x={}",
+                WORLD_W - x, x
+            );
+        }
+        assert!(found_zero, "Expected safe solid ground (0.0) on ShatteredSkyIslands");
+        assert!(found_half, "Expected 72px early-warning stage (0.5) on ShatteredSkyIslands");
+        assert!(found_one, "Expected 36px immediate-edge stage (1.0) on ShatteredSkyIslands");
+
+        // 2. Cast-only novelty: weaving + POP + CLEAR earns 0.0 novelty; real CAST earns +0.17 per unique rune
+        let mut sim_n = SimState::new(44103, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+        sim_n.mages[0].mana = 200.0;
+        let mut counts = [0u8; RUNE_VOCAB_SIZE];
+
+        // Weave Bolt -> Fire -> POP -> CLEAR (no CAST)
+        let snap0 = RewardSnapshot::from_sim(&sim_n, 0);
+        let mut pre_obs = SpatialObservation::default();
+        build_spatial_observation_into(&sim_n, 0, false, 0, 0, &mut pre_obs);
+        assert!(sim_n.apply_live_rune_action(0, 3 + Rune::Bolt as u8, MAX_SPELL_RUNES));
+        sim_n.mages[0].rune_buf.channel_cd = 0;
+        let snap1 = RewardSnapshot::from_sim(&sim_n, 0);
+        assert_eq!(apply_cast_rune_novelty(&mut counts, snap1.total_casts > snap0.total_casts, &pre_obs.rune_buf_ids), 0.0);
+
+        build_spatial_observation_into(&sim_n, 0, false, 0, 0, &mut pre_obs);
+        assert!(sim_n.apply_live_rune_action(0, 3 + Rune::Fire as u8, MAX_SPELL_RUNES));
+        sim_n.mages[0].rune_buf.channel_cd = 0;
+        let snap2 = RewardSnapshot::from_sim(&sim_n, 0);
+        assert_eq!(apply_cast_rune_novelty(&mut counts, snap2.total_casts > snap1.total_casts, &pre_obs.rune_buf_ids), 0.0);
+
+        build_spatial_observation_into(&sim_n, 0, false, 0, 0, &mut pre_obs);
+        assert!(sim_n.apply_live_rune_action(0, RUNE_ACTION_POP, MAX_SPELL_RUNES));
+        let snap3 = RewardSnapshot::from_sim(&sim_n, 0);
+        assert_eq!(apply_cast_rune_novelty(&mut counts, snap3.total_casts > snap2.total_casts, &pre_obs.rune_buf_ids), 0.0);
+
+        build_spatial_observation_into(&sim_n, 0, false, 0, 0, &mut pre_obs);
+        assert!(sim_n.apply_live_rune_action(0, 2, MAX_SPELL_RUNES)); // CLEAR
+        let snap4 = RewardSnapshot::from_sim(&sim_n, 0);
+        assert_eq!(apply_cast_rune_novelty(&mut counts, snap4.total_casts > snap3.total_casts, &pre_obs.rune_buf_ids), 0.0);
+        assert!(counts.iter().all(|&c| c == 0), "Weave/POP/CLEAR must never increment round_rune_counts");
+
+        // Real CAST of Bolt -> Fire awards +0.34 (+0.17 * 2) and preserves sentinel counts[0] == 0
+        sim_n.mages[0].rune_buf.runes = vec![Rune::Bolt, Rune::Fire];
+        sim_n.mages[0].rune_buf.global_cd = 0.0;
+        let snap_pre_cast = RewardSnapshot::from_sim(&sim_n, 0);
+        build_spatial_observation_into(&sim_n, 0, false, 0, 0, &mut pre_obs);
+        assert!(sim_n.apply_live_rune_action(0, 1, MAX_SPELL_RUNES));
+        let snap_post_cast = RewardSnapshot::from_sim(&sim_n, 0);
+        let novelty1 = apply_cast_rune_novelty(
+            &mut counts,
+            snap_post_cast.total_casts > snap_pre_cast.total_casts,
+            &pre_obs.rune_buf_ids,
+        );
+        assert!((novelty1 - 0.34).abs() < 1e-5, "Expected +0.34 novelty on first CAST of Bolt+Fire, got {novelty1}");
+        assert_eq!(counts[0], 0, "Sentinel index 0 must always remain 0");
+        assert_eq!(counts[1 + Rune::Bolt as usize], 1);
+        assert_eq!(counts[1 + Rune::Fire as usize], 1);
+
+        // Second CAST of the same runes in the same round awards 0.0 novelty
+        let novelty2 = apply_cast_rune_novelty(&mut counts, true, &pre_obs.rune_buf_ids);
+        assert_eq!(novelty2, 0.0, "Repeat CAST of already-used runes must yield 0.0 novelty");
+        assert_eq!(counts[0], 0, "Sentinel index 0 must always remain 0");
+    }
+
+}

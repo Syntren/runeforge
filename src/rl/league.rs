@@ -4870,27 +4870,12 @@ impl LeagueManager {
                         if cur.total_pops > st.snaps[slot].total_pops {
                             st.pops += (cur.total_pops - st.snaps[slot].total_pops) as u64;
                         }
-                        if cur.weaves > st.snaps[slot].weaves {
-                            let mut apply_rune_novelty = |tok: u8| -> f32 {
-                                let idx = tok as usize;
-                                if (1..=Rune::COUNT).contains(&idx) {
-                                    let c = env.round_rune_counts[slot][idx];
-                                    env.round_rune_counts[slot][idx] = c.saturating_add(1);
-                                    match c {
-                                        0 => 0.17,
-                                        _ => 0.0,
-                                    }
-                                } else {
-                                    0.0
-                                }
-                            };
-                            for &tok in &st.obs[slot].rune_buf_ids {
-                                reward += apply_rune_novelty(tok);
-                            }
-                            if step.action.rune_act >= 3 && step.action.rune_act < crate::runes::RUNE_ACTION_POP {
-                                reward += apply_rune_novelty(step.action.rune_act - 2);
-                            }
-                        }
+                        let cast_succeeded = cur.total_casts > st.snaps[slot].total_casts;
+                        reward += crate::rl::obs::apply_cast_rune_novelty(
+                            &mut env.round_rune_counts[slot],
+                            cast_succeeded,
+                            &st.obs[slot].rune_buf_ids,
+                        );
                         let terminated = round_ended || !cur.alive;
                         let truncated = is_last_step && !terminated;
                         let bootstrap_value = if truncated {
@@ -5399,7 +5384,7 @@ impl LeagueManager {
             let blended_lr = 0.5 * self.agents[weak_id].rl_cfg.lr + 0.5 * best_lr;
             let blended_ent = 0.5 * self.agents[weak_id].rl_cfg.entropy_coef + 0.5 * best_ent;
             self.agents[weak_id].rl_cfg.lr = (blended_lr * lr_mult).clamp(5e-5, 4.5e-4);
-            self.agents[weak_id].rl_cfg.entropy_coef = (blended_ent * ent_mult).clamp(0.004, 0.012);
+            self.agents[weak_id].rl_cfg.entropy_coef = (blended_ent * ent_mult).clamp(0.004, 0.0085);
         }
     }
 }

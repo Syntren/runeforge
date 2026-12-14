@@ -578,7 +578,7 @@ impl SimState {
             if self.round_banned_mask[rune as usize] {
                 return false;
             }
-            if !matches!(rune, Rune::SelfCast | Rune::Bolt)
+            if !matches!(rune, Rune::SelfCast | Rune::Bolt | Rune::Heal | Rune::Shield)
                 && self.mages[mage_id].rune_cooldowns[rune as usize] > 0.0
             {
                 return false;
@@ -656,7 +656,7 @@ impl SimState {
                 if self.round_banned_mask[r as usize] {
                     return false;
                 }
-                if !matches!(r, Rune::SelfCast | Rune::Bolt) && m.rune_cooldowns[r as usize] > 0.0 {
+                if !matches!(r, Rune::SelfCast | Rune::Bolt | Rune::Heal | Rune::Shield) && m.rune_cooldowns[r as usize] > 0.0 {
                     return false;
                 }
             }

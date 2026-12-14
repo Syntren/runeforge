@@ -220,7 +220,7 @@ pub fn compute_live_action_mask(sim: &SimState, mage_id: usize) -> LiveActionMas
     for (r_idx, &r) in Rune::ALL.iter().enumerate() {
         if sim.round_banned_mask[r_idx] {
             block_rune(r);
-        } else if !matches!(r, Rune::SelfCast | Rune::Bolt) && m.rune_cooldowns[r_idx] > 0.0 {
+        } else if !matches!(r, Rune::SelfCast | Rune::Bolt | Rune::Heal | Rune::Shield) && m.rune_cooldowns[r_idx] > 0.0 {
             block_rune(r);
         }
     }
@@ -384,6 +384,10 @@ fn build_spatial_observation_inner(
     for r_idx in 0..RUNE_STATE_DIM {
         out.rune_state[r_idx] = if sim.round_banned_mask[r_idx] {
             -1.0
+        } else if r_idx == crate::runes::Rune::Heal as usize {
+            (me.heal_cd / 2.55).clamp(0.0, 1.0)
+        } else if r_idx == crate::runes::Rune::Shield as usize {
+            (me.statuses.shield_cd / 3.7).clamp(0.0, 1.0)
         } else if me.rune_cooldowns[r_idx] > 0.0 {
             (me.rune_cooldowns[r_idx] / 3.5).clamp(0.0, 1.0)
         } else {
@@ -940,8 +944,21 @@ fn build_spatial_observation_inner(
     } else {
         0.0
     };
-    s[SELF_V38_BASE + 2] = if sim.terrain.has_abyss_below(me.x - 42.0, me.y) { 1.0 } else { 0.0 };
-    s[SELF_V38_BASE + 3] = if sim.terrain.has_abyss_below(me.x + 42.0, me.y) { 1.0 } else { 0.0 };
+    // v4.4.1 2-stage symmetric abyss lookahead (1.0 at 36px immediate edge, 0.5 at 72px early warning)
+    s[SELF_V38_BASE + 2] = if sim.terrain.has_abyss_below(me.x - 36.0, me.y) {
+        1.0
+    } else if sim.terrain.has_abyss_below(me.x - 72.0, me.y) {
+        0.5
+    } else {
+        0.0
+    };
+    s[SELF_V38_BASE + 3] = if sim.terrain.has_abyss_below(me.x + 36.0, me.y) {
+        1.0
+    } else if sim.terrain.has_abyss_below(me.x + 72.0, me.y) {
+        0.5
+    } else {
+        0.0
+    };
 
     // 8. Explicit 8 Nearest Projectiles / Traps / Orbs [60..124]
     let mut proj_list: [(f32, usize); 32] = [(f32::MAX, 0); 32];

@@ -235,6 +235,7 @@ pub struct RewardSnapshot {
     pub kills: u32,
     pub reflects: u32,
     pub weaves: u32,
+    pub total_casts: u32,
     pub manip_hits: u32,
     pub hp: f32,
     pub alive: bool,
@@ -288,6 +289,7 @@ impl RewardSnapshot {
             kills: m.kills,
             reflects: m.reflects,
             weaves: m.weaves,
+            total_casts: m.style_counters.total_casts,
             manip_hits: m.manip_hits,
             hp: m.hp,
             alive: m.alive,
@@ -340,10 +342,10 @@ pub fn compute_step_reward(
     r += (d_manip as f32) * 0.05;
     r += (d_crystals as f32) * 0.60;
 
-    // Non-exploitable reward for real HP restoration (0.016 < 0.025 damage penalty -> self-damage farming is net-negative)
+    // Non-exploitable reward for real HP restoration (0.022 < 0.025 damage penalty -> self-damage farming is net-negative)
     if prev.alive && curr.alive {
-        r += d_healed * 0.016;
-        r += d_ally_healed * 0.018;
+        r += d_healed * 0.022;
+        r += d_ally_healed * 0.024;
     }
 
     // Mild engagement & aiming signal so early updates have non-zero gradients before first kill
@@ -410,6 +412,31 @@ pub fn compute_step_reward(
         }
     }
     r
+}
+
+/// v4.4.1 Cast-only rune novelty bonus (+0.17 for first real CAST of each unique rune in a round).
+/// Empty weaving followed by POP/CLEAR never awards novelty; sentinel index 0 always stays 0.
+#[inline]
+pub fn apply_cast_rune_novelty(
+    round_rune_counts: &mut [u8; crate::rl::spatial::RUNE_VOCAB_SIZE],
+    cast_succeeded: bool,
+    pre_cast_buf_ids: &[u8; crate::rl::spatial::RUNE_BUF_SLOTS],
+) -> f32 {
+    if !cast_succeeded {
+        return 0.0;
+    }
+    let mut bonus = 0.0_f32;
+    for &tok in pre_cast_buf_ids {
+        let idx = tok as usize;
+        if (1..=crate::runes::Rune::COUNT).contains(&idx) {
+            let c = round_rune_counts[idx];
+            round_rune_counts[idx] = c.saturating_add(1);
+            if c == 0 {
+                bonus += 0.17;
+            }
+        }
+    }
+    bonus
 }
 
 pub const PRIV_CRITIC_DIM: usize = 26; // Exp 8: +8 (opp CD frac/mean/max, draft active/ban_frac, opp abyss L/R, own CD frac)

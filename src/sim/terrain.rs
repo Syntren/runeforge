@@ -147,6 +147,7 @@ pub struct TerrainGrid {
     pub global_metal_briar: [f32; 128],
     pub global_cache_dirty: bool,
     pub playable_max_y: f32,
+    pub col_max_solid_gy: [i16; GRID_W],
     collapse_solid: Vec<u8>,
     collapse_stamp: Vec<u32>,
     collapse_cur_stamp: u32,
@@ -167,6 +168,7 @@ impl TerrainGrid {
             global_metal_briar: [0.0; 128],
             global_cache_dirty: true,
             playable_max_y: WORLD_H - 96.0,
+            col_max_solid_gy: [-1; GRID_W],
             collapse_solid: vec![0; mn],
             collapse_stamp: vec![0; mn],
             collapse_cur_stamp: 1,
@@ -220,6 +222,40 @@ impl TerrainGrid {
         self.playable_max_y
     }
 
+    #[inline]
+    fn recompute_col_max_solid_gy(&mut self, gx: usize) {
+        let mut found = -1_i16;
+        for gy in (0..GRID_H).rev() {
+            if self.cells[gy * GRID_W + gx] != Material::Empty {
+                found = gy as i16;
+                break;
+            }
+        }
+        self.col_max_solid_gy[gx] = found;
+    }
+
+    #[inline]
+    fn resync_cols_if_cleared(&mut self, gx0: usize, gx1: usize) {
+        for gx in gx0..=gx1.min(GRID_W - 1) {
+            let mx = self.col_max_solid_gy[gx];
+            if mx >= 0 && self.cells[mx as usize * GRID_W + gx] == Material::Empty {
+                self.recompute_col_max_solid_gy(gx);
+            }
+        }
+    }
+
+    pub fn recompute_all_col_max_solid_gy(&mut self) {
+        self.col_max_solid_gy.fill(-1);
+        for gy in 0..GRID_H {
+            let row = &self.cells[gy * GRID_W..(gy + 1) * GRID_W];
+            for (gx, &mat) in row.iter().enumerate() {
+                if mat != Material::Empty {
+                    self.col_max_solid_gy[gx] = gy as i16;
+                }
+            }
+        }
+    }
+
     /// Returns true iff the vertical column at world coordinate `wx` (within arena bounds)
     /// contains zero solid terrain cells from `wy` all the way down to `WORLD_H` (open abyss).
     #[inline]
@@ -229,6 +265,14 @@ impl TerrainGrid {
         }
         let gx = ((wx / CELL_SIZE) as usize).min(GRID_W - 1);
         let start_gy = ((wy.max(0.0) / CELL_SIZE) as usize).min(GRID_H);
+        let mgy = self.col_max_solid_gy[gx];
+        if mgy < 0 {
+            return true;
+        }
+        if self.cells[mgy as usize * GRID_W + gx] != Material::Empty {
+            return mgy < start_gy as i16;
+        }
+        // Fallback exact scan if external code mutated `self.cells` directly without TerrainGrid methods.
         for gy in start_gy..GRID_H {
             if self.cells[gy * GRID_W + gx] != Material::Empty {
                 return false;
@@ -290,8 +334,16 @@ impl TerrainGrid {
     pub fn set(&mut self, gx: usize, gy: usize, mat: Material) {
         if gx < GRID_W && gy < GRID_H {
             let i = gy * GRID_W + gx;
+            let old = self.cells[i];
             self.cells[i] = mat;
             self.hp[i] = mat.base_hp();
+            if mat != Material::Empty {
+                if (gy as i16) > self.col_max_solid_gy[gx] {
+                    self.col_max_solid_gy[gx] = gy as i16;
+                }
+            } else if old != Material::Empty && (gy as i16) == self.col_max_solid_gy[gx] {
+                self.recompute_col_max_solid_gy(gx);
+            }
             self.mark_dirty(gx, gy);
         }
     }
@@ -528,6 +580,11 @@ impl TerrainGrid {
         }
         if destroyed > 0 {
             self.structure_dirty = true;
+            let gx0 = (gcx - r).max(0) as usize;
+            let gx1 = (gcx + r).min(GRID_W as isize - 1) as usize;
+            if gx0 <= gx1 {
+                self.resync_cols_if_cleared(gx0, gx1);
+            }
         }
         destroyed
     }
@@ -549,6 +606,8 @@ impl TerrainGrid {
         let r_cells = (half_width_world / CELL_SIZE).ceil().max(1.0) as isize;
         let r2 = (half_width_world / CELL_SIZE).max(0.75).powi(2);
         let mut destroyed = 0usize;
+        let mut min_gx = GRID_W;
+        let mut max_gx = 0usize;
         for s in 0..=steps {
             let t = s as f32 / (steps.max(1) as f32);
             let wx = x0 + dx * t;
@@ -568,9 +627,12 @@ impl TerrainGrid {
                     let idx = gy as usize * GRID_W + gx as usize;
                     let mat = self.cells[idx];
                     if mat != Material::Empty && mat != Material::Bedrock {
+                        let gxu = gx as usize;
                         self.cells[idx] = Material::Empty;
                         self.hp[idx] = 0;
-                        self.mark_dirty(gx as usize, gy as usize);
+                        min_gx = min_gx.min(gxu);
+                        max_gx = max_gx.max(gxu);
+                        self.mark_dirty(gxu, gy as usize);
                         destroyed += 1;
                     }
                 }
@@ -578,6 +640,7 @@ impl TerrainGrid {
         }
         if destroyed > 0 {
             self.structure_dirty = true;
+            self.resync_cols_if_cleared(min_gx, max_gx);
         }
         destroyed
     }
@@ -696,6 +759,13 @@ impl TerrainGrid {
                 }
             }
         }
+        if affected > 0 {
+            let gx0 = (gcx - r).max(0) as usize;
+            let gx1 = (gcx + r).min(GRID_W as isize - 1) as usize;
+            if gx0 <= gx1 {
+                self.resync_cols_if_cleared(gx0, gx1);
+            }
+        }
         affected
     }
 
@@ -763,6 +833,11 @@ impl TerrainGrid {
         }
         if melted_ice > 0 || burned_wood > 0 {
             self.structure_dirty = true;
+        }
+        let gx0 = (gcx - r).max(0) as usize;
+        let gx1 = (gcx + r).min(GRID_W as isize - 1) as usize;
+        if gx0 <= gx1 {
+            self.resync_cols_if_cleared(gx0, gx1);
         }
         (melted_ice, burned_wood)
     }
@@ -902,6 +977,7 @@ impl TerrainGrid {
                     }
                 }
                 self.mark_dirty(gx0, gy0);
+                self.resync_cols_if_cleared(gx0, gx0 + 3);
 
                 let neighbors = [
                     (mx > 0).then(|| cur - 1),
@@ -1027,6 +1103,9 @@ impl TerrainGrid {
                                 self.hp[below] = self.hp[idx];
                                 self.cells[idx] = Material::Empty;
                                 self.hp[idx] = 0;
+                                if (gy + 1) as i16 > self.col_max_solid_gy[gx] {
+                                    self.col_max_solid_gy[gx] = (gy + 1) as i16;
+                                }
                                 moved_any = true;
                                 if cy + 1 < CHUNKS_Y {
                                     let nc = (cy + 1) * CHUNKS_X + cx;
@@ -1264,6 +1343,7 @@ impl TerrainGrid {
         self.structure_dirty = false;
         self.global_cache_dirty = true;
         self.refresh_global_cache();
+        self.recompute_all_col_max_solid_gy();
         spawns
     }
 
@@ -1333,6 +1413,11 @@ impl TerrainGrid {
             self.visual_dirty = true;
             self.structure_dirty = true;
             self.global_cache_dirty = true;
+            let gx0 = (cx - r).max(0) as usize;
+            let gx1 = (cx + r).min(GRID_W as i32 - 1) as usize;
+            if gx0 <= gx1 {
+                self.resync_cols_if_cleared(gx0, gx1);
+            }
         }
         burned
     }

@@ -1,5 +1,10 @@
 # AGENTS.md — RuneForge Contributor & AI Coding Agent Guide
 
+## 0. Shared R&D Knowledge Base
+
+> [!IMPORTANT]
+> Before starting any optimization or RL architecture experiment, read **[/mnt/storage/My/Projects/Researches/INDEX.md](file:///mnt/storage/My/Projects/Researches/INDEX.md)** first (`Proven Wins` & `Rejected Pitfalls` across `RuneForge` and `elementa-rl`). Save all new experimental/optimization reports into `/mnt/storage/My/Projects/Researches/runeforge/` and update `INDEX.md`.
+
 ## 1. Repository Architecture
 
 | Module / Path | Responsibility |
@@ -88,7 +93,7 @@ RUSTFLAGS="-C target-cpu=native" cargo build --release
 
 ## 5. v3.4.0 Engine Performance Profile (`Opt-Exp 0 → Opt-Exp 10`)
 
-Observed on `i7-1165G7` (`research/v3.4-arcane-opt`, commit `3c23a04`, see [OPTIMIZATION_v34_REPORT.md](OPTIMIZATION_v34_REPORT.md)):
+Observed on `i7-1165G7` (`research/v3.4-arcane-opt`, commit `3c23a04`, see [OPTIMIZATION_v34_REPORT.md](file:///mnt/storage/My/Projects/Researches/runeforge/OPTIMIZATION_v34_REPORT.md)):
 
 ### Real `--train --profile-train` (`60` steady-state upd / `150` e2e upd / `723` upd 5-min, `envs = 16`)
 | Stage | `Opt-Exp 0` (150u) | `Opt-Exp 10` (150u) | 60-Upd Steady-State / Opts Applied |

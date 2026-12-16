@@ -437,9 +437,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         base_col = vec3<f32>(0.025, 0.03, 0.05);
     }
 
-    // 3. Smooth 2D dynamic shadowed lighting
-    var light_accum = vec3<f32>(ambient, ambient, ambient);
-    let max_l = min(cam.light_count, 48u);
+    // 3. Smooth 2D dynamic shadowed lighting (v4.6.0: capped at 32 active lights + soft highlight compression)
+    var light_extra = vec3<f32>(0.0, 0.0, 0.0);
+    let max_l = min(cam.light_count, 32u);
     for (var i = 0u; i < max_l; i = i + 1u) {
         let l = lights.items[i];
         let diff = world_xy - l.pos_rad.xy;
@@ -449,10 +449,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let falloff = smoothstep(rad, 0.0, dist);
             let att = falloff * falloff * l.pos_rad.w;
             let sh = shadow_factor(l.pos_rad.xy, world_xy);
-            let boost = select(0.48, 1.18, is_solid);
-            light_accum = light_accum + l.color_pad.rgb * (att * sh * boost);
+            let boost = select(0.42, 1.24, is_solid);
+            light_extra = light_extra + l.color_pad.rgb * (att * sh * boost);
         }
     }
+    // Soft Reinhard-style highlight rolloff prevents white blowout and preserves Dark Arcane contrast
+    let soft_extra = light_extra / (vec3<f32>(1.0, 1.0, 1.0) + light_extra * 0.42);
+    let light_accum = vec3<f32>(ambient, ambient, ambient) + soft_extra;
 
     var col = base_col * light_accum + emissive;
 

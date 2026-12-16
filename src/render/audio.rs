@@ -41,10 +41,11 @@ pub enum SfxKind {
     Catalyst = 29,
     TeslaArc = 30,
     StormCloud = 31,
+    CastRelease = 32,
 }
 
 impl SfxKind {
-    pub const COUNT: usize = 32;
+    pub const COUNT: usize = 33;
     pub const ALL: [SfxKind; Self::COUNT] = [
         SfxKind::Fire,
         SfxKind::Water,
@@ -78,6 +79,7 @@ impl SfxKind {
         SfxKind::Catalyst,
         SfxKind::TeslaArc,
         SfxKind::StormCloud,
+        SfxKind::CastRelease,
     ];
 }
 
@@ -130,6 +132,7 @@ pub fn synthesize_sfx(kind: SfxKind, pitch_scale: f32) -> Vec<f32> {
         SfxKind::Catalyst => 0.38,
         SfxKind::TeslaArc => 0.26,
         SfxKind::StormCloud => 0.48,
+        SfxKind::CastRelease => 0.20,
     } / pitch.min(1.0).max(0.55);
 
     let n = ((dur_s * SAMPLE_RATE as f32) as usize).clamp(512, 44_100);
@@ -369,13 +372,17 @@ pub fn synthesize_sfx(kind: SfxKind, pitch_scale: f32) -> Vec<f32> {
                 (phase.sin() * 0.48 + phase2.sin() * 0.20 + noise * 0.06) * env * 0.46
             }
             SfxKind::SpellClear => {
-                // Light dissipative crystal scatter / airy hiss
-                let env = (u * 24.0).min(1.0) * (-u * 5.6).exp();
+                // v4.6.0 Distinct crystalline crack transient + rapid downward energy collapse
+                let env = (u * 48.0).min(1.0) * (-u * 5.2).exp();
+                let crack_env = (-u * 28.0).exp();
                 let hp = noise - lp;
-                lp += (noise - lp) * 0.28;
-                let f = (960.0 * (1.0 - 0.55 * u)) * pitch;
+                lp += (noise - lp) * 0.24;
+                let f = (1180.0 * (-u * 3.8).exp() + 190.0) * pitch;
                 phase += TAU * f * dt;
-                (hp * 0.42 + phase.sin() * 0.24) * env * 0.50
+                phase2 += TAU * (f * 1.414) * dt;
+                let crack = (hp * 0.65 + (t * TAU * 2350.0 * pitch).sin() * 0.35) * crack_env;
+                let collapse = (phase.sin() * 0.34 + phase2.sin() * 0.20 + hp * 0.28) * env;
+                (crack * 0.65 + collapse * 0.72) * 0.62
             }
             SfxKind::Briar => {
                 // Organic vine rustle + thorny snap
@@ -429,6 +436,16 @@ pub fn synthesize_sfx(kind: SfxKind, pitch_scale: f32) -> Vec<f32> {
                 phase += TAU * f * dt;
                 lp += (noise - lp) * 0.10;
                 (phase.sin() * 0.50 + lp * 0.58) * env * 0.88
+            }
+            SfxKind::CastRelease => {
+                // v4.6.0 Tactile arcane release punch + airy whoosh (scales deeper for 6+ runes / T3-T4)
+                let env = (u * 60.0).min(1.0) * (-u * 7.0).exp();
+                let sub_f = (210.0 * (-u * 8.5).exp() + 62.0) * pitch;
+                phase += TAU * sub_f * dt;
+                let hp = noise - lp;
+                lp += (noise - lp) * 0.30;
+                let chime = (t * TAU * 640.0 * pitch).sin() * (-u * 12.0).exp() * 0.22;
+                (phase.sin() * 0.62 + hp * 0.28 + chime) * env * 0.74
             }
         };
 

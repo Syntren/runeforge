@@ -124,6 +124,258 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 const MAX_LIGHTS: usize = 48;
+const ACTIVE_LIGHT_CAP: usize = 32;
+const MAX_TERRAIN_DECALS: usize = 128;
+const MAX_COMBAT_NUMBERS: usize = 48;
+const AMBIENT_PARTICLE_COUNT: usize = 96;
+
+#[derive(Clone, Copy)]
+struct TerrainDecal {
+    x: f32,
+    y: f32,
+    radius: f32,
+    kind: u8, // 0=Scorch, 1=Frost, 2=Acid, 3=ArcaneBurn
+    life: f32,
+    max_life: f32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct DotBucket {
+    dmg: f32,
+    timer: f32,
+    x: f32,
+    y: f32,
+}
+
+#[derive(Clone, Copy)]
+struct AmbientParticle {
+    x: f32,
+    y: f32,
+    vx: f32,
+    vy: f32,
+    size: f32,
+    phase: f32,
+}
+
+struct RenderVfxState {
+    terrain_decals: std::collections::VecDeque<TerrainDecal>,
+    dot_buckets: [DotBucket; 4],
+    ambient_particles: Vec<AmbientParticle>,
+    ambient_biome: Option<Biome>,
+    cast_recoil: [f32; 4],
+    weave_pop: [(f32, usize); 4], // (remaining_timer 0.14s..0, slot_count_at_weave)
+    num_spread_seq: u32,
+    last_sim_tick: u64,
+}
+
+impl RenderVfxState {
+    fn new() -> Self {
+        Self {
+            terrain_decals: std::collections::VecDeque::with_capacity(MAX_TERRAIN_DECALS),
+            dot_buckets: [DotBucket::default(); 4],
+            ambient_particles: Vec::with_capacity(AMBIENT_PARTICLE_COUNT),
+            ambient_biome: None,
+            cast_recoil: [0.0; 4],
+            weave_pop: [(0.0, 0); 4],
+            num_spread_seq: 0,
+            last_sim_tick: 0,
+        }
+    }
+
+    fn reset_round(&mut self, combat_numbers: &mut Vec<crate::ui::FloatingNumber>) {
+        self.terrain_decals.clear();
+        self.dot_buckets = [DotBucket::default(); 4];
+        self.cast_recoil = [0.0; 4];
+        self.weave_pop = [(0.0, 0); 4];
+        combat_numbers.clear();
+    }
+
+    fn push_decal(&mut self, x: f32, y: f32, radius: f32, kind: u8) {
+        if self.terrain_decals.len() >= MAX_TERRAIN_DECALS {
+            self.terrain_decals.pop_front();
+        }
+        let h = ((x * 13.7 + y * 7.3).sin().abs() * 6.0).clamp(0.0, 6.0);
+        let max_life = 16.0 + h; // 16..22s smooth fade
+        self.terrain_decals.push_back(TerrainDecal {
+            x,
+            y,
+            radius,
+            kind,
+            life: max_life,
+            max_life,
+        });
+    }
+
+    fn spawn_floating_number(
+        &mut self,
+        combat_numbers: &mut Vec<crate::ui::FloatingNumber>,
+        x: f32,
+        y: f32,
+        amount: f32,
+        kind: u8,
+        big: bool,
+    ) {
+        if combat_numbers.len() >= MAX_COMBAT_NUMBERS {
+            combat_numbers.remove(0);
+        }
+        self.num_spread_seq = self.num_spread_seq.wrapping_add(1);
+        const SPREAD: [f32; 7] = [-16.0, 14.0, -7.0, 20.0, -20.0, 8.0, 0.0];
+        let sx = SPREAD[(self.num_spread_seq as usize) % SPREAD.len()];
+        let (text, color, scale) = match kind {
+            1 => (
+                format!("+{:.0}", amount.round().max(1.0)),
+                [0.24, 0.98, 0.56],
+                if big { 1.24 } else { 1.05 },
+            ),
+            2 => (
+                format!("[{:.0}]", amount.round().max(1.0)),
+                [0.36, 0.86, 1.0],
+                0.96,
+            ),
+            _ => {
+                if big {
+                    (
+                        format!("-{:.0}!", amount.round().max(1.0)),
+                        [1.0, 0.80, 0.24],
+                        1.38,
+                    )
+                } else {
+                    (
+                        format!("-{:.0}", amount.round().max(1.0)),
+                        [1.0, 0.90, 0.72],
+                        1.02,
+                    )
+                }
+            }
+        };
+        combat_numbers.push(crate::ui::FloatingNumber {
+            x: x + sx * 0.55,
+            y,
+            vx: sx * 0.95,
+            vy: -42.0 - if big { 12.0 } else { 0.0 },
+            text,
+            color,
+            scale,
+            life: 0.85,
+            max_life: 0.85,
+        });
+    }
+
+    fn record_combat_number(
+        &mut self,
+        combat_numbers: &mut Vec<crate::ui::FloatingNumber>,
+        mage_id: usize,
+        x: f32,
+        y: f32,
+        amount: f32,
+        kind: u8,
+        big: bool,
+    ) {
+        if kind == 0 && !big && amount < 4.0 && mage_id < 4 {
+            let b = &mut self.dot_buckets[mage_id];
+            if b.dmg <= 0.0 {
+                b.timer = 0.20;
+            }
+            b.dmg += amount;
+            b.x = x;
+            b.y = y;
+            return;
+        }
+        self.spawn_floating_number(combat_numbers, x, y, amount, kind, big);
+    }
+
+    fn ensure_ambient(&mut self, biome: Biome) {
+        if self.ambient_biome == Some(biome) && self.ambient_particles.len() == AMBIENT_PARTICLE_COUNT {
+            return;
+        }
+        self.ambient_biome = Some(biome);
+        self.ambient_particles.clear();
+        for i in 0..AMBIENT_PARTICLE_COUNT {
+            let fi = i as f32;
+            let hx = ((fi * 127.1 + 31.7).sin() * 43758.545).fract().abs();
+            let hy = ((fi * 269.5 + 17.3).sin() * 43758.545).fract().abs();
+            let hs = ((fi * 71.3 + 9.1).sin() * 43758.545).fract().abs();
+            let (vx, vy, size) = match biome {
+                Biome::ObsidianMagmaRift => (hx * 18.0 - 9.0, -28.0 - hs * 38.0, 4.5 + hs * 4.0),
+                Biome::FrozenGlacierCitadel => (10.0 + hx * 18.0, 22.0 + hs * 26.0, 4.5 + hs * 3.5),
+                Biome::ShatteredSkyIslands => (78.0 + hs * 64.0, (hx - 0.5) * 14.0, 14.0 + hs * 14.0),
+                Biome::SunkenFloodedTemple => (hx * 10.0 - 5.0, 28.0 + hs * 34.0, 4.0 + hs * 3.5),
+                Biome::ObsidianPrismSanctum | Biome::AlchemicalVault => (
+                    (hx - 0.5) * 16.0,
+                    -8.0 - hs * 14.0,
+                    5.0 + hs * 3.5,
+                ),
+                Biome::GrandMageSpire => ((hx - 0.5) * 20.0, -6.0 - hs * 12.0, 5.5 + hs * 3.5),
+            };
+            self.ambient_particles.push(AmbientParticle {
+                x: hx * WORLD_W,
+                y: hy * WORLD_H,
+                vx,
+                vy,
+                size,
+                phase: fi * 0.73,
+            });
+        }
+    }
+
+    fn tick(
+        &mut self,
+        dt: f32,
+        sim: &SimState,
+        combat_numbers: &mut Vec<crate::ui::FloatingNumber>,
+    ) {
+        if sim.tick < self.last_sim_tick || (sim.tick <= 1 && self.last_sim_tick > 1) {
+            self.reset_round(combat_numbers);
+        }
+        self.last_sim_tick = sim.tick;
+
+        self.terrain_decals.retain_mut(|d| {
+            d.life -= dt;
+            d.life > 0.0
+        });
+        for r in &mut self.cast_recoil {
+            *r = (*r - dt * 4.5).max(0.0);
+        }
+        for wp in &mut self.weave_pop {
+            wp.0 = (wp.0 - dt).max(0.0);
+        }
+        for i in 0..4 {
+            if self.dot_buckets[i].dmg > 0.0 {
+                self.dot_buckets[i].timer -= dt;
+                if self.dot_buckets[i].timer <= 0.0 {
+                    let b = self.dot_buckets[i];
+                    self.dot_buckets[i] = DotBucket::default();
+                    if b.dmg >= 1.0 {
+                        self.spawn_floating_number(combat_numbers, b.x, b.y, b.dmg, 0, false);
+                    }
+                }
+            }
+        }
+        combat_numbers.retain_mut(|n| {
+            n.life -= dt;
+            n.x += n.vx * dt;
+            n.y += n.vy * dt;
+            n.vx *= (1.0 - dt * 2.5).max(0.0);
+            n.vy *= (1.0 - dt * 1.1).max(0.0);
+            n.life > 0.0
+        });
+        self.ensure_ambient(sim.biome);
+        for p in &mut self.ambient_particles {
+            p.x += p.vx * dt + (sim.time * 1.3 + p.phase).sin() * 6.0 * dt;
+            p.y += p.vy * dt;
+            if p.x < -20.0 {
+                p.x += WORLD_W + 40.0;
+            } else if p.x > WORLD_W + 20.0 {
+                p.x -= WORLD_W + 40.0;
+            }
+            if p.y < -20.0 {
+                p.y += WORLD_H + 40.0;
+            } else if p.y > WORLD_H + 20.0 {
+                p.y -= WORLD_H + 40.0;
+            }
+        }
+    }
+}
 const MAX_INSTANCES: usize = 16_384;
 const MAX_FLUID_SPLATS: usize = crate::sim::MAX_PARTICLES;
 
@@ -868,24 +1120,42 @@ impl GpuState {
         });
         let effects_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("effects_bgl"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
                 },
-                count: None,
-            }],
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
         });
         let effects_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("effects_bg"),
             layout: &effects_bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: camera_buf.as_entire_binding(),
-            }],
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: camera_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: lights_buf.as_entire_binding(),
+                },
+            ],
         });
         let effects_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("effects_pl"),
@@ -1405,19 +1675,122 @@ impl GpuState {
         );
     }
 
-    fn build_scene_instances_and_lights(&mut self, sim: &SimState, focused_mage: Option<usize>) {
+    fn build_scene_instances_and_lights(
+        &mut self,
+        sim: &SimState,
+        focused_mage: Option<usize>,
+        lights_enabled: bool,
+        vfx: &RenderVfxState,
+    ) {
         self.instances.clear();
         self.fluid_splats.clear();
         self.lights.clear();
 
         let mut push_light = |x: f32, y: f32, rad: f32, intensity: f32, col: [f32; 3]| {
-            if self.lights.len() < MAX_LIGHTS {
+            if lights_enabled && self.lights.len() < ACTIVE_LIGHT_CAP {
                 self.lights.push(LightGpu {
                     pos_rad: [x, y, rad, intensity],
                     color_pad: [col[0], col[1], col[2], 1.0],
                 });
             }
         };
+
+        // v4.6.0 Subtle Living Ambient Biome Particles (GUI-only pool of 96, 0 physics impact)
+        for ap in &vfx.ambient_particles {
+            let tw = 0.55 + 0.45 * (sim.time * 2.6 + ap.phase).sin();
+            match sim.biome {
+                Biome::ObsidianMagmaRift => {
+                    self.instances.push(InstanceGpu {
+                        pos: [ap.x, ap.y],
+                        size: [ap.size, ap.size],
+                        color_a: [1.0, 0.42, 0.10, 0.36 * tw],
+                        color_b: [1.0, 0.86, 0.36, 0.45 * tw],
+                        rot: 0.0,
+                        kind: 0,
+                        aux: 1.2,
+                        _pad: 0.0,
+                    });
+                }
+                Biome::FrozenGlacierCitadel => {
+                    self.instances.push(InstanceGpu {
+                        pos: [ap.x, ap.y],
+                        size: [ap.size, ap.size],
+                        color_a: [0.80, 0.94, 1.0, 0.34 * tw],
+                        color_b: [1.0, 1.0, 1.0, 0.42 * tw],
+                        rot: 0.0,
+                        kind: 0,
+                        aux: 0.6,
+                        _pad: 0.0,
+                    });
+                }
+                Biome::ShatteredSkyIslands => {
+                    self.instances.push(InstanceGpu {
+                        pos: [ap.x, ap.y],
+                        size: [ap.size * 1.9, 2.2],
+                        color_a: [0.76, 0.92, 1.0, 0.20 * tw],
+                        color_b: [1.0, 1.0, 1.0, 0.25 * tw],
+                        rot: 0.08,
+                        kind: 3,
+                        aux: 0.5,
+                        _pad: 0.0,
+                    });
+                }
+                Biome::SunkenFloodedTemple => {
+                    self.instances.push(InstanceGpu {
+                        pos: [ap.x, ap.y],
+                        size: [ap.size * 0.7, ap.size * 1.9],
+                        color_a: [0.36, 0.84, 0.96, 0.24 * tw],
+                        color_b: [0.82, 0.98, 1.0, 0.30 * tw],
+                        rot: 0.0,
+                        kind: 0,
+                        aux: 0.5,
+                        _pad: 0.0,
+                    });
+                }
+                Biome::ObsidianPrismSanctum | Biome::AlchemicalVault => {
+                    self.instances.push(InstanceGpu {
+                        pos: [ap.x, ap.y],
+                        size: [ap.size, ap.size],
+                        color_a: [0.70, 0.54, 1.0, 0.32 * tw],
+                        color_b: [0.46, 0.92, 1.0, 0.40 * tw],
+                        rot: 0.0,
+                        kind: 0,
+                        aux: 1.0,
+                        _pad: 0.0,
+                    });
+                }
+                Biome::GrandMageSpire => {
+                    self.instances.push(InstanceGpu {
+                        pos: [ap.x, ap.y],
+                        size: [ap.size, ap.size],
+                        color_a: [0.96, 0.78, 0.42, 0.28 * tw],
+                        color_b: [0.78, 0.62, 1.0, 0.36 * tw],
+                        rot: 0.0,
+                        kind: 0,
+                        aux: 0.9,
+                        _pad: 0.0,
+                    });
+                }
+            }
+        }
+
+        // v4.6.0 Terrain Combat Decals (GUI-only ring buffer, max 128, strictly masked to solid terrain)
+        for d in &vfx.terrain_decals {
+            if !sim.terrain.is_solid_world(d.x, d.y) {
+                continue;
+            }
+            let alpha = (d.life / d.max_life.max(0.01)).clamp(0.0, 1.0);
+            self.instances.push(InstanceGpu {
+                pos: [d.x, d.y],
+                size: [d.radius * 2.0, d.radius * 2.0],
+                color_a: [1.0, 1.0, 1.0, alpha],
+                color_b: [1.0, 1.0, 1.0, d.kind as f32],
+                rot: (d.x * 0.13 + d.y * 0.07) % std::f32::consts::TAU,
+                kind: 14,
+                aux: 22.0,
+                _pad: 0.0,
+            });
+        }
 
         for z in &sim.zones {
             if z.is_barrier {
@@ -1882,6 +2255,20 @@ impl GpuState {
                     aux: 0.55,
                     _pad: 0.0,
                 });
+                for ci in 1..=5 {
+                    let frac = (ci as f32) / 6.0;
+                    let pulse = 0.72 + 0.28 * (sim.time * 8.0 - ci as f32 * 0.9).sin();
+                    self.instances.push(InstanceGpu {
+                        pos: [ma.x + dx * frac, ma.y + dy * frac],
+                        size: [9.0 * pulse, 9.0 * pulse],
+                        color_a: [col_a[0], col_a[1], col_a[2], col_a[3] * pulse],
+                        color_b: col_b,
+                        rot: ang + sim.time * 3.0,
+                        kind: 0,
+                        aux: 1.4,
+                        _pad: 0.0,
+                    });
+                }
                 self.instances.push(InstanceGpu {
                     pos: [(ma.x + mb.x) * 0.5, (ma.y + mb.y) * 0.5],
                     size: [22.0, 22.0],
@@ -1923,16 +2310,33 @@ impl GpuState {
 
         for st in &sim.stalactites {
             if !st.intact { continue; }
+            let cracking = st.hp < 24.0;
+            let jx = if cracking { (sim.time * 48.0 + st.x).sin() * 2.2 } else { 0.0 };
             self.instances.push(InstanceGpu {
-                pos: [st.x, st.y],
+                pos: [st.x + jx, st.y],
                 size: [22.0, 42.0],
-                color_a: [0.68, 0.92, 1.0, 0.92],
+                color_a: if cracking { [0.82, 0.96, 1.0, 0.98] } else { [0.68, 0.92, 1.0, 0.92] },
                 color_b: [0.95, 0.99, 1.0, 0.95],
                 rot: std::f32::consts::FRAC_PI_2,
                 kind: 9,
                 aux: 0.0,
                 _pad: 0.0,
             });
+            if cracking {
+                for si in 0..3 {
+                    let drop = (sim.time * 45.0 + si as f32 * 14.0) % 36.0;
+                    self.instances.push(InstanceGpu {
+                        pos: [st.x + (si as f32 - 1.0) * 6.0, st.y + 12.0 + drop],
+                        size: [5.5, 5.5],
+                        color_a: [0.80, 0.96, 1.0, 0.85 * (1.0 - drop / 36.0)],
+                        color_b: [1.0; 4],
+                        rot: 0.0,
+                        kind: 0,
+                        aux: 1.3,
+                        _pad: 0.0,
+                    });
+                }
+            }
         }
 
         for tc in &sim.tesla_coils {
@@ -1949,16 +2353,31 @@ impl GpuState {
                 _pad: 0.0,
             });
             if charged {
-                push_light(tc.x, tc.y, 175.0, 0.95, [0.46, 0.94, 1.0]);
+                for ai in 0..4 {
+                    let ang = sim.time * 6.5 + (ai as f32) * std::f32::consts::FRAC_PI_2;
+                    let ax = tc.x + ang.cos() * 24.0;
+                    let ay = tc.y + ang.sin() * 24.0;
+                    self.instances.push(InstanceGpu {
+                        pos: [(tc.x + ax) * 0.5, (tc.y + ay) * 0.5],
+                        size: [26.0, 6.0],
+                        color_a: [0.46, 0.94, 1.0, 0.88],
+                        color_b: [1.0, 1.0, 1.0, 1.0],
+                        rot: ang,
+                        kind: 3,
+                        aux: 2.3,
+                        _pad: 0.0,
+                    });
+                }
+                push_light(tc.x, tc.y, 185.0, 1.05, [0.46, 0.94, 1.0]);
             }
         }
 
         for v in &sim.biome_vents {
             let erupting = v.is_erupting();
             let tele = v.is_telegraphing();
-            let active_a = if erupting { 0.92 } else if tele { 0.65 } else { 0.28 };
+            let active_a = if erupting { 0.92 } else if tele { 0.72 } else { 0.28 };
             let col = if v.kind == 0 { [1.0, 0.36, 0.08, active_a] } else { [0.22, 0.76, 1.0, active_a] };
-            let h = if erupting { 160.0 } else if tele { 44.0 } else { 18.0 };
+            let h = if erupting { 160.0 } else if tele { 48.0 } else { 18.0 };
             self.instances.push(InstanceGpu {
                 pos: [v.x, v.y - h * 0.45],
                 size: [84.0, h],
@@ -1969,6 +2388,33 @@ impl GpuState {
                 aux: 0.0,
                 _pad: 0.0,
             });
+            if tele {
+                let pulse = 0.65 + 0.35 * (sim.time * 16.0).sin().abs();
+                self.instances.push(InstanceGpu {
+                    pos: [v.x, v.y - 10.0],
+                    size: [76.0 * pulse, 28.0 * pulse],
+                    color_a: [col[0], col[1], col[2], 0.85],
+                    color_b: [1.0, 0.92, 0.60, 0.95],
+                    rot: 0.0,
+                    kind: 4,
+                    aux: 0.14,
+                    _pad: 0.0,
+                });
+                for bi in 0..5 {
+                    let lift = (sim.time * 68.0 + bi as f32 * 13.0) % 44.0;
+                    let bx = v.x + ((bi as f32 - 2.0) * 14.0) + (sim.time * 9.0 + bi as f32).sin() * 5.0;
+                    self.instances.push(InstanceGpu {
+                        pos: [bx, v.y - 6.0 - lift],
+                        size: [8.5, 8.5],
+                        color_a: [col[0], col[1], col[2], 0.88 * (1.0 - lift / 44.0)],
+                        color_b: [1.0, 0.95, 0.72, 1.0],
+                        rot: 0.0,
+                        kind: 0,
+                        aux: 1.5,
+                        _pad: 0.0,
+                    });
+                }
+            }
             if erupting || tele {
                 push_light(v.x, v.y - 40.0, 190.0, active_a, [col[0], col[1], col[2]]);
             }
@@ -1976,9 +2422,10 @@ impl GpuState {
 
         for up in &sim.updrafts {
             let pulse = 0.22 + 0.12 * (sim.time * 4.0 + up.x * 0.02).sin();
+            let col_h = (up.y_bot - up.y_top).max(40.0);
             self.instances.push(InstanceGpu {
                 pos: [up.x, (up.y_top + up.y_bot) * 0.5],
-                size: [up.half_w * 1.8, (up.y_bot - up.y_top).max(40.0)],
+                size: [up.half_w * 1.8, col_h],
                 color_a: [0.68, 0.94, 1.0, pulse],
                 color_b: [0.92, 0.99, 1.0, pulse * 0.6],
                 rot: 0.0,
@@ -1986,6 +2433,22 @@ impl GpuState {
                 aux: 0.0,
                 _pad: 0.0,
             });
+            for ui in 0..4 {
+                let frac = (sim.time * 0.85 + ui as f32 * 0.25) % 1.0;
+                let ry = up.y_bot - frac * col_h;
+                let rx = up.x + ((ui as f32 - 1.5) * up.half_w * 0.42) + (sim.time * 3.0 + ui as f32).sin() * 6.0;
+                let fade = (frac * 3.5).min(1.0) * ((1.0 - frac) * 3.5).min(1.0);
+                self.instances.push(InstanceGpu {
+                    pos: [rx, ry],
+                    size: [36.0, 3.2],
+                    color_a: [0.76, 0.96, 1.0, 0.46 * fade],
+                    color_b: [1.0; 4],
+                    rot: -std::f32::consts::FRAC_PI_2,
+                    kind: 3,
+                    aux: 0.6,
+                    _pad: 0.0,
+                });
+            }
         }
 
         for rp in &sim.relay_pylons {
@@ -2074,6 +2537,20 @@ impl GpuState {
                 aux: 1.4,
                 _pad: 0.0,
             });
+            for ci in 1..=3 {
+                let frac = (ci as f32) / 4.0;
+                let pulse = 0.75 + 0.25 * (sim.time * 9.0 + ci as f32).sin();
+                self.instances.push(InstanceGpu {
+                    pos: [ax + dx * frac, ay + dy * frac],
+                    size: [7.5 * pulse, 7.5 * pulse],
+                    color_a: [wire_col[0], wire_col[1], wire_col[2], 0.90],
+                    color_b: [1.0; 4],
+                    rot: 0.0,
+                    kind: 0,
+                    aux: 1.5,
+                    _pad: 0.0,
+                });
+            }
             push_light((ax + bx) * 0.5, (ay + by) * 0.5, 160.0, 0.75, wire_col);
         }
 
@@ -2360,6 +2837,34 @@ impl GpuState {
                         aux: 2.3,
                         _pad: 0.0,
                     });
+                    let spd = p.vx.hypot(p.vy).max(1.0);
+                    let dir_x = p.vx / spd;
+                    let dir_y = p.vy / spd;
+                    let mut hit_pt = None;
+                    for step in 1..=40 {
+                        let px = p.x + dir_x * (step as f32 * 20.0);
+                        let py = p.y + dir_y * (step as f32 * 20.0);
+                        if px < 0.0 || px > WORLD_W || py < 0.0 || py > WORLD_H {
+                            break;
+                        }
+                        if sim.terrain.is_solid_world(px, py) {
+                            hit_pt = Some((px, py));
+                            break;
+                        }
+                    }
+                    if let Some((hx, hy)) = hit_pt {
+                        let pulse = 0.80 + 0.20 * (sim.time * 14.0).sin().abs();
+                        self.instances.push(InstanceGpu {
+                            pos: [hx, hy],
+                            size: [74.0 * pulse, 74.0 * pulse],
+                            color_a: [1.0, 0.34, 0.12, 0.85],
+                            color_b: [1.0, 0.88, 0.36, 0.95],
+                            rot: sim.time * 4.0,
+                            kind: 14,
+                            aux: 8.0,
+                            _pad: 0.0,
+                        });
+                    }
                 }
                 ProjectileKind::Tether => {
                     self.instances.push(InstanceGpu {
@@ -2539,18 +3044,45 @@ impl GpuState {
         // GUI-only visual events: Warp afterimages, spatial portals, 4 manipulator VFX
         for ev in &sim.visual_events {
             match ev {
-                VisualEvent::WarpAfterimage { x, y, facing, color, life, max_life } => {
+                VisualEvent::WarpAfterimage { x, y, to_x, to_y, facing, color, life, max_life } => {
                     let frac = (*life / max_life.max(0.01)).clamp(0.0, 1.0);
                     self.instances.push(InstanceGpu {
                         pos: [*x, *y - 4.0],
-                        size: [48.0, 58.0],
-                        color_a: [color[0] * 0.7 + 0.3, color[1] * 0.5 + 0.25, 1.0, 0.58 * frac],
-                        color_b: [0.85, 0.72, 1.0, 0.0],
+                        size: [50.0, 60.0],
+                        color_a: [color[0] * 0.55 + 0.45, color[1] * 0.45 + 0.35, 1.0, 0.65 * frac],
+                        color_b: [0.88, 0.78, 1.0, 0.0],
                         rot: 0.0,
                         kind: 6,
                         aux: *facing,
                         _pad: 0.0,
                     });
+                    let dx = *to_x - *x;
+                    let dy = *to_y - *y;
+                    let dist = dx.hypot(dy);
+                    let ribbon_a = ((frac - 0.42) / 0.58).clamp(0.0, 1.0);
+                    if dist >= 24.0 && ribbon_a > 0.01 {
+                        self.instances.push(InstanceGpu {
+                            pos: [(*x + *to_x) * 0.5, (*y + *to_y) * 0.5],
+                            size: [dist, 12.0 * ribbon_a + 3.0],
+                            color_a: [0.58, 0.44, 1.0, 0.88 * ribbon_a],
+                            color_b: [0.95, 0.92, 1.0, ribbon_a],
+                            rot: dy.atan2(dx),
+                            kind: 3,
+                            aux: 1.8,
+                            _pad: 0.0,
+                        });
+                        let arr_sz = 26.0 + (1.0 - ribbon_a) * 44.0;
+                        self.instances.push(InstanceGpu {
+                            pos: [*to_x, *to_y - 2.0],
+                            size: [arr_sz, arr_sz],
+                            color_a: [0.68, 0.88, 1.0, 0.90 * ribbon_a],
+                            color_b: [1.0, 0.96, 1.0, ribbon_a],
+                            rot: sim.time * 5.0,
+                            kind: 4,
+                            aux: 0.12,
+                            _pad: 0.0,
+                        });
+                    }
                 }
                 VisualEvent::PortalFlash { x, y, radius, color, life, max_life } => {
                     let frac = (*life / max_life.max(0.01)).clamp(0.0, 1.0);
@@ -2662,70 +3194,216 @@ impl GpuState {
                     }
                     push_light(tx, ty, if is_mythic { 145.0 } else { 95.0 }, 0.75 * frac, col);
                 }
-                VisualEvent::RunePop { mage_id, x, y, buf_len_after, color, life, max_life, .. } => {
+                VisualEvent::RunePop { mage_id, x, y, rune, buf_len_after, color, life, max_life } => {
                     let frac = (*life / max_life.max(0.01)).clamp(0.0, 1.0);
+                    let prog = 1.0 - frac;
                     let (mx, my) = sim.mages.get(*mage_id).map(|m| (m.x, m.y)).unwrap_or((*x, *y));
-                    let orbit_ang = sim.time * 2.2 + (*buf_len_after as f32) * 0.62;
-                    let orb_r = 34.0 + (*buf_len_after as f32).min(15.0) * 0.9;
-                    let tx = mx + orbit_ang.cos() * orb_r;
-                    let ty = my - 10.0 + orbit_ang.sin() * orb_r * 0.72;
-                    // Contracting ripple ring
-                    let ring_sz = 12.0 + frac * 34.0;
+                    let rev_ang = sim.time * 2.2 + (*buf_len_after as f32) * 0.62 - prog * 1.35;
+                    let orb_r = 32.0 + (*buf_len_after as f32).min(15.0) * 0.9 + prog * 22.0;
+                    let tx = mx + rev_ang.cos() * orb_r;
+                    let ty = my - 10.0 + rev_ang.sin() * orb_r * 0.72 - prog * 8.0;
+                    let gsz = (18.0 * frac + 4.0).max(4.0);
+                    self.instances.push(InstanceGpu {
+                        pos: [tx, ty],
+                        size: [gsz, gsz],
+                        color_a: [color[0], color[1], color[2], 0.92 * frac],
+                        color_b: [1.0, 0.96, 0.90, frac],
+                        rot: -prog * 2.4,
+                        kind: 17,
+                        aux: rune_glyph_id(*rune) as f32,
+                        _pad: 0.0,
+                    });
+                    let ring_sz = 14.0 + prog * 30.0;
                     self.instances.push(InstanceGpu {
                         pos: [tx, ty],
                         size: [ring_sz, ring_sz],
-                        color_a: [color[0], color[1], color[2], 0.78 * frac],
+                        color_a: [color[0], color[1], color[2], 0.74 * frac],
                         color_b: [0.92, 0.96, 1.0, frac],
                         rot: -sim.time * 3.0,
                         kind: 4,
-                        aux: 0.14,
+                        aux: 0.13,
                         _pad: 0.0,
                     });
-                    // 8 fading sparks scattering from popped orbital rune
-                    for si in 0..8 {
-                        let a = (si as f32) * (std::f32::consts::TAU / 8.0) + 0.35;
-                        let d = (1.0 - frac) * 28.0 + 3.0;
+                    for si in 0..5 {
+                        let a = (si as f32) * (std::f32::consts::TAU / 5.0) + rev_ang;
+                        let d = prog * 24.0 + 3.0;
                         self.instances.push(InstanceGpu {
-                            pos: [tx + a.cos() * d, ty + a.sin() * d + (1.0 - frac) * 10.0],
+                            pos: [tx + a.cos() * d, ty + a.sin() * d - prog * 6.0],
                             size: [5.0 * frac + 1.5, 5.0 * frac + 1.5],
-                            color_a: [color[0] * 0.8 + 0.2, color[1] * 0.8 + 0.2, color[2] * 0.8 + 0.2, 0.80 * frac],
+                            color_a: [color[0] * 0.8 + 0.2, color[1] * 0.8 + 0.2, color[2] * 0.8 + 0.2, 0.85 * frac],
                             color_b: [1.0, 1.0, 1.0, frac],
                             rot: 0.0,
                             kind: 0,
-                            aux: 1.2,
+                            aux: 1.3,
                             _pad: 0.0,
                         });
                     }
                 }
                 VisualEvent::SpellClear { mage_id, x, y, count, life, max_life } => {
                     let frac = (*life / max_life.max(0.01)).clamp(0.0, 1.0);
-                    let (mx, my) = sim.mages.get(*mage_id).map(|m| (m.x, m.y)).unwrap_or((*x, *y));
-                    let ring_sz = 38.0 + (1.0 - frac) * 76.0;
+                    let prog = 1.0 - frac;
+                    let (mx, my, aim_a) = sim
+                        .mages
+                        .get(*mage_id)
+                        .map(|m| (m.x, m.y, m.aim_angle))
+                        .unwrap_or((*x, *y, 0.0));
+                    let scale_c = ((*count as f32).clamp(1.0, 16.0) / 8.0).clamp(0.5, 1.6);
+                    let ring_sz = 34.0 + prog * (68.0 * scale_c);
                     self.instances.push(InstanceGpu {
                         pos: [mx, my - 8.0],
                         size: [ring_sz, ring_sz],
-                        color_a: [0.64, 0.76, 1.0, 0.72 * frac],
-                        color_b: [0.90, 0.94, 1.0, frac],
-                        rot: sim.time * 2.4,
+                        color_a: [0.64, 0.14, 0.44, 0.84 * frac],
+                        color_b: [0.95, 0.30, 0.56, frac],
+                        rot: -sim.time * 3.2,
                         kind: 4,
-                        aux: 0.11,
+                        aux: 0.14,
                         _pad: 0.0,
                     });
-                    let n_sparks = ((*count as usize) * 2).clamp(6, 16);
-                    for si in 0..n_sparks {
-                        let a = (si as f32) * (std::f32::consts::TAU / n_sparks as f32);
-                        let d = 24.0 + (1.0 - frac) * 44.0;
+                    let n_shards = ((*count as usize) * 2).clamp(5, 22);
+                    for si in 0..n_shards {
+                        let a = (si as f32) * (std::f32::consts::TAU / n_shards as f32) + 0.21;
+                        let spd = 28.0 + ((si % 3) as f32) * 14.0;
+                        let d = 18.0 + prog * spd * (0.75 + 0.35 * scale_c);
+                        let sz = (8.5 + (si % 2) as f32 * 3.0) * (0.45 + 0.55 * frac);
                         self.instances.push(InstanceGpu {
-                            pos: [mx + a.cos() * d, my - 8.0 + a.sin() * d * 0.8 + (1.0 - frac) * 14.0],
-                            size: [6.0 * frac + 1.5, 6.0 * frac + 1.5],
-                            color_a: [0.72, 0.80, 0.98, 0.75 * frac],
-                            color_b: [0.95, 0.96, 1.0, frac],
+                            pos: [mx + a.cos() * d, my - 8.0 + a.sin() * d * 0.82 + prog * 18.0],
+                            size: [sz, sz * 1.25],
+                            color_a: [0.76, 0.34, 0.82, 0.82 * frac],
+                            color_b: [1.0, 0.62, 0.78, frac],
+                            rot: a + prog * 5.2,
+                            kind: 14,
+                            aux: 21.0,
+                            _pad: 0.0,
+                        });
+                    }
+                    let sx = mx + aim_a.cos() * 38.0;
+                    let sy = my - 4.0 + aim_a.sin() * 38.0;
+                    for wi in 0..3 {
+                        self.instances.push(InstanceGpu {
+                            pos: [sx + (wi as f32 - 1.0) * 7.0, sy - prog * (16.0 + wi as f32 * 8.0)],
+                            size: [10.0 + prog * 10.0, 10.0 + prog * 10.0],
+                            color_a: [0.46, 0.24, 0.52, 0.48 * frac],
+                            color_b: [0.85, 0.45, 0.62, 0.35 * frac],
                             rot: 0.0,
                             kind: 0,
+                            aux: 0.4,
+                            _pad: 0.0,
+                        });
+                    }
+                }
+                VisualEvent::SpellCast { mage_id, x, y, dir_x, dir_y, rune_count, max_tier, primary_rune, color, life, max_life } => {
+                    let frac = (*life / max_life.max(0.01)).clamp(0.0, 1.0);
+                    let prog = 1.0 - frac;
+                    let (mx, my) = sim.mages.get(*mage_id).map(|m| (m.x, m.y)).unwrap_or((*x, *y));
+                    let cx = mx + *dir_x * 32.0;
+                    let cy = my - 4.0 + *dir_y * 32.0;
+                    let aim_rot = dir_y.atan2(*dir_x);
+                    let tier_lvl = if *rune_count >= 8 || *max_tier >= 3 {
+                        3.0_f32
+                    } else if *rune_count >= 4 || *max_tier >= 2 {
+                        2.0_f32
+                    } else {
+                        1.0_f32
+                    };
+                    let col_b = if *max_tier >= 2 { resonance_ring_color(*max_tier) } else { [1.0, 0.95, 0.80] };
+                    if prog < 0.32 {
+                        let c_t = (1.0 - prog / 0.32).clamp(0.0, 1.0);
+                        let n_dots = (*rune_count as usize).clamp(2, 10);
+                        for di in 0..n_dots {
+                            let a = (di as f32) * (std::f32::consts::TAU / n_dots as f32) + prog * 6.0;
+                            let r_in = 30.0 * c_t;
+                            self.instances.push(InstanceGpu {
+                                pos: [cx + a.cos() * r_in, cy + a.sin() * r_in],
+                                size: [8.0 * c_t + 3.0, 8.0 * c_t + 3.0],
+                                color_a: [color[0], color[1], color[2], 0.92 * c_t],
+                                color_b: [1.0; 4],
+                                rot: 0.0,
+                                kind: 0,
+                                aux: 1.8,
+                                _pad: 0.0,
+                            });
+                        }
+                    }
+                    let base_sz = match tier_lvl as u32 {
+                        1 => 42.0,
+                        2 => 64.0,
+                        _ => 92.0 + (*rune_count as f32 - 4.0).max(0.0) * 2.8,
+                    };
+                    let grow = 0.72 + prog * 0.58;
+                    self.instances.push(InstanceGpu {
+                        pos: [cx, cy],
+                        size: [base_sz * grow, base_sz * grow],
+                        color_a: [color[0], color[1], color[2], 0.92 * frac],
+                        color_b: [col_b[0], col_b[1], col_b[2], frac],
+                        rot: aim_rot,
+                        kind: 20,
+                        aux: tier_lvl,
+                        _pad: 0.0,
+                    });
+                    self.instances.push(InstanceGpu {
+                        pos: [cx, cy],
+                        size: [base_sz * 0.38 * grow, base_sz * 0.38 * grow],
+                        color_a: [color[0], color[1], color[2], 0.88 * frac],
+                        color_b: [1.0, 0.96, 0.88, frac],
+                        rot: 0.0,
+                        kind: 17,
+                        aux: rune_glyph_id(*primary_rune) as f32,
+                        _pad: 0.0,
+                    });
+                    if tier_lvl >= 2.0 {
+                        self.instances.push(InstanceGpu {
+                            pos: [cx + *dir_x * 16.0, cy + *dir_y * 16.0],
+                            size: [base_sz * 0.95 * grow, base_sz * 0.72 * grow],
+                            color_a: [col_b[0], col_b[1], col_b[2], 0.76 * frac],
+                            color_b: [1.0; 4],
+                            rot: aim_rot,
+                            kind: 14,
                             aux: 1.0,
                             _pad: 0.0,
                         });
                     }
+                    let light_rad = 150.0 + tier_lvl * 70.0;
+                    let light_int = (0.75 + tier_lvl * 0.42) * frac;
+                    push_light(cx, cy, light_rad, light_int, if tier_lvl >= 3.0 { col_b } else { *color });
+                }
+                VisualEvent::ShieldBreak { x, y, tier, color, life, max_life } => {
+                    let frac = (*life / max_life.max(0.01)).clamp(0.0, 1.0);
+                    let prog = 1.0 - frac;
+                    let n_shards = 8usize + (*tier as usize).clamp(1, 4);
+                    for si in 0..n_shards {
+                        let a = (si as f32) * (std::f32::consts::TAU / n_shards as f32) + 0.18;
+                        let spd = 52.0 + ((si % 3) as f32) * 18.0;
+                        let d = 16.0 + prog * spd;
+                        let sz = (11.0 + (*tier as f32) * 1.4) * (0.45 + 0.55 * frac);
+                        self.instances.push(InstanceGpu {
+                            pos: [*x + a.cos() * d, *y - 2.0 + a.sin() * d + prog * 22.0],
+                            size: [sz, sz],
+                            color_a: [color[0], color[1], color[2], 0.94 * frac],
+                            color_b: [1.0, 0.96, 0.85, frac],
+                            rot: a + prog * 6.0,
+                            kind: 14,
+                            aux: 21.0,
+                            _pad: 0.0,
+                        });
+                    }
+                    push_light(*x, *y, 210.0, 1.25 * frac, *color);
+                }
+                VisualEvent::SoulLinkPulse { x0, y0, x1, y1, color, life, max_life } => {
+                    let frac = (*life / max_life.max(0.01)).clamp(0.0, 1.0);
+                    let prog = 1.0 - frac;
+                    let px = *x0 + (*x1 - *x0) * prog;
+                    let py = *y0 + (*y1 - *y0) * prog;
+                    self.instances.push(InstanceGpu {
+                        pos: [px, py],
+                        size: [22.0, 22.0],
+                        color_a: [color[0], color[1], color[2], 0.96 * frac],
+                        color_b: [1.0, 0.94, 1.0, frac],
+                        rot: 0.0,
+                        kind: 0,
+                        aux: 2.2,
+                        _pad: 0.0,
+                    });
+                    push_light(px, py, 120.0, 0.85 * frac, *color);
                 }
                 VisualEvent::ShieldRipple { x, y, tier, color, life, max_life } => {
                     let frac = (*life / max_life.max(0.01)).clamp(0.0, 1.0);
@@ -2792,7 +3470,9 @@ impl GpuState {
                         });
                     }
                 }
-                VisualEvent::Popup { .. } => {}
+                VisualEvent::Popup { .. }
+                | VisualEvent::CombatNumber { .. }
+                | VisualEvent::TerrainImpact { .. } => {}
             }
         }
 
@@ -2990,7 +3670,8 @@ impl GpuState {
             // Ornate Carved Arcane Staff with Gold Crown Clasp, Faceted Levitating Crystal & Runic Notches
             let ca = m.aim_angle.cos();
             let sa = m.aim_angle.sin();
-            let recoil_kick = m.hand_glow * 7.0;
+            let cast_kick = vfx.cast_recoil.get(m.id).copied().unwrap_or(0.0) * 11.0;
+            let recoil_kick = m.hand_glow * 7.0 + cast_kick;
             let staff_cx = m.x + ca * (22.0 - recoil_kick) - sa * 8.0;
             let staff_cy = m.y + sa * (22.0 - recoil_kick) + ca * 8.0 + run_bob * 0.6;
             let is_overcharged = m.statuses.overcharge_timer > 0.0 || m.statuses.leyline_max_bonus > 0.0;
@@ -3066,6 +3747,10 @@ impl GpuState {
                         aux: 1.1,
                         _pad: 0.0,
                     });
+                    if n_r < 12 {
+                        let ch_int = 0.55 + ((n_r - 4) as f32 / 8.0) * 0.55;
+                        push_light(staff_tip_x, staff_tip_y, 145.0 + (n_r as f32) * 5.0, ch_int, tip_col);
+                    }
                 }
                 if n_r >= 8 {
                     self.instances.push(InstanceGpu {
@@ -3142,7 +3827,20 @@ impl GpuState {
                         _pad: 0.0,
                     });
                     let pulse = if r_tier >= 2 { 1.0 + 0.08 * (sim.time * 7.5 + k as f32).sin() } else { 1.0 };
-                    let g_sz = (15.5 + 2.6 * ((r_tier - 1) as f32)) * pulse;
+                    let mut pop_scale = 1.0_f32;
+                    if k + 1 == n_orb {
+                        if let Some(&(rem, _)) = vfx.weave_pop.get(m.id) {
+                            if rem > 0.0 {
+                                let p = (1.0 - rem / 0.14).clamp(0.0, 1.0);
+                                pop_scale = if p < 0.65 {
+                                    0.20 + (p / 0.65) * 0.95
+                                } else {
+                                    1.15 - ((p - 0.65) / 0.35) * 0.15
+                                };
+                            }
+                        }
+                    }
+                    let g_sz = (15.5 + 2.6 * ((r_tier - 1) as f32)) * pulse * pop_scale;
                     if r_tier >= 2 {
                         let ring_c = resonance_ring_color(r_tier);
                         self.instances.push(InstanceGpu {
@@ -3277,6 +3975,11 @@ impl GpuState {
                     aux: 4.0,
                     _pad: 0.0,
                 });
+                if tier >= 3 {
+                    let sh_rad = if tier >= 4 { 215.0 } else { 165.0 };
+                    let sh_int = (if tier >= 4 { 1.05 } else { 0.72 }) * sh_alpha;
+                    push_light(m.x, m.y - 2.0, sh_rad, sh_int, [col_b[0], col_b[1], col_b[2]]);
+                }
                 if tier >= 4 {
                     // Imperial Bastion orbiting contour sparks
                     for si in 0..6 {
@@ -3598,6 +4301,7 @@ struct RuneForgeApp {
     cinema_slowmo_timer: f32,
     cinema_slowmo_cd: f32,
     last_cast_combo: [Option<(String, Vec<Rune>, f32, f32)>; 4],
+    vfx: RenderVfxState,
     last_frame: Instant,
     fps_smooth: f32,
     accum: f32,
@@ -3663,6 +4367,7 @@ impl RuneForgeApp {
             cinema_slowmo_timer: 0.0,
             cinema_slowmo_cd: 0.0,
             last_cast_combo: [None, None, None, None],
+            vfx: RenderVfxState::new(),
             last_frame: Instant::now(),
             fps_smooth: 60.0,
             accum: 0.0,
@@ -4537,7 +5242,10 @@ impl RuneForgeApp {
                         VisualEvent::PortalFlash { .. } => {
                             if sfx_active { self.audio.play(audio::SfxKind::Warp, audio_pitch); }
                         }
-                        VisualEvent::RuneWeave { buf_len, tier, .. } => {
+                        VisualEvent::RuneWeave { mage_id, buf_len, tier, .. } => {
+                            if *mage_id < 4 {
+                                self.vfx.weave_pop[*mage_id] = (0.14, *buf_len as usize);
+                            }
                             if sfx_active {
                                 // Smooth pentatonic scale rising across buffer lengths 1..16 + harmonic overtones on Resonance T2-T4
                                 const PENTA: [f32; 16] = [
@@ -4570,6 +5278,31 @@ impl RuneForgeApp {
                                 let p_boost = 1.0 + ((*tier - 2) as f32) * 0.06;
                                 self.audio.play_scaled(audio::SfxKind::HealMajor, audio_pitch * p_boost, 0.85);
                             }
+                        }
+                        VisualEvent::SpellCast { mage_id, rune_count, max_tier, .. } => {
+                            if *mage_id < 4 {
+                                let kick = if *rune_count >= 8 || *max_tier >= 3 { 1.0 } else if *rune_count >= 4 { 0.65 } else { 0.38 };
+                                self.vfx.cast_recoil[*mage_id] = kick;
+                            }
+                            if sfx_active {
+                                let deep_pitch = if *rune_count >= 6 || *max_tier >= 3 { 0.78 } else { 1.04 };
+                                let vol = if *rune_count >= 6 || *max_tier >= 3 { 0.78 } else { 0.56 };
+                                self.audio.play_scaled(audio::SfxKind::CastRelease, audio_pitch * deep_pitch, vol);
+                            }
+                        }
+                        VisualEvent::CombatNumber { mage_id, x, y, amount, kind, big, .. } => {
+                            self.vfx.record_combat_number(
+                                &mut self.ui_state.combat_numbers,
+                                *mage_id,
+                                *x,
+                                *y,
+                                *amount,
+                                *kind,
+                                *big,
+                            );
+                        }
+                        VisualEvent::TerrainImpact { x, y, radius, kind, .. } => {
+                            self.vfx.push_decal(*x, *y, *radius, *kind);
                         }
                         _ => {}
                     }
@@ -4631,7 +5364,13 @@ impl RuneForgeApp {
         };
 
         gpu.upload_terrain(&mut self.sim);
-        gpu.build_scene_instances_and_lights(&self.sim, self.ui_state.follow_mage);
+        self.vfx.tick(dt, &self.sim, &mut self.ui_state.combat_numbers);
+        gpu.build_scene_instances_and_lights(
+            &self.sim,
+            self.ui_state.follow_mage,
+            self.ui_state.lights_enabled,
+            &self.vfx,
+        );
 
         let cam_size = self.cam.view_size(aspect);
         let cam_rect_world = [
@@ -4962,7 +5701,7 @@ impl ApplicationHandler for RuneForgeApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gpu.is_none() {
             let attrs = Window::default_attributes()
-                .with_title("RuneForge v4.5.0 — Brain v51 (Omniscient Vision & 3-Tier Combat Drills)")
+                .with_title("RuneForge v4.6.0 — Dark Arcane Visuals & Brain v51")
                 .with_inner_size(LogicalSize::new(1440.0, 860.0));
             let window = Arc::new(
                 event_loop
@@ -5178,6 +5917,80 @@ mod tests {
                 source: wgpu::ShaderSource::Wgsl(src.into()),
             });
         }
+
+        // Validate effects.wgsl bind group layout (camera + 2D dynamic lights)
+        let effects_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("effects_validate"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("effects.wgsl").into()),
+        });
+        let effects_bgl_test = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("effects_bgl_test"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let effects_pl_test = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("effects_pl_test"),
+            bind_group_layouts: &[&effects_bgl_test],
+            push_constant_ranges: &[],
+        });
+        let inst_layout_test = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<super::InstanceGpu>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &[
+                wgpu::VertexAttribute { offset: 0, shader_location: 0, format: wgpu::VertexFormat::Float32x2 },
+                wgpu::VertexAttribute { offset: 8, shader_location: 1, format: wgpu::VertexFormat::Float32x2 },
+                wgpu::VertexAttribute { offset: 16, shader_location: 2, format: wgpu::VertexFormat::Float32x4 },
+                wgpu::VertexAttribute { offset: 32, shader_location: 3, format: wgpu::VertexFormat::Float32x4 },
+                wgpu::VertexAttribute { offset: 48, shader_location: 4, format: wgpu::VertexFormat::Float32 },
+                wgpu::VertexAttribute { offset: 52, shader_location: 5, format: wgpu::VertexFormat::Uint32 },
+                wgpu::VertexAttribute { offset: 56, shader_location: 6, format: wgpu::VertexFormat::Float32 },
+            ],
+        };
+        let _effects_pipe_test = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("effects_pipeline_test"),
+            layout: Some(&effects_pl_test),
+            vertex: wgpu::VertexState {
+                module: &effects_shader,
+                entry_point: "vs_main",
+                buffers: &[inst_layout_test],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &effects_shader,
+                entry_point: "fs_main",
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
 
         let fluid_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("fluid_resolve_validate"),

@@ -55,6 +55,19 @@ pub struct ComboRecord {
     pub uses: u32,
 }
 
+#[derive(Clone, Debug)]
+pub struct FloatingNumber {
+    pub x: f32,
+    pub y: f32,
+    pub vx: f32,
+    pub vy: f32,
+    pub text: String,
+    pub color: [f32; 3],
+    pub scale: f32,
+    pub life: f32,
+    pub max_life: f32,
+}
+
 pub struct UiState {
     pub tab: UiTab,
     pub speed: SimSpeed,
@@ -122,6 +135,8 @@ pub struct UiState {
     pub show_ai_vision: bool,
     pub fx_shake_enabled: bool,
     pub cinema_fx_enabled: bool,
+    pub lights_enabled: bool,
+    pub combat_numbers: Vec<FloatingNumber>,
     pub sfx_muted: bool,
     pub sfx_volume: f32,
     pub grimoire_cat_filter: Option<RuneCategory>,
@@ -203,6 +218,8 @@ impl Default for UiState {
             show_ai_vision: false,
             fx_shake_enabled: true,
             cinema_fx_enabled: true,
+            lights_enabled: true,
+            combat_numbers: Vec::with_capacity(48),
             sfx_muted: false,
             sfx_volume: 0.60,
             grimoire_cat_filter: None,
@@ -726,8 +743,13 @@ fn draw_runic_chain(
     });
 }
 
-fn draw_floating_combat_popups(ctx: &egui::Context, sim: &SimState, cam_rect_world: [f32; 4]) {
-    if sim.visual_events.is_empty() {
+fn draw_floating_combat_popups(
+    ctx: &egui::Context,
+    sim: &SimState,
+    combat_numbers: &[FloatingNumber],
+    cam_rect_world: [f32; 4],
+) {
+    if sim.visual_events.is_empty() && combat_numbers.is_empty() {
         return;
     }
     let screen_rect = ctx.screen_rect();
@@ -777,6 +799,42 @@ fn draw_floating_combat_popups(ctx: &egui::Context, sim: &SimState, cam_rect_wor
                 col,
             );
         }
+    }
+    // v4.6.0 Readable floating damage / heal / shield numbers (capped at 48, anti-overlap + 0.20s DoT aggregation)
+    for num in combat_numbers {
+        let nx = (num.x - cx0) / cw;
+        let ny = (num.y - cy0) / ch;
+        if !(-0.05..=1.05).contains(&nx) || !(-0.05..=1.05).contains(&ny) {
+            continue;
+        }
+        let sx = screen_rect.left() + nx * screen_rect.width();
+        let sy = screen_rect.top() + ny * screen_rect.height();
+        let frac = (num.life / num.max_life.max(0.01)).clamp(0.0, 1.0);
+        let pop = if frac > 0.82 { 1.0 + (frac - 0.82) * 1.4 } else { 1.0 };
+        let alpha = (frac * 1.65).clamp(0.0, 1.0);
+        let a_u8 = (alpha * 255.0) as u8;
+        let font = egui::FontId::proportional((15.5 * num.scale * pop).clamp(13.0, 26.0));
+        let col = egui::Color32::from_rgba_unmultiplied(
+            (num.color[0] * 255.0) as u8,
+            (num.color[1] * 255.0) as u8,
+            (num.color[2] * 255.0) as u8,
+            a_u8,
+        );
+        let shadow = egui::Color32::from_rgba_unmultiplied(6, 8, 14, (alpha * 225.0) as u8);
+        painter.text(
+            egui::pos2(sx + 1.5, sy + 1.5),
+            egui::Align2::CENTER_CENTER,
+            &num.text,
+            font.clone(),
+            shadow,
+        );
+        painter.text(
+            egui::pos2(sx, sy),
+            egui::Align2::CENTER_CENTER,
+            &num.text,
+            font,
+            col,
+        );
     }
 }
 
@@ -850,7 +908,7 @@ pub fn draw_ui(
         ui_state.theme_applied = true;
     }
     if ui_state.tab == UiTab::Arena {
-        draw_floating_combat_popups(ctx, sim, cam_rect_world);
+        draw_floating_combat_popups(ctx, sim, &ui_state.combat_numbers, cam_rect_world);
         draw_sensei_world_labels(ctx, sim, cam_rect_world);
     }
 
@@ -858,7 +916,7 @@ pub fn draw_ui(
     egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
         // ROW 1: Navigation tabs + always-visible Save/Load buttons + Active Trainer Badge
         ui.horizontal_wrapped(|ui| {
-            ui.strong(egui::RichText::new("RuneForge v4.5.0").color(egui::Color32::from_rgb(235, 224, 255)));
+            ui.strong(egui::RichText::new("RuneForge v4.6.0").color(egui::Color32::from_rgb(235, 224, 255)));
             ui.separator();
 
             for (tab, label) in [
@@ -1262,6 +1320,8 @@ pub fn draw_ui(
             ui.checkbox(&mut ui_state.fx_shake_enabled, "FX Shake");
             ui.checkbox(&mut ui_state.cinema_fx_enabled, "Cinema FX")
                 .on_hover_text("Micro slow-motion on KO, Wall Slam, Shield Break, Collapse & Crystal Shatter (1x/2x)");
+            ui.checkbox(&mut ui_state.lights_enabled, "Lights")
+                .on_hover_text("Toggle 2D dynamic magical lighting on terrain and mages (up to 32 active lights)");
             ui.separator();
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;

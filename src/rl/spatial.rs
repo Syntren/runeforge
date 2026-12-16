@@ -251,6 +251,9 @@ pub fn compute_live_action_mask(sim: &SimState, mage_id: usize) -> LiveActionMas
 /// Checks if a segment `(x0, y0) -> (x1, y1)` intersects or terminates inside dense physical `Smoke` (`smoke_density >= 2`).
 #[inline]
 pub fn is_smoke_occluded(fields: &ElementalFields, x0: f32, y0: f32, x1: f32, y1: f32) -> bool {
+    if !fields.has_dense_smoke {
+        return false;
+    }
     let (fx1, fy1) = ElementalFields::field_coords(x1, y1);
     if fields.smoke_density[fy1 * FIELD_W + fx1] >= 2 {
         return true;
@@ -846,6 +849,8 @@ fn build_spatial_observation_inner(
     }
 
     // Ch13: Living mages & active Decoys (masked for enemies behind dense Smoke!) + GlobalGrid Ch5
+    let mut mage_occluded = [false; 8];
+    let mut decoy_occluded = [false; 16];
     for m in &sim.mages {
         if !m.alive {
             continue;
@@ -853,6 +858,9 @@ fn build_spatial_observation_inner(
         let is_ally = m.id == mage_id || (sim.mode.is_team_mode() && m.team == me.team);
         let sign = if is_ally { 1.0 } else { -1.0 };
         let occluded = !is_ally && !sim.has_arcane_domain_reveal(me.team, m.x, m.y) && is_smoke_occluded(&sim.fields, me.x, me.y, m.x, m.y);
+        if m.id < 8 {
+            mage_occluded[m.id] = occluded;
+        }
         if occluded {
             continue;
         }
@@ -865,13 +873,17 @@ fn build_spatial_observation_inner(
             }
         }
     }
-    for dc in &sim.decoys {
+    for (di, dc) in sim.decoys.iter().enumerate() {
         if dc.hp <= 0.0 || dc.owner == mage_id {
             continue;
         }
         let is_ally = sim.mode.is_team_mode() && dc.team == me.team;
         let sign = if is_ally { 1.0 } else { -1.0 };
-        if !is_ally && is_smoke_occluded(&sim.fields, me.x, me.y, dc.x, dc.y) {
+        let occluded = !is_ally && is_smoke_occluded(&sim.fields, me.x, me.y, dc.x, dc.y);
+        if di < 16 {
+            decoy_occluded[di] = occluded;
+        }
+        if occluded {
             continue;
         }
         let gx = ((dc.x * inv_gw) as usize).min(GLOBAL_W - 1);
@@ -1112,7 +1124,7 @@ fn build_spatial_observation_inner(
     s[SELF_V51_BASE + 22] = (me.shield_tier as f32 / 4.0).clamp(0.0, 1.0);
     s[SELF_V51_BASE + 23] = (me.statuses.overcharge_timer / 8.0).clamp(0.0, 1.0);
 
-    // 8. Explicit 8 Nearest Projectiles / Traps / Orbs [60..124]
+    // 8. Explicit 12 Nearest Projectiles / Traps / Orbs
     let mut proj_list: [(f32, usize); 32] = [(f32::MAX, 0); 32];
     let mut pc = 0usize;
     for (pi, p) in sim.projectiles.iter().enumerate() {
@@ -1122,8 +1134,17 @@ fn build_spatial_observation_inner(
             pc += 1;
         }
     }
-    if pc > 1 {
-        proj_list[..pc].sort_by(|a, b| a.0.total_cmp(&b.0));
+    if pc > MAX_OBS_PROJ {
+        proj_list[..pc].select_nth_unstable_by(MAX_OBS_PROJ - 1, |a, b| {
+            a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1))
+        });
+        proj_list[..MAX_OBS_PROJ].sort_unstable_by(|a, b| {
+            a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1))
+        });
+    } else if pc > 1 {
+        proj_list[..pc].sort_unstable_by(|a, b| {
+            a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1))
+        });
     }
     for (slot, &(_, pi)) in proj_list[..pc.min(MAX_OBS_PROJ)].iter().enumerate() {
         let p = &sim.projectiles[pi];
@@ -1148,8 +1169,48 @@ fn build_spatial_observation_inner(
         };
     }
 
-    // 9. Explicit 10 Priority-Filled Field Entities [136..236] (v3.7.0 / v46: 10 slots x 10 floats)
+    // 9. Explicit 17 Priority-Filled Field Entities [140..310] (select top-K lightweight refs before normalizing features)
     // Layout: [rel_x/800, rel_y/800, dir_or_vx, dir_or_vy, radius_or_len, kind_code, team_sign (-1=own/ally, +1=enemy, 0=neutral), aux_a, aux_b, life_frac]
+    #[derive(Clone, Copy)]
+    enum FieldEntKind {
+        BlackHole,
+        WorldSlash,
+        Golem,
+        Obelisk,
+        Maelstrom,
+        PortalA,
+        PortalB,
+        Domain,
+        AstralEcho,
+        NullField,
+        Briar,
+        StormCloud,
+        RelayPylon,
+        Stalactite,
+        TeslaCoil,
+        BiomeVent,
+        SupportBeam,
+        Updraft,
+        Crystal,
+        Zone,
+        Stasis,
+        Prism,
+        Levitator,
+        Tether,
+        Anchor,
+        Beam,
+        ActiveBeam,
+        GravWell,
+        Boulder,
+    }
+    #[derive(Clone, Copy)]
+    struct FieldCand {
+        prio: u8,
+        seq: u16,
+        d2: f32,
+        idx: u16,
+        kind: FieldEntKind,
+    }
     let team_sign_of = |owner: usize| -> f32 {
         if owner == mage_id
             || (sim.mode.is_team_mode()
@@ -1160,513 +1221,639 @@ fn build_spatial_observation_inner(
             1.0
         }
     };
-    let mut ents: [(u8, f32, [f32; FIELD_ENT_STRIDE]); 80] = [(255, f32::MAX, [0.0; FIELD_ENT_STRIDE]); 80];
+    let mut cands: [FieldCand; 80] = [FieldCand {
+        prio: 255,
+        seq: 0,
+        d2: f32::MAX,
+        idx: 0,
+        kind: FieldEntKind::Boulder,
+    }; 80];
     let mut ec = 0usize;
-    let mut push_ent = |prio: u8, d2: f32, feat: [f32; FIELD_ENT_STRIDE]| {
+    let mut push_cand = |prio: u8, d2: f32, idx: usize, kind: FieldEntKind| {
         if ec < 80 {
-            ents[ec] = (prio, d2, feat);
+            cands[ec] = FieldCand {
+                prio,
+                seq: ec as u16,
+                d2,
+                idx: idx as u16,
+                kind,
+            };
             ec += 1;
         }
     };
 
     // Priority 0: High-threat & Mythic entities (never evicted by TerrainChunks!)
-    for bh in &sim.black_holes {
-        let d2 = (bh.x - me.x).powi(2) + (bh.y - me.y).powi(2);
-        push_ent(0, d2, [
-            ((bh.x - me.x) / 800.0).clamp(-2.0, 2.0),
-            ((bh.y - me.y) / 800.0).clamp(-2.0, 2.0),
-            (bh.vx / 400.0).clamp(-2.0, 2.0),
-            (bh.vy / 400.0).clamp(-2.0, 2.0),
-            (bh.radius / 200.0).clamp(0.0, 2.0),
-            0.96, // BlackHole
-            team_sign_of(bh.owner),
-            (bh.absorbed_mass / 100.0).clamp(0.0, 1.0),
-            (bh.life / bh.max_life.max(0.1)).clamp(0.0, 1.0),
-            (bh.life / 2.5).clamp(0.0, 1.0),
-        ]);
+    for (idx, bh) in sim.black_holes.iter().enumerate() {
+        push_cand(0, (bh.x - me.x).powi(2) + (bh.y - me.y).powi(2), idx, FieldEntKind::BlackHole);
     }
-    for ws in &sim.world_slashes {
+    for (idx, ws) in sim.world_slashes.iter().enumerate() {
         let mx = (ws.x0 + ws.x1) * 0.5;
         let my = (ws.y0 + ws.y1) * 0.5;
-        let d2 = (mx - me.x).powi(2) + (my - me.y).powi(2);
-        let dx = ws.x1 - ws.x0;
-        let dy = ws.y1 - ws.y0;
-        let len = (dx * dx + dy * dy).sqrt().max(1.0);
-        push_ent(0, d2, [
-            ((mx - me.x) / 800.0).clamp(-2.0, 2.0),
-            ((my - me.y) / 800.0).clamp(-2.0, 2.0),
-            dx / len,
-            dy / len,
-            (len / 420.0).clamp(0.0, 2.0),
-            -0.92, // WorldSlash telegraph / rift
-            team_sign_of(ws.owner),
-            (ws.telegraph / 0.35).clamp(0.0, 1.0),
-            if ws.triggered { 1.0 } else { 0.0 },
-            ((ws.telegraph + ws.fade) / 0.55).clamp(0.0, 1.0),
-        ]);
+        push_cand(0, (mx - me.x).powi(2) + (my - me.y).powi(2), idx, FieldEntKind::WorldSlash);
     }
-    for g in &sim.golems {
-        if g.hp <= 0.0 { continue; }
-        let d2 = (g.x - me.x).powi(2) + (g.y - me.y).powi(2);
-        let mat_code = match g.material {
-            Material::Ice => 0.5,
-            Material::Metal => 0.75,
-            _ => 0.25,
-        };
-        push_ent(0, d2, [
-            ((g.x - me.x) / 800.0).clamp(-2.0, 2.0),
-            ((g.y - me.y) / 800.0).clamp(-2.0, 2.0),
-            (g.vx / 500.0).clamp(-2.0, 2.0),
-            (g.vy / 600.0).clamp(-2.0, 2.0),
-            (g.radius / 200.0).clamp(0.0, 2.0),
-            0.88, // Golem
-            team_sign_of(g.owner),
-            (g.hp / g.max_hp.max(1.0)).clamp(0.0, 1.0),
-            mat_code,
-            (g.life / 10.0).clamp(0.0, 1.0),
-        ]);
+    for (idx, g) in sim.golems.iter().enumerate() {
+        if g.hp > 0.0 {
+            push_cand(0, (g.x - me.x).powi(2) + (g.y - me.y).powi(2), idx, FieldEntKind::Golem);
+        }
     }
-    for ob in &sim.obelisks {
-        if ob.hp <= 0.0 { continue; }
-        let d2 = (ob.x - me.x).powi(2) + (ob.y - me.y).powi(2);
-        push_ent(0, d2, [
-            ((ob.x - me.x) / 800.0).clamp(-2.0, 2.0),
-            ((ob.y - me.y) / 800.0).clamp(-2.0, 2.0),
-            0.0,
-            0.0,
-            (ob.radius / 200.0).clamp(0.0, 2.0),
-            -0.84, // Obelisk
-            team_sign_of(ob.owner),
-            (ob.hp / ob.max_hp.max(1.0)).clamp(0.0, 1.0),
-            (ob.shots_left as f32 / 5.0).clamp(0.0, 1.0),
-            (ob.life / 6.0).clamp(0.0, 1.0),
-        ]);
+    for (idx, ob) in sim.obelisks.iter().enumerate() {
+        if ob.hp > 0.0 {
+            push_cand(0, (ob.x - me.x).powi(2) + (ob.y - me.y).powi(2), idx, FieldEntKind::Obelisk);
+        }
     }
-    for ms in &sim.maelstroms {
-        let d2 = (ms.x - me.x).powi(2) + (ms.y - me.y).powi(2);
-        push_ent(0, d2, [
-            ((ms.x - me.x) / 800.0).clamp(-2.0, 2.0),
-            ((ms.y - me.y) / 800.0).clamp(-2.0, 2.0),
-            (ms.dir * 0.35).clamp(-2.0, 2.0),
-            0.0,
-            (ms.radius / 200.0).clamp(0.0, 2.0),
-            0.80, // Maelstrom
-            team_sign_of(ms.owner),
-            (ms.element as f32) * 0.33,
-            (ms.life / 4.2).clamp(0.0, 1.0),
-            (ms.life / 4.2).clamp(0.0, 1.0),
-        ]);
+    for (idx, ms) in sim.maelstroms.iter().enumerate() {
+        push_cand(0, (ms.x - me.x).powi(2) + (ms.y - me.y).powi(2), idx, FieldEntKind::Maelstrom);
     }
-    for pp in &sim.portals {
-        let ts = team_sign_of(pp.owner);
-        let lf = (pp.life / pp.max_life.max(0.1)).clamp(0.0, 1.0);
-        // Push Portal A (with exit B coords in aux_a, aux_b) and Portal B (with exit A coords)
-        let d2a = (pp.ax - me.x).powi(2) + (pp.ay - me.y).powi(2);
-        push_ent(0, d2a, [
-            ((pp.ax - me.x) / 800.0).clamp(-2.0, 2.0),
-            ((pp.ay - me.y) / 800.0).clamp(-2.0, 2.0),
-            0.0,
-            0.0,
-            (pp.radius / 200.0).clamp(0.0, 2.0),
-            FIELD_KIND_PORTAL,
-            ts,
-            ((pp.bx - me.x) / 800.0).clamp(-2.0, 2.0),
-            ((pp.by - me.y) / 800.0).clamp(-2.0, 2.0),
-            lf,
-        ]);
-        let d2b = (pp.bx - me.x).powi(2) + (pp.by - me.y).powi(2);
-        push_ent(0, d2b, [
-            ((pp.bx - me.x) / 800.0).clamp(-2.0, 2.0),
-            ((pp.by - me.y) / 800.0).clamp(-2.0, 2.0),
-            0.0,
-            0.0,
-            (pp.radius / 200.0).clamp(0.0, 2.0),
-            FIELD_KIND_PORTAL,
-            ts,
-            ((pp.ax - me.x) / 800.0).clamp(-2.0, 2.0),
-            ((pp.ay - me.y) / 800.0).clamp(-2.0, 2.0),
-            lf,
-        ]);
+    for (idx, pp) in sim.portals.iter().enumerate() {
+        push_cand(0, (pp.ax - me.x).powi(2) + (pp.ay - me.y).powi(2), idx, FieldEntKind::PortalA);
+        push_cand(0, (pp.bx - me.x).powi(2) + (pp.by - me.y).powi(2), idx, FieldEntKind::PortalB);
     }
-    for dm in &sim.domains {
-        let d2 = (dm.x - me.x).powi(2) + (dm.y - me.y).powi(2);
-        push_ent(0, d2, [
-            ((dm.x - me.x) / 800.0).clamp(-2.0, 2.0),
-            ((dm.y - me.y) / 800.0).clamp(-2.0, 2.0),
-            0.0,
-            0.0,
-            (dm.radius / 200.0).clamp(0.0, 2.0),
-            -0.76, // Domain
-            team_sign_of(dm.owner),
-            (dm.elem as f32) * 0.25,
-            (dm.life / dm.max_life.max(0.1)).clamp(0.0, 1.0),
-            (dm.life / 5.0).clamp(0.0, 1.0),
-        ]);
+    for (idx, dm) in sim.domains.iter().enumerate() {
+        push_cand(0, (dm.x - me.x).powi(2) + (dm.y - me.y).powi(2), idx, FieldEntKind::Domain);
     }
-    for ae in &sim.astral_echoes {
-        let d2 = (ae.x - me.x).powi(2) + (ae.y - me.y).powi(2);
-        push_ent(0, d2, [
-            ((ae.x - me.x) / 800.0).clamp(-2.0, 2.0),
-            ((ae.y - me.y) / 800.0).clamp(-2.0, 2.0),
-            0.0,
-            0.0,
-            0.20,
-            -0.70, // AstralEcho
-            team_sign_of(ae.owner),
-            (ae.delay / 1.1).clamp(0.0, 1.0),
-            0.0,
-            (ae.delay / 1.1).clamp(0.0, 1.0),
-        ]);
+    for (idx, ae) in sim.astral_echoes.iter().enumerate() {
+        push_cand(0, (ae.x - me.x).powi(2) + (ae.y - me.y).powi(2), idx, FieldEntKind::AstralEcho);
     }
-    // v4.0.0 New Runes & Interactive Biomes in FieldEnc 10x10 (with team_sign)
-    for nf in &sim.null_fields {
-        let d2 = (nf.x - me.x).powi(2) + (nf.y - me.y).powi(2);
-        push_ent(0, d2, [
-            ((nf.x - me.x) / 800.0).clamp(-2.0, 2.0),
-            ((nf.y - me.y) / 800.0).clamp(-2.0, 2.0),
-            0.0,
-            0.0,
-            (nf.radius / 200.0).clamp(0.0, 2.0),
-            -0.64, // NullField
-            team_sign_of(nf.owner),
-            (nf.tier as f32) * 0.25,
-            0.0,
-            (nf.life / nf.max_life.max(0.1)).clamp(0.0, 1.0),
-        ]);
+    for (idx, nf) in sim.null_fields.iter().enumerate() {
+        push_cand(0, (nf.x - me.x).powi(2) + (nf.y - me.y).powi(2), idx, FieldEntKind::NullField);
     }
-    for bp in &sim.briar_patches {
-        let d2 = (bp.x - me.x).powi(2) + (bp.y - me.y).powi(2);
-        push_ent(1, d2, [
-            ((bp.x - me.x) / 800.0).clamp(-2.0, 2.0),
-            ((bp.y - me.y) / 800.0).clamp(-2.0, 2.0),
-            0.0,
-            0.0,
-            (bp.radius / 200.0).clamp(0.0, 2.0),
-            -0.52, // BriarPatch
-            team_sign_of(bp.owner),
-            if bp.burning_timer > 0.0 { 1.0 } else { 0.0 },
-            (bp.tier as f32) * 0.25,
-            (bp.life / bp.max_life.max(0.1)).clamp(0.0, 1.0),
-        ]);
+    for (idx, bp) in sim.briar_patches.iter().enumerate() {
+        push_cand(1, (bp.x - me.x).powi(2) + (bp.y - me.y).powi(2), idx, FieldEntKind::Briar);
     }
-    for sc in &sim.storm_clouds {
-        let d2 = (sc.x - me.x).powi(2) + (sc.y - me.y).powi(2);
-        push_ent(0, d2, [
-            ((sc.x - me.x) / 800.0).clamp(-2.0, 2.0),
-            ((sc.y - me.y) / 800.0).clamp(-2.0, 2.0),
-            0.0,
-            0.0,
-            (sc.radius / 200.0).clamp(0.0, 2.0),
-            -0.46, // StormCloud
-            team_sign_of(sc.owner),
-            1.0,
-            0.0,
-            (sc.life / sc.max_life.max(0.1)).clamp(0.0, 1.0),
-        ]);
+    for (idx, sc) in sim.storm_clouds.iter().enumerate() {
+        push_cand(0, (sc.x - me.x).powi(2) + (sc.y - me.y).powi(2), idx, FieldEntKind::StormCloud);
     }
-    for py in &sim.relay_pylons {
-        if !py.intact { continue; }
-        let d2 = (py.x - me.x).powi(2) + (py.y - me.y).powi(2);
-        push_ent(1, d2, [
-            ((py.x - me.x) / 800.0).clamp(-2.0, 2.0),
-            ((py.y - me.y) / 800.0).clamp(-2.0, 2.0),
-            0.0,
-            0.0,
-            0.18,
-            0.30, // RelayPylon
-            0.0,
-            (py.hp / py.max_hp.max(1.0)).clamp(0.0, 1.0),
-            0.0,
-            1.0,
-        ]);
+    for (idx, py) in sim.relay_pylons.iter().enumerate() {
+        if py.intact {
+            push_cand(1, (py.x - me.x).powi(2) + (py.y - me.y).powi(2), idx, FieldEntKind::RelayPylon);
+        }
     }
-    for st in &sim.stalactites {
-        if !st.intact { continue; }
-        let d2 = (st.x - me.x).powi(2) + (st.y - me.y).powi(2);
-        push_ent(1, d2, [
-            ((st.x - me.x) / 800.0).clamp(-2.0, 2.0),
-            ((st.y - me.y) / 800.0).clamp(-2.0, 2.0),
-            0.0,
-            0.0,
-            0.16,
-            0.34, // IceStalactite
-            0.0,
-            (st.hp / 20.0).clamp(0.0, 1.0),
-            1.0,
-            1.0,
-        ]);
+    for (idx, st) in sim.stalactites.iter().enumerate() {
+        if st.intact {
+            push_cand(1, (st.x - me.x).powi(2) + (st.y - me.y).powi(2), idx, FieldEntKind::Stalactite);
+        }
     }
-    for tc in &sim.tesla_coils {
-        let d2 = (tc.x - me.x).powi(2) + (tc.y - me.y).powi(2);
-        let ts = if tc.owner >= 0 { team_sign_of(tc.owner as usize) } else { 0.0 };
-        push_ent(1, d2, [
-            ((tc.x - me.x) / 800.0).clamp(-2.0, 2.0),
-            ((tc.y - me.y) / 800.0).clamp(-2.0, 2.0),
-            0.0,
-            0.0,
-            0.18,
-            0.38, // TeslaCoil
-            ts,
-            (tc.charge_timer / 4.0).clamp(0.0, 1.0),
-            if tc.arc_cd > 0.0 { 1.0 } else { 0.0 },
-            1.0,
-        ]);
+    for (idx, tc) in sim.tesla_coils.iter().enumerate() {
+        push_cand(1, (tc.x - me.x).powi(2) + (tc.y - me.y).powi(2), idx, FieldEntKind::TeslaCoil);
     }
-    for bv in &sim.biome_vents {
-        let d2 = (bv.x - me.x).powi(2) + (bv.y - me.y).powi(2);
+    for (idx, bv) in sim.biome_vents.iter().enumerate() {
         let prio = if bv.is_telegraphing() || bv.is_erupting() { 0 } else { 1 };
-        let phase_state = if bv.is_erupting() { 1.0 } else if bv.is_telegraphing() { 0.5 } else { 0.0 };
-        let kind_code = if bv.kind == 0 { -0.38 } else { 0.46 }; // MagmaGeyser vs TidalWaterJet
-        push_ent(prio, d2, [
-            ((bv.x - me.x) / 800.0).clamp(-2.0, 2.0),
-            ((bv.y - me.y) / 800.0).clamp(-2.0, 2.0),
-            0.0,
-            0.0,
-            0.22,
-            kind_code,
-            0.0,
-            phase_state,
-            ((bv.phase % bv.period.max(0.1)) / bv.period.max(0.1)).clamp(0.0, 1.0),
-            1.0,
-        ]);
+        push_cand(prio, (bv.x - me.x).powi(2) + (bv.y - me.y).powi(2), idx, FieldEntKind::BiomeVent);
     }
-    for sb in &sim.support_beams {
-        if !sb.intact { continue; }
-        let d2 = (sb.x - me.x).powi(2) + (sb.y - me.y).powi(2);
-        push_ent(1, d2, [
-            ((sb.x - me.x) / 800.0).clamp(-2.0, 2.0),
-            ((sb.y - me.y) / 800.0).clamp(-2.0, 2.0),
-            0.0,
-            0.0,
-            0.20,
-            -0.42, // SupportBeam
-            0.0,
-            1.0,
-            0.0,
-            1.0,
-        ]);
+    for (idx, sb) in sim.support_beams.iter().enumerate() {
+        if sb.intact {
+            push_cand(1, (sb.x - me.x).powi(2) + (sb.y - me.y).powi(2), idx, FieldEntKind::SupportBeam);
+        }
     }
-    for up in &sim.updrafts {
+    for (idx, up) in sim.updrafts.iter().enumerate() {
         let my_up = (up.y_top + up.y_bot) * 0.5;
-        let d2 = (up.x - me.x).powi(2) + (my_up - me.y).powi(2);
-        push_ent(1, d2, [
-            ((up.x - me.x) / 800.0).clamp(-2.0, 2.0),
-            ((my_up - me.y) / 800.0).clamp(-2.0, 2.0),
-            0.0,
-            0.0,
-            (up.half_w / 200.0).clamp(0.0, 2.0),
-            0.54, // AirUpdraft
-            0.0,
-            (up.strength / 600.0).clamp(0.0, 1.5),
-            ((up.y_bot - up.y_top) / WORLD_H).clamp(0.0, 1.0),
-            1.0,
-        ]);
+        push_cand(1, (up.x - me.x).powi(2) + (my_up - me.y).powi(2), idx, FieldEntKind::Updraft);
     }
 
     // Priority 1: Tactical & Objective entities
     if let Some(ref cr) = sim.arcane_crystal {
         if cr.active {
-            let d2 = (cr.x - me.x).powi(2) + (cr.y - me.y).powi(2);
-            push_ent(1, d2, [
-                ((cr.x - me.x) / 800.0).clamp(-2.0, 2.0),
-                ((cr.y - me.y) / 800.0).clamp(-2.0, 2.0),
-                0.0,
-                0.0,
-                (cr.hp / cr.max_hp).clamp(0.0, 1.0),
-                0.25, // ArcaneCrystal
-                0.0,  // Neutral objective
-                (cr.hp / cr.max_hp).clamp(0.0, 1.0),
-                0.0,
-                1.0,
-            ]);
+            push_cand(1, (cr.x - me.x).powi(2) + (cr.y - me.y).powi(2), 0, FieldEntKind::Crystal);
         }
     }
-    for z in &sim.zones {
-        let d2 = (z.x - me.x).powi(2) + (z.y - me.y).powi(2);
-        let kind = if z.is_barrier {
-            0.42
-        } else if z.is_leyline {
-            0.15
-        } else {
-            0.25
-        };
-        push_ent(1, d2, [
-            ((z.x - me.x) / 800.0).clamp(-2.0, 2.0),
-            ((z.y - me.y) / 800.0).clamp(-2.0, 2.0),
-            0.0,
-            0.0,
-            (z.radius / 200.0).clamp(0.0, 2.0),
-            kind,
-            team_sign_of(z.owner),
-            if z.is_barrier { (z.barrier_hp / 160.0).clamp(0.0, 1.0) } else { 0.0 },
-            0.0,
-            (z.life / 6.0).clamp(0.0, 1.0),
-        ]);
+    for (idx, z) in sim.zones.iter().enumerate() {
+        push_cand(1, (z.x - me.x).powi(2) + (z.y - me.y).powi(2), idx, FieldEntKind::Zone);
     }
-    for sf in &sim.stasis_fields {
-        let d2 = (sf.x - me.x).powi(2) + (sf.y - me.y).powi(2);
-        push_ent(1, d2, [
-            ((sf.x - me.x) / 800.0).clamp(-2.0, 2.0),
-            ((sf.y - me.y) / 800.0).clamp(-2.0, 2.0),
-            0.0,
-            0.0,
-            (sf.radius / 200.0).clamp(0.0, 2.0),
-            0.35, // StasisField
-            team_sign_of(sf.owner),
-            0.0,
-            0.0,
-            (sf.life / 4.0).clamp(0.0, 1.0),
-        ]);
+    for (idx, sf) in sim.stasis_fields.iter().enumerate() {
+        push_cand(1, (sf.x - me.x).powi(2) + (sf.y - me.y).powi(2), idx, FieldEntKind::Stasis);
     }
-    for pr in &sim.prisms {
-        let d2 = (pr.x - me.x).powi(2) + (pr.y - me.y).powi(2);
-        push_ent(1, d2, [
-            ((pr.x - me.x) / 800.0).clamp(-2.0, 2.0),
-            ((pr.y - me.y) / 800.0).clamp(-2.0, 2.0),
-            0.0,
-            0.0,
-            22.0 / 200.0,
-            0.60, // PrismNode
-            team_sign_of(pr.owner),
-            0.0,
-            0.0,
-            (pr.life / 8.0).clamp(0.0, 1.0),
-        ]);
+    for (idx, pr) in sim.prisms.iter().enumerate() {
+        push_cand(1, (pr.x - me.x).powi(2) + (pr.y - me.y).powi(2), idx, FieldEntKind::Prism);
     }
-    for lv in &sim.levitators {
-        let d2 = (lv.x - me.x).powi(2) + (lv.y - me.y).powi(2);
-        push_ent(1, d2, [
-            ((lv.x - me.x) / 800.0).clamp(-2.0, 2.0),
-            ((lv.y - me.y) / 800.0).clamp(-2.0, 2.0),
-            0.0,
-            0.0,
-            (lv.radius / 200.0).clamp(0.0, 2.0),
-            0.85, // LevitatorZone
-            team_sign_of(lv.owner),
-            0.0,
-            0.0,
-            (lv.life / 4.0).clamp(0.0, 1.0),
-        ]);
+    for (idx, lv) in sim.levitators.iter().enumerate() {
+        push_cand(1, (lv.x - me.x).powi(2) + (lv.y - me.y).powi(2), idx, FieldEntKind::Levitator);
     }
-    for tl in &sim.tethers {
+    for (idx, tl) in sim.tethers.iter().enumerate() {
         let (ax, ay) = sim.tether_end_a(tl);
         let (bx, by) = sim.tether_end_b(tl);
         let mx = (ax + bx) * 0.5;
         let my = (ay + by) * 0.5;
-        let d2 = (mx - me.x).powi(2) + (my - me.y).powi(2);
-        let dx = bx - ax;
-        let dy = by - ay;
-        let len = (dx * dx + dy * dy).sqrt().max(1.0);
-        push_ent(1, d2, [
-            ((mx - me.x) / 800.0).clamp(-2.0, 2.0),
-            ((my - me.y) / 800.0).clamp(-2.0, 2.0),
-            dx / len,
-            dy / len,
-            (len / 400.0).clamp(0.0, 2.5),
-            -0.35, // TetherLink
-            team_sign_of(tl.owner),
-            0.0,
-            0.0,
-            (tl.life / 5.0).clamp(0.0, 1.0),
-        ]);
+        push_cand(1, (mx - me.x).powi(2) + (my - me.y).powi(2), idx, FieldEntKind::Tether);
     }
-    for an in &sim.anchors {
-        let d2 = (an.x - me.x).powi(2) + (an.y - me.y).powi(2);
-        push_ent(1, d2, [
-            ((an.x - me.x) / 800.0).clamp(-2.0, 2.0),
-            ((an.y - me.y) / 800.0).clamp(-2.0, 2.0),
-            0.0,
-            0.0,
-            0.25,
-            -0.60, // AnchorMark
-            team_sign_of(an.owner),
-            0.0,
-            0.0,
-            (an.life / 8.0).clamp(0.0, 1.0),
-        ]);
+    for (idx, an) in sim.anchors.iter().enumerate() {
+        push_cand(1, (an.x - me.x).powi(2) + (an.y - me.y).powi(2), idx, FieldEntKind::Anchor);
     }
-    for bm in &sim.beams {
+    for (idx, bm) in sim.beams.iter().enumerate() {
         let mx = (bm.x0 + bm.x1) * 0.5;
         let my = (bm.y0 + bm.y1) * 0.5;
-        let d2 = (mx - me.x).powi(2) + (my - me.y).powi(2);
-        let dx = bm.x1 - bm.x0;
-        let dy = bm.y1 - bm.y0;
-        let len = (dx * dx + dy * dy).sqrt().max(1.0);
-        push_ent(1, d2, [
-            ((mx - me.x) / 800.0).clamp(-2.0, 2.0),
-            ((my - me.y) / 800.0).clamp(-2.0, 2.0),
-            dx / len,
-            dy / len,
-            (len / 400.0).clamp(0.0, 2.5),
-            0.50, // Beam
-            team_sign_of(bm.owner),
-            0.0,
-            0.0,
-            (bm.life / 0.35).clamp(0.0, 1.0),
-        ]);
+        push_cand(1, (mx - me.x).powi(2) + (my - me.y).powi(2), idx, FieldEntKind::Beam);
     }
-    for bm in &sim.active_beams {
+    for (idx, bm) in sim.active_beams.iter().enumerate() {
         let mx = (bm.x0 + bm.x1) * 0.5;
         let my = (bm.y0 + bm.y1) * 0.5;
-        let d2 = (mx - me.x).powi(2) + (my - me.y).powi(2);
-        let dx = bm.x1 - bm.x0;
-        let dy = bm.y1 - bm.y0;
-        let len = (dx * dx + dy * dy).sqrt().max(1.0);
-        let life_norm = if bm.is_telegraph() {
-            (bm.telegraph_left / 0.12).clamp(0.0, 1.0)
-        } else {
-            (bm.active_left / 0.22).clamp(0.0, 1.0)
-        };
-        push_ent(1, d2, [
-            ((mx - me.x) / 800.0).clamp(-2.0, 2.0),
-            ((my - me.y) / 800.0).clamp(-2.0, 2.0),
-            dx / len,
-            dy / len,
-            (len / 400.0).clamp(0.0, 2.5),
-            0.50, // Beam (telegraph & active)
-            team_sign_of(bm.owner),
-            if bm.is_telegraph() { 0.5 } else { 1.0 },
-            0.0,
-            life_norm,
-        ]);
+        push_cand(1, (mx - me.x).powi(2) + (my - me.y).powi(2), idx, FieldEntKind::ActiveBeam);
     }
-    for gw in &sim.gravity_wells {
-        let d2 = (gw.x - me.x).powi(2) + (gw.y - me.y).powi(2);
-        push_ent(1, d2, [
-            ((gw.x - me.x) / 800.0).clamp(-2.0, 2.0),
-            ((gw.y - me.y) / 800.0).clamp(-2.0, 2.0),
-            0.0,
-            0.0,
-            (gw.radius / 200.0).clamp(0.0, 2.0),
-            1.0, // GravityWell
-            team_sign_of(gw.owner),
-            0.0,
-            0.0,
-            (gw.life / 4.0).clamp(0.0, 1.0),
-        ]);
+    for (idx, gw) in sim.gravity_wells.iter().enumerate() {
+        push_cand(1, (gw.x - me.x).powi(2) + (gw.y - me.y).powi(2), idx, FieldEntKind::GravWell);
     }
 
     // Priority 2: TerrainChunks / Boulders (fill remaining slots after critical entities)
-    for bl in &sim.boulders {
-        let d2 = (bl.x - me.x).powi(2) + (bl.y - me.y).powi(2);
-        push_ent(2, d2, [
-            ((bl.x - me.x) / 800.0).clamp(-2.0, 2.0),
-            ((bl.y - me.y) / 800.0).clamp(-2.0, 2.0),
-            (bl.vx / 700.0).clamp(-2.0, 2.0),
-            (bl.vy / 700.0).clamp(-2.0, 2.0),
-            (bl.radius / 200.0).clamp(0.0, 2.0),
-            0.75, // Boulder
-            if bl.owner != mage_id || bl.vy > 80.0 { 1.0 } else { -1.0 },
-            0.0,
-            0.0,
-            (bl.life / 10.0).clamp(0.0, 1.0),
-        ]);
+    for (idx, bl) in sim.boulders.iter().enumerate() {
+        push_cand(2, (bl.x - me.x).powi(2) + (bl.y - me.y).powi(2), idx, FieldEntKind::Boulder);
     }
 
-    if ec > 1 {
-        ents[..ec].sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    let cmp_cand = |a: &FieldCand, b: &FieldCand| {
+        a.prio
+            .cmp(&b.prio)
+            .then_with(|| a.d2.total_cmp(&b.d2))
+            .then_with(|| a.seq.cmp(&b.seq))
+    };
+    let n_sel = ec.min(MAX_OBS_FIELD_ENT);
+    if ec > MAX_OBS_FIELD_ENT {
+        cands[..ec].select_nth_unstable_by(MAX_OBS_FIELD_ENT - 1, cmp_cand);
+        cands[..MAX_OBS_FIELD_ENT].sort_unstable_by(cmp_cand);
+    } else if ec > 1 {
+        cands[..ec].sort_unstable_by(cmp_cand);
     }
-    for (slot, &(_, _, feat)) in ents[..ec.min(MAX_OBS_FIELD_ENT)].iter().enumerate() {
+    for (slot, cand) in cands[..n_sel].iter().enumerate() {
+        let i = cand.idx as usize;
+        let feat: [f32; FIELD_ENT_STRIDE] = match cand.kind {
+            FieldEntKind::BlackHole => {
+                let bh = &sim.black_holes[i];
+                [
+                    ((bh.x - me.x) / 800.0).clamp(-2.0, 2.0),
+                    ((bh.y - me.y) / 800.0).clamp(-2.0, 2.0),
+                    (bh.vx / 400.0).clamp(-2.0, 2.0),
+                    (bh.vy / 400.0).clamp(-2.0, 2.0),
+                    (bh.radius / 200.0).clamp(0.0, 2.0),
+                    0.96,
+                    team_sign_of(bh.owner),
+                    (bh.absorbed_mass / 100.0).clamp(0.0, 1.0),
+                    (bh.life / bh.max_life.max(0.1)).clamp(0.0, 1.0),
+                    (bh.life / 2.5).clamp(0.0, 1.0),
+                ]
+            }
+            FieldEntKind::WorldSlash => {
+                let ws = &sim.world_slashes[i];
+                let mx = (ws.x0 + ws.x1) * 0.5;
+                let my = (ws.y0 + ws.y1) * 0.5;
+                let dx = ws.x1 - ws.x0;
+                let dy = ws.y1 - ws.y0;
+                let len = (dx * dx + dy * dy).sqrt().max(1.0);
+                [
+                    ((mx - me.x) / 800.0).clamp(-2.0, 2.0),
+                    ((my - me.y) / 800.0).clamp(-2.0, 2.0),
+                    dx / len,
+                    dy / len,
+                    (len / 420.0).clamp(0.0, 2.0),
+                    -0.92,
+                    team_sign_of(ws.owner),
+                    (ws.telegraph / 0.35).clamp(0.0, 1.0),
+                    if ws.triggered { 1.0 } else { 0.0 },
+                    ((ws.telegraph + ws.fade) / 0.55).clamp(0.0, 1.0),
+                ]
+            }
+            FieldEntKind::Golem => {
+                let g = &sim.golems[i];
+                let mat_code = match g.material {
+                    Material::Ice => 0.5,
+                    Material::Metal => 0.75,
+                    _ => 0.25,
+                };
+                [
+                    ((g.x - me.x) / 800.0).clamp(-2.0, 2.0),
+                    ((g.y - me.y) / 800.0).clamp(-2.0, 2.0),
+                    (g.vx / 500.0).clamp(-2.0, 2.0),
+                    (g.vy / 600.0).clamp(-2.0, 2.0),
+                    (g.radius / 200.0).clamp(0.0, 2.0),
+                    0.88,
+                    team_sign_of(g.owner),
+                    (g.hp / g.max_hp.max(1.0)).clamp(0.0, 1.0),
+                    mat_code,
+                    (g.life / 10.0).clamp(0.0, 1.0),
+                ]
+            }
+            FieldEntKind::Obelisk => {
+                let ob = &sim.obelisks[i];
+                [
+                    ((ob.x - me.x) / 800.0).clamp(-2.0, 2.0),
+                    ((ob.y - me.y) / 800.0).clamp(-2.0, 2.0),
+                    0.0,
+                    0.0,
+                    (ob.radius / 200.0).clamp(0.0, 2.0),
+                    -0.84,
+                    team_sign_of(ob.owner),
+                    (ob.hp / ob.max_hp.max(1.0)).clamp(0.0, 1.0),
+                    (ob.shots_left as f32 / 5.0).clamp(0.0, 1.0),
+                    (ob.life / 6.0).clamp(0.0, 1.0),
+                ]
+            }
+            FieldEntKind::Maelstrom => {
+                let ms = &sim.maelstroms[i];
+                [
+                    ((ms.x - me.x) / 800.0).clamp(-2.0, 2.0),
+                    ((ms.y - me.y) / 800.0).clamp(-2.0, 2.0),
+                    (ms.dir * 0.35).clamp(-2.0, 2.0),
+                    0.0,
+                    (ms.radius / 200.0).clamp(0.0, 2.0),
+                    0.80,
+                    team_sign_of(ms.owner),
+                    (ms.element as f32) * 0.33,
+                    (ms.life / 4.2).clamp(0.0, 1.0),
+                    (ms.life / 4.2).clamp(0.0, 1.0),
+                ]
+            }
+            FieldEntKind::PortalA => {
+                let pp = &sim.portals[i];
+                let lf = (pp.life / pp.max_life.max(0.1)).clamp(0.0, 1.0);
+                [
+                    ((pp.ax - me.x) / 800.0).clamp(-2.0, 2.0),
+                    ((pp.ay - me.y) / 800.0).clamp(-2.0, 2.0),
+                    0.0,
+                    0.0,
+                    (pp.radius / 200.0).clamp(0.0, 2.0),
+                    FIELD_KIND_PORTAL,
+                    team_sign_of(pp.owner),
+                    ((pp.bx - me.x) / 800.0).clamp(-2.0, 2.0),
+                    ((pp.by - me.y) / 800.0).clamp(-2.0, 2.0),
+                    lf,
+                ]
+            }
+            FieldEntKind::PortalB => {
+                let pp = &sim.portals[i];
+                let lf = (pp.life / pp.max_life.max(0.1)).clamp(0.0, 1.0);
+                [
+                    ((pp.bx - me.x) / 800.0).clamp(-2.0, 2.0),
+                    ((pp.by - me.y) / 800.0).clamp(-2.0, 2.0),
+                    0.0,
+                    0.0,
+                    (pp.radius / 200.0).clamp(0.0, 2.0),
+                    FIELD_KIND_PORTAL,
+                    team_sign_of(pp.owner),
+                    ((pp.ax - me.x) / 800.0).clamp(-2.0, 2.0),
+                    ((pp.ay - me.y) / 800.0).clamp(-2.0, 2.0),
+                    lf,
+                ]
+            }
+            FieldEntKind::Domain => {
+                let dm = &sim.domains[i];
+                [
+                    ((dm.x - me.x) / 800.0).clamp(-2.0, 2.0),
+                    ((dm.y - me.y) / 800.0).clamp(-2.0, 2.0),
+                    0.0,
+                    0.0,
+                    (dm.radius / 200.0).clamp(0.0, 2.0),
+                    -0.76,
+                    team_sign_of(dm.owner),
+                    (dm.elem as f32) * 0.25,
+                    (dm.life / dm.max_life.max(0.1)).clamp(0.0, 1.0),
+                    (dm.life / 5.0).clamp(0.0, 1.0),
+                ]
+            }
+            FieldEntKind::AstralEcho => {
+                let ae = &sim.astral_echoes[i];
+                [
+                    ((ae.x - me.x) / 800.0).clamp(-2.0, 2.0),
+                    ((ae.y - me.y) / 800.0).clamp(-2.0, 2.0),
+                    0.0,
+                    0.0,
+                    0.20,
+                    -0.70,
+                    team_sign_of(ae.owner),
+                    (ae.delay / 1.1).clamp(0.0, 1.0),
+                    0.0,
+                    (ae.delay / 1.1).clamp(0.0, 1.0),
+                ]
+            }
+            FieldEntKind::NullField => {
+                let nf = &sim.null_fields[i];
+                [
+                    ((nf.x - me.x) / 800.0).clamp(-2.0, 2.0),
+                    ((nf.y - me.y) / 800.0).clamp(-2.0, 2.0),
+                    0.0,
+                    0.0,
+                    (nf.radius / 200.0).clamp(0.0, 2.0),
+                    -0.64,
+                    team_sign_of(nf.owner),
+                    (nf.tier as f32) * 0.25,
+                    0.0,
+                    (nf.life / nf.max_life.max(0.1)).clamp(0.0, 1.0),
+                ]
+            }
+            FieldEntKind::Briar => {
+                let bp = &sim.briar_patches[i];
+                [
+                    ((bp.x - me.x) / 800.0).clamp(-2.0, 2.0),
+                    ((bp.y - me.y) / 800.0).clamp(-2.0, 2.0),
+                    0.0,
+                    0.0,
+                    (bp.radius / 200.0).clamp(0.0, 2.0),
+                    -0.52,
+                    team_sign_of(bp.owner),
+                    if bp.burning_timer > 0.0 { 1.0 } else { 0.0 },
+                    (bp.tier as f32) * 0.25,
+                    (bp.life / bp.max_life.max(0.1)).clamp(0.0, 1.0),
+                ]
+            }
+            FieldEntKind::StormCloud => {
+                let sc = &sim.storm_clouds[i];
+                [
+                    ((sc.x - me.x) / 800.0).clamp(-2.0, 2.0),
+                    ((sc.y - me.y) / 800.0).clamp(-2.0, 2.0),
+                    0.0,
+                    0.0,
+                    (sc.radius / 200.0).clamp(0.0, 2.0),
+                    -0.46,
+                    team_sign_of(sc.owner),
+                    1.0,
+                    0.0,
+                    (sc.life / sc.max_life.max(0.1)).clamp(0.0, 1.0),
+                ]
+            }
+            FieldEntKind::RelayPylon => {
+                let py = &sim.relay_pylons[i];
+                [
+                    ((py.x - me.x) / 800.0).clamp(-2.0, 2.0),
+                    ((py.y - me.y) / 800.0).clamp(-2.0, 2.0),
+                    0.0,
+                    0.0,
+                    0.18,
+                    0.30,
+                    0.0,
+                    (py.hp / py.max_hp.max(1.0)).clamp(0.0, 1.0),
+                    0.0,
+                    1.0,
+                ]
+            }
+            FieldEntKind::Stalactite => {
+                let st = &sim.stalactites[i];
+                [
+                    ((st.x - me.x) / 800.0).clamp(-2.0, 2.0),
+                    ((st.y - me.y) / 800.0).clamp(-2.0, 2.0),
+                    0.0,
+                    0.0,
+                    0.16,
+                    0.34,
+                    0.0,
+                    (st.hp / 20.0).clamp(0.0, 1.0),
+                    1.0,
+                    1.0,
+                ]
+            }
+            FieldEntKind::TeslaCoil => {
+                let tc = &sim.tesla_coils[i];
+                let ts = if tc.owner >= 0 { team_sign_of(tc.owner as usize) } else { 0.0 };
+                [
+                    ((tc.x - me.x) / 800.0).clamp(-2.0, 2.0),
+                    ((tc.y - me.y) / 800.0).clamp(-2.0, 2.0),
+                    0.0,
+                    0.0,
+                    0.18,
+                    0.38,
+                    ts,
+                    (tc.charge_timer / 4.0).clamp(0.0, 1.0),
+                    if tc.arc_cd > 0.0 { 1.0 } else { 0.0 },
+                    1.0,
+                ]
+            }
+            FieldEntKind::BiomeVent => {
+                let bv = &sim.biome_vents[i];
+                let phase_state = if bv.is_erupting() { 1.0 } else if bv.is_telegraphing() { 0.5 } else { 0.0 };
+                let kind_code = if bv.kind == 0 { -0.38 } else { 0.46 };
+                [
+                    ((bv.x - me.x) / 800.0).clamp(-2.0, 2.0),
+                    ((bv.y - me.y) / 800.0).clamp(-2.0, 2.0),
+                    0.0,
+                    0.0,
+                    0.22,
+                    kind_code,
+                    0.0,
+                    phase_state,
+                    ((bv.phase % bv.period.max(0.1)) / bv.period.max(0.1)).clamp(0.0, 1.0),
+                    1.0,
+                ]
+            }
+            FieldEntKind::SupportBeam => {
+                let sb = &sim.support_beams[i];
+                [
+                    ((sb.x - me.x) / 800.0).clamp(-2.0, 2.0),
+                    ((sb.y - me.y) / 800.0).clamp(-2.0, 2.0),
+                    0.0,
+                    0.0,
+                    0.20,
+                    -0.42,
+                    0.0,
+                    1.0,
+                    0.0,
+                    1.0,
+                ]
+            }
+            FieldEntKind::Updraft => {
+                let up = &sim.updrafts[i];
+                let my_up = (up.y_top + up.y_bot) * 0.5;
+                [
+                    ((up.x - me.x) / 800.0).clamp(-2.0, 2.0),
+                    ((my_up - me.y) / 800.0).clamp(-2.0, 2.0),
+                    0.0,
+                    0.0,
+                    (up.half_w / 200.0).clamp(0.0, 2.0),
+                    0.54,
+                    0.0,
+                    (up.strength / 600.0).clamp(0.0, 1.5),
+                    ((up.y_bot - up.y_top) / WORLD_H).clamp(0.0, 1.0),
+                    1.0,
+                ]
+            }
+            FieldEntKind::Crystal => {
+                let cr = sim.arcane_crystal.as_ref().unwrap();
+                [
+                    ((cr.x - me.x) / 800.0).clamp(-2.0, 2.0),
+                    ((cr.y - me.y) / 800.0).clamp(-2.0, 2.0),
+                    0.0,
+                    0.0,
+                    (cr.hp / cr.max_hp).clamp(0.0, 1.0),
+                    0.25,
+                    0.0,
+                    (cr.hp / cr.max_hp).clamp(0.0, 1.0),
+                    0.0,
+                    1.0,
+                ]
+            }
+            FieldEntKind::Zone => {
+                let z = &sim.zones[i];
+                let kind = if z.is_barrier {
+                    0.42
+                } else if z.is_leyline {
+                    0.15
+                } else {
+                    0.25
+                };
+                [
+                    ((z.x - me.x) / 800.0).clamp(-2.0, 2.0),
+                    ((z.y - me.y) / 800.0).clamp(-2.0, 2.0),
+                    0.0,
+                    0.0,
+                    (z.radius / 200.0).clamp(0.0, 2.0),
+                    kind,
+                    team_sign_of(z.owner),
+                    if z.is_barrier { (z.barrier_hp / 160.0).clamp(0.0, 1.0) } else { 0.0 },
+                    0.0,
+                    (z.life / 6.0).clamp(0.0, 1.0),
+                ]
+            }
+            FieldEntKind::Stasis => {
+                let sf = &sim.stasis_fields[i];
+                [
+                    ((sf.x - me.x) / 800.0).clamp(-2.0, 2.0),
+                    ((sf.y - me.y) / 800.0).clamp(-2.0, 2.0),
+                    0.0,
+                    0.0,
+                    (sf.radius / 200.0).clamp(0.0, 2.0),
+                    0.35,
+                    team_sign_of(sf.owner),
+                    0.0,
+                    0.0,
+                    (sf.life / 4.0).clamp(0.0, 1.0),
+                ]
+            }
+            FieldEntKind::Prism => {
+                let pr = &sim.prisms[i];
+                [
+                    ((pr.x - me.x) / 800.0).clamp(-2.0, 2.0),
+                    ((pr.y - me.y) / 800.0).clamp(-2.0, 2.0),
+                    0.0,
+                    0.0,
+                    22.0 / 200.0,
+                    0.60,
+                    team_sign_of(pr.owner),
+                    0.0,
+                    0.0,
+                    (pr.life / 8.0).clamp(0.0, 1.0),
+                ]
+            }
+            FieldEntKind::Levitator => {
+                let lv = &sim.levitators[i];
+                [
+                    ((lv.x - me.x) / 800.0).clamp(-2.0, 2.0),
+                    ((lv.y - me.y) / 800.0).clamp(-2.0, 2.0),
+                    0.0,
+                    0.0,
+                    (lv.radius / 200.0).clamp(0.0, 2.0),
+                    0.85,
+                    team_sign_of(lv.owner),
+                    0.0,
+                    0.0,
+                    (lv.life / 4.0).clamp(0.0, 1.0),
+                ]
+            }
+            FieldEntKind::Tether => {
+                let tl = &sim.tethers[i];
+                let (ax, ay) = sim.tether_end_a(tl);
+                let (bx, by) = sim.tether_end_b(tl);
+                let mx = (ax + bx) * 0.5;
+                let my = (ay + by) * 0.5;
+                let dx = bx - ax;
+                let dy = by - ay;
+                let len = (dx * dx + dy * dy).sqrt().max(1.0);
+                [
+                    ((mx - me.x) / 800.0).clamp(-2.0, 2.0),
+                    ((my - me.y) / 800.0).clamp(-2.0, 2.0),
+                    dx / len,
+                    dy / len,
+                    (len / 400.0).clamp(0.0, 2.5),
+                    -0.35,
+                    team_sign_of(tl.owner),
+                    0.0,
+                    0.0,
+                    (tl.life / 5.0).clamp(0.0, 1.0),
+                ]
+            }
+            FieldEntKind::Anchor => {
+                let an = &sim.anchors[i];
+                [
+                    ((an.x - me.x) / 800.0).clamp(-2.0, 2.0),
+                    ((an.y - me.y) / 800.0).clamp(-2.0, 2.0),
+                    0.0,
+                    0.0,
+                    0.25,
+                    -0.60,
+                    team_sign_of(an.owner),
+                    0.0,
+                    0.0,
+                    (an.life / 8.0).clamp(0.0, 1.0),
+                ]
+            }
+            FieldEntKind::Beam => {
+                let bm = &sim.beams[i];
+                let mx = (bm.x0 + bm.x1) * 0.5;
+                let my = (bm.y0 + bm.y1) * 0.5;
+                let dx = bm.x1 - bm.x0;
+                let dy = bm.y1 - bm.y0;
+                let len = (dx * dx + dy * dy).sqrt().max(1.0);
+                [
+                    ((mx - me.x) / 800.0).clamp(-2.0, 2.0),
+                    ((my - me.y) / 800.0).clamp(-2.0, 2.0),
+                    dx / len,
+                    dy / len,
+                    (len / 400.0).clamp(0.0, 2.5),
+                    0.50,
+                    team_sign_of(bm.owner),
+                    0.0,
+                    0.0,
+                    (bm.life / 0.35).clamp(0.0, 1.0),
+                ]
+            }
+            FieldEntKind::ActiveBeam => {
+                let bm = &sim.active_beams[i];
+                let mx = (bm.x0 + bm.x1) * 0.5;
+                let my = (bm.y0 + bm.y1) * 0.5;
+                let dx = bm.x1 - bm.x0;
+                let dy = bm.y1 - bm.y0;
+                let len = (dx * dx + dy * dy).sqrt().max(1.0);
+                let life_norm = if bm.is_telegraph() {
+                    (bm.telegraph_left / 0.12).clamp(0.0, 1.0)
+                } else {
+                    (bm.active_left / 0.22).clamp(0.0, 1.0)
+                };
+                [
+                    ((mx - me.x) / 800.0).clamp(-2.0, 2.0),
+                    ((my - me.y) / 800.0).clamp(-2.0, 2.0),
+                    dx / len,
+                    dy / len,
+                    (len / 400.0).clamp(0.0, 2.5),
+                    0.50,
+                    team_sign_of(bm.owner),
+                    if bm.is_telegraph() { 0.5 } else { 1.0 },
+                    0.0,
+                    life_norm,
+                ]
+            }
+            FieldEntKind::GravWell => {
+                let gw = &sim.gravity_wells[i];
+                [
+                    ((gw.x - me.x) / 800.0).clamp(-2.0, 2.0),
+                    ((gw.y - me.y) / 800.0).clamp(-2.0, 2.0),
+                    0.0,
+                    0.0,
+                    (gw.radius / 200.0).clamp(0.0, 2.0),
+                    1.0,
+                    team_sign_of(gw.owner),
+                    0.0,
+                    0.0,
+                    (gw.life / 4.0).clamp(0.0, 1.0),
+                ]
+            }
+            FieldEntKind::Boulder => {
+                let bl = &sim.boulders[i];
+                [
+                    ((bl.x - me.x) / 800.0).clamp(-2.0, 2.0),
+                    ((bl.y - me.y) / 800.0).clamp(-2.0, 2.0),
+                    (bl.vx / 700.0).clamp(-2.0, 2.0),
+                    (bl.vy / 700.0).clamp(-2.0, 2.0),
+                    (bl.radius / 200.0).clamp(0.0, 2.0),
+                    0.75,
+                    if bl.owner != mage_id || bl.vy > 80.0 { 1.0 } else { -1.0 },
+                    0.0,
+                    0.0,
+                    (bl.life / 10.0).clamp(0.0, 1.0),
+                ]
+            }
+        };
         let b = FIELD_ENT_BASE + slot * FIELD_ENT_STRIDE;
         s[b..b + FIELD_ENT_STRIDE].copy_from_slice(&feat);
     }
@@ -1715,7 +1902,11 @@ fn build_spatial_observation_inner(
             OppRef::Mage(oid) => {
                 let o = &sim.mages[oid];
                 let is_ally = sim.mode.is_team_mode() && o.team == me.team;
-                let occluded = !is_ally && !sim.has_arcane_domain_reveal(me.team, o.x, o.y) && is_smoke_occluded(&sim.fields, me.x, me.y, o.x, o.y);
+                let occluded = if oid < 8 {
+                    mage_occluded[oid]
+                } else {
+                    !is_ally && !sim.has_arcane_domain_reveal(me.team, o.x, o.y) && is_smoke_occluded(&sim.fields, me.x, me.y, o.x, o.y)
+                };
                 let has_los = !occluded && sim.terrain.has_line_of_sight(me.x, me.y, o.x, o.y);
 
                 s[base + 6] = o.hp / o.max_hp();
@@ -1792,7 +1983,11 @@ fn build_spatial_observation_inner(
             }
             OppRef::Decoy(di) => {
                 let dc = &sim.decoys[di];
-                let occluded = is_smoke_occluded(&sim.fields, me.x, me.y, dc.x, dc.y);
+                let occluded = if di < 16 {
+                    decoy_occluded[di]
+                } else {
+                    is_smoke_occluded(&sim.fields, me.x, me.y, dc.x, dc.y)
+                };
                 let has_los = !occluded && sim.terrain.has_line_of_sight(me.x, me.y, dc.x, dc.y);
                 let owner_hp = sim.mages.get(dc.owner).map(|m| m.hp / m.max_hp()).unwrap_or(0.6);
                 let owner_mana = sim.mages.get(dc.owner).map(|m| m.mana / MAGE_MAX_MANA).unwrap_or(0.6);

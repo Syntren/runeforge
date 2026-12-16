@@ -509,3 +509,23 @@ Measured on the target workstation (`RUSTFLAGS="-C target-cpu=native"`, `rustc 1
 | **4-Min Fresh `--train --mode all`** | **10,001 arena_st/s / 31,255 agent_st/s** | 389 updates, `10h 25m` sim, T1→T2 promoted (`75%` WR), `LeagueActiveRunes 39/88` |
 | **Cross-Version `--arena` (`v51 vs v50`)** | **0.74 s** (42 paired-seed matches) | Direct duel vs frozen `v50` (`models/autosave_latest.rfv2`) via `v50_compat.rs` |
 | **Release Test Suite** | **123 / 123 passed** (`5.85 s`) | `0` compiler warnings, `0` `unsafe` blocks, exact `f64` FD gradients & L↔R symmetry |
+
+---
+
+## RuneForge v4.7.0 (`v51` Engine & Observation R&D Optimization Sprint, `Opt-Exp 0..12`)
+
+Measured on Intel Core i7-1165G7 (`RUSTFLAGS="-C target-cpu=native"`, `rustc 1.100.0`, cooled `43–45°C`), keeping 100% bit-exact `v51` physics/rewards/PPO schemas and zero edits to `src/bench/golden_trace.rs` or `models/*.rfv2`. Full 12-experiment log in **[OPTIMIZATION_V47_REPORT.md](file:///mnt/storage/My/Projects/Researches/runeforge/OPTIMIZATION_V47_REPORT.md)**:
+
+| Benchmark / Metric | `Opt-Exp 0` (v4.6.0 / v51) | `Opt-Exp Final` (v4.7.0 / v51) | Speedup / Change |
+| :--- | :---: | :---: | :--- |
+| **`Arena_Chaos_4M`** (`4,000` ticks) | `146.11 ms` (`27,377 steps/s`) | **`121.75 ms` (`32,854 steps/s`)** | **`+20.0%` throughput** (`-16.7%` latency) |
+| **`Elemental_Stress`** (`3,000` ticks) | `138.99 ms` (`21,585 steps/s`) | `138.90 ms` (`21,598 steps/s`) | Stable (`-0.1%`) |
+| **`Parallel_Rollout_Bo3`** (`2,000` steps) | `100.36 ms` (`19,929 steps/s`) | **`84.51 ms` (`23,666 steps/s`)** | **`+18.8%` throughput** (`-15.8%` latency) |
+| **`spatial_encoder_fwd`** (`pool_spatial_features`) | `0.0150 ms/step` | **`0.0034 ms/step`** | **`4.4×` faster** (`-77.3%`, branchless `f32x8`) |
+| **`spatial_grid_build`** | `0.0634 ms/step` | **`0.0518 ms/step`** | **`-18.3%`** (`O(1)` abyss cache, `raycast_dda`, Top-K) |
+| **`gru_and_heads_fwd`** | `0.1084 ms/step` | **`0.0960 ms/step`** | **`-11.4%`** (faster pooled input + SIMD) |
+| **Per-Phase Sum (`run_phase_profile_v2`)** | `0.2653 ms/step` | **`0.2295 ms/step`** | **`-13.5%`** across all 7 phases |
+| **Steady-State `60u` `--train --bc-steps 0`** | `31.12 s` (`34,672` E2E / `36,883` active) | **`27.96 s` (`38,600` E2E / `39,146` active)** | **`+11.3%` E2E** (`obs -16.4%`, `fwd -10.4%`, `sim -9.5%`) |
+| **Full E2E `150u` `--train --bc-steps 6000`** | `83.49 s` (`32,311` E2E / `35,350` active) | **`74.17 s` (`36,373` E2E / `36,810` active)** | **`-11.2%` elapsed** (`+12.6%` E2E, `obs -12.7%`) |
+| **Cross-Version `--arena` (`v51 vs v50`)** | `0.74 s` (v4.5 baseline) | **`0.67 s`** (42 matches vs `v441` legend) | `v50_compat.rs` 100% preserved |
+| **Release Test Suite & GUI Smoke** | `124 / 124` | **`124 / 124 passed`** (`0` warnings, `0` `unsafe`) | Clean GUI exit `124` (`timeout 4`) |

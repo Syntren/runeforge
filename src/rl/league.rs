@@ -271,6 +271,11 @@ pub struct EvalReport {
     pub total_manip_casts: u32,
     pub league_active_runes_count: usize,
     pub league_top_3: Vec<(String, Vec<(Rune, u32, f32)>)>,
+    pub drill_wr_18: f32,
+    pub drill_family_wrs: [f32; 3],
+    pub drill_heal_casts: u32,
+    pub drill_shield_casts: u32,
+    pub drill_warp_casts: u32,
 }
 
 impl EvalReport {
@@ -303,6 +308,16 @@ impl EvalReport {
         println!(
             "  DraftWR_14       : {:.1}% (14m, 7 biomes × L/R vs T5/T8)",
             self.draft_wr_14 * 100.0,
+        );
+        println!(
+            "  DrillBench_18    : {:.1}% (Move {:.1}% | Sustain {:.1}% | Abyss {:.1}% | Heal:{} Shield:{} Warp:{})",
+            self.drill_wr_18 * 100.0,
+            self.drill_family_wrs[0] * 100.0,
+            self.drill_family_wrs[1] * 100.0,
+            self.drill_family_wrs[2] * 100.0,
+            self.drill_heal_casts,
+            self.drill_shield_casts,
+            self.drill_warp_casts,
         );
         println!(
             "  Left / Right WR  : Left {:.1}% | Right {:.1}%",
@@ -2855,6 +2870,7 @@ pub enum TrainMode {
     Ffa4,
     VsSensei,
     Boss3v1,
+    Drills,
 }
 
 impl TrainMode {
@@ -2865,6 +2881,7 @@ impl TrainMode {
             TrainMode::Ffa4 => "4-Mage FFA",
             TrainMode::VsSensei => "vs Sensei",
             TrainMode::Boss3v1 => "3v1 Boss",
+            TrainMode::Drills => "3-Tier Drills",
         }
     }
 }
@@ -2904,6 +2921,7 @@ pub enum OppPool {
     LiveSelfPlay,
     HallOfFame(usize),
     Sensei(SenseiTier),
+    Drill(crate::sim::DrillKind, u8),
 }
 
 /// Persistent parallel training arena preserved across PPO updates (resets ONLY on `sim.round_over`!).
@@ -2966,6 +2984,8 @@ pub struct LeagueManager {
     pub rounds_played_by_mode: [u64; 4],
     pub rounds_played_by_biome: [u64; 7],
     pub draft_rounds_played: u64,
+    pub drills_enabled: bool,
+    pub drill_rounds_by_kind: [u64; 3],
     pub total_rounds_played: u64,
     pub total_pops: u64,
     pub total_live_spell_len: u64,
@@ -3055,6 +3075,8 @@ impl LeagueManager {
             rounds_played_by_mode: [0; 4],
             rounds_played_by_biome: [0; 7],
             draft_rounds_played: 0,
+            drills_enabled: true,
+            drill_rounds_by_kind: [0; 3],
             total_rounds_played: 0,
             total_pops: 0,
             total_live_spell_len: 0,
@@ -3626,6 +3648,84 @@ impl LeagueManager {
             })
             .sum();
 
+        // v4.5.0 DrillBench_18: 18 deterministic drill matches (3 families x 3 tiers x Left/Right)
+        let drill_results: Vec<(usize, usize, u32, u32, u32)> = (0..18usize)
+            .into_par_iter()
+            .map(|di| {
+                let fam_idx = di / 6;
+                let kind = crate::sim::DrillKind::ALL[fam_idx];
+                let tier = ((di % 6) / 2 + 1) as u8;
+                let mirror_right = (di % 2) == 1;
+                let biome = Biome::ALL[di % Biome::ALL.len()];
+                let seed = 0xD411_4500_u64 + (di as u64) * 71;
+                let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed ^ 0x5EED_4501);
+                let cfg = crate::sim::DrillConfig { kind, tier, mirror_right };
+                let mut sim = crate::sim::setup_drill_sim(seed, biome, cfg);
+                sim.max_live_buffer_len = max_runes;
+                let mut h = [0.0_f32; GRU_DIM_V2];
+                let mut obs = SpatialObservation::default();
+                let mut heals = 0u32;
+                let mut shields = 0u32;
+                let mut warps = 0u32;
+                let opp_tier = match (kind, tier) {
+                    (crate::sim::DrillKind::Movement, _) => SenseiTier::T2Apprentice,
+                    (crate::sim::DrillKind::Sustain, 2) => SenseiTier::T4Battlemage,
+                    (crate::sim::DrillKind::Sustain, 3) => SenseiTier::from_u8(8),
+                    (crate::sim::DrillKind::AbyssRescue, 2) => SenseiTier::T5Elementalist,
+                    (crate::sim::DrillKind::AbyssRescue, 3) => SenseiTier::from_u8(8),
+                    _ => SenseiTier::T3Adept,
+                };
+                for _ in 0..380 {
+                    if sim.round_over {
+                        break;
+                    }
+                    build_spatial_observation_into(&sim, 0, false, 0, 0, &mut obs);
+                    let mask0 = compute_live_action_mask(&sim, 0);
+                    let (act0, hn) = policy.act_eval(&obs, &h, &mask0, &mut rng);
+                    h = hn;
+                    if act0.rune_act == 1 && mask0.rune[1] {
+                        for &r in &sim.mages[0].rune_buf.runes {
+                            match r {
+                                Rune::Heal => heals += 1,
+                                Rune::Shield => shields += 1,
+                                Rune::Warp => warps += 1,
+                                _ => {}
+                            }
+                        }
+                    }
+                    let act1 = crate::sim::drill_opponent_action(&sim, 1)
+                        .unwrap_or_else(|| sensei_action_tier(&sim, 1, opp_tier));
+                    let mut in0 = act0.to_mage_input(sim.mages[0].x, sim.mages[0].y);
+                    let mut in1 = act1.to_mage_input(sim.mages[1].x, sim.mages[1].y);
+                    for rep in 0..ACTION_REPEAT {
+                        if rep > 0 {
+                            in0.rune_action = 0;
+                            in0.jump = false;
+                            in1.rune_action = 0;
+                            in1.jump = false;
+                        }
+                        sim.step_with_inputs(&[in0, in1]);
+                        if sim.round_over {
+                            break;
+                        }
+                    }
+                }
+                let won = if sim.winner_team == Some(sim.mages[0].team) { 1usize } else { 0usize };
+                (fam_idx, won, heals, shields, warps)
+            })
+            .collect();
+        let mut drill_fam_wins = [0usize; 3];
+        let mut drill_heal_casts = 0u32;
+        let mut drill_shield_casts = 0u32;
+        let mut drill_warp_casts = 0u32;
+        for (fi, w, hc, sc, wc) in drill_results {
+            drill_fam_wins[fi] += w;
+            drill_heal_casts += hc;
+            drill_shield_casts += sc;
+            drill_warp_casts += wc;
+        }
+        let drill_total_wins: usize = drill_fam_wins.iter().sum();
+
         EvalReport {
             matches: 50,
             sensei_wr_50: (l_w + r_w) as f32 / 50.0,
@@ -3647,6 +3747,15 @@ impl LeagueManager {
             total_manip_casts: manip_by_t.iter().sum(),
             league_active_runes_count: agent_active_runes_count,
             league_top_3: Vec::new(),
+            drill_wr_18: drill_total_wins as f32 / 18.0,
+            drill_family_wrs: [
+                drill_fam_wins[0] as f32 / 6.0,
+                drill_fam_wins[1] as f32 / 6.0,
+                drill_fam_wins[2] as f32 / 6.0,
+            ],
+            drill_heal_casts,
+            drill_shield_casts,
+            drill_warp_casts,
         }
     }
 
@@ -4017,19 +4126,33 @@ impl LeagueManager {
                 let mut pooled = [0.0_f32; crate::rl::SPATIAL_POOL_DIM];
                 while out.len() < per_worker {
                     let biome = Biome::ALL[ep_idx % Biome::ALL.len()];
-                    let mode = if ep_idx % 4 == 3 {
-                        ArenaMode::Ffa4
+                    let is_drill_ep = (ep_idx % 7) == 0;
+                    let mut sim = if is_drill_ep {
+                        let d_idx = ep_idx / 7;
+                        let cfg = crate::sim::DrillConfig {
+                            kind: crate::sim::DrillKind::ALL[d_idx % 3],
+                            tier: (1 + ((d_idx / 3) % 3)) as u8,
+                            mirror_right: (d_idx % 2) == 1,
+                        };
+                        let mut s = crate::sim::setup_drill_sim(rng.gen(), biome, cfg);
+                        s.max_live_buffer_len = max_len;
+                        s
                     } else {
-                        ArenaMode::Duel1v1
+                        let mode = if ep_idx % 4 == 3 {
+                            ArenaMode::Ffa4
+                        } else {
+                            ArenaMode::Duel1v1
+                        };
+                        let mut s = SimState::new(rng.gen(), mode, biome);
+                        s.max_live_buffer_len = max_len;
+                        if ep_idx % 5 < 2 {
+                            s.enable_arena_draft(&mut rng);
+                        }
+                        if ep_idx % 2 == 1 {
+                            Self::swap_spawn_sides(&mut s);
+                        }
+                        s
                     };
-                    let mut sim = SimState::new(rng.gen(), mode, biome);
-                    sim.max_live_buffer_len = max_len;
-                    if ep_idx % 5 < 2 {
-                        sim.enable_arena_draft(&mut rng);
-                    }
-                    if ep_idx % 2 == 1 {
-                        Self::swap_spawn_sides(&mut sim);
-                    }
                     let n_slots = sim.mages.len();
                     let mut inputs = [MageInput::default(); 4];
                     let mut ep_buf: Vec<(BcSampleV2, BcSampleV2, f32)> = Vec::with_capacity(240);
@@ -4045,10 +4168,20 @@ impl LeagueManager {
                         let mask0 = compute_live_action_mask(&sim, 0);
                         let bc_tier = SenseiTier::from_u8((1 + (ep_idx % 10)) as u8);
                         sim.max_live_buffer_len = bc_tier.max_runes().max(max_len);
-                        let act0 = sensei_action_tier(&sim, 0, bc_tier);
+                        let act0 = if is_drill_ep {
+                            crate::sim::drill_bc_teacher_action(&sim, 0)
+                                .unwrap_or_else(|| sensei_action_tier(&sim, 0, bc_tier))
+                        } else {
+                            sensei_action_tier(&sim, 0, bc_tier)
+                        };
                         inputs[0] = act0.to_mage_input(sim.mages[0].x, sim.mages[0].y);
                         for s in 1..n_slots {
-                            let a = sensei_action_tier(&sim, s, bc_tier);
+                            let a = if is_drill_ep {
+                                crate::sim::drill_opponent_action(&sim, s)
+                                    .unwrap_or_else(|| sensei_action_tier(&sim, s, bc_tier))
+                            } else {
+                                sensei_action_tier(&sim, s, bc_tier)
+                            };
                             inputs[s] = a.to_mage_input(sim.mages[s].x, sim.mages[s].y);
                         }
                         for rep in 0..ACTION_REPEAT {
@@ -4234,8 +4367,25 @@ impl LeagueManager {
         hof_len: usize,
         sensei_setting: SenseiSetting,
         sensei_tier: u8,
+        drills_enabled: bool,
         rng: &mut Xoshiro256PlusPlus,
     ) -> (ArenaMode, OppPool) {
+        let pick_drill = |r: &mut Xoshiro256PlusPlus| -> OppPool {
+            let kind = crate::sim::DrillKind::ALL[r.gen_range(0..3)];
+            let max_tier: u8 = if sensei_tier <= 2 {
+                1
+            } else if sensei_tier <= 5 {
+                2
+            } else {
+                3
+            };
+            let tier = if max_tier > 1 && r.gen_bool(0.20) {
+                r.gen_range(1..max_tier)
+            } else {
+                max_tier
+            };
+            OppPool::Drill(kind, tier)
+        };
         let pick_sensei = |r: &mut Xoshiro256PlusPlus| -> OppPool {
             match sensei_setting {
                 SenseiSetting::Fixed(t) => OppPool::Sensei(t),
@@ -4262,12 +4412,25 @@ impl LeagueManager {
         };
         match tmode {
             TrainMode::All => {
-                // 16 persistent arenas: 6x 1v1 (37.5%), 4x 2v2 (25%), 3x FFA (18.75%), 3x 3v1 (18.75%)
-                let m = match arena_idx % 16 {
-                    0..=5 => ArenaMode::Duel1v1,
-                    6..=9 => ArenaMode::Team2v2,
-                    10..=12 => ArenaMode::Ffa4,
-                    _ => ArenaMode::Boss3v1,
+                // v4.5.0 16 persistent arenas:
+                // drills_enabled: 5x 1v1 (31.25%), 4x 2v2 (25%), 2x FFA (12.5%), 3x 3v1 (18.75%), 2x Drills (12.5%)
+                if drills_enabled && (arena_idx % 16) >= 14 {
+                    return (ArenaMode::Duel1v1, pick_drill(rng));
+                }
+                let m = if drills_enabled {
+                    match arena_idx % 16 {
+                        0..=4 => ArenaMode::Duel1v1,
+                        5..=8 => ArenaMode::Team2v2,
+                        9..=10 => ArenaMode::Ffa4,
+                        _ => ArenaMode::Boss3v1,
+                    }
+                } else {
+                    match arena_idx % 16 {
+                        0..=5 => ArenaMode::Duel1v1,
+                        6..=9 => ArenaMode::Team2v2,
+                        10..=12 => ArenaMode::Ffa4,
+                        _ => ArenaMode::Boss3v1,
+                    }
                 };
                 let roll: f32 = rng.gen();
                 let o = if m == ArenaMode::Ffa4 {
@@ -4312,6 +4475,11 @@ impl LeagueManager {
                     OppPool::LiveSelfPlay
                 };
                 (ArenaMode::Boss3v1, o)
+            }
+            TrainMode::Drills => {
+                let kind = crate::sim::DrillKind::ALL[arena_idx % 3];
+                let tier = ((arena_idx / 3) % 3 + 1) as u8;
+                (ArenaMode::Duel1v1, OppPool::Drill(kind, tier))
             }
         }
     }
@@ -4436,6 +4604,7 @@ impl LeagueManager {
         let pop = self.agents.len();
         let max_len = self.curriculum_max_runes();
         let tmode = self.train_mode;
+        let drills_enabled = self.drills_enabled;
         let sensei_setting = self.sensei_setting;
         let sensei_tier = self.sensei_tier;
 
@@ -4469,6 +4638,7 @@ impl LeagueManager {
                 let mut local_rng = Xoshiro256PlusPlus::seed_from_u64(seed ^ 0x9E37_79B9);
                 let ids = Self::pfsp_pick_fighter_ids(pop, &pfsp_agents_snap, &mut local_rng);
                 let biome = Biome::ALL[a % Biome::ALL.len()];
+                let drills_enabled = self.drills_enabled;
                 let (mode, mut opp) = Self::pick_opp_pool(
                     tmode,
                     a,
@@ -4476,22 +4646,37 @@ impl LeagueManager {
                     hof_policies.len(),
                     sensei_setting,
                     sensei_tier,
+                    drills_enabled,
                     &mut local_rng,
                 );
                 if matches!(opp, OppPool::HallOfFame(_)) && has_hof {
                     let hi = Self::pfsp_sample_idx(&pfsp_hof_snap[ids[0]], None, &mut local_rng);
                     opp = OppPool::HallOfFame(hi);
                 }
-                let mut sim = SimState::new(seed, mode, biome);
-                sim.time_of_day = ALL_TIMES[a % ALL_TIMES.len()];
-                sim.weather = ALL_WEATHERS[(a / 2) % ALL_WEATHERS.len()];
-                sim.max_live_buffer_len = max_len;
-                if local_rng.gen_bool(0.45) {
-                    sim.enable_arena_draft(&mut local_rng);
-                }
-                if local_rng.gen_bool(0.5) {
-                    Self::swap_spawn_sides(&mut sim);
-                }
+                let sim = if let OppPool::Drill(kind, tier) = opp {
+                    let cfg = crate::sim::DrillConfig {
+                        kind,
+                        tier,
+                        mirror_right: local_rng.gen_bool(0.5),
+                    };
+                    let mut ds = crate::sim::setup_drill_sim(seed, biome, cfg);
+                    ds.time_of_day = ALL_TIMES[a % ALL_TIMES.len()];
+                    ds.weather = ALL_WEATHERS[(a / 2) % ALL_WEATHERS.len()];
+                    ds.max_live_buffer_len = max_len;
+                    ds
+                } else {
+                    let mut ns = SimState::new(seed, mode, biome);
+                    ns.time_of_day = ALL_TIMES[a % ALL_TIMES.len()];
+                    ns.weather = ALL_WEATHERS[(a / 2) % ALL_WEATHERS.len()];
+                    ns.max_live_buffer_len = max_len;
+                    if local_rng.gen_bool(0.45) {
+                        ns.enable_arena_draft(&mut local_rng);
+                    }
+                    if local_rng.gen_bool(0.5) {
+                        Self::swap_spawn_sides(&mut ns);
+                    }
+                    ns
+                };
                 self.persistent_envs.push(PersistentTrainEnv {
                     sim,
                     mode,
@@ -4550,6 +4735,7 @@ impl LeagueManager {
             rounds_by_mode: [u64; 4],
             rounds_by_biome: [u64; 7],
             draft_rounds: u64,
+            drill_rounds_by_kind: [u64; 3],
             total_rounds: u64,
             pops: u64,
             env_steps: u64,
@@ -4588,6 +4774,7 @@ impl LeagueManager {
                 rounds_by_mode: [0; 4],
                 rounds_by_biome: [0; 7],
                 draft_rounds: 0,
+                drill_rounds_by_kind: [0; 3],
                 total_rounds: 0,
                 pops: 0,
                 env_steps: 0,
@@ -4614,6 +4801,7 @@ impl LeagueManager {
             rounds_by_mode: [u64; 4],
             rounds_by_biome: [u64; 7],
             draft_rounds: u64,
+            drill_rounds_by_kind: [u64; 3],
             total_rounds: u64,
             pops: u64,
             env_steps: u64,
@@ -4714,6 +4902,24 @@ impl LeagueManager {
                                         env.sim.mages[slot].x,
                                         env.sim.mages[slot].y,
                                     );
+                                }
+                                OppPool::Drill(kind, tier) => {
+                                    let tf = std::time::Instant::now();
+                                    let opp_tier = match (kind, tier) {
+                                        (crate::sim::DrillKind::Movement, _) => SenseiTier::T2Apprentice,
+                                        (crate::sim::DrillKind::Sustain, 2) => SenseiTier::T4Battlemage,
+                                        (crate::sim::DrillKind::Sustain, 3) => SenseiTier::from_u8(8),
+                                        (crate::sim::DrillKind::AbyssRescue, 2) => SenseiTier::T5Elementalist,
+                                        (crate::sim::DrillKind::AbyssRescue, 3) => SenseiTier::from_u8(8),
+                                        _ => SenseiTier::T3Adept,
+                                    };
+                                    let act = crate::sim::drill_opponent_action(&env.sim, slot)
+                                        .unwrap_or_else(|| sensei_action_tier(&env.sim, slot, opp_tier));
+                                    st.inputs[slot] = act.to_mage_input(
+                                        env.sim.mages[slot].x,
+                                        env.sim.mages[slot].y,
+                                    );
+                                    st.fwd_ms += tf.elapsed().as_secs_f64() * 1000.0;
                                 }
                                 OppPool::LiveSelfPlay => {}
                             }
@@ -4977,6 +5183,9 @@ impl LeagueManager {
                                 OppPool::LiveSelfPlay => {
                                     st.elo_events.push((env.ids[0], Some(env.ids[1]), None, 0.0, team0_won, handicap, k_fac));
                                 }
+                                OppPool::Drill(kind, _) => {
+                                    st.drill_rounds_by_kind[kind.index()] += 1;
+                                }
                             }
                         }
 
@@ -5006,6 +5215,7 @@ impl LeagueManager {
                             hof_policies.len(),
                             sensei_setting,
                             sensei_tier,
+                            drills_enabled,
                             &mut env.rng,
                         );
                         if matches!(next_opp, OppPool::HallOfFame(_)) && has_hof {
@@ -5015,17 +5225,29 @@ impl LeagueManager {
                         env.mode = next_mode;
                         env.opp = next_opp;
                         env.ids = next_ids;
-                        env.sim = SimState::new(next_seed, env.mode, next_biome);
                         const ALL_TIMES: [TimeOfDay; 3] = [TimeOfDay::Day, TimeOfDay::Dusk, TimeOfDay::Night];
                         const ALL_WEATHERS: [Weather; 4] = [Weather::Clear, Weather::Rain, Weather::Windstorm, Weather::Ashfall];
-                        env.sim.time_of_day = ALL_TIMES[env.rng.gen_range(0..ALL_TIMES.len())];
-                        env.sim.weather = ALL_WEATHERS[env.rng.gen_range(0..ALL_WEATHERS.len())];
-                        env.sim.max_live_buffer_len = max_len;
-                        if env.rng.gen_bool(0.45) {
-                            env.sim.enable_arena_draft(&mut env.rng);
-                        }
-                        if env.rng.gen_bool(0.5) {
-                            Self::swap_spawn_sides(&mut env.sim);
+                        if let OppPool::Drill(kind, tier) = env.opp {
+                            let cfg = crate::sim::DrillConfig {
+                                kind,
+                                tier,
+                                mirror_right: env.rng.gen_bool(0.5),
+                            };
+                            env.sim = crate::sim::setup_drill_sim(next_seed, next_biome, cfg);
+                            env.sim.time_of_day = ALL_TIMES[env.rng.gen_range(0..ALL_TIMES.len())];
+                            env.sim.weather = ALL_WEATHERS[env.rng.gen_range(0..ALL_WEATHERS.len())];
+                            env.sim.max_live_buffer_len = max_len;
+                        } else {
+                            env.sim = SimState::new(next_seed, env.mode, next_biome);
+                            env.sim.time_of_day = ALL_TIMES[env.rng.gen_range(0..ALL_TIMES.len())];
+                            env.sim.weather = ALL_WEATHERS[env.rng.gen_range(0..ALL_WEATHERS.len())];
+                            env.sim.max_live_buffer_len = max_len;
+                            if env.rng.gen_bool(0.45) {
+                                env.sim.enable_arena_draft(&mut env.rng);
+                            }
+                            if env.rng.gen_bool(0.5) {
+                                Self::swap_spawn_sides(&mut env.sim);
+                            }
                         }
                         env.h = [[0.0_f32; GRU_DIM_V2]; 4];
                         env.h_critic = [[0.0_f32; CRITIC_DIM_V2]; 4];
@@ -5084,6 +5306,7 @@ impl LeagueManager {
                     rounds_by_mode: st.rounds_by_mode,
                     rounds_by_biome: st.rounds_by_biome,
                     draft_rounds: st.draft_rounds,
+                    drill_rounds_by_kind: st.drill_rounds_by_kind,
                     total_rounds: st.total_rounds,
                     pops: st.pops,
                     env_steps: st.env_steps,
@@ -5122,6 +5345,7 @@ impl LeagueManager {
                 self.rounds_played_by_biome[k] += res.rounds_by_biome[k];
             }
             self.draft_rounds_played += res.draft_rounds;
+            for dk in 0..3 { self.drill_rounds_by_kind[dk] += res.drill_rounds_by_kind[dk]; }
             self.total_rounds_played += res.total_rounds;
             self.total_pops += res.pops;
             for k in 0..6 {
@@ -5463,6 +5687,8 @@ pub trait ArenaEvalPolicy: Sync {
     fn arena_hidden_dim(&self) -> usize;
     fn arena_act_eval<R: Rng>(
         &self,
+        sim: &SimState,
+        mage_id: usize,
         obs: &SpatialObservation,
         h_prev: &[f32],
         mask: &LiveActionMask,
@@ -5476,6 +5702,8 @@ impl ArenaEvalPolicy for SpatialGRUActorCritic {
     }
     fn arena_act_eval<R: Rng>(
         &self,
+        _sim: &SimState,
+        _mage_id: usize,
         obs: &SpatialObservation,
         h_prev: &[f32],
         mask: &LiveActionMask,
@@ -5489,24 +5717,44 @@ impl ArenaEvalPolicy for SpatialGRUActorCritic {
     }
 }
 
+impl ArenaEvalPolicy for crate::rl::v50_compat::V50SpatialGRUActorCritic {
+    fn arena_hidden_dim(&self) -> usize {
+        crate::rl::v50_compat::V50_GRU_DIM
+    }
+    fn arena_act_eval<R: Rng>(
+        &self,
+        sim: &SimState,
+        mage_id: usize,
+        _obs: &SpatialObservation,
+        h_prev: &[f32],
+        mask: &LiveActionMask,
+        rng: &mut R,
+    ) -> (SingleHandAction, Vec<f32>) {
+        self.act_eval_from_sim(sim, mage_id, h_prev, mask, rng)
+    }
+}
+
 impl ArenaEvalPolicy for crate::rl::v49_compat::V49SpatialGRUActorCritic {
     fn arena_hidden_dim(&self) -> usize {
         crate::rl::v49_compat::V49_GRU_DIM
     }
     fn arena_act_eval<R: Rng>(
         &self,
-        obs: &SpatialObservation,
+        sim: &SimState,
+        mage_id: usize,
+        _obs: &SpatialObservation,
         h_prev: &[f32],
         mask: &LiveActionMask,
         rng: &mut R,
     ) -> (SingleHandAction, Vec<f32>) {
-        self.act_eval(obs, h_prev, mask, rng)
+        self.act_eval_from_sim(sim, mage_id, h_prev, mask, rng)
     }
 }
 
 #[derive(Debug, Clone)]
 pub enum ArenaPolicy {
     Current(Box<SpatialGRUActorCritic>),
+    LegacyV50(Box<crate::rl::v50_compat::V50SpatialGRUActorCritic>),
     LegacyV49(Box<crate::rl::v49_compat::V49SpatialGRUActorCritic>),
 }
 
@@ -5514,19 +5762,23 @@ impl ArenaEvalPolicy for ArenaPolicy {
     fn arena_hidden_dim(&self) -> usize {
         match self {
             ArenaPolicy::Current(p) => p.arena_hidden_dim(),
+            ArenaPolicy::LegacyV50(p) => p.arena_hidden_dim(),
             ArenaPolicy::LegacyV49(p) => p.arena_hidden_dim(),
         }
     }
     fn arena_act_eval<R: Rng>(
         &self,
+        sim: &SimState,
+        mage_id: usize,
         obs: &SpatialObservation,
         h_prev: &[f32],
         mask: &LiveActionMask,
         rng: &mut R,
     ) -> (SingleHandAction, Vec<f32>) {
         match self {
-            ArenaPolicy::Current(p) => p.arena_act_eval(obs, h_prev, mask, rng),
-            ArenaPolicy::LegacyV49(p) => p.arena_act_eval(obs, h_prev, mask, rng),
+            ArenaPolicy::Current(p) => p.arena_act_eval(sim, mage_id, obs, h_prev, mask, rng),
+            ArenaPolicy::LegacyV50(p) => p.arena_act_eval(sim, mage_id, obs, h_prev, mask, rng),
+            ArenaPolicy::LegacyV49(p) => p.arena_act_eval(sim, mage_id, obs, h_prev, mask, rng),
         }
     }
 }
@@ -5589,7 +5841,7 @@ pub fn evaluate_arena_1v1<A: ArenaEvalPolicy, B: ArenaEvalPolicy>(
                 if tick % ACTION_REPEAT == 0 {
                     build_spatial_observation_into(&sim, 0, false, 0, 0, &mut obs_a);
                     let mask_a = compute_live_action_mask(&sim, 0);
-                    let (act_a, h_an) = policy_a.arena_act_eval(&obs_a, &h_a, &mask_a, &mut rng_a);
+                    let (act_a, h_an) = policy_a.arena_act_eval(&sim, 0, &obs_a, &h_a, &mask_a, &mut rng_a);
                     h_a = h_an;
                     if act_a.rune_act == 1 && mask_a.rune[1] {
                         let buf = &sim.mages[0].rune_buf.runes;
@@ -5603,7 +5855,7 @@ pub fn evaluate_arena_1v1<A: ArenaEvalPolicy, B: ArenaEvalPolicy>(
 
                     build_spatial_observation_into(&sim, 1, false, 0, 0, &mut obs_b);
                     let mask_b = compute_live_action_mask(&sim, 1);
-                    let (act_b, h_bn) = policy_b.arena_act_eval(&obs_b, &h_b, &mask_b, &mut rng_b);
+                    let (act_b, h_bn) = policy_b.arena_act_eval(&sim, 1, &obs_b, &h_b, &mask_b, &mut rng_b);
                     h_b = h_bn;
                     if act_b.rune_act == 1 && mask_b.rune[1] {
                         let buf = &sim.mages[1].rune_buf.runes;

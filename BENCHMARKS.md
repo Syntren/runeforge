@@ -493,3 +493,19 @@ Measured via `./target/release/runeforge --bench --runs 5` after accepting `Rune
 | **PPO_Update_v2** (8,192 trans) | 278.57 ms / 285.37 ms | 369.93 ms / 385.72 ms | 369.93 ms/update |
 
 Real 10-minute `--train --fresh --mode all --profile-train` throughput on `v4.4.0`: **33,842 agent_steps/s e2e** (**36,815 active**), **1,086 updates / 6.26M env steps** (`1d 5h` simulated combat), **0 NaN**, lifting 10-minute `SenseiWR_50` from **34.0% → 56.0%** (`+22.0 pp`), `DraftWR_14` from **21.4% → 35.7%** (`+14.3 pp`), and winning direct 42-match `--arena` **52.4% (22/42)** with **+47.1%** damage advantage (`217.4` vs `147.8`). See `RL_V44_RESEARCH_REPORT.md` for all 9 isolated A/B experiments.
+
+---
+
+## RuneForge v4.5.0 (`Brain v51` + 3-Tier Combat Drills) Verification Benchmarks
+
+Measured on the target workstation (`RUSTFLAGS="-C target-cpu=native"`, `rustc 1.100.0`, `--bench --runs 5` + 4-minute fresh `--train --mode all --profile-train`):
+
+| Benchmark / Metric | Result (v4.5.0 / `v51`) | Notes |
+| :--- | ---: | :--- |
+| **`Arena_Chaos_4M`** (4,000 ticks) | **151.49 ms** median / 153.69 ms p95 | **26,405 steps/s** (`0.0379 ms/step`) |
+| **`Elemental_Stress`** (3,000 ticks) | **158.47 ms** median / 159.32 ms p95 | **18,932 steps/s** (`0.0528 ms/step`) |
+| **`Parallel_Rollout_Bo3`** (2,000 steps) | **111.25 ms** median / 119.95 ms p95 | **17,977 steps/s** (`0.0556 ms/step`) |
+| **`PPO_Update_v2`** (8,192 transitions) | **374.28 ms** median / 386.53 ms p95 | 14-ch Local + 8-ch Global + 32-ent Attention + 100 self scalars |
+| **4-Min Fresh `--train --mode all`** | **10,001 arena_st/s / 31,255 agent_st/s** | 389 updates, `10h 25m` sim, T1→T2 promoted (`75%` WR), `LeagueActiveRunes 39/88` |
+| **Cross-Version `--arena` (`v51 vs v50`)** | **0.74 s** (42 paired-seed matches) | Direct duel vs frozen `v50` (`models/autosave_latest.rfv2`) via `v50_compat.rs` |
+| **Release Test Suite** | **123 / 123 passed** (`5.85 s`) | `0` compiler warnings, `0` `unsafe` blocks, exact `f64` FD gradients & L↔R symmetry |

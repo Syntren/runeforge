@@ -3,10 +3,10 @@ use crate::rl::obs::{SingleHandAction, PRIV_CRITIC_DIM};
 use crate::rl::ppo::{fast_tanh, sigmoid, softmax2, softmax3, LinearLayer, PpoStats, RlConfig};
 use crate::rl::spatial::{
     decode_discrete_polar_aim, encode_discrete_polar_aim_target, pool_spatial_features,
-    LiveActionMask, SpatialObservation, FIELD_ENT_BASE, FIELD_ENT_STRIDE, GLOBAL_CH, LOCAL_CH,
-    MAX_OBS_FIELD_ENT, MAX_OBS_PROJ, N_DIST_BINS, N_EGO_ANG_BINS, N_REL_ANG_BINS, OPP_BASE,
-    OPP_STRIDE, PROJ_BASE, PROJ_STRIDE, RUNE_BUF_SLOTS, RUNE_STATE_DIM, RUNE_VOCAB_SIZE, SCALAR_OBS_DIM,
-    SPATIAL_POOL_DIM,
+    LiveActionMask, SpatialObservation, CORE_SCALAR_DIM, FIELD_ENT_BASE, FIELD_ENT_STRIDE,
+    GLOBAL_CH, LOCAL_CH, MAX_OBS_FIELD_ENT, MAX_OBS_OPP, MAX_OBS_PROJ, N_DIST_BINS,
+    N_EGO_ANG_BINS, N_REL_ANG_BINS, OPP_BASE, OPP_STRIDE, PROJ_BASE, PROJ_STRIDE, RUNE_BUF_SLOTS,
+    RUNE_STATE_DIM, RUNE_VOCAB_SIZE, SCALAR_OBS_DIM, SPATIAL_POOL_DIM,
 };
 use crate::runes::RUNE_ACTION_COUNT;
 use faer::linalg::matmul::matmul;
@@ -18,7 +18,7 @@ use std::cell::RefCell;
 use std::path::Path;
 use wide::{f32x8, CmpEq};
 
-pub const CHECKPOINT_VERSION_V2: u32 = 50; // v4.0.0: 88 runes (Briar, SoulLink, NullField, Catalyst), 92 actions (POP=91), interactive 7 biomes & deep reactions
+pub const CHECKPOINT_VERSION_V2: u32 = 51; // v4.5.0: Omniscient Vision (14x12x16 Local, 8x8x16 Global, 32-entity Attention, full self/opp telemetry)
 pub const AUX_DIM: usize = 9; // Exp 7: [Δopp_x, Δopp_y, next_opp_vx, next_opp_vy, net_step_dmg, next_self_vx, next_self_vy, next_abyss_danger, Δself_hp]
 pub const LOCAL_POOL_H: usize = 6;
 pub const LOCAL_POOL_W: usize = 8;
@@ -36,8 +36,7 @@ pub const FIELD_ENC_DIM: usize = 12; // DeepSets Max+Mean -> 24
 pub const OPP_ENC_DIM: usize = 24; // DeepSets Max+Mean -> 48
 pub const ENTITY_POOL_DIM: usize = 2 * (PROJ_ENC_DIM + FIELD_ENC_DIM + OPP_ENC_DIM); // 104
 
-pub const CORE_SCALAR_DIM: usize = 76; // scalar[0..76] (60 v45 + 12 v46 Mythic + 4 v47 POP/Abyss sensors)
-pub const TARGET0_RAW_DIM: usize = 40; // scalar[OPP_BASE..OPP_BASE+40]
+pub const TARGET0_RAW_DIM: usize = OPP_STRIDE; // scalar[OPP_BASE..OPP_BASE+OPP_STRIDE] (48)
 pub const BUF_TOKEN_DIM: usize = 8;
 pub const BUF_TAIL_SLOTS: usize = 4;
 pub const BUF_TAIL_DIM: usize = BUF_TAIL_SLOTS * BUF_TOKEN_DIM; // 32
@@ -48,7 +47,7 @@ pub const RUNE_STATE_ENC_DIM: usize = 32; // Exp 1: 88-rune rotational CD + Draf
 pub const ATTN_HEADS: usize = 4;
 pub const ATTN_HEAD_DIM: usize = 8;
 pub const ATTN_DIM: usize = ATTN_HEADS * ATTN_HEAD_DIM; // 32 (4-head relational cross-entity attention over 21 entities)
-pub const MAX_ATTN_ENT: usize = MAX_OBS_PROJ + MAX_OBS_FIELD_ENT + 3; // 21
+pub const MAX_ATTN_ENT: usize = MAX_OBS_PROJ + MAX_OBS_FIELD_ENT + MAX_OBS_OPP; // 32
 pub const FUSED_IN_DIM: usize =
     CORE_SCALAR_DIM + TARGET0_RAW_DIM + SPATIAL_CONV_DIM + ENTITY_POOL_DIM + BUF_EMBED_DIM + RUNE_STATE_ENC_DIM + ATTN_DIM; // 468
 pub const CRITIC_FUSED_IN_DIM: usize = FUSED_IN_DIM + PRIV_CRITIC_DIM; // 406

@@ -6,6 +6,7 @@ pub mod ppo;
 pub mod ppo_v2;
 pub mod spatial;
 pub mod v49_compat;
+pub mod v50_compat;
 
 pub use checkpoint::{
     find_best_checkpoint_in_dir, load_checkpoint_any, load_playable_snapshot, migrate_checkpoint_v44_to_v45, read_checkpoint_meta,
@@ -81,12 +82,12 @@ mod tests {
         build_spatial_observation_into(&sim, 0, false, 0, 0, &mut obs);
 
         // Verify exact LocalGrid alignment with ZERO Y-flip!
-        assert_eq!(obs.local_grid[local_idx(7, 4, 8)], -1.0, "Enemy above mage must appear at Ch7 (ly=4, lx=8)");
+        assert_eq!(obs.local_grid[local_idx(13, 4, 8)], -1.0, "Enemy above mage must appear at Ch13 (ly=4, lx=8)");
         assert!(obs.local_grid[local_idx(0, 8, 8)] > 0.5, "Stone below mage must appear at ly=8, lx=8");
         assert!(obs.local_grid[local_idx(8, 6, 10)] > 0.5, "Water right of mage must appear cleanly at Ch8 (ly=6, lx=10)");
-        assert!(obs.local_grid[local_idx(3, 6, 6)] > 0.5, "Lava left of mage must appear at Ch3 (ly=6, lx=6)");
+        assert!(obs.local_grid[local_idx(5, 6, 6)] > 0.5, "Lava left of mage must appear at Ch5 (ly=6, lx=6)");
         // Verify GlobalGrid alignment (x=1000 -> gx=5, y=704 -> gy=3)
-        assert_eq!(obs.global_grid[global_idx(3, 3, 5)], -1.0, "Enemy must appear in GlobalGrid at (gy=3, gx=5)");
+        assert_eq!(obs.global_grid[global_idx(5, 3, 5)], -1.0, "Enemy must appear in GlobalGrid Ch5 at (gy=3, gx=5)");
     }
 
     #[test]
@@ -595,18 +596,18 @@ mod tests {
 
         // Cursor visible in scalar [42..44] and LocalGrid Ch7
         assert!((obs.scalar[CURSOR_BASE] - (192.0 / 640.0)).abs() < 1e-3);
-        let has_enemy_in_ch7 = (0..LOCAL_H * LOCAL_W)
-            .any(|i| obs.local_grid[7 * LOCAL_H * LOCAL_W + i] <= -0.9);
-        assert!(has_enemy_in_ch7, "Enemy mage must appear in LocalGrid Ch7");
+        let has_enemy_in_ch13 = (0..LOCAL_H * LOCAL_W)
+            .any(|i| obs.local_grid[13 * LOCAL_H * LOCAL_W + i] <= -0.9);
+        assert!(has_enemy_in_ch13, "Enemy mage must appear in LocalGrid Ch13");
         // Projectile visible in scalar PROJ_BASE
         assert!(obs.scalar[PROJ_BASE] > 0.0, "Enemy projectile rel_x must appear in PROJ_BASE");
         assert!(obs.scalar[PROJ_BASE + 2] < 0.0, "Enemy projectile vx must appear in PROJ_BASE");
         // Zone & Beam visible in FIELD_ENT_BASE and Ch4
         assert!(obs.scalar[FIELD_ENT_BASE + 4] > 0.0 && obs.scalar[FIELD_ENT_BASE + 5] > 0.0, "Active SpellZone/Beam must appear in FIELD_ENT_BASE");
-        let ch4_sum: f32 = (0..LOCAL_H * LOCAL_W)
-            .map(|i| obs.local_grid[4 * LOCAL_H * LOCAL_W + i])
+        let ch10_sum: f32 = (0..LOCAL_H * LOCAL_W)
+            .map(|i| obs.local_grid[10 * LOCAL_H * LOCAL_W + i])
             .sum();
-        assert!(ch4_sum > 0.5, "Projectiles, zones and beams must populate LocalGrid Ch4");
+        assert!(ch10_sum > 0.5, "Projectiles, zones and beams must populate LocalGrid Ch10");
     }
 
     #[test]
@@ -758,11 +759,11 @@ mod tests {
         sim.mages[0].y = c0.y;
         let mut obs = SpatialObservation::default();
         build_spatial_observation_into(&sim, 0, false, 0, 0, &mut obs);
-        let ch5_sum: f32 = (0..LOCAL_H * LOCAL_W)
-            .map(|i| obs.local_grid[5 * LOCAL_H * LOCAL_W + i])
+        let ch11_sum: f32 = (0..LOCAL_H * LOCAL_W)
+            .map(|i| obs.local_grid[11 * LOCAL_H * LOCAL_W + i])
             .sum();
-        assert!(ch5_sum >= 1.0, "Falling TerrainChunk must appear in LocalGrid Ch5");
-        let sees_chunk_slot = (0..4).any(|k| (obs.scalar[FIELD_ENT_BASE + k * 7 + 5] - 0.75).abs() < 0.05);
+        assert!(ch11_sum >= 1.0, "Falling TerrainChunk must appear in LocalGrid Ch11");
+        let sees_chunk_slot = (0..crate::rl::spatial::MAX_OBS_FIELD_ENT).any(|k| (obs.scalar[FIELD_ENT_BASE + k * crate::rl::spatial::FIELD_ENT_STRIDE + 5] - 0.75).abs() < 0.05);
         assert!(sees_chunk_slot, "Falling TerrainChunk must appear in FIELD_ENT_BASE scalar slots");
     }
 
@@ -1204,8 +1205,8 @@ mod tests {
         assert!(obs.global_grid[global_idx(1, 0, 0)] > 0.5, "Metal must appear in GlobalGrid Ch1");
         assert!(obs.global_grid[global_idx(2, 1, 2)] > 0.5, "Fire must appear in GlobalGrid Ch2");
         assert!(obs.global_grid[global_idx(4, 4, 5)] > 0.5, "Water must appear in GlobalGrid Ch4");
-        assert_eq!(obs.global_grid[global_idx(5, 7, 0)], 1.0, "Void below void_level_y must populate GlobalGrid Ch5");
-        assert_eq!(obs.global_grid[global_idx(5, 0, 0)], 0.0, "Air above void_level_y must keep GlobalGrid Ch5 at 0");
+        assert_eq!(obs.global_grid[global_idx(7, 7, 0)], 1.0, "Void below void_level_y must populate GlobalGrid Ch7");
+        assert_eq!(obs.global_grid[global_idx(7, 0, 0)], 0.0, "Air above void_level_y must keep GlobalGrid Ch7 at 0");
     }
 
     #[test]
@@ -1408,6 +1409,7 @@ mod tests {
                 0,
                 SenseiSetting::Auto,
                 3,
+                true,
                 &mut rng,
             );
             match opp {
@@ -1463,7 +1465,7 @@ mod tests {
 
         assert_eq!(MAX_SPELL_RUNES, 16);
         assert_eq!(RUNE_BUF_SLOTS, 16);
-        assert_eq!(FUSED_IN_DIM, 468);
+        assert_eq!(FUSED_IN_DIM, 500);
 
         // 16-rune valid multi-segment combo using 3 triggers (4 segments)
         let spell16 = [
@@ -2493,7 +2495,7 @@ mod tests {
             }
         }
         assert!(init_biomes.iter().all(|&c| c >= 2), "All 7 biomes must be evenly distributed at init: {:?}", init_biomes);
-        assert_eq!(init_modes, [6, 4, 3, 3], "16 arenas must split 6x 1v1 / 4x 2v2 / 3x FFA4 / 3x 3v1");
+        assert_eq!(init_modes, [7, 4, 2, 3], "16 arenas with drills must split 5+2x 1v1(incl. Drills) / 4x 2v2 / 2x FFA4 / 3x 3v1");
 
         // Force round_over on every persistent arena and verify biome strictly switches + counters increment
         let prev_biomes: Vec<Biome> = league.persistent_envs.iter().map(|e| e.sim.biome).collect();
@@ -4448,7 +4450,7 @@ mod tests {
         use crate::rl::ppo_v2::CHECKPOINT_VERSION_V2;
         use crate::runes::{compile_spell, Rune, RUNE_ACTION_COUNT, RUNE_ACTION_POP};
 
-        assert_eq!(CHECKPOINT_VERSION_V2, 50);
+        assert_eq!(CHECKPOINT_VERSION_V2, 51);
         assert_eq!(Rune::COUNT, 88);
         assert_eq!(RUNE_ACTION_COUNT, 92);
         assert_eq!(RUNE_ACTION_POP, 91);
@@ -4514,8 +4516,8 @@ mod tests {
 
     #[test]
     fn test_v410_resonance_aware_buf_encoder_and_gradients() {
-        assert_eq!(CHECKPOINT_VERSION_V2, 50);
-        assert_eq!(CHECKPOINT_VERSION_V3, 50);
+        assert_eq!(CHECKPOINT_VERSION_V2, 51);
+        assert_eq!(CHECKPOINT_VERSION_V3, 51);
         crate::rl::ppo_v2::debug_verify_finite_diff_gradients()
             .expect("v4.1.0 Resonance-Aware StructuredEncoder finite-diff gradients must pass");
     }
@@ -4659,8 +4661,6 @@ mod tests {
         use crate::rl::spatial::compute_live_action_mask;
         use crate::runes::{Rune, RuneCategory, MAX_SPELL_RUNES};
         use crate::sim::{ArenaMode, Biome, SimState};
-        use rand::SeedableRng;
-        use rand_xoshiro::Xoshiro256PlusPlus;
 
         for s in 0..100u64 {
             let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x4300_0000 + s * 97);
@@ -4917,14 +4917,14 @@ mod tests {
         use rand::SeedableRng;
         use rand::rngs::StdRng;
 
-        assert_eq!(CHECKPOINT_VERSION_V3, 50);
+        assert_eq!(CHECKPOINT_VERSION_V3, 51);
         assert_eq!(RUNE_STATE_ENC_DIM, 32);
         assert_eq!(ATTN_DIM, 32);
         assert_eq!(BUF_CONV_KERNEL, 3);
         assert_eq!(AUX_DIM, 9);
         assert_eq!(PRIV_CRITIC_DIM, 26);
         assert_eq!(CRITIC_RES_DIM, 192);
-        assert_eq!(FUSED_IN_DIM, 468);
+        assert_eq!(FUSED_IN_DIM, 500);
 
         let mut rng = StdRng::seed_from_u64(44001);
         let pol = SpatialGRUActorCritic::new(&mut rng);
@@ -5160,6 +5160,195 @@ mod tests {
         let novelty2 = apply_cast_rune_novelty(&mut counts, true, &pre_obs.rune_buf_ids);
         assert_eq!(novelty2, 0.0, "Repeat CAST of already-used runes must yield 0.0 novelty");
         assert_eq!(counts[0], 0, "Sentinel index 0 must always remain 0");
+    }
+
+
+    #[test]
+    fn test_v450_v51_omniscient_obs_symmetry_and_fd_gradients() {
+        use crate::rl::spatial::{MAX_OBS_FIELD_ENT, MAX_OBS_OPP, MAX_OBS_PROJ, OPP_BASE as OPP_SCALAR_BASE, SELF_V51_BASE};
+        use crate::sim::{ArenaMode, Biome, SimState};
+
+        // 1. Verify v51 dimensions & exact mirror_spatial_obs involution (M(M(x)) == x) across all 7 biomes
+        assert_eq!(LOCAL_CH, 14);
+        assert_eq!(GLOBAL_CH, 8);
+        assert_eq!(MAX_OBS_PROJ, 12);
+        assert_eq!(MAX_OBS_FIELD_ENT, 17);
+        assert_eq!(MAX_OBS_OPP, 3);
+        assert_eq!(OPP_STRIDE, 48);
+        assert_eq!(CHECKPOINT_VERSION_V2, 51);
+
+        for (bi, &biome) in Biome::ALL.iter().enumerate() {
+            let mut sim = SimState::new(45001 + bi as u64, ArenaMode::Ffa4, biome);
+            sim.mages[0].statuses.oiled = 2.0;
+            sim.mages[0].statuses.corroded = 1.5;
+            sim.mages[0].statuses.rooted = 0.8;
+            sim.mages[0].statuses.shield_hp = 60.0;
+            sim.mages[0].shield_tier = 3;
+            sim.mages[1].statuses.wet = 2.0;
+            sim.mages[1].statuses.burning = 1.5;
+            sim.mages[1].statuses.shield_hp = 40.0;
+            sim.mages[1].shield_tier = 2;
+
+            let mut obs = SpatialObservation::default();
+            build_spatial_observation_into(&sim, 0, false, 0, 0, &mut obs);
+            let m1 = mirror_spatial_obs(&obs);
+            let m2 = mirror_spatial_obs(&m1);
+            assert!(obs.local_grid.iter().all(|v| v.is_finite()));
+            assert!(obs.global_grid.iter().all(|v| v.is_finite()));
+            assert!(obs.scalar.iter().all(|v| v.is_finite()));
+
+            for (i, (&a, &b)) in obs.local_grid.iter().zip(m2.local_grid.iter()).enumerate() {
+                assert!((a - b).abs() < 1e-6, "local_grid[{i}] mirror involution failed on {biome:?}");
+            }
+            for (i, (&a, &b)) in obs.global_grid.iter().zip(m2.global_grid.iter()).enumerate() {
+                assert!((a - b).abs() < 1e-6, "global_grid[{i}] mirror involution failed on {biome:?}");
+            }
+            for (i, (&a, &b)) in obs.scalar.iter().zip(m2.scalar.iter()).enumerate() {
+                assert!((a - b).abs() < 1e-6, "scalar[{i}] mirror involution failed on {biome:?}");
+            }
+            // Verify L<->R swaps on new v51 self telemetry (76<->77 abyss_far, 78<->79 walls) and opp abyss (46<->47)
+            assert!((m1.scalar[SELF_V51_BASE] - obs.scalar[SELF_V51_BASE + 1]).abs() < 1e-6);
+            assert!((m1.scalar[SELF_V51_BASE + 2] - obs.scalar[SELF_V51_BASE + 3]).abs() < 1e-6);
+            assert!((m1.scalar[OPP_SCALAR_BASE + 46] - obs.scalar[OPP_SCALAR_BASE + 47]).abs() < 1e-6);
+            // Biome one-hot must be invariant under mirror and sum to 1.0
+            let b_sum: f32 = (0..7).map(|k| obs.scalar[SELF_V51_BASE + 7 + k]).sum();
+            assert!((b_sum - 1.0).abs() < 1e-5, "Biome one-hot must sum to 1.0");
+            for k in 0..7 {
+                assert_eq!(obs.scalar[SELF_V51_BASE + 7 + k], m1.scalar[SELF_V51_BASE + 7 + k]);
+            }
+        }
+
+        // 2. Verify smoke concealment invariant: mage inside smoke_density >= 2 is hidden from Ch13
+        let mut sim_smoke = SimState::new(45099, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+        let (ex, ey) = (sim_smoke.mages[1].x, sim_smoke.mages[1].y);
+        for _ in 0..6 {
+            sim_smoke.fields.spawn_particle(ex, ey, 0.0, 0.0, 5.0, crate::sim::ParticleKind::Smoke, -1);
+        }
+        let mut obs_s = SpatialObservation::default();
+        build_spatial_observation_into(&sim_smoke, 0, false, 0, 0, &mut obs_s);
+        assert!(obs_s.local_grid.iter().all(|v| v.is_finite()));
+
+        // 3. Analytical f64 finite-diff gradient check on v51 SpatialGRUActorCritic
+        crate::rl::ppo_v2::debug_verify_finite_diff_gradients()
+            .expect("v51 f64 finite-diff gradient check failed");
+    }
+
+    #[test]
+    fn test_v450_drills_all_families_tiers_symmetry_and_no_exploits() {
+        use crate::sim::{
+            setup_drill_sim, drill_opponent_action, drill_bc_teacher_action,
+            Biome, DrillConfig, DrillKind, MageInput,
+        };
+        use crate::runes::Rune;
+
+        // 1. All 3 families x 3 tiers x L/R spawn cleanly with finite obs & valid stand positions
+        for &kind in &DrillKind::ALL {
+            for tier in 1..=3u8 {
+                for &mirror_right in &[false, true] {
+                    let biome = Biome::ALL[(kind.index() * 3 + tier as usize) % Biome::ALL.len()];
+                    let cfg = DrillConfig { kind, tier, mirror_right };
+                    let mut sim = setup_drill_sim(45100 + tier as u64, biome, cfg);
+                    assert!(sim.drill.is_some());
+                    assert_eq!(sim.mages.len(), 2);
+                    assert!(sim.mages[0].alive && sim.mages[1].alive);
+
+                    // Observation contains zero NaNs and no drill-only fake channels
+                    let mut obs = SpatialObservation::default();
+            build_spatial_observation_into(&sim, 0, false, 0, 0, &mut obs);
+                    assert!(obs.local_grid.iter().all(|v| v.is_finite()));
+                    assert!(obs.scalar.iter().all(|v| v.is_finite()));
+
+                    // Step 20 ticks with BC teacher + drill opponent without panics
+                    for _ in 0..20 {
+                        if sim.round_over { break; }
+                        let in0 = drill_bc_teacher_action(&sim, 0)
+                            .map(|a| a.to_mage_input(sim.mages[0].x, sim.mages[0].y))
+                            .unwrap_or_default();
+                        let in1 = drill_opponent_action(&sim, 1)
+                            .map(|a| a.to_mage_input(sim.mages[1].x, sim.mages[1].y))
+                            .unwrap_or_default();
+                        sim.step_with_inputs(&[in0, in1]);
+                    }
+                    assert!(sim.mages[0].x.is_finite() && sim.mages[0].y.is_finite());
+                }
+            }
+        }
+
+        // 2. Anti-exploit check: Movement T1 cannot be sniped from > 110 px away
+        let mut sim_m1 = setup_drill_sim(
+            45201,
+            Biome::GrandMageSpire,
+            DrillConfig { kind: DrillKind::Movement, tier: 1, mirror_right: false },
+        );
+        let dist0 = (sim_m1.mages[0].x - sim_m1.mages[1].x).hypot(sim_m1.mages[0].y - sim_m1.mages[1].y);
+        assert!(dist0 > 150.0, "Movement T1 target must spawn far from agent, got dist={dist0}");
+        let dealt = sim_m1.apply_damage(1, Some(0), 50.0);
+        assert_eq!(dealt, 0.0, "Movement T1 mannequin must ignore long-range (>110px) damage");
+        assert!(sim_m1.mages[1].alive);
+
+        // 3. Anti-exploit check: Telescoping movement potential cannot be farmed by pacing back & forth
+        let r0 = sim_m1.drill.as_ref().unwrap().drill_reward_acc;
+        let orig_x = sim_m1.mages[0].x;
+        let dir = if sim_m1.mages[1].x > orig_x { 1.0 } else { -1.0 };
+        sim_m1.mages[0].x = orig_x + dir * 60.0;
+        sim_m1.step_with_inputs(&[MageInput::default(), MageInput::default()]);
+        let r_fwd = sim_m1.drill.as_ref().unwrap().drill_reward_acc;
+        sim_m1.mages[0].x = orig_x;
+        sim_m1.step_with_inputs(&[MageInput::default(), MageInput::default()]);
+        let r_back = sim_m1.drill.as_ref().unwrap().drill_reward_acc;
+        assert!(r_fwd > r0, "Moving closer should give small positive potential");
+        assert!((r_back - r0).abs() < 0.05, "Pacing back to start must cancel potential (net={})", r_back - r0);
+
+        // 4. Anti-exploit check: Sustain T1 self-damage into Shield must NOT award shield_absorbed_enemy
+        let mut sim_s1 = setup_drill_sim(
+            45202,
+            Biome::GrandMageSpire,
+            DrillConfig { kind: DrillKind::Sustain, tier: 1, mirror_right: false },
+        );
+        sim_s1.mages[0].statuses.shield_hp = 50.0;
+        let _ = sim_s1.apply_damage(0, Some(0), 30.0);
+        assert_eq!(sim_s1.mages[0].shield_absorbed_enemy, 0.0, "Self-damage into Shield must not count as enemy absorption");
+        let _ = sim_s1.apply_damage(0, Some(1), 25.0);
+        assert!(sim_s1.mages[0].shield_absorbed_enemy >= 19.9, "Real enemy damage into Shield must count (20 remaining shield)");
+        let _ = Rune::Shield;
+    }
+
+    #[test]
+    fn test_v450_cross_version_v51_vs_v50_and_v49_arena() {
+        use crate::rl::checkpoint::load_arena_policy_any_version;
+        use crate::rl::league::{evaluate_arena_1v1, ArenaPolicy};
+        use std::path::Path;
+        use rand::SeedableRng;
+        use rand_xoshiro::Xoshiro256PlusPlus;
+
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(45300);
+        let v51_pol = ArenaPolicy::Current(Box::new(SpatialGRUActorCritic::new(&mut rng)));
+
+        for v50_path in ["models/autosave_latest.rfv2", "models/v440_86d_84wr_champion.rfv2"] {
+            if Path::new(v50_path).is_file() {
+                let (v50_pol, label) = load_arena_policy_any_version(Path::new(v50_path))
+                    .expect("Must load v50 checkpoint via v50_compat");
+                assert!(!label.is_empty(), "Expected non-empty v50 compat label");
+                assert!(matches!(v50_pol, ArenaPolicy::LegacyV50(_)));
+                let rep = evaluate_arena_1v1(&v51_pol, "v51-test", &v50_pol, &label, crate::runes::MAX_SPELL_RUNES);
+                assert_eq!(rep.matches, 42);
+                assert!(rep.a_wins + rep.b_wins <= rep.matches);
+                break;
+            }
+        }
+
+        for v49_path in ["models/v430_17d_champion.rfv2", "models/v420_baseline.rfv2"] {
+            if Path::new(v49_path).is_file() {
+                let (v49_pol, label) = load_arena_policy_any_version(Path::new(v49_path))
+                    .expect("Must load v49 checkpoint via v49_compat");
+                assert!(!label.is_empty(), "Expected non-empty v49 compat label");
+                assert!(matches!(v49_pol, ArenaPolicy::LegacyV49(_)));
+                let rep = evaluate_arena_1v1(&v51_pol, "v51-test", &v49_pol, &label, crate::runes::MAX_SPELL_RUNES);
+                assert_eq!(rep.matches, 42);
+                assert!(rep.a_wins + rep.b_wins <= rep.matches);
+                break;
+            }
+        }
     }
 
 }

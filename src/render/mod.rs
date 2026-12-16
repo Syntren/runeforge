@@ -4139,15 +4139,25 @@ impl RuneForgeApp {
         {
             self.ui_state.reset_requested = false;
             self.seed = self.seed.wrapping_add(1);
-            self.sim = SimState::new(
-                self.seed,
-                self.ui_state.selected_mode,
-                self.ui_state.selected_biome,
-            );
-            self.sim.record_visual_events = true;
-            if self.ui_state.draft_mode {
-                let mut drng = Xoshiro256PlusPlus::seed_from_u64(self.seed ^ 0xD4AF_4300);
-                self.sim.enable_arena_draft(&mut drng);
+            if let Some((kind, tier)) = self.ui_state.selected_drill {
+                let cfg = crate::sim::DrillConfig {
+                    kind,
+                    tier,
+                    mirror_right: (self.seed & 1) == 1,
+                };
+                self.sim = crate::sim::setup_drill_sim(self.seed, self.ui_state.selected_biome, cfg);
+                self.sim.record_visual_events = true;
+            } else {
+                self.sim = SimState::new(
+                    self.seed,
+                    self.ui_state.selected_mode,
+                    self.ui_state.selected_biome,
+                );
+                self.sim.record_visual_events = true;
+                if self.ui_state.draft_mode {
+                    let mut drng = Xoshiro256PlusPlus::seed_from_u64(self.seed ^ 0xD4AF_4300);
+                    self.sim.enable_arena_draft(&mut drng);
+                }
             }
             self.sync_sim_fighters();
         }
@@ -4337,6 +4347,11 @@ impl RuneForgeApp {
                             MageInput::default()
                         }
                     }
+                };
+                let inp = if i == 1 && self.sim.drill.is_some() {
+                    crate::sim::drill_opponent_input(&self.sim, i).unwrap_or(inp)
+                } else {
+                    inp
                 };
                 inputs.push(inp);
             }
@@ -4947,7 +4962,7 @@ impl ApplicationHandler for RuneForgeApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gpu.is_none() {
             let attrs = Window::default_attributes()
-                .with_title("RuneForge v4.4.1 — Brain v50 (88 Runes, Rotation CD & Arena-Draft)")
+                .with_title("RuneForge v4.5.0 — Brain v51 (Omniscient Vision & 3-Tier Combat Drills)")
                 .with_inner_size(LogicalSize::new(1440.0, 860.0));
             let window = Arc::new(
                 event_loop

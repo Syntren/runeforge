@@ -73,6 +73,7 @@ pub struct UiState {
     pub run_training_gen: bool,
     pub run_sensei_warmup: bool,
     pub quick_sensei_tier: SenseiTier,
+    pub selected_drill: Option<(crate::sim::DrillKind, u8)>,
     pub boss3v1_sensei_is_boss: bool,
     pub continue_train_req: bool,
     pub start_fresh_train_req: bool,
@@ -150,6 +151,7 @@ impl Default for UiState {
             run_training_gen: false,
             run_sensei_warmup: false,
             quick_sensei_tier: SenseiTier::T10Sovereign,
+            selected_drill: None,
             boss3v1_sensei_is_boss: false,
             continue_train_req: false,
             start_fresh_train_req: false,
@@ -856,7 +858,7 @@ pub fn draw_ui(
     egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
         // ROW 1: Navigation tabs + always-visible Save/Load buttons + Active Trainer Badge
         ui.horizontal_wrapped(|ui| {
-            ui.strong(egui::RichText::new("RuneForge v4.4.1").color(egui::Color32::from_rgb(235, 224, 255)));
+            ui.strong(egui::RichText::new("RuneForge v4.5.0").color(egui::Color32::from_rgb(235, 224, 255)));
             ui.separator();
 
             for (tab, label) in [
@@ -1143,6 +1145,33 @@ pub fn draw_ui(
                     SimSpeed::TurboTrain
                 };
             }
+
+            let drill_label = match ui_state.selected_drill {
+                None => "Drill: Off".to_string(),
+                Some((k, t)) => format!("Drill: {} T{}", k.short_name(), t),
+            };
+            egui::ComboBox::from_id_salt("top_drill_combo")
+                .width(126.0)
+                .selected_text(egui::RichText::new(drill_label).color(egui::Color32::from_rgb(135, 235, 255)))
+                .show_ui(ui, |ui| {
+                    if ui.selectable_label(ui_state.selected_drill.is_none(), "Off (Normal Arena)").clicked() {
+                        ui_state.selected_drill = None;
+                        ui_state.reset_requested = true;
+                    }
+                    for kind in crate::sim::DrillKind::ALL {
+                        for tier in 1..=3u8 {
+                            let sel = ui_state.selected_drill == Some((kind, tier));
+                            if ui.selectable_label(sel, format!("{} T{}", kind.short_name(), tier)).clicked() {
+                                ui_state.selected_drill = Some((kind, tier));
+                                ui_state.selected_mode = ArenaMode::Duel1v1;
+                                let top_idx = league.top_agent_index();
+                                ui_state.fighter_controllers[0] = FighterController::NeuralNet(top_idx);
+                                ui_state.fighter_controllers[1] = FighterController::SenseiTier(SenseiTier::T5Elementalist);
+                                ui_state.reset_requested = true;
+                            }
+                        }
+                    }
+                });
 
             if ui.button("Sensei Warmup").clicked() {
                 ui_state.run_sensei_warmup = true;
@@ -2497,7 +2526,7 @@ fn draw_models_tab(ctx: &egui::Context, league: &mut LeagueManager, ui_state: &m
                         ui.strong("2. Training & Fine-Tuning Controls");
                         ui.horizontal_wrapped(|ui| {
                             ui.label("Mode:");
-                            for tm in [TrainMode::All, TrainMode::Bo3_1v1, TrainMode::Ffa4, TrainMode::Boss3v1, TrainMode::VsSensei] {
+                            for tm in [TrainMode::All, TrainMode::Bo3_1v1, TrainMode::Ffa4, TrainMode::Boss3v1, TrainMode::VsSensei, TrainMode::Drills] {
                                 ui.selectable_value(&mut league.train_mode, tm, tm.label());
                             }
                         });

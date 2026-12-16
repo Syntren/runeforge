@@ -14,7 +14,7 @@ use std::path::PathBuf;
 #[command(
     name = "runeforge",
     version,
-    about = "RuneForge v4.4.1: Brain v50 (88 Runes, Rotation CD, Arena-Draft & Universal League)"
+    about = "RuneForge v4.5.0: Brain v51 (Omniscient Vision, 32-Entity Attention & 3-Tier Combat Drills)"
 )]
 struct Cli {
     /// Migrate a v46 checkpoint to v47 (POP/Unweave + 4 perception channels) preserving all weights, AdamW & SimTime
@@ -89,9 +89,13 @@ struct Cli {
     #[arg(long, default_value_t = 6)]
     bc_epochs: usize,
 
-    /// Training arena mode: all (default mix of 1v1/2v2/FFA4 + HoF + Sensei), 1v1, ffa4, or sensei
+    /// Training arena mode: all (default mix of 1v1/2v2/FFA4/3v1 + Drills), 1v1, ffa4, 3v1, sensei, or drills
     #[arg(long, default_value = "all")]
     mode: String,
+
+    /// Disable the 2/16 (12.5%) 3-Tier Combat Drill arenas during `--mode all` training
+    #[arg(long)]
+    no_drills: bool,
 
     /// Number of parallel arenas during CLI rollouts
     #[arg(long, default_value_t = 16)]
@@ -169,6 +173,7 @@ fn main() {
             "ffa4" | "ffa" | "4m" => TrainMode::Ffa4,
             "3v1" | "1v3" | "boss" | "boss3v1" => TrainMode::Boss3v1,
             "sensei" | "vs-sensei" | "vssensei" => TrainMode::VsSensei,
+            "drills" | "drill" => TrainMode::Drills,
             _ => TrainMode::All,
         };
         let auto_latest = PathBuf::from("models/autosave_latest.rfv2");
@@ -230,6 +235,7 @@ fn main() {
             autosave_every: cli.autosave_every,
             seed: cli.seed,
             sensei: sensei_setting,
+            drills_enabled: !cli.no_drills,
         };
         if let Err(err) = run_cli_training(cfg) {
             eprintln!("RuneForge CLI training error: {err}");

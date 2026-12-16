@@ -8,36 +8,40 @@ use crate::sim::{
 
 pub const LOCAL_W: usize = 16;
 pub const LOCAL_H: usize = 12;
-pub const LOCAL_CH: usize = 9; // Ch0=Solid, Ch1=Metal, Ch2=Fire, Ch3=Acid/Lava, Ch4=EnemyProj/Zone/Beam, Ch5=Grav/Boulder, Ch6=Wind, Ch7=Mage, Ch8=Water
+pub const LOCAL_CH: usize = 14; // 0=Solid, 1=Metal, 2=Ice, 3=Briar, 4=Fire, 5=Lava, 6=Acid, 7=Oil, 8=Water, 9=Smoke, 10=EnemyProj/Zone/Beam, 11=Grav/Chunk/Biome, 12=Wind, 13=Mage
 pub const LOCAL_CELL_WORLD: f32 = 48.0; // 768 x 576 px window around mage
-pub const LOCAL_FLAT: usize = LOCAL_CH * LOCAL_H * LOCAL_W; // 1728
+pub const LOCAL_FLAT: usize = LOCAL_CH * LOCAL_H * LOCAL_W; // 2688
 
 pub const GLOBAL_W: usize = 16;
 pub const GLOBAL_H: usize = 8;
-pub const GLOBAL_CH: usize = 6; // Ch0=Solid, Ch1=Metal, Ch2=Fire/Acid/Lava, Ch3=Mages, Ch4=Water, Ch5=VoidLevel
-pub const GLOBAL_FLAT: usize = GLOBAL_CH * GLOBAL_H * GLOBAL_W; // 768
+pub const GLOBAL_CH: usize = 8; // 0=Solid/Ice, 1=Metal/Briar, 2=Fire/Lava, 3=Acid/Oil, 4=Water, 5=Mages, 6=Interactive/Crystal/Hazards, 7=VoidLevel
+pub const GLOBAL_FLAT: usize = GLOBAL_CH * GLOBAL_H * GLOBAL_W; // 1024
 
-// 2x2 Max+Avg pooling: Local (9 x 6 x 8 = 432) + Global (6 x 4 x 8 = 192) = 624
-pub const SPATIAL_POOL_DIM: usize = 624;
+// 2x2 Max+Avg pooling: Local (14 x 6 x 8 = 672) + Global (8 x 4 x 8 = 256) = 928
+pub const SPATIAL_POOL_DIM: usize =
+    LOCAL_CH * (LOCAL_H / 2) * (LOCAL_W / 2) + GLOBAL_CH * (GLOBAL_H / 2) * (GLOBAL_W / 2);
 
 pub const RUNE_BUF_SLOTS: usize = 16;
 pub const RUNE_VOCAB_SIZE: usize = 89; // 0 = Empty, 1..88 = Rune as u8 + 1
 pub const RUNE_STATE_DIM: usize = crate::runes::Rune::COUNT; // 88
 
-pub const MAX_OBS_PROJ: usize = 8;
+pub const MAX_OBS_PROJ: usize = 12;
 pub const PROJ_STRIDE: usize = 8;
-pub const MAX_OBS_FIELD_ENT: usize = 10;
+pub const MAX_OBS_FIELD_ENT: usize = 17;
 pub const FIELD_ENT_STRIDE: usize = 10;
+pub const MAX_OBS_OPP: usize = 3;
+pub const OPP_STRIDE: usize = 48;
 
-pub const SCALAR_OBS_DIM: usize = 360;
 pub const CURSOR_BASE: usize = 42;
 pub const MATTER_BASE: usize = 54;
 pub const SELF_MYTHIC_BASE: usize = 60;
 pub const SELF_V38_BASE: usize = 72; // 72=buf_over_max_mana, 73=pop_ready, 74=abyss_left, 75=abyss_right
-pub const PROJ_BASE: usize = 76;
-pub const FIELD_ENT_BASE: usize = 140;
-pub const OPP_BASE: usize = 240;
-pub const OPP_STRIDE: usize = 40;
+pub const SELF_V51_BASE: usize = 76; // 76..100: abyss_far(2), wall_dists(4), sd_prog(1), biome_1hot(7), cds/warp(3), statuses(7)
+pub const CORE_SCALAR_DIM: usize = SELF_V51_BASE + 24; // 100
+pub const PROJ_BASE: usize = CORE_SCALAR_DIM; // 100
+pub const FIELD_ENT_BASE: usize = PROJ_BASE + MAX_OBS_PROJ * PROJ_STRIDE; // 196
+pub const OPP_BASE: usize = FIELD_ENT_BASE + MAX_OBS_FIELD_ENT * FIELD_ENT_STRIDE; // 366
+pub const SCALAR_OBS_DIM: usize = OPP_BASE + MAX_OBS_OPP * OPP_STRIDE; // 510
 
 pub const FIELD_KIND_PORTAL: f32 = 0.92;
 
@@ -286,16 +290,79 @@ fn local_cell_xy(
     }
 }
 
+#[inline]
+fn mark_global_interactive(out: &mut [f32; GLOBAL_FLAT], wx: f32, wy: f32, inv_gw: f32, inv_gh: f32, val: f32) {
+    let gx = ((wx * inv_gw) as usize).min(GLOBAL_W - 1);
+    let gy = ((wy * inv_gh) as usize).min(GLOBAL_H - 1);
+    let gidx = global_idx(6, gy, gx);
+    if val > out[gidx] {
+        out[gidx] = val;
+    }
+}
+
+fn fill_global_interactives(sim: &SimState, out: &mut [f32; GLOBAL_FLAT], inv_gw: f32, inv_gh: f32) {
+    if let Some(ref cr) = sim.arcane_crystal {
+        if cr.active {
+            mark_global_interactive(out, cr.x, cr.y, inv_gw, inv_gh, 1.0);
+        }
+    }
+    for st in &sim.stalactites {
+        if st.intact {
+            mark_global_interactive(out, st.x, st.y, inv_gw, inv_gh, 0.72);
+        }
+    }
+    for tc in &sim.tesla_coils {
+        let v = if tc.charge_timer > 0.0 { 0.95 } else { 0.70 };
+        mark_global_interactive(out, tc.x, tc.y, inv_gw, inv_gh, v);
+    }
+    for bv in &sim.biome_vents {
+        let v = if bv.is_erupting() { 1.0 } else if bv.is_telegraphing() { 0.80 } else { 0.55 };
+        mark_global_interactive(out, bv.x, bv.y, inv_gw, inv_gh, v);
+    }
+    for sb in &sim.support_beams {
+        if sb.intact {
+            mark_global_interactive(out, sb.x, sb.y, inv_gw, inv_gh, 0.65);
+        }
+    }
+    for up in &sim.updrafts {
+        mark_global_interactive(out, up.x, (up.y_top + up.y_bot) * 0.5, inv_gw, inv_gh, 0.65);
+    }
+    for py in &sim.relay_pylons {
+        if py.intact {
+            mark_global_interactive(out, py.x, py.y, inv_gw, inv_gh, 0.85);
+        }
+    }
+    for bh in &sim.black_holes {
+        mark_global_interactive(out, bh.x, bh.y, inv_gw, inv_gh, 1.0);
+    }
+    for ms in &sim.maelstroms {
+        mark_global_interactive(out, ms.x, ms.y, inv_gw, inv_gh, 0.95);
+    }
+    for pp in &sim.portals {
+        mark_global_interactive(out, pp.ax, pp.ay, inv_gw, inv_gh, 0.90);
+        mark_global_interactive(out, pp.bx, pp.by, inv_gw, inv_gh, 0.90);
+    }
+    for nf in &sim.null_fields {
+        mark_global_interactive(out, nf.x, nf.y, inv_gw, inv_gh, 0.90);
+    }
+    for bp in &sim.briar_patches {
+        mark_global_interactive(out, bp.x, bp.y, inv_gw, inv_gh, 0.78);
+    }
+    for sc in &sim.storm_clouds {
+        mark_global_interactive(out, sc.x, sc.y, inv_gw, inv_gh, 0.95);
+    }
+}
+
 pub fn fill_arena_global_grid(sim: &SimState, out: &mut [f32; GLOBAL_FLAT]) {
     out.fill(0.0);
     let g_plane = GLOBAL_H * GLOBAL_W;
     out[0..g_plane].copy_from_slice(&sim.terrain.global_solid);
-    out[g_plane..2 * g_plane].copy_from_slice(&sim.terrain.global_metal);
+    out[g_plane..2 * g_plane].copy_from_slice(&sim.terrain.global_metal_briar);
     const GW_STEP: f32 = WORLD_W / GLOBAL_W as f32;
     const GH_STEP: f32 = WORLD_H / GLOBAL_H as f32;
     for gy in 0..GLOBAL_H {
         if ((gy + 1) as f32) * GH_STEP > sim.void_level_y {
-            let row = 5 * g_plane + gy * GLOBAL_W;
+            let row = 7 * g_plane + gy * GLOBAL_W;
             out[row..row + GLOBAL_W].fill(1.0);
         }
     }
@@ -304,12 +371,9 @@ pub fn fill_arena_global_grid(sim: &SimState, out: &mut [f32; GLOBAL_FLAT]) {
     let inv_gh = 1.0 / GH_STEP;
     for i in (0..sim.fields.particle_count()).step_by(p_step) {
         let gch = match sim.fields.pkind[i] {
+            ParticleKind::Fire | ParticleKind::BlueFire | ParticleKind::Lava => 2,
+            ParticleKind::Acid | ParticleKind::Oil => 3,
             ParticleKind::Water => 4,
-            ParticleKind::Fire
-            | ParticleKind::BlueFire
-            | ParticleKind::Acid
-            | ParticleKind::Lava
-            | ParticleKind::Oil => 2,
             _ => continue,
         };
         let gx = ((sim.fields.px[i] * inv_gw) as usize).min(GLOBAL_W - 1);
@@ -317,6 +381,7 @@ pub fn fill_arena_global_grid(sim: &SimState, out: &mut [f32; GLOBAL_FLAT]) {
         let gidx = global_idx(gch, gy, gx);
         out[gidx] = (out[gidx] + 0.25).min(1.0);
     }
+    fill_global_interactives(sim, out, inv_gw, inv_gh);
 }
 
 pub fn build_spatial_observation_cached(
@@ -411,6 +476,7 @@ fn build_spatial_observation_inner(
     let cells = &sim.terrain.cells;
     let wind_x = &sim.fields.wind_x;
     let wind_y = &sim.fields.wind_y;
+    let smoke_d = &sim.fields.smoke_density;
     const INV_FIELD_CELL: f32 = 1.0 / FIELD_CELL;
     for ly in 0..LOCAL_H {
         let wy = origin_y + (ly as f32) * LOCAL_CELL_WORLD;
@@ -435,50 +501,68 @@ fn build_spatial_observation_inner(
             let gx_a = (gcx - 3).clamp(0, (GRID_W - 1) as isize) as usize;
             let gx_b = (gcx + 3).clamp(0, (GRID_W - 1) as isize) as usize;
 
-            let m0 = cells[gy_a + gx_a];
-            let m1 = cells[gy_a + gx_b];
-            let m2 = cells[gy_b + gx_a];
-            let m3 = cells[gy_b + gx_b];
-
-            let solid_cnt = (m0 != Material::Empty) as u32
-                + (m1 != Material::Empty) as u32
-                + (m2 != Material::Empty) as u32
-                + (m3 != Material::Empty) as u32;
+            let mats = [
+                cells[gy_a + gx_a],
+                cells[gy_a + gx_b],
+                cells[gy_b + gx_a],
+                cells[gy_b + gx_b],
+            ];
+            let mut solid_cnt = 0u32;
+            let mut metal_cnt = 0u32;
+            let mut ice_cnt = 0u32;
+            let mut briar_cnt = 0u32;
+            for m in mats {
+                match m {
+                    Material::Empty => {}
+                    Material::Metal => metal_cnt += 1,
+                    Material::Ice => ice_cnt += 1,
+                    Material::Briar => briar_cnt += 1,
+                    _ => solid_cnt += 1,
+                }
+            }
             let cell_off = row_base + lx;
             if solid_cnt > 0 {
                 out.local_grid[cell_off] = (solid_cnt as f32) * 0.25;
-                let metal_cnt = (m0 == Material::Metal) as u32
-                    + (m1 == Material::Metal) as u32
-                    + (m2 == Material::Metal) as u32
-                    + (m3 == Material::Metal) as u32;
-                if metal_cnt > 0 {
-                    out.local_grid[plane + cell_off] = (metal_cnt as f32) * 0.25;
-                }
+            }
+            if metal_cnt > 0 {
+                out.local_grid[plane + cell_off] = (metal_cnt as f32) * 0.25;
+            }
+            if ice_cnt > 0 {
+                out.local_grid[2 * plane + cell_off] = (ice_cnt as f32) * 0.25;
+            }
+            if briar_cnt > 0 {
+                out.local_grid[3 * plane + cell_off] = (briar_cnt as f32) * 0.25;
             }
             let fx = ((wx * INV_FIELD_CELL) as usize).min(FIELD_W - 1);
-            let f_wx = wind_x[wind_row + fx];
-            let f_wy = wind_y[wind_row + fx];
+            let fidx = wind_row + fx;
+            let sd = smoke_d[fidx];
+            if sd > 0 {
+                out.local_grid[9 * plane + cell_off] = (sd as f32 * 0.25).min(1.0);
+            }
+            let f_wx = wind_x[fidx];
+            let f_wy = wind_y[fidx];
             let w2 = f_wx * f_wx + f_wy * f_wy;
             if w2 > 1.0 {
-                out.local_grid[6 * plane + cell_off] = (w2.sqrt() * (1.0 / 600.0)).min(1.0);
+                out.local_grid[12 * plane + cell_off] = (w2.sqrt() * (1.0 / 600.0)).min(1.0);
             }
         }
     }
 
-    // 2. Global Arena Overview Map (4 x 16 x 8)
+    // 2. Global Arena Overview Map (8 x 16 x 8)
     const GW_STEP: f32 = WORLD_W / GLOBAL_W as f32;
     const GH_STEP: f32 = WORLD_H / GLOBAL_H as f32;
     let has_global_cache = cached_global.is_some();
     if !has_global_cache {
         let g_plane = GLOBAL_H * GLOBAL_W;
         out.global_grid[0..g_plane].copy_from_slice(&sim.terrain.global_solid);
-        out.global_grid[g_plane..2 * g_plane].copy_from_slice(&sim.terrain.global_metal);
+        out.global_grid[g_plane..2 * g_plane].copy_from_slice(&sim.terrain.global_metal_briar);
         for gy in 0..GLOBAL_H {
             if ((gy + 1) as f32) * GH_STEP > sim.void_level_y {
-                let row = 5 * g_plane + gy * GLOBAL_W;
+                let row = 7 * g_plane + gy * GLOBAL_W;
                 out.global_grid[row..row + GLOBAL_W].fill(1.0);
             }
         }
+        fill_global_interactives(sim, &mut out.global_grid, 1.0 / GW_STEP, 1.0 / GH_STEP);
     }
 
     // Scatter particles into separate LocalGrid channels: Ch1=Water, Ch2=Fire/BlueFire, Ch3=Acid/Lava
@@ -543,9 +627,11 @@ fn build_spatial_observation_inner(
         }
 
         let (lch, gch) = match kind {
+            ParticleKind::Fire | ParticleKind::BlueFire => (4, 2),
+            ParticleKind::Lava => (5, 2),
+            ParticleKind::Acid => (6, 3),
+            ParticleKind::Oil => (7, 3),
             ParticleKind::Water => (8, 4),
-            ParticleKind::Fire | ParticleKind::BlueFire => (2, 2),
-            ParticleKind::Acid | ParticleKind::Lava | ParticleKind::Oil => (3, 2),
             _ => continue,
         };
         if let Some((lx, ly)) = local_cell_xy(px, py, origin_x, origin_y, inv_local) {
@@ -560,13 +646,13 @@ fn build_spatial_observation_inner(
         }
     }
 
-    // Ch4: enemy projectiles, traps, SpellZones, BeamEvents, Stasis, Levitator, Nova
+    // Ch10: enemy projectiles, traps, SpellZones, BeamEvents, Stasis, Levitator, Nova
     for p in &sim.projectiles {
         if p.owner == mage_id {
             continue;
         }
         if let Some((lx, ly)) = local_cell_xy(p.x, p.y, origin_x, origin_y, inv_local) {
-            out.local_grid[local_idx(4, ly, lx)] = 1.0;
+            out.local_grid[local_idx(10, ly, lx)] = 1.0;
         }
     }
     for z in &sim.zones {
@@ -574,12 +660,12 @@ fn build_spatial_observation_inner(
             continue;
         }
         if let Some((lx, ly)) = local_cell_xy(z.x, z.y, origin_x, origin_y, inv_local) {
-            out.local_grid[local_idx(4, ly, lx)] = 1.0;
+            out.local_grid[local_idx(10, ly, lx)] = 1.0;
         }
     }
     for sf in &sim.stasis_fields {
         if let Some((lx, ly)) = local_cell_xy(sf.x, sf.y, origin_x, origin_y, inv_local) {
-            out.local_grid[local_idx(4, ly, lx)] = if sf.owner == mage_id { -0.6 } else { 0.85 };
+            out.local_grid[local_idx(10, ly, lx)] = if sf.owner == mage_id { -0.6 } else { 0.85 };
         }
     }
     for lv in &sim.levitators {
@@ -587,7 +673,7 @@ fn build_spatial_observation_inner(
             continue;
         }
         if let Some((lx, ly)) = local_cell_xy(lv.x, lv.y, origin_x, origin_y, inv_local) {
-            out.local_grid[local_idx(4, ly, lx)] = 0.85;
+            out.local_grid[local_idx(10, ly, lx)] = 0.85;
         }
     }
     for b in &sim.beams {
@@ -599,7 +685,7 @@ fn build_spatial_observation_inner(
             let bx = b.x0 + (b.x1 - b.x0) * t;
             let by = b.y0 + (b.y1 - b.y0) * t;
             if let Some((lx, ly)) = local_cell_xy(bx, by, origin_x, origin_y, inv_local) {
-                out.local_grid[local_idx(4, ly, lx)] = 1.0;
+                out.local_grid[local_idx(10, ly, lx)] = 1.0;
             }
         }
     }
@@ -613,7 +699,7 @@ fn build_spatial_observation_inner(
             let bx = b.x0 + (b.x1 - b.x0) * t;
             let by = b.y0 + (b.y1 - b.y0) * t;
             if let Some((lx, ly)) = local_cell_xy(bx, by, origin_x, origin_y, inv_local) {
-                let idx = local_idx(4, ly, lx);
+                let idx = local_idx(10, ly, lx);
                 if val > out.local_grid[idx] {
                     out.local_grid[idx] = val;
                 }
@@ -621,62 +707,62 @@ fn build_spatial_observation_inner(
         }
     }
 
-    // Ch5: GravityWells, Boulders, Prisms, Magnets, Tethers
+    // Ch11: GravityWells, Boulders, Prisms, Magnets, Tethers
     for g in &sim.gravity_wells {
         if let Some((lx, ly)) = local_cell_xy(g.x, g.y, origin_x, origin_y, inv_local) {
-            out.local_grid[local_idx(5, ly, lx)] = 1.0;
+            out.local_grid[local_idx(11, ly, lx)] = 1.0;
         }
     }
     for b in &sim.boulders {
         if let Some((lx, ly)) = local_cell_xy(b.x, b.y, origin_x, origin_y, inv_local) {
-            out.local_grid[local_idx(5, ly, lx)] = 1.0;
+            out.local_grid[local_idx(11, ly, lx)] = 1.0;
         }
     }
     for pr in &sim.prisms {
         if let Some((lx, ly)) = local_cell_xy(pr.x, pr.y, origin_x, origin_y, inv_local) {
-            out.local_grid[local_idx(5, ly, lx)] = 0.75;
+            out.local_grid[local_idx(11, ly, lx)] = 0.75;
         }
     }
     for mp in &sim.magnets {
         if let Some((lx, ly)) = local_cell_xy(mp.x, mp.y, origin_x, origin_y, inv_local) {
-            out.local_grid[local_idx(5, ly, lx)] = 0.75;
+            out.local_grid[local_idx(11, ly, lx)] = 0.75;
         }
     }
     for bh in &sim.black_holes {
         if let Some((lx, ly)) = local_cell_xy(bh.x, bh.y, origin_x, origin_y, inv_local) {
-            out.local_grid[local_idx(5, ly, lx)] = 1.0;
+            out.local_grid[local_idx(11, ly, lx)] = 1.0;
         }
     }
     for ms in &sim.maelstroms {
         if let Some((lx, ly)) = local_cell_xy(ms.x, ms.y, origin_x, origin_y, inv_local) {
-            out.local_grid[local_idx(5, ly, lx)] = 0.95;
+            out.local_grid[local_idx(11, ly, lx)] = 0.95;
         }
     }
     for pp in &sim.portals {
         if let Some((lx, ly)) = local_cell_xy(pp.ax, pp.ay, origin_x, origin_y, inv_local) {
-            out.local_grid[local_idx(5, ly, lx)] = 0.90;
+            out.local_grid[local_idx(11, ly, lx)] = 0.90;
         }
         if let Some((lx, ly)) = local_cell_xy(pp.bx, pp.by, origin_x, origin_y, inv_local) {
-            out.local_grid[local_idx(5, ly, lx)] = 0.90;
+            out.local_grid[local_idx(11, ly, lx)] = 0.90;
         }
     }
     for g in &sim.golems {
         if g.hp > 0.0 {
             if let Some((lx, ly)) = local_cell_xy(g.x, g.y, origin_x, origin_y, inv_local) {
-                out.local_grid[local_idx(5, ly, lx)] = 0.90;
+                out.local_grid[local_idx(11, ly, lx)] = 0.90;
             }
         }
     }
     for ob in &sim.obelisks {
         if ob.hp > 0.0 {
             if let Some((lx, ly)) = local_cell_xy(ob.x, ob.y, origin_x, origin_y, inv_local) {
-                out.local_grid[local_idx(5, ly, lx)] = 0.85;
+                out.local_grid[local_idx(11, ly, lx)] = 0.85;
             }
         }
     }
     for dm in &sim.domains {
         if let Some((lx, ly)) = local_cell_xy(dm.x, dm.y, origin_x, origin_y, inv_local) {
-            out.local_grid[local_idx(5, ly, lx)] = 0.80;
+            out.local_grid[local_idx(11, ly, lx)] = 0.80;
         }
     }
     for ws in &sim.world_slashes {
@@ -685,13 +771,13 @@ fn build_spatial_observation_inner(
             let wx = ws.x0 + (ws.x1 - ws.x0) * t;
             let wy = ws.y0 + (ws.y1 - ws.y0) * t;
             if let Some((lx, ly)) = local_cell_xy(wx, wy, origin_x, origin_y, inv_local) {
-                out.local_grid[local_idx(5, ly, lx)] = 1.0;
+                out.local_grid[local_idx(11, ly, lx)] = 1.0;
             }
         }
     }
     for ae in &sim.astral_echoes {
         if let Some((lx, ly)) = local_cell_xy(ae.x, ae.y, origin_x, origin_y, inv_local) {
-            out.local_grid[local_idx(5, ly, lx)] = 0.70;
+            out.local_grid[local_idx(11, ly, lx)] = 0.70;
         }
     }
     // v4.0.0 New Runes & Interactive Biome Objects in LocalGrid (exact Left <-> Right mirrorable)
@@ -699,27 +785,26 @@ fn build_spatial_observation_inner(
         if let Some((lx, ly)) = local_cell_xy(nf.x, nf.y, origin_x, origin_y, inv_local) {
             let is_ally = nf.owner == mage_id
                 || (sim.mode.is_team_mode() && sim.mages.get(nf.owner).map(|o| o.team) == Some(me.team));
-            out.local_grid[local_idx(4, ly, lx)] = if is_ally { -0.75 } else { 0.92 };
+            out.local_grid[local_idx(10, ly, lx)] = if is_ally { -0.75 } else { 0.92 };
         }
     }
     for bp in &sim.briar_patches {
         if let Some((lx, ly)) = local_cell_xy(bp.x, bp.y, origin_x, origin_y, inv_local) {
+            out.local_grid[local_idx(3, ly, lx)] = 0.85;
             if bp.burning_timer > 0.0 {
-                out.local_grid[local_idx(2, ly, lx)] = 1.0;
-            } else {
-                out.local_grid[local_idx(5, ly, lx)] = 0.78;
+                out.local_grid[local_idx(4, ly, lx)] = 1.0;
             }
         }
     }
     for sc in &sim.storm_clouds {
         if let Some((lx, ly)) = local_cell_xy(sc.x, sc.y, origin_x, origin_y, inv_local) {
-            out.local_grid[local_idx(4, ly, lx)] = 0.95;
+            out.local_grid[local_idx(10, ly, lx)] = 0.95;
         }
     }
     for st in &sim.stalactites {
         if st.intact {
             if let Some((lx, ly)) = local_cell_xy(st.x, st.y, origin_x, origin_y, inv_local) {
-                out.local_grid[local_idx(5, ly, lx)] = 0.72;
+                out.local_grid[local_idx(11, ly, lx)] = 0.72;
             }
         }
     }
@@ -727,27 +812,40 @@ fn build_spatial_observation_inner(
         if let Some((lx, ly)) = local_cell_xy(tc.x, tc.y, origin_x, origin_y, inv_local) {
             out.local_grid[local_idx(1, ly, lx)] = 1.0;
             if tc.charge_timer > 0.0 {
-                out.local_grid[local_idx(4, ly, lx)] = 0.90;
+                out.local_grid[local_idx(10, ly, lx)] = 0.90;
             }
         }
     }
     for bv in &sim.biome_vents {
         if bv.is_telegraphing() || bv.is_erupting() {
             if let Some((lx, ly)) = local_cell_xy(bv.x, bv.y, origin_x, origin_y, inv_local) {
-                let ch = if bv.kind == 0 { 3 } else { 8 };
+                let ch = if bv.kind == 0 { 5 } else { 8 };
                 out.local_grid[local_idx(ch, ly, lx)] = if bv.is_erupting() { 1.0 } else { 0.55 };
             }
+        }
+    }
+    for sb in &sim.support_beams {
+        if sb.intact {
+            if let Some((lx, ly)) = local_cell_xy(sb.x, sb.y, origin_x, origin_y, inv_local) {
+                out.local_grid[local_idx(11, ly, lx)] = 0.65;
+            }
+        }
+    }
+    for up in &sim.updrafts {
+        let my_up = (up.y_top + up.y_bot) * 0.5;
+        if let Some((lx, ly)) = local_cell_xy(up.x, my_up, origin_x, origin_y, inv_local) {
+            out.local_grid[local_idx(11, ly, lx)] = 0.68;
         }
     }
     for py in &sim.relay_pylons {
         if py.intact {
             if let Some((lx, ly)) = local_cell_xy(py.x, py.y, origin_x, origin_y, inv_local) {
-                out.local_grid[local_idx(5, ly, lx)] = 0.82;
+                out.local_grid[local_idx(11, ly, lx)] = 0.82;
             }
         }
     }
 
-    // Ch7: Living mages & active Decoys (masked for enemies behind dense Smoke!) + GlobalGrid Ch3
+    // Ch13: Living mages & active Decoys (masked for enemies behind dense Smoke!) + GlobalGrid Ch5
     for m in &sim.mages {
         if !m.alive {
             continue;
@@ -760,10 +858,10 @@ fn build_spatial_observation_inner(
         }
         let gx = ((m.x * inv_gw) as usize).min(GLOBAL_W - 1);
         let gy = ((m.y * inv_gh) as usize).min(GLOBAL_H - 1);
-        out.global_grid[global_idx(3, gy, gx)] = sign;
+        out.global_grid[global_idx(5, gy, gx)] = sign;
         if m.id != mage_id {
             if let Some((lx, ly)) = local_cell_xy(m.x, m.y, origin_x, origin_y, inv_local) {
-                out.local_grid[local_idx(7, ly, lx)] = sign;
+                out.local_grid[local_idx(13, ly, lx)] = sign;
             }
         }
     }
@@ -778,9 +876,9 @@ fn build_spatial_observation_inner(
         }
         let gx = ((dc.x * inv_gw) as usize).min(GLOBAL_W - 1);
         let gy = ((dc.y * inv_gh) as usize).min(GLOBAL_H - 1);
-        out.global_grid[global_idx(3, gy, gx)] = sign;
+        out.global_grid[global_idx(5, gy, gx)] = sign;
         if let Some((lx, ly)) = local_cell_xy(dc.x, dc.y, origin_x, origin_y, inv_local) {
-            out.local_grid[local_idx(7, ly, lx)] = sign;
+            out.local_grid[local_idx(13, ly, lx)] = sign;
         }
     }
 
@@ -959,6 +1057,60 @@ fn build_spatial_observation_inner(
     } else {
         0.0
     };
+
+    // v4.5.0 / v51 Omniscient Self Telemetry [76..100]
+    // 76..78: 3rd-stage far abyss lookahead (x +- 110px, swaps L <-> R on mirror)
+    s[SELF_V51_BASE + 0] = if sim.terrain.has_abyss_below(me.x - 110.0, me.y) { 1.0 } else { 0.0 };
+    s[SELF_V51_BASE + 1] = if sim.terrain.has_abyss_below(me.x + 110.0, me.y) { 1.0 } else { 0.0 };
+    // 78..82: Exact normalized distances to arena edges/obstacles (left <-> right swap on mirror)
+    s[SELF_V51_BASE + 2] = match sim.terrain.raycast_dda(me.x, me.y, 0.0, me.y) {
+        Some(d) => (d / WORLD_W).clamp(0.0, 1.0),
+        None => (me.x / WORLD_W).clamp(0.0, 1.0),
+    };
+    s[SELF_V51_BASE + 3] = match sim.terrain.raycast_dda(me.x, me.y, WORLD_W, me.y) {
+        Some(d) => (d / WORLD_W).clamp(0.0, 1.0),
+        None => ((WORLD_W - me.x) / WORLD_W).clamp(0.0, 1.0),
+    };
+    s[SELF_V51_BASE + 4] = match sim.terrain.raycast_dda(me.x, me.y, me.x, 0.0) {
+        Some(d) => (d / WORLD_H).clamp(0.0, 1.0),
+        None => (me.y / WORLD_H).clamp(0.0, 1.0),
+    };
+    s[SELF_V51_BASE + 5] = match sim.terrain.raycast_dda(me.x, me.y, me.x, WORLD_H) {
+        Some(d) => (d / WORLD_H).clamp(0.0, 1.0),
+        None => ((WORLD_H - me.y) / WORLD_H).clamp(0.0, 1.0),
+    };
+    // 82: Sudden death progress in [0, 1]
+    s[SELF_V51_BASE + 6] = ((sim.time - SUDDEN_DEATH_START)
+        / (sim.round_duration - SUDDEN_DEATH_START).max(1.0))
+    .clamp(0.0, 1.0);
+    // 83..90: Active biome one-hot (7 channels, mirror-invariant)
+    let b_idx = sim.biome.index().min(6);
+    s[SELF_V51_BASE + 7 + b_idx] = 1.0;
+    // 90..93: Key survival/mobility readiness: heal_cd, shield_cd, warp_ready
+    s[SELF_V51_BASE + 14] = (me.heal_cd / 2.55).clamp(0.0, 1.0);
+    s[SELF_V51_BASE + 15] = (me.statuses.shield_cd / 3.7).clamp(0.0, 1.0);
+    let warp_idx = crate::runes::Rune::Warp as usize;
+    let warp_ok = me.alive
+        && !sim.round_banned_mask[warp_idx]
+        && me.rune_cooldowns[warp_idx] <= 0.0
+        && me.mana >= 18.0
+        && me.statuses.rooted <= 0.0
+        && me.statuses.silenced <= 0.0
+        && me.statuses.frozen <= 0.0
+        && me.statuses.jinx_timer <= 0.0;
+    s[SELF_V51_BASE + 16] = if warp_ok { 1.0 } else { 0.0 };
+    // 93..100: Complete self status coverage (oiled, chilled/slow, rooted, jinx, soul_link, shield_tier, overcharge)
+    s[SELF_V51_BASE + 17] = (me.statuses.oiled / 4.0).clamp(0.0, 1.0);
+    s[SELF_V51_BASE + 18] = (me.statuses.chilled / 4.0).clamp(0.0, 1.0);
+    s[SELF_V51_BASE + 19] = (me.statuses.rooted / 2.5).clamp(0.0, 1.0);
+    s[SELF_V51_BASE + 20] = (me.statuses.jinx_timer / 3.0).clamp(0.0, 1.0);
+    let self_linked = sim
+        .soul_links
+        .iter()
+        .any(|sl| sl.targets[..sl.target_count as usize].contains(&mage_id));
+    s[SELF_V51_BASE + 21] = if self_linked { 1.0 } else { 0.0 };
+    s[SELF_V51_BASE + 22] = (me.shield_tier as f32 / 4.0).clamp(0.0, 1.0);
+    s[SELF_V51_BASE + 23] = (me.statuses.overcharge_timer / 8.0).clamp(0.0, 1.0);
 
     // 8. Explicit 8 Nearest Projectiles / Traps / Orbs [60..124]
     let mut proj_list: [(f32, usize); 32] = [(f32::MAX, 0); 32];
@@ -1225,6 +1377,88 @@ fn build_spatial_observation_inner(
             0.0,
             (py.hp / py.max_hp.max(1.0)).clamp(0.0, 1.0),
             0.0,
+            1.0,
+        ]);
+    }
+    for st in &sim.stalactites {
+        if !st.intact { continue; }
+        let d2 = (st.x - me.x).powi(2) + (st.y - me.y).powi(2);
+        push_ent(1, d2, [
+            ((st.x - me.x) / 800.0).clamp(-2.0, 2.0),
+            ((st.y - me.y) / 800.0).clamp(-2.0, 2.0),
+            0.0,
+            0.0,
+            0.16,
+            0.34, // IceStalactite
+            0.0,
+            (st.hp / 20.0).clamp(0.0, 1.0),
+            1.0,
+            1.0,
+        ]);
+    }
+    for tc in &sim.tesla_coils {
+        let d2 = (tc.x - me.x).powi(2) + (tc.y - me.y).powi(2);
+        let ts = if tc.owner >= 0 { team_sign_of(tc.owner as usize) } else { 0.0 };
+        push_ent(1, d2, [
+            ((tc.x - me.x) / 800.0).clamp(-2.0, 2.0),
+            ((tc.y - me.y) / 800.0).clamp(-2.0, 2.0),
+            0.0,
+            0.0,
+            0.18,
+            0.38, // TeslaCoil
+            ts,
+            (tc.charge_timer / 4.0).clamp(0.0, 1.0),
+            if tc.arc_cd > 0.0 { 1.0 } else { 0.0 },
+            1.0,
+        ]);
+    }
+    for bv in &sim.biome_vents {
+        let d2 = (bv.x - me.x).powi(2) + (bv.y - me.y).powi(2);
+        let prio = if bv.is_telegraphing() || bv.is_erupting() { 0 } else { 1 };
+        let phase_state = if bv.is_erupting() { 1.0 } else if bv.is_telegraphing() { 0.5 } else { 0.0 };
+        let kind_code = if bv.kind == 0 { -0.38 } else { 0.46 }; // MagmaGeyser vs TidalWaterJet
+        push_ent(prio, d2, [
+            ((bv.x - me.x) / 800.0).clamp(-2.0, 2.0),
+            ((bv.y - me.y) / 800.0).clamp(-2.0, 2.0),
+            0.0,
+            0.0,
+            0.22,
+            kind_code,
+            0.0,
+            phase_state,
+            ((bv.phase % bv.period.max(0.1)) / bv.period.max(0.1)).clamp(0.0, 1.0),
+            1.0,
+        ]);
+    }
+    for sb in &sim.support_beams {
+        if !sb.intact { continue; }
+        let d2 = (sb.x - me.x).powi(2) + (sb.y - me.y).powi(2);
+        push_ent(1, d2, [
+            ((sb.x - me.x) / 800.0).clamp(-2.0, 2.0),
+            ((sb.y - me.y) / 800.0).clamp(-2.0, 2.0),
+            0.0,
+            0.0,
+            0.20,
+            -0.42, // SupportBeam
+            0.0,
+            1.0,
+            0.0,
+            1.0,
+        ]);
+    }
+    for up in &sim.updrafts {
+        let my_up = (up.y_top + up.y_bot) * 0.5;
+        let d2 = (up.x - me.x).powi(2) + (my_up - me.y).powi(2);
+        push_ent(1, d2, [
+            ((up.x - me.x) / 800.0).clamp(-2.0, 2.0),
+            ((my_up - me.y) / 800.0).clamp(-2.0, 2.0),
+            0.0,
+            0.0,
+            (up.half_w / 200.0).clamp(0.0, 2.0),
+            0.54, // AirUpdraft
+            0.0,
+            (up.strength / 600.0).clamp(0.0, 1.5),
+            ((up.y_bot - up.y_top) / WORLD_H).clamp(0.0, 1.0),
             1.0,
         ]);
     }
@@ -1524,6 +1758,37 @@ fn build_spatial_observation_inner(
                 // Behavioral Style Profile [30..40]
                 let style = o.style_counters.to_feature_vec();
                 s[base + 30..base + 40].copy_from_slice(&style);
+
+                // v4.5.0 / v51 Extended Opponent Telemetry [40..48]
+                s[base + 40] = (o.statuses.oiled / 4.0).clamp(0.0, 1.0);
+                s[base + 41] = (o.statuses.corroded / 4.0).clamp(0.0, 1.0);
+                s[base + 42] = ((o.statuses.rooted / 2.5).max(o.statuses.jinx_timer / 3.0)).clamp(0.0, 1.0);
+                let opp_linked = sim
+                    .soul_links
+                    .iter()
+                    .any(|sl| sl.targets[..sl.target_count as usize].contains(&oid));
+                s[base + 43] = if opp_linked { 1.0 } else { 0.0 };
+                s[base + 44] = (o.shield_tier as f32 / 4.0).clamp(0.0, 1.0);
+                s[base + 45] = ((o.statuses.overcharge_timer / 8.0)
+                    .max(o.statuses.chrono_haste_timer / 3.5)
+                    .max(o.statuses.spirit_walk_timer / 1.8))
+                .clamp(0.0, 1.0);
+                if !occluded {
+                    s[base + 46] = if sim.terrain.has_abyss_below(o.x - 36.0, o.y) {
+                        1.0
+                    } else if sim.terrain.has_abyss_below(o.x - 72.0, o.y) {
+                        0.5
+                    } else {
+                        0.0
+                    };
+                    s[base + 47] = if sim.terrain.has_abyss_below(o.x + 36.0, o.y) {
+                        1.0
+                    } else if sim.terrain.has_abyss_below(o.x + 72.0, o.y) {
+                        0.5
+                    } else {
+                        0.0
+                    };
+                }
             }
             OppRef::Decoy(di) => {
                 let dc = &sim.decoys[di];
@@ -1609,7 +1874,7 @@ pub fn pool_spatial_features(obs: &SpatialObservation, out: &mut [f32; SPATIAL_P
     for ch in 0..LOCAL_CH {
         let plane = &obs.local_grid[ch * LOCAL_PLANE..(ch + 1) * LOCAL_PLANE];
         let dst = &mut out[cursor..cursor + LOCAL_OUT_PLANE];
-        if matches!(ch, 0 | 1 | 3 | 4 | 5 | 7) {
+        if matches!(ch, 0 | 1 | 2 | 3 | 4 | 5 | 6 | 10 | 11 | 13) {
             pool_2x2_plane_signed_max(plane, LOCAL_H, LOCAL_W, dst);
         } else {
             pool_2x2_plane_avg(plane, LOCAL_H, LOCAL_W, dst);
@@ -1619,7 +1884,7 @@ pub fn pool_spatial_features(obs: &SpatialObservation, out: &mut [f32; SPATIAL_P
     for ch in 0..GLOBAL_CH {
         let plane = &obs.global_grid[ch * GLOBAL_PLANE..(ch + 1) * GLOBAL_PLANE];
         let dst = &mut out[cursor..cursor + GLOBAL_OUT_PLANE];
-        if matches!(ch, 0 | 3 | 5) {
+        if matches!(ch, 0 | 1 | 5 | 6 | 7) {
             pool_2x2_plane_signed_max(plane, GLOBAL_H, GLOBAL_W, dst);
         } else {
             pool_2x2_plane_avg(plane, GLOBAL_H, GLOBAL_W, dst);
@@ -1674,6 +1939,9 @@ pub fn mirror_spatial_obs(obs: &SpatialObservation) -> SpatialObservation {
     s[SELF_MYTHIC_BASE + 4] = -s[SELF_MYTHIC_BASE + 4];
     // v3.8.0: channels 72 (buf_over_max_mana) and 73 (pop_ready) invariant; 74 (abyss_left) <-> 75 (abyss_right) swap!
     s.swap(SELF_V38_BASE + 2, SELF_V38_BASE + 3);
+    // v4.5.0 / v51: 76 (abyss_left_far) <-> 77 (abyss_right_far), 78 (dist_left_wall) <-> 79 (dist_right_wall)
+    s.swap(SELF_V51_BASE + 0, SELF_V51_BASE + 1);
+    s.swap(SELF_V51_BASE + 2, SELF_V51_BASE + 3);
 
     // 10 Field entities rel_x, dir_or_vx (+ exit_rel_x in aux_a for Portal)
     for slot in 0..MAX_OBS_FIELD_ENT {
@@ -1685,14 +1953,15 @@ pub fn mirror_spatial_obs(obs: &SpatialObservation) -> SpatialObservation {
         }
     }
 
-    // 3 Opponents rel_x, opp_vx, cos(aim), unit_dx, enemy_cursor_rel_x
-    for slot in 0..3 {
+    // 3 Opponents rel_x, opp_vx, cos(aim), unit_dx, enemy_cursor_rel_x, opp_abyss L <-> R
+    for slot in 0..MAX_OBS_OPP {
         let base = OPP_BASE + slot * OPP_STRIDE;
         s[base + 0] = -s[base + 0];
         s[base + 2] = -s[base + 2];
         s[base + 4] = -s[base + 4];
         s[base + 24] = -s[base + 24];
         s[base + 26] = -s[base + 26];
+        s.swap(base + 46, base + 47);
     }
     out
 }

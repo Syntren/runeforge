@@ -252,6 +252,7 @@ pub struct RewardSnapshot {
     pub void_ko_remaining_hp: f32,
     pub void_self_suicide: bool,
     pub ringout_kills: u32,
+    pub drill_reward_acc: f32,
 }
 
 impl RewardSnapshot {
@@ -306,6 +307,11 @@ impl RewardSnapshot {
             void_ko_remaining_hp: m.void_ko_remaining_hp,
             void_self_suicide: m.void_self_suicide,
             ringout_kills: m.ringout_kills,
+            drill_reward_acc: if mage_id == 0 {
+                sim.drill.as_ref().map(|d| d.drill_reward_acc).unwrap_or(0.0)
+            } else {
+                0.0
+            },
         }
     }
 }
@@ -341,6 +347,7 @@ pub fn compute_step_reward(
     r += (d_weaves as f32) * 0.025;
     r += (d_manip as f32) * 0.05;
     r += (d_crystals as f32) * 0.60;
+    r += curr.drill_reward_acc - prev.drill_reward_acc;
 
     // Non-exploitable reward for real HP restoration (0.022 < 0.025 damage penalty -> self-damage farming is net-negative)
     if prev.alive && curr.alive {

@@ -2097,7 +2097,7 @@ x: ox + dx * 32.0,
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn spawn_active_beam(
+    pub(crate) fn spawn_active_beam(
         &mut self,
         owner: usize,
         seg: &SpellSegment,

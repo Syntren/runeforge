@@ -5,11 +5,15 @@ use crate::rl::obs::SingleHandAction;
 use crate::rl::ppo::{fast_tanh, sigmoid, softmax2, softmax3, LinearLayer};
 use crate::rl::ppo_v2::{silu, softmax_fixed, softmax_masked_47};
 use crate::rl::spatial::{
-    decode_discrete_polar_aim, pool_spatial_features, LiveActionMask, SpatialObservation,
-    FIELD_ENT_BASE, FIELD_ENT_STRIDE, GLOBAL_CH, LOCAL_CH, MAX_OBS_FIELD_ENT, MAX_OBS_PROJ,
-    N_DIST_BINS, N_EGO_ANG_BINS, N_REL_ANG_BINS, OPP_BASE, OPP_STRIDE, PROJ_BASE, PROJ_STRIDE,
-    RUNE_BUF_SLOTS, RUNE_VOCAB_SIZE, SPATIAL_POOL_DIM,
+    LiveActionMask, N_DIST_BINS, N_EGO_ANG_BINS, N_REL_ANG_BINS, RUNE_BUF_SLOTS, RUNE_VOCAB_SIZE,
 };
+use crate::rl::v50_compat::{
+    build_v50_spatial_observation_into, decode_v50_discrete_polar_aim, pool_v50_spatial_features,
+    V50SpatialObservation, V50_FIELD_ENT_BASE, V50_FIELD_ENT_STRIDE, V50_GLOBAL_CH, V50_LOCAL_CH,
+    V50_MAX_OBS_FIELD_ENT, V50_MAX_OBS_PROJ, V50_OPP_BASE, V50_OPP_STRIDE, V50_PROJ_BASE,
+    V50_PROJ_STRIDE, V50_SELF_V38_BASE, V50_SPATIAL_POOL_DIM,
+};
+use crate::sim::SimState;
 use crate::runes::RUNE_ACTION_COUNT;
 use rand::Rng;
 use serde::Deserialize;
@@ -329,29 +333,42 @@ fn argmax_v49(probs: &[f32]) -> usize {
 }
 
 impl V49SpatialGRUActorCritic {
-    pub fn act_eval<R: Rng>(
+    pub fn act_eval_from_sim<R: Rng>(
         &self,
-        obs: &SpatialObservation,
+        sim: &SimState,
+        mage_id: usize,
         h_prev: &[f32],
         mask: &LiveActionMask,
         rng: &mut R,
     ) -> (SingleHandAction, Vec<f32>) {
-        let mut pool = [0.0_f32; SPATIAL_POOL_DIM];
-        pool_spatial_features(obs, &mut pool);
+        let mut obs = V50SpatialObservation::default();
+        build_v50_spatial_observation_into(sim, mage_id, false, 0, 0, &mut obs);
+        self.act_eval(&obs, h_prev, mask, rng)
+    }
+
+    pub fn act_eval<R: Rng>(
+        &self,
+        obs: &V50SpatialObservation,
+        h_prev: &[f32],
+        mask: &LiveActionMask,
+        rng: &mut R,
+    ) -> (SingleHandAction, Vec<f32>) {
+        let mut pool = [0.0_f32; V50_SPATIAL_POOL_DIM];
+        pool_v50_spatial_features(obs, &mut pool);
 
         let mut fused = [0.0_f32; V49_FUSED_IN_DIM];
         let mut off = 0usize;
         fused[off..off + V49_CORE_SCALAR_DIM].copy_from_slice(&obs.scalar[..V49_CORE_SCALAR_DIM]);
         off += V49_CORE_SCALAR_DIM;
         fused[off..off + V49_TARGET0_RAW_DIM]
-            .copy_from_slice(&obs.scalar[OPP_BASE..OPP_BASE + V49_TARGET0_RAW_DIM]);
+            .copy_from_slice(&obs.scalar[V50_OPP_BASE..V50_OPP_BASE + V49_TARGET0_RAW_DIM]);
         off += V49_TARGET0_RAW_DIM;
 
         let l_dim = 5 * V49_LOCAL_CONV_OUT;
         conv2x2_dir_pool_1row(
             &pool,
             0,
-            LOCAL_CH,
+            V50_LOCAL_CH,
             V49_LOCAL_POOL_H,
             V49_LOCAL_POOL_W,
             V49_LOCAL_CONV_OUT,
@@ -363,8 +380,8 @@ impl V49SpatialGRUActorCritic {
         let g_dim = 5 * V49_GLOBAL_CONV_OUT;
         conv2x2_dir_pool_1row(
             &pool,
-            LOCAL_CH * V49_LOCAL_POOL_POS,
-            GLOBAL_CH,
+            V50_LOCAL_CH * V49_LOCAL_POOL_POS,
+            V50_GLOBAL_CH,
             V49_GLOBAL_POOL_H,
             V49_GLOBAL_POOL_W,
             V49_GLOBAL_CONV_OUT,
@@ -376,9 +393,9 @@ impl V49SpatialGRUActorCritic {
         let p_dim = 2 * V49_PROJ_ENC_DIM;
         entity_pool_1row(
             &obs.scalar,
-            PROJ_BASE,
-            MAX_OBS_PROJ,
-            PROJ_STRIDE,
+            V50_PROJ_BASE,
+            V50_MAX_OBS_PROJ,
+            V50_PROJ_STRIDE,
             5,
             0.5,
             V49_PROJ_ENC_DIM,
@@ -390,9 +407,9 @@ impl V49SpatialGRUActorCritic {
         let f_dim = 2 * V49_FIELD_ENC_DIM;
         entity_pool_1row(
             &obs.scalar,
-            FIELD_ENT_BASE,
-            MAX_OBS_FIELD_ENT,
-            FIELD_ENT_STRIDE,
+            V50_FIELD_ENT_BASE,
+            V50_MAX_OBS_FIELD_ENT,
+            V50_FIELD_ENT_STRIDE,
             5,
             0.05,
             V49_FIELD_ENC_DIM,
@@ -404,9 +421,9 @@ impl V49SpatialGRUActorCritic {
         let o_dim = 2 * V49_OPP_ENC_DIM;
         entity_pool_1row(
             &obs.scalar,
-            OPP_BASE,
+            V50_OPP_BASE,
             3,
-            OPP_STRIDE,
+            V50_OPP_STRIDE,
             9,
             0.5,
             V49_OPP_ENC_DIM,
@@ -500,7 +517,7 @@ impl V49SpatialGRUActorCritic {
         let p_jump = softmax2([l_jump[0] * inv_t_mov, l_jump[1] * inv_t_mov]);
         let inv_t_ctrl = 1.0 / 0.54;
         let inv_t_rune = 1.0 / 0.64;
-        let over_max_mana = obs.scalar[crate::rl::spatial::SELF_V38_BASE] > 1e-4;
+        let over_max_mana = obs.scalar[V50_SELF_V38_BASE] > 1e-4;
         let pop_idx = crate::runes::RUNE_ACTION_POP as usize;
         let mut adj_logits = l_rune;
         if !over_max_mana {
@@ -557,7 +574,7 @@ impl V49SpatialGRUActorCritic {
             argmax_v49(&softmax_fixed::<N_EGO_ANG_BINS>(&ego_l)) as u8
         };
         let dist_bin = argmax_v49(&softmax_fixed::<N_DIST_BINS>(&dist_l)) as u8;
-        let (aim_dx, aim_dy) = decode_discrete_polar_aim(&obs.scalar, aim_mode, ang_bin, dist_bin);
+        let (aim_dx, aim_dy) = decode_v50_discrete_polar_aim(&obs.scalar, aim_mode, ang_bin, dist_bin);
 
         let act = SingleHandAction {
             aim_dx,

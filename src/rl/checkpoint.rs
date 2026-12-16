@@ -1175,7 +1175,73 @@ enum V49CheckpointPayload {
     FullLeague(V49FullLeaguePayload),
 }
 
-/// Loads any v50 (current) or v49 (v4.1.0–v4.3.0) checkpoint for deterministic cross-version `--arena` PvP.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Deserialize)]
+struct V50LeagueAgent {
+    pub id: usize,
+    pub name: String,
+    pub color: [f32; 3],
+    pub generation: u32,
+    pub elo: f32,
+    pub wins: u32,
+    pub matches: u32,
+    pub total_weaves: u32,
+    pub grimoire: crate::runes::Grimoire,
+    pub rl_cfg: crate::rl::ppo::RlConfig,
+    pub policy: crate::rl::v50_compat::V50SpatialGRUActorCritic,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Deserialize)]
+struct V50HallOfFameEntry {
+    pub generation: u32,
+    pub name: String,
+    pub elo: f32,
+    pub grimoire: crate::runes::Grimoire,
+    pub policy: Option<crate::rl::v50_compat::V50SpatialGRUActorCritic>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Deserialize)]
+struct V50SingleModelPayload {
+    pub meta: CheckpointMeta,
+    pub agent: V50LeagueAgent,
+    pub adam: AdamStateData,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Deserialize)]
+struct V50FullLeaguePayload {
+    pub meta: CheckpointMeta,
+    pub agents: Vec<V50LeagueAgent>,
+    pub adam_states: Vec<AdamStateData>,
+    pub hall_of_fame: Vec<V50HallOfFameEntry>,
+    pub elo_history: Vec<(u32, f32, f32)>,
+    pub weave_totals: [u32; 6],
+    pub rune_usage_totals: Vec<u32>,
+    pub total_live_spell_len: u64,
+    pub total_live_casts: u64,
+    pub bo3_r1_wins: u32,
+    pub bo3_r1_games: u32,
+    pub bo3_adapt_wins: u32,
+    pub bo3_adapt_games: u32,
+    pub train_history: Vec<TrainMetricPoint>,
+    pub train_mode: TrainMode,
+    pub curriculum_override: CurriculumOverride,
+    pub global_lr: f32,
+    pub global_entropy_coef: f32,
+    pub last_sensei_winrate: f32,
+    #[serde(default = "default_sensei_tier")]
+    pub sensei_tier: u8,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+enum V50CheckpointPayload {
+    SingleModel(V50SingleModelPayload),
+    FullLeague(V50FullLeaguePayload),
+}
+
+/// Loads any v51 (current), v50 (v4.4.0–v4.4.1), or v49 (v4.1.0–v4.3.0) checkpoint for deterministic cross-version `--arena` PvP.
 pub fn load_arena_policy_any_version<P: AsRef<Path>>(
     path: P,
 ) -> Result<(crate::rl::league::ArenaPolicy, String), String> {
@@ -1195,6 +1261,8 @@ pub fn load_arena_policy_any_version<P: AsRef<Path>>(
     if 8 + meta_len > data.len() {
         return Err("Truncated .rfv2 file".to_string());
     }
+    let meta: CheckpointMeta = serde_json::from_slice(&data[8..8 + meta_len])
+        .map_err(|e| format!("meta parse {}: {e}", path.display()))?;
     let raw = if is_lz4 {
         lz4_flex::decompress_size_prepended(&data[8 + meta_len..])
             .map_err(|e| format!("lz4 decompress {}: {e}", path.display()))?
@@ -1205,6 +1273,27 @@ pub fn load_arena_policy_any_version<P: AsRef<Path>>(
             .map_err(|e| format!("zlib decompress {}: {e}", path.display()))?;
         tmp
     };
+    if meta.format_version == 50 {
+        let v50: V50CheckpointPayload =
+            bincode::deserialize(&raw).map_err(|e| format!("v50 decode {}: {e}", path.display()))?;
+        return match v50 {
+            V50CheckpointPayload::SingleModel(sp) => Ok((
+                crate::rl::league::ArenaPolicy::LegacyV50(Box::new(sp.agent.policy)),
+                sp.meta.name,
+            )),
+            V50CheckpointPayload::FullLeague(lp) => {
+                let best = lp
+                    .agents
+                    .into_iter()
+                    .max_by(|a, b| a.elo.total_cmp(&b.elo))
+                    .ok_or_else(|| "Empty v50 league checkpoint".to_string())?;
+                Ok((
+                    crate::rl::league::ArenaPolicy::LegacyV50(Box::new(best.policy)),
+                    lp.meta.name,
+                ))
+            }
+        };
+    }
     let v49: V49CheckpointPayload =
         bincode::deserialize(&raw).map_err(|e| format!("v49 decode {}: {e}", path.display()))?;
     match v49 {

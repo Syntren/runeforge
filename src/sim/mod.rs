@@ -1,6 +1,8 @@
 pub mod entities;
 pub mod fields;
 pub mod spells;
+pub mod drills;
+pub use drills::*;
 pub mod terrain;
 pub mod world_v4;
 pub use world_v4::*;
@@ -267,6 +269,8 @@ pub struct SimState {
     pub draft_mode: bool,
     pub round_banned_mask: [bool; crate::runes::Rune::COUNT],
     pub draft_active_count: u8,
+    // v4.5.0 3-Tier Combat Drills runtime state (NOT exposed in observations!)
+    pub drill: Option<DrillState>,
 }
 
 impl SimState {
@@ -352,6 +356,7 @@ impl SimState {
             draft_mode: false,
             round_banned_mask: [false; crate::runes::Rune::COUNT],
             draft_active_count: crate::runes::Rune::COUNT as u8,
+            drill: None,
         };
         let spawns = sim.terrain.build_biome(biome);
         sim.populate_biome_fluids();
@@ -621,6 +626,26 @@ impl SimState {
         raw_damage: f32,
         from_soul_link: bool,
     ) -> f32 {
+        // v4.5.0 Drill combat rules (real physics, zero fake obs markers):
+        // - Sustain T1: enemy aegis prevents trivial rushing during survival window.
+        // - Movement T1 / T2 relay: close-range mannequin ignores long-range sniping (>110 px).
+        if let Some(d) = self.drill.as_ref() {
+            if target_id == 1 && d.enemy_aegis_timer > 0.0 {
+                return 0.0;
+            }
+            if target_id == 1 && d.target_close_only {
+                if let Some(att) = attacker_id {
+                    if let (Some(a), Some(t)) = (self.mages.get(att), self.mages.get(target_id)) {
+                        let dist2 = (a.x - t.x).powi(2) + (a.y - t.y).powi(2);
+                        if dist2 > 110.0 * 110.0 {
+                            return 0.0;
+                        }
+                    }
+                } else {
+                    return 0.0;
+                }
+            }
+        }
         let mult = self.damage_multiplier();
         let active_seq = self.active_cast_seq;
         let Some(target) = self.mages.get_mut(target_id) else {
@@ -676,6 +701,9 @@ impl SimState {
             let prev_shield = target.statuses.shield_hp;
             let absorbed = prev_shield.min(dmg);
             target.statuses.shield_hp -= absorbed;
+            if attacker_id.is_some_and(|a| a != target_id) {
+                target.shield_absorbed_enemy += absorbed;
+            }
             dmg -= absorbed;
             if target.statuses.shield_hp <= 0.0 {
                 target.statuses.shield_hp = 0.0;
@@ -1458,6 +1486,9 @@ impl SimState {
         self.step_v4_world_and_runes(FIXED_DT);
         self.step_spells();
         self.enforce_mage_arena_bounds();
+        if self.drill.is_some() {
+            crate::sim::drills::tick_drill_state(self);
+        }
         self.check_round_end();
     }
 
@@ -2688,7 +2719,7 @@ impl SimState {
     }
 
     fn check_round_end(&mut self) {
-        if self.mode == ArenaMode::Sandbox {
+        if self.round_over || self.mode == ArenaMode::Sandbox {
             return;
         }
         let mut alive_teams: Vec<u8> = Vec::new();

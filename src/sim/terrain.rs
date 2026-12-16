@@ -144,6 +144,7 @@ pub struct TerrainGrid {
     pub structure_dirty: bool,
     pub global_solid: [f32; 128],
     pub global_metal: [f32; 128],
+    pub global_metal_briar: [f32; 128],
     pub global_cache_dirty: bool,
     pub playable_max_y: f32,
     collapse_solid: Vec<u8>,
@@ -163,6 +164,7 @@ impl TerrainGrid {
             structure_dirty: false,
             global_solid: [0.0; 128],
             global_metal: [0.0; 128],
+            global_metal_briar: [0.0; 128],
             global_cache_dirty: true,
             playable_max_y: WORLD_H - 96.0,
             collapse_solid: vec![0; mn],
@@ -187,6 +189,7 @@ impl TerrainGrid {
                 let tx0 = gx * CELL_STEP_X;
                 let mut solid = 0.0_f32;
                 let mut metal = 0.0_f32;
+                let mut metal_briar = 0.0_f32;
                 for sy in [12usize, 37] {
                     let row = (ty0 + sy).min(GRID_H - 1) * GRID_W;
                     for sx in [12usize, 37] {
@@ -195,6 +198,9 @@ impl TerrainGrid {
                             solid += 0.25;
                             if mat == Material::Metal {
                                 metal += 0.25;
+                                metal_briar += 0.25;
+                            } else if mat == Material::Briar {
+                                metal_briar += 0.25;
                             }
                         }
                     }
@@ -202,6 +208,7 @@ impl TerrainGrid {
                 let idx = gy * GW + gx;
                 self.global_solid[idx] = solid;
                 self.global_metal[idx] = metal;
+                self.global_metal_briar[idx] = metal_briar;
             }
         }
         self.global_cache_dirty = false;

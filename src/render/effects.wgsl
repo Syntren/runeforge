@@ -14,8 +14,20 @@ struct CameraUniform {
     _pad1: u32,
 };
 
+struct Light {
+    pos_rad: vec4<f32>,   // xy = world pos, z = radius, w = intensity
+    color_pad: vec4<f32>, // rgb = color, a = unused
+};
+
+struct LightsUniform {
+    items: array<Light, 48>,
+};
+
 @group(0) @binding(0)
 var<uniform> cam: CameraUniform;
+
+@group(0) @binding(1)
+var<uniform> lights: LightsUniform;
 
 struct InstanceIn {
     @location(0) pos: vec2<f32>,
@@ -34,6 +46,7 @@ struct VsOut {
     @location(2) color_b: vec4<f32>,
     @location(3) @interpolate(flat) kind: u32,
     @location(4) aux: f32,
+    @location(5) world_pos: vec2<f32>,
 };
 
 @vertex
@@ -61,7 +74,23 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: InstanceIn) -> VsOut {
     out.color_b = inst.color_b;
     out.kind = inst.kind;
     out.aux = inst.aux;
+    out.world_pos = world_p;
     return out;
+}
+
+fn sample_magic_lights(wpos: vec2<f32>) -> vec3<f32> {
+    var acc = vec3<f32>(0.0, 0.0, 0.0);
+    let max_l = min(cam.light_count, 32u);
+    for (var i = 0u; i < max_l; i = i + 1u) {
+        let l = lights.items[i];
+        let rad = l.pos_rad.z;
+        let dist = length(wpos - l.pos_rad.xy);
+        if (dist < rad) {
+            let f = smoothstep(rad, 0.0, dist);
+            acc = acc + l.color_pad.rgb * (f * f * l.pos_rad.w);
+        }
+    }
+    return acc / (vec3<f32>(1.0, 1.0, 1.0) + acc * 0.65);
 }
 
 fn hex_dist(p_in: vec2<f32>) -> f32 {
@@ -145,7 +174,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         if (edge <= 0.0) { discard; }
         let core = pow(edge, 1.9);
         let white_core = pow(edge, 5.0);
-        let col = mix(in.color_a.rgb, in.color_b.rgb, core * 0.65) + vec3<f32>(0.85, 0.92, 1.0) * (white_core * step(1.4, in.aux));
+        var col = mix(in.color_a.rgb, in.color_b.rgb, core * 0.65) + vec3<f32>(0.85, 0.92, 1.0) * (white_core * step(1.4, in.aux));
+        if (in.aux < 0.01 && cam.light_count > 0u) {
+            let dyn_l = sample_magic_lights(in.world_pos);
+            col = col + col * dyn_l * 0.34 + dyn_l * 0.12;
+        }
         return vec4<f32>(col * (1.0 + in.aux * 0.85), core * in.color_a.a);
     }
 
@@ -229,6 +262,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             if (eye1 < 0.068 || eye2 < 0.068) {
                 return vec4<f32>(in.color_b.rgb * 2.4, in.color_a.a);
             }
+        }
+        if (in.color_a.a > 0.82 && cam.light_count > 0u) {
+            let dyn_l = sample_magic_lights(in.world_pos);
+            col = col + col * dyn_l * 0.36 + dyn_l * (0.14 + rim * 0.22);
         }
         return vec4<f32>(col, in.color_a.a);
     }
@@ -798,6 +835,27 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(out_col, out_a);
     }
 
+    // kind 20: v4.6.0 Expressive Cast Mandala (aux: 1.0=T1 clean sigil, 2.0=T2 double seal, 3.0=T3-T4 grand hex/octagram)
+    if (in.kind == 20u) {
+        if (r > 1.0) { discard; }
+        let tier = clamp(in.aux, 1.0, 3.0);
+        let a_cw = ang + cam.time * (3.6 + tier * 1.4);
+        let a_ccw = ang - cam.time * (4.2 + tier * 1.6);
+        let outer_r = smoothstep(0.065, 0.012, abs(r - 0.88));
+        let inner_r = smoothstep(0.052, 0.010, abs(r - 0.56)) * select(0.35, 0.92, tier >= 1.8);
+        let ticks = step(0.25, sin(a_cw * select(8.0, 16.0, tier >= 2.5))) * smoothstep(0.085, 0.01, abs(r - 0.72));
+        let poly_n = select(select(3.0, 6.0, tier >= 1.8), 8.0, tier >= 2.6);
+        let poly1 = smoothstep(0.055, 0.01, abs(r - (0.42 + 0.14 * cos(a_cw * poly_n))));
+        let poly2 = smoothstep(0.050, 0.01, abs(r - (0.42 + 0.14 * cos(a_ccw * poly_n + 0.39)))) * select(0.0, 0.85, tier >= 2.6);
+        let core = pow(max(0.0, 1.0 - r * 2.1), 2.2) * (0.45 + 0.25 * tier);
+        let m = clamp(outer_r + inner_r + ticks * 0.78 + poly1 * 0.85 + poly2 + core, 0.0, 1.0);
+        if (m < 0.03) { discard; }
+        let grad = 0.5 + 0.5 * sin(ang * poly_n * 0.5 + cam.time * 5.0);
+        let col = mix(in.color_a.rgb, in.color_b.rgb, clamp(grad * 0.55 + core * 0.6, 0.0, 1.0));
+        let hdr = 1.45 + (tier - 1.0) * 0.52;
+        return vec4<f32>(col * hdr, m * in.color_a.a);
+    }
+
     // kind 18: Rotating Faceted Arcane Crystal with HDR Glow (v3.6.0)
     // kind 19: v3.9.0 Resonance Geometric Halo Ring (aux = tier 2..=4)
     // T2: crisp sapphire twin-arc ring; T3: 6-petal rotating amethyst sigil; T4: 8-fold ascended gold star-mandala
@@ -1087,6 +1145,51 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let ring_col = mix(in.color_a.rgb, in.color_b.rgb, outer_ring * 0.55 + 0.25);
         let col = mix(ring_col * 1.45, in.color_b.rgb * 1.95, crown);
         return vec4<f32>(col, a);
+    }
+
+    if (sub == 21u) {
+        // v4.6.0 Faceted Hexagonal Crystal / Shield Shatter Shard
+        let hd = hex_dist(vec2<f32>(in.uv.x * 1.15, in.uv.y * 0.92));
+        if (hd > 0.92) { discard; }
+        let rim = smoothstep(0.55, 0.90, hd);
+        let facet = select(0.82, 1.24, in.uv.x * 0.7 + in.uv.y * 0.5 > 0.0);
+        let core = smoothstep(0.55, 0.0, hd);
+        let col = mix(in.color_a.rgb * facet, in.color_b.rgb, clamp(rim * 0.7 + core * 0.35, 0.0, 1.0));
+        let a = smoothstep(0.92, 0.68, hd) * in.color_a.a;
+        if (a < 0.03) { discard; }
+        return vec4<f32>(col * 1.55, a);
+    }
+
+    if (sub == 22u) {
+        // v4.6.0 Terrain Combat Decal (color_b.a encodes kind: 0=Scorch, 1=Frost, 2=Acid, 3=ArcaneBurn)
+        if (r > 1.0) { discard; }
+        let dkind = u32(round(in.color_b.a));
+        let jagged = 0.80 + 0.16 * sin(ang * 5.0 + in.uv.x * 4.0) + 0.08 * cos(ang * 9.0);
+        let edge = smoothstep(jagged, jagged * 0.25, r);
+        if (edge < 0.04) { discard; }
+        if (dkind == 0u) {
+            // Charred dark soot with cooling ember rim
+            let rim_glow = smoothstep(0.24, 0.0, abs(r - jagged * 0.68)) * in.color_a.a;
+            let soot = vec3<f32>(0.04, 0.03, 0.035);
+            let ember = vec3<f32>(1.15, 0.36, 0.08) * rim_glow * 1.2;
+            let col = soot + ember;
+            return vec4<f32>(col, edge * (0.62 * in.color_a.a + rim_glow * 0.32));
+        } else if (dkind == 1u) {
+            // Frost / crystalline ice rime
+            let crystal = 0.65 + 0.35 * abs(sin(ang * 6.0));
+            let col = mix(vec3<f32>(0.55, 0.86, 1.0), vec3<f32>(0.90, 0.98, 1.0), crystal * edge);
+            return vec4<f32>(col * 1.15, edge * 0.58 * in.color_a.a);
+        } else if (dkind == 2u) {
+            // Dull toxic-green acid corrosion mark
+            let pit = smoothstep(0.55, 0.1, r);
+            let col = mix(vec3<f32>(0.18, 0.44, 0.12), vec3<f32>(0.42, 0.86, 0.20), pit * 0.65);
+            return vec4<f32>(col * 1.05, edge * 0.56 * in.color_a.a);
+        } else {
+            // Violet-gold arcane burn scar
+            let scar = smoothstep(0.22, 0.0, abs(r - jagged * 0.58));
+            let col = mix(vec3<f32>(0.24, 0.08, 0.38), vec3<f32>(0.98, 0.78, 0.32) * 1.35, scar);
+            return vec4<f32>(col, edge * 0.64 * in.color_a.a);
+        }
     }
 
     // sub == 8: Informative Runic 2D Cursor Reticle

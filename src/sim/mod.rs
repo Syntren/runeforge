@@ -97,6 +97,8 @@ pub enum VisualEvent {
     WarpAfterimage {
         x: f32,
         y: f32,
+        to_x: f32,
+        to_y: f32,
         facing: f32,
         color: [f32; 3],
         life: f32,
@@ -165,6 +167,57 @@ pub enum VisualEvent {
         life: f32,
         max_life: f32,
     },
+    /// v4.6.0 Expressive CAST choreography: converging orbital runes + aim-oriented Cast Mandala
+    SpellCast {
+        mage_id: usize,
+        x: f32,
+        y: f32,
+        dir_x: f32,
+        dir_y: f32,
+        rune_count: u8,
+        max_tier: u8,
+        primary_rune: crate::runes::Rune,
+        color: [f32; 3],
+        life: f32,
+        max_life: f32,
+    },
+    /// v4.6.0 Shield Shatter hexagonal energy shards
+    ShieldBreak {
+        x: f32,
+        y: f32,
+        tier: u8,
+        color: [f32; 3],
+        life: f32,
+        max_life: f32,
+    },
+    /// v4.6.0 Traveling light pulse along SoulLink chain on damage transfer
+    SoulLinkPulse {
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        color: [f32; 3],
+        life: f32,
+        max_life: f32,
+    },
+    /// v4.6.0 Combat floating numbers (kind: 0=Damage, 1=Heal, 2=ShieldAbsorb), consumed by GUI ring buffer
+    CombatNumber {
+        mage_id: usize,
+        x: f32,
+        y: f32,
+        amount: f32,
+        kind: u8,
+        big: bool,
+        life: f32,
+    },
+    /// v4.6.0 Surface decal event (kind: 0=Scorch, 1=Frost, 2=Acid, 3=ArcaneBurn), consumed by GUI ring buffer
+    TerrainImpact {
+        x: f32,
+        y: f32,
+        radius: f32,
+        kind: u8,
+        life: f32,
+    },
 }
 
 impl VisualEvent {
@@ -183,7 +236,12 @@ impl VisualEvent {
             | VisualEvent::RunePop { life, .. }
             | VisualEvent::SpellClear { life, .. }
             | VisualEvent::ShieldRipple { life, .. }
-            | VisualEvent::HealBurst { life, .. } => {
+            | VisualEvent::HealBurst { life, .. }
+            | VisualEvent::SpellCast { life, .. }
+            | VisualEvent::ShieldBreak { life, .. }
+            | VisualEvent::SoulLinkPulse { life, .. }
+            | VisualEvent::CombatNumber { life, .. }
+            | VisualEvent::TerrainImpact { life, .. } => {
                 *life -= dt;
                 *life > 0.0
             }
@@ -697,9 +755,12 @@ impl SimState {
 
         // Physical Shield absorption + Shield-Gating (prevents oneshots when shield_hp >= 15 before hit)
         let mut shield_broken = false;
+        let mut shield_absorbed = 0.0_f32;
+        let prev_shield_tier = target.shield_tier;
         if target.statuses.shield_hp > 0.0 {
             let prev_shield = target.statuses.shield_hp;
             let absorbed = prev_shield.min(dmg);
+            shield_absorbed = absorbed;
             target.statuses.shield_hp -= absorbed;
             if attacker_id.is_some_and(|a| a != target_id) {
                 target.shield_absorbed_enemy += absorbed;
@@ -746,6 +807,21 @@ impl SimState {
             }
         }
         if shield_broken && self.record_visual_events {
+            let stier = prev_shield_tier.clamp(1, 4);
+            let scol = match stier {
+                1 => [0.36, 0.84, 1.0],
+                2 => [0.24, 0.92, 0.96],
+                3 => [0.68, 0.56, 1.0],
+                _ => [1.0, 0.84, 0.34],
+            };
+            self.push_vfx(VisualEvent::ShieldBreak {
+                x: mx,
+                y: my,
+                tier: stier,
+                color: scol,
+                life: 0.42,
+                max_life: 0.42,
+            });
             self.clash_flashes.push(ClashFlash {
                 x: mx,
                 y: my,
@@ -762,15 +838,31 @@ impl SimState {
             self.push_event(format!("{tname} SHIELD BREAK!"), [1.0, 0.88, 0.40]);
             self.add_shake(7.0);
         }
-        if self.record_visual_events && dmg >= 2.0 {
+        if self.record_visual_events && shield_absorbed >= 1.0 {
+            self.push_vfx(VisualEvent::CombatNumber {
+                mage_id: target_id,
+                x: mx,
+                y: my - 38.0,
+                amount: shield_absorbed,
+                kind: 2,
+                big: false,
+                life: 0.05,
+            });
+        }
+        if self.record_visual_events && dmg >= 0.5 {
+            self.push_vfx(VisualEvent::CombatNumber {
+                mage_id: target_id,
+                x: tx,
+                y: ty,
+                amount: dmg,
+                kind: 0,
+                big: dmg >= 45.0,
+                life: 0.05,
+            });
             if dmg >= 45.0 {
-                self.push_popup(tx, ty, format!("CRIT {:.0}!", dmg), [1.0, 0.86, 0.24], 1.38);
                 self.add_shake(8.5);
-            } else {
-                self.push_popup(tx, ty, format!("-{:.0}", dmg), [1.0, 0.42, 0.36], 1.0);
-                if dmg >= 28.0 {
-                    self.add_shake(4.5);
-                }
+            } else if dmg >= 28.0 {
+                self.add_shake(4.5);
             }
         }
         if self.record_visual_events {
@@ -861,6 +953,19 @@ impl SimState {
                 for i in 0..t_cnt {
                     let (dst, own, tdmg) = transfers[i];
                     if tdmg > 0.25 {
+                        if self.record_visual_events {
+                            if let Some((ox, oy)) = self.mages.get(dst).map(|m| (m.x, m.y)) {
+                                self.push_vfx(VisualEvent::SoulLinkPulse {
+                                    x0: mx,
+                                    y0: my,
+                                    x1: ox,
+                                    y1: oy,
+                                    color: [1.0, 0.42, 0.76],
+                                    life: 0.30,
+                                    max_life: 0.30,
+                                });
+                            }
+                        }
                         let _ = self.apply_damage_ext(dst, Some(own), tdmg, true);
                     }
                 }
@@ -5223,6 +5328,106 @@ x: 1000.0, y: 700.0, vx: 200.0, vy: 0.0, radius: 18.0, mass: 2.0,
         sim_b.mages[1].y = WORLD_H + 30.0;
         sim_b.step();
         assert!(!sim_b.mages[1].alive && sim_b.mages[1].hp == 0.0, "Void KO must still kill through Shield");
+    }
+
+    #[test]
+    fn test_v460_headless_zero_visual_events_and_spellcraft_vfx() {
+        use crate::runes::{Rune, MAX_SPELL_RUNES, RUNE_ACTION_POP};
+        let act_of = |r: Rune| -> u8 { 3 + (r as u8) };
+        let do_act = |sim: &mut SimState, act: u8| -> bool {
+            sim.mages[0].rune_buf.channel_cd = 0;
+            sim.apply_live_rune_action(0, act, MAX_SPELL_RUNES)
+        };
+
+        // 1. Headless mode MUST allocate/record ZERO visual events across Weave/POP/CLEAR/CAST/Warp/Damage/Heal/ShieldBreak
+        let mut h = SimState::new(4601, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+        assert!(!h.record_visual_events, "Headless SimState must default to record_visual_events = false");
+        assert_eq!(h.visual_events.capacity(), 0, "Headless visual_events must not pre-allocate");
+        h.mages[0].mana = 200.0;
+        h.mages[0].hp = 200.0;
+        assert!(do_act(&mut h, act_of(Rune::Bolt)));
+        assert!(do_act(&mut h, act_of(Rune::Fire)));
+        assert!(do_act(&mut h, RUNE_ACTION_POP));
+        assert!(do_act(&mut h, 2)); // CLEAR
+        assert!(do_act(&mut h, act_of(Rune::SelfCast)));
+        assert!(do_act(&mut h, act_of(Rune::Heal)));
+        assert!(do_act(&mut h, 1)); // CAST Heal
+        h.mages[1].statuses.shield_hp = 25.0;
+        h.mages[1].shield_tier = 3;
+        h.apply_damage(1, Some(0), 60.0);
+        assert!(h.visual_events.is_empty(), "Headless must emit ZERO visual events");
+        assert_eq!(h.visual_events.capacity(), 0, "Headless must make ZERO visual_events allocations");
+
+        // 2. GUI mode (record_visual_events = true) emits rich metadata for Weave, POP, CLEAR, CAST, Warp, ShieldBreak & Damage/Heal
+        let mut g = SimState::new(4602, ArenaMode::Duel1v1, Biome::GrandMageSpire);
+        g.record_visual_events = true;
+        g.mages[0].mana = 200.0;
+        g.mages[0].hp = 200.0;
+        assert!(do_act(&mut g, act_of(Rune::Bolt)));
+        assert!(do_act(&mut g, act_of(Rune::Fire)));
+        assert!(do_act(&mut g, act_of(Rune::Fire))); // T2 resonance
+        assert!(g.visual_events.iter().any(|ev| matches!(
+            ev,
+            VisualEvent::RuneWeave { rune: Rune::Fire, buf_len: 3, tier: 2, .. }
+        )), "Weave must emit RuneWeave with resonance tier=2 and buf_len=3");
+
+        assert!(do_act(&mut g, RUNE_ACTION_POP));
+        assert!(g.visual_events.iter().any(|ev| matches!(
+            ev,
+            VisualEvent::RunePop { rune: Rune::Fire, buf_len_after: 2, .. }
+        )), "POP must emit RunePop with popped rune and buf_len_after=2");
+
+        assert!(do_act(&mut g, 2)); // CLEAR
+        assert!(g.visual_events.iter().any(|ev| matches!(
+            ev,
+            VisualEvent::SpellClear { count: 2, .. }
+        )), "CANCEL/CLEAR must emit SpellClear with count=2");
+
+        // CAST Self -> Heal x2
+        assert!(do_act(&mut g, act_of(Rune::SelfCast)));
+        assert!(do_act(&mut g, act_of(Rune::Heal)));
+        assert!(do_act(&mut g, act_of(Rune::Heal)));
+        assert!(do_act(&mut g, 1));
+        assert!(g.visual_events.iter().any(|ev| matches!(
+            ev,
+            VisualEvent::SpellCast { rune_count: 3, max_tier: 2, .. }
+        )), "CAST must emit SpellCast with rune_count=3 and max_tier=2");
+        assert!(g.visual_events.iter().any(|ev| matches!(
+            ev,
+            VisualEvent::CombatNumber { kind: 1, amount, .. } if *amount >= 40.0
+        )), "Heal must emit CombatNumber(kind=1) with healed amount");
+
+        // Warp telemetry (to_x, to_y with dist >= 24px)
+        g.mages[0].rune_buf.global_cd = 0.0;
+        g.mages[0].mana = 200.0;
+        let ox = g.mages[0].x;
+        let oy = g.mages[0].y;
+        g.mages[0].aim_x = (ox + 180.0).min(WORLD_W - 80.0);
+        g.mages[0].aim_y = oy - 60.0;
+        assert!(do_act(&mut g, act_of(Rune::SelfCast)));
+        assert!(do_act(&mut g, act_of(Rune::Warp)));
+        assert!(do_act(&mut g, 1));
+        assert!(g.visual_events.iter().any(|ev| matches!(
+            ev,
+            VisualEvent::WarpAfterimage { x, y, to_x, to_y, .. } if (*to_x - *x).hypot(*to_y - *y) >= 24.0
+        )), "Warp must emit WarpAfterimage with departure & arrival coords (dist >= 24px)");
+
+        // ShieldBreak + ShieldAbsorb + Damage CombatNumber
+        g.mages[1].statuses.shield_hp = 25.0;
+        g.mages[1].shield_tier = 3;
+        g.apply_damage(1, Some(0), 60.0);
+        assert!(g.visual_events.iter().any(|ev| matches!(
+            ev,
+            VisualEvent::ShieldBreak { tier: 3, .. }
+        )), "Breaking a T3 shield must emit ShieldBreak(tier=3)");
+        assert!(g.visual_events.iter().any(|ev| matches!(
+            ev,
+            VisualEvent::CombatNumber { kind: 2, amount, .. } if (*amount - 25.0).abs() < 1.0
+        )), "Shield absorption must emit CombatNumber(kind=2)");
+        assert!(g.visual_events.iter().any(|ev| matches!(
+            ev,
+            VisualEvent::CombatNumber { kind: 0, amount, .. } if *amount > 0.5
+        )), "Damage must emit CombatNumber(kind=0)");
     }
 
 }

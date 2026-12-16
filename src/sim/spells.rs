@@ -1117,6 +1117,23 @@ impl SimState {
         target_y: f32,
     ) {
         let col_a = compiled.primary_effect.color();
+        if self.record_visual_events {
+            let cast_life = 0.34 + 0.045 * (compiled.max_resonance_tier.clamp(1, 4) as f32)
+                + if compiled.runes.len() >= 8 { 0.08 } else { 0.0 };
+            self.push_vfx(crate::sim::VisualEvent::SpellCast {
+                mage_id,
+                x: origin_x,
+                y: origin_y,
+                dir_x,
+                dir_y,
+                rune_count: compiled.runes.len().min(16) as u8,
+                max_tier: compiled.max_resonance_tier.clamp(1, 4),
+                primary_rune: compiled.primary_effect,
+                color: col_a,
+                life: cast_life,
+                max_life: cast_life,
+            });
+        }
         if let Some(wt) = fusion_triggered {
             let col_b = match wt {
                 WeaveType::BlueFireJet => [0.20, 0.72, 1.0],
@@ -3361,6 +3378,39 @@ x: ox + dx * 32.0,
         let has_siphon = seg.effects.contains(&Rune::Siphon);
         let mut total_elem_dmg = 0.0_f32;
         let mut hit_defense = false;
+        if self.record_visual_events {
+            let near_solid = self.terrain.is_solid_world(x, y)
+                || self.terrain.is_solid_world(x, y + 12.0)
+                || self.terrain.is_solid_world(x, y - 12.0)
+                || self.terrain.is_solid_world(x + 12.0, y)
+                || self.terrain.is_solid_world(x - 12.0, y);
+            if near_solid {
+                let decal_kind = if seg.effects.iter().any(|r| matches!(r, Rune::Fire | Rune::Meteor | Rune::Nova))
+                    || seg.delivery == Some(Rune::Meteor)
+                {
+                    Some(0u8)
+                } else if seg.effects.iter().any(|r| matches!(r, Rune::Ice | Rune::FrostSpike)) {
+                    Some(1u8)
+                } else if seg.effects.iter().any(|r| matches!(r, Rune::Acid)) {
+                    Some(2u8)
+                } else if seg.delivery == Some(Rune::Beam)
+                    || seg.effects.iter().any(|r| matches!(r, Rune::WorldSlash | Rune::Lightning))
+                {
+                    Some(3u8)
+                } else {
+                    None
+                };
+                if let Some(dk) = decal_kind {
+                    self.push_vfx(crate::sim::VisualEvent::TerrainImpact {
+                        x,
+                        y,
+                        radius: (rad * 0.58).clamp(18.0, 56.0),
+                        kind: dk,
+                        life: 0.05,
+                    });
+                }
+            }
+        }
         // Check if any direct/AOE enemy target has active Shield / Reflect before damage reduces it!
         {
             let pre_targets = self.targets_in_radius(x, y, rad, owner, direct_target);
@@ -3811,7 +3861,7 @@ x: ox + dx * 32.0,
                     let sm = crate::runes::stack_power_mult(stack);
                     let purify = stack >= 3;
                     if direct_target == Some(owner) || seg.delivery == Some(Rune::SelfCast) {
-                        self.apply_heal(owner, 49.3 * sm * pwr);
+                        let gained = self.apply_heal(owner, 49.3 * sm * pwr);
                         if purify {
                             if let Some(m) = self.mages.get_mut(owner) {
                                 m.statuses.wet = 0.0;
@@ -3829,6 +3879,17 @@ x: ox + dx * 32.0,
                                     life,
                                     max_life: life,
                                 });
+                                if gained >= 1.0 {
+                                    self.push_vfx(crate::sim::VisualEvent::CombatNumber {
+                                        mage_id: owner,
+                                        x: mx,
+                                        y: my - 36.0,
+                                        amount: gained,
+                                        kind: 1,
+                                        big: stack >= 3,
+                                        life: 0.05,
+                                    });
+                                }
                             }
                         }
                     } else {
@@ -3863,6 +3924,17 @@ x: ox + dx * 32.0,
                                         life,
                                         max_life: life,
                                     });
+                                    if gained >= 1.0 {
+                                        self.push_vfx(crate::sim::VisualEvent::CombatNumber {
+                                            mage_id: aid,
+                                            x: mx,
+                                            y: my - 36.0,
+                                            amount: gained,
+                                            kind: 1,
+                                            big: stack >= 3,
+                                            life: 0.05,
+                                        });
+                                    }
                                 }
                             }
                             if self.mode.is_team_mode() && aid != owner && gained > 0.0 {
@@ -4049,9 +4121,18 @@ x: ox + dx * 32.0,
                         let (facing, m_col) = self.mages.get(owner)
                             .map(|mm| (if mm.aim_angle.cos() >= 0.0 { 1.0 } else { -1.0 }, mm.color))
                             .unwrap_or((1.0, [0.6, 0.5, 1.0]));
-                        self.push_vfx(crate::sim::VisualEvent::WarpAfterimage {
-                            x: ox, y: oy, facing, color: if ef_tier >= 4 { col_b } else { m_col }, life: 0.26, max_life: 0.26,
-                        });
+                        if (bx - ox).hypot(by - oy) >= 24.0 {
+                            self.push_vfx(crate::sim::VisualEvent::WarpAfterimage {
+                                x: ox,
+                                y: oy,
+                                to_x: bx,
+                                to_y: by,
+                                facing,
+                                color: if ef_tier >= 4 { col_b } else { m_col },
+                                life: 0.40,
+                                max_life: 0.40,
+                            });
+                        }
                         self.push_vfx(crate::sim::VisualEvent::PortalFlash {
                             x: ox, y: oy, radius: 44.0 * ef_scl, color: col_a, life: 0.32, max_life: 0.32,
                         });
@@ -4950,9 +5031,18 @@ x: ox + dx * 32.0,
                                 m.hp = (m.hp + 20.0 * ((a_tier - 2) as f32)).min(m.max_hp());
                             }
                             m.statuses.anchor_cd = m.statuses.anchor_cd.max(6.0);
-                            self.push_vfx(crate::sim::VisualEvent::WarpAfterimage {
-                                x: ox, y: oy, facing, color: col, life: 0.25, max_life: 0.25,
-                            });
+                            if (mark.x - ox).hypot(mark.y - oy) >= 24.0 {
+                                self.push_vfx(crate::sim::VisualEvent::WarpAfterimage {
+                                    x: ox,
+                                    y: oy,
+                                    to_x: mark.x,
+                                    to_y: mark.y,
+                                    facing,
+                                    color: col,
+                                    life: 0.40,
+                                    max_life: 0.40,
+                                });
+                            }
                             self.push_vfx(crate::sim::VisualEvent::PortalFlash {
                                 x: mark.x, y: mark.y, radius: 48.0, color: [0.38, 0.96, 0.82], life: 0.34, max_life: 0.34,
                             });
@@ -8268,6 +8358,19 @@ x: ox + dx * 32.0,
                         let ws = self.world_slashes[wi].clone();
                         // Slice 10px corridor through solid TerrainGrid (ignoring Bedrock -> triggers Structural Collapse!)
                         self.terrain.carve_line(ws.x0, ws.y0, ws.x1, ws.y1, 5.0);
+                        if self.record_visual_events {
+                            for frac in [0.25_f32, 0.50, 0.75] {
+                                let sx = ws.x0 + (ws.x1 - ws.x0) * frac;
+                                let sy = ws.y0 + (ws.y1 - ws.y0) * frac;
+                                self.push_vfx(crate::sim::VisualEvent::TerrainImpact {
+                                    x: sx,
+                                    y: sy,
+                                    radius: 30.0,
+                                    kind: 3,
+                                    life: 0.05,
+                                });
+                            }
+                        }
                         // Slice enemy BarrierDomes & enemy projectiles along the line
                         let seg_dist2 = |px: f32, py: f32| -> f32 {
                             let vx = ws.x1 - ws.x0;

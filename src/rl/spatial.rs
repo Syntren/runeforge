@@ -5,6 +5,7 @@ use crate::sim::{
     FIELD_H, FIELD_W, GRID_H, GRID_W, MAGE_MAX_MANA, SUDDEN_DEATH_START, WORLD_H,
     WORLD_W,
 };
+use wide::{f32x8, CmpGt};
 
 pub const LOCAL_W: usize = 16;
 pub const LOCAL_H: usize = 12;
@@ -118,9 +119,13 @@ pub fn compute_live_action_mask(sim: &SimState, mage_id: usize) -> LiveActionMas
             rune[1] = false;
         }
     }
+    let mut buf_mask: u128 = 0;
+    for &rb in &m.rune_buf.runes {
+        buf_mask |= 1u128 << (rb as u32);
+    }
     let mut block_rune = |r: Rune| {
         rune[3 + r as usize] = false;
-        if m.rune_buf.runes.contains(&r) {
+        if ((buf_mask >> (r as u32)) & 1) != 0 {
             rune[1] = false;
         }
     };
@@ -2020,6 +2025,21 @@ fn build_spatial_observation_inner(
 fn pool_2x2_plane_avg(plane: &[f32], h: usize, w: usize, dst: &mut [f32]) {
     let pw = w / 2;
     let ph = h / 2;
+    if w == 16 {
+        let quarter = f32x8::splat(0.25);
+        for py in 0..ph {
+            let r0 = &plane[(py * 2) * 16..(py * 2 + 1) * 16];
+            let r1 = &plane[(py * 2 + 1) * 16..(py * 2 + 2) * 16];
+            let e0 = f32x8::new([r0[0], r0[2], r0[4], r0[6], r0[8], r0[10], r0[12], r0[14]]);
+            let o0 = f32x8::new([r0[1], r0[3], r0[5], r0[7], r0[9], r0[11], r0[13], r0[15]]);
+            let e1 = f32x8::new([r1[0], r1[2], r1[4], r1[6], r1[8], r1[10], r1[12], r1[14]]);
+            let o1 = f32x8::new([r1[1], r1[3], r1[5], r1[7], r1[9], r1[11], r1[13], r1[15]]);
+            let avg = ((e0 + o0) + e1 + o1) * quarter;
+            let out_off = py * 8;
+            dst[out_off..out_off + 8].copy_from_slice(&avg.to_array());
+        }
+        return;
+    }
     for py in 0..ph {
         let r0 = &plane[(py * 2) * w..(py * 2 + 1) * w];
         let r1 = &plane[(py * 2 + 1) * w..(py * 2 + 2) * w];
@@ -2035,6 +2055,24 @@ fn pool_2x2_plane_avg(plane: &[f32], h: usize, w: usize, dst: &mut [f32]) {
 fn pool_2x2_plane_signed_max(plane: &[f32], h: usize, w: usize, dst: &mut [f32]) {
     let pw = w / 2;
     let ph = h / 2;
+    if w == 16 {
+        let zero = f32x8::ZERO;
+        for py in 0..ph {
+            let r0 = &plane[(py * 2) * 16..(py * 2 + 1) * 16];
+            let r1 = &plane[(py * 2 + 1) * 16..(py * 2 + 2) * 16];
+            let e0 = f32x8::new([r0[0], r0[2], r0[4], r0[6], r0[8], r0[10], r0[12], r0[14]]);
+            let o0 = f32x8::new([r0[1], r0[3], r0[5], r0[7], r0[9], r0[11], r0[13], r0[15]]);
+            let e1 = f32x8::new([r1[0], r1[2], r1[4], r1[6], r1[8], r1[10], r1[12], r1[14]]);
+            let o1 = f32x8::new([r1[1], r1[3], r1[5], r1[7], r1[9], r1[11], r1[13], r1[15]]);
+            let m0 = o0.abs().cmp_gt(e0.abs()).blend(o0, e0);
+            let m1 = o1.abs().cmp_gt(e1.abs()).blend(o1, e1);
+            let best = m1.abs().cmp_gt(m0.abs()).blend(m1, m0);
+            let clean = best.abs().cmp_gt(zero).blend(best, zero);
+            let out_off = py * 8;
+            dst[out_off..out_off + 8].copy_from_slice(&clean.to_array());
+        }
+        return;
+    }
     for py in 0..ph {
         let r0 = &plane[(py * 2) * w..(py * 2 + 1) * w];
         let r1 = &plane[(py * 2 + 1) * w..(py * 2 + 2) * w];

@@ -437,6 +437,132 @@ impl TerrainGrid {
     pub fn raycast_dda(&self, x0: f32, y0: f32, x1: f32, y1: f32) -> Option<f32> {
         let dx = x1 - x0;
         let dy = y1 - y0;
+        if dy == 0.0 {
+            let adx = dx.abs();
+            if adx < 1e-4 {
+                return None;
+            }
+            let gx = (x0 * 0.25).floor() as isize;
+            let gy = (y0 * 0.25).floor() as isize;
+            let end_gx = (x1 * 0.25).floor() as isize;
+            if dx > 0.0 {
+                let max_steps = (end_gx - gx).min(1200);
+                if max_steps <= 0 {
+                    return None;
+                }
+                let first_gx = gx + 1;
+                if (gy as usize) >= GRID_H || first_gx < 0 || first_gx >= GRID_W as isize {
+                    let t0 = first_gx as f32 * CELL_SIZE - x0;
+                    return if t0 < adx { Some(t0) } else { None };
+                }
+                let row = gy as usize * GRID_W;
+                let first_u = first_gx as usize;
+                let in_steps = (max_steps as usize).min(GRID_W - first_u);
+                if let Some(rel) = self.cells[row + first_u..row + first_u + in_steps]
+                    .iter()
+                    .position(|&m| m != Material::Empty)
+                {
+                    let t = (first_u + rel) as f32 * CELL_SIZE - x0;
+                    return if t < adx { Some(t) } else { None };
+                }
+                if (max_steps as usize) > in_steps {
+                    let t = GRID_W as f32 * CELL_SIZE - x0;
+                    return if t < adx { Some(t) } else { None };
+                }
+                return None;
+            } else {
+                let max_steps = (gx - end_gx).min(1200);
+                if max_steps <= 0 {
+                    return None;
+                }
+                let first_gx = gx - 1;
+                if (gy as usize) >= GRID_H || first_gx < 0 || first_gx >= GRID_W as isize {
+                    let t0 = x0 - (first_gx + 1) as f32 * CELL_SIZE;
+                    return if t0 < adx { Some(t0) } else { None };
+                }
+                let row = gy as usize * GRID_W;
+                let first_u = first_gx as usize;
+                let in_steps = (max_steps as usize).min(first_u + 1);
+                let start_u = first_u + 1 - in_steps;
+                if let Some(rel) = self.cells[row + start_u..=row + first_u]
+                    .iter()
+                    .rposition(|&m| m != Material::Empty)
+                {
+                    let hit_gx = start_u + rel;
+                    let t = x0 - (hit_gx + 1) as f32 * CELL_SIZE;
+                    return if t < adx { Some(t) } else { None };
+                }
+                if (max_steps as usize) > in_steps {
+                    let t = x0;
+                    return if t < adx { Some(t) } else { None };
+                }
+                return None;
+            }
+        }
+        if dx == 0.0 {
+            let ady = dy.abs();
+            if ady < 1e-4 {
+                return None;
+            }
+            let gx = (x0 * 0.25).floor() as isize;
+            let gy = (y0 * 0.25).floor() as isize;
+            let end_gy = (y1 * 0.25).floor() as isize;
+            if dy > 0.0 {
+                let max_steps = (end_gy - gy).min(1200);
+                if max_steps <= 0 {
+                    return None;
+                }
+                let first_gy = gy + 1;
+                if (gx as usize) >= GRID_W || first_gy < 0 || first_gy >= GRID_H as isize {
+                    let t0 = first_gy as f32 * CELL_SIZE - y0;
+                    return if t0 < ady { Some(t0) } else { None };
+                }
+                let gx_u = gx as usize;
+                let first_u = first_gy as usize;
+                let in_steps = (max_steps as usize).min(GRID_H - first_u);
+                let mut idx = first_u * GRID_W + gx_u;
+                for s in 0..in_steps {
+                    if self.cells[idx] != Material::Empty {
+                        let t = (first_u + s) as f32 * CELL_SIZE - y0;
+                        return if t < ady { Some(t) } else { None };
+                    }
+                    idx += GRID_W;
+                }
+                if (max_steps as usize) > in_steps {
+                    let t = GRID_H as f32 * CELL_SIZE - y0;
+                    return if t < ady { Some(t) } else { None };
+                }
+                return None;
+            } else {
+                let max_steps = (gy - end_gy).min(1200);
+                if max_steps <= 0 {
+                    return None;
+                }
+                let first_gy = gy - 1;
+                if (gx as usize) >= GRID_W || first_gy < 0 || first_gy >= GRID_H as isize {
+                    let t0 = y0 - (first_gy + 1) as f32 * CELL_SIZE;
+                    return if t0 < ady { Some(t0) } else { None };
+                }
+                let gx_u = gx as usize;
+                let first_u = first_gy as usize;
+                let in_steps = (max_steps as usize).min(first_u + 1);
+                let mut idx = first_u * GRID_W + gx_u;
+                for s in 0..in_steps {
+                    if self.cells[idx] != Material::Empty {
+                        let hit_gy = first_u - s;
+                        let t = y0 - (hit_gy + 1) as f32 * CELL_SIZE;
+                        return if t < ady { Some(t) } else { None };
+                    }
+                    idx = idx.wrapping_sub(GRID_W);
+                }
+                if (max_steps as usize) > in_steps {
+                    let t = y0;
+                    return if t < ady { Some(t) } else { None };
+                }
+                return None;
+            }
+        }
+
         let total_dist = (dx * dx + dy * dy).sqrt();
         if total_dist < 1e-4 {
             return None;
@@ -477,7 +603,7 @@ impl TerrainGrid {
             if t >= total_dist {
                 return None;
             }
-            if gx < 0 || gy < 0 || gx >= GRID_W as isize || gy >= GRID_H as isize {
+            if (gx as usize) >= GRID_W || (gy as usize) >= GRID_H {
                 return Some(t);
             }
             if self.cells[gy as usize * GRID_W + gx as usize] != Material::Empty {

@@ -5595,6 +5595,9 @@ mod tests {
             was_over_abyss: true,
             rescue_bonus_awarded: false,
             initial_push_done: true,
+            geo_field: None,
+            geo_tx: 0.0,
+            geo_ty: 0.0,
         });
         let mut obs_a = SpatialObservation::default();
         let mut obs_b = SpatialObservation::default();

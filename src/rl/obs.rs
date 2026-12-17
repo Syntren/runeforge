@@ -253,6 +253,11 @@ pub struct RewardSnapshot {
     pub void_self_suicide: bool,
     pub ringout_kills: u32,
     pub drill_reward_acc: f32,
+    pub shield_absorbed_enemy: f32,
+    pub has_debuff: bool,
+    pub cleanse_cd: f32,
+    pub over_abyss: bool,
+    pub last_warp_time: f32,
 }
 
 impl RewardSnapshot {
@@ -312,6 +317,11 @@ impl RewardSnapshot {
             } else {
                 0.0
             },
+            shield_absorbed_enemy: m.shield_absorbed_enemy,
+            has_debuff: m.statuses.has_any_debuff(),
+            cleanse_cd: m.statuses.cleanse_cd,
+            over_abyss: sim.terrain.has_abyss_below(m.x, m.y),
+            last_warp_time: m.last_warp_time,
         }
     }
 }
@@ -353,6 +363,20 @@ pub fn compute_step_reward(
     if prev.alive && curr.alive {
         r += d_healed * 0.022;
         r += d_ally_healed * 0.024;
+        // Anti-exploit live-combat tactical credit:
+        // 1) Shield: credits ONLY real enemy damage absorbed (0.0 on self_dmg!)
+        let d_shield_enemy = (curr.shield_absorbed_enemy - prev.shield_absorbed_enemy).max(0.0);
+        if d_shield_enemy > 0.0 {
+            r += (d_shield_enemy * 0.038).min(0.50);
+        }
+        // 2) Cleanse: credits ONLY removing an active debuff via Cleanse without self-damage spike
+        if prev.has_debuff && !curr.has_debuff && curr.cleanse_cd > prev.cleanse_cd + 0.5 && d_taken <= 0.01 {
+            r += 0.25;
+        }
+        // 3) Warp: credits escaping from over-abyss to safe ground via Warp
+        if prev.over_abyss && !curr.over_abyss && curr.last_warp_time > prev.last_warp_time + 0.01 {
+            r += 0.30;
+        }
     }
 
     // Mild engagement & aiming signal so early updates have non-zero gradients before first kill

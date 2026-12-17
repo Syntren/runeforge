@@ -8,7 +8,7 @@
 use crate::rl::obs::SingleHandAction;
 use crate::runes::Rune;
 use crate::sim::{
-    ArenaMode, Biome, Boulder, MageInput, Material, SimState,
+    ArenaMode, Biome, Boulder, MageInput, Material, SimState, SpellZone,
     BEAM_TELEGRAPH_TIME, CELL_SIZE, FIXED_DT, GRID_H, GRID_W,
     MAGE_MAX_HP, MAGE_RADIUS, WORLD_W,
 };
@@ -99,6 +99,7 @@ pub struct DrillState {
     pub points_reached: u8,
     pub prev_dist: f32,
     pub timer: f32,
+    pub phase_timer: f32,
     pub next_event_time: f32,
     pub enemy_aegis_timer: f32,
     pub target_close_only: bool,
@@ -164,6 +165,33 @@ fn mirror_x(x: f32, mirror_right: bool) -> f32 {
     }
 }
 
+fn spawn_movement_barrier_dome(sim: &mut SimState, x: f32, y: f32) {
+    sim.zones.retain(|z| !(z.is_barrier && z.owner == 1));
+    if let Ok(comp) = crate::runes::compile_spell(&[Rune::Zone, Rune::Shield]) {
+        if let Some(seg) = comp.segments.first() {
+            sim.zones.push(SpellZone {
+                owner: 1,
+                x,
+                y,
+                radius: 110.0,
+                life: 45.0,
+                max_life: 45.0,
+                tick_timer: 0.45,
+                segment: seg.clone(),
+                tail_segments: Vec::new(),
+                color: [0.35, 0.88, 1.0],
+                cast_seq: 0,
+                is_leyline: false,
+                is_barrier: true,
+                barrier_hp: 900.0,
+                barrier_max_hp: 900.0,
+                tier: 4,
+                dispel_resist: true,
+            });
+        }
+    }
+}
+
 fn place_mage_clean(sim: &mut SimState, mage_id: usize, x: f32, y: f32, facing_right: bool) {
     if let Some(m) = sim.mages.get_mut(mage_id) {
         m.x = x;
@@ -213,6 +241,7 @@ pub fn setup_drill_sim(seed: u64, biome: Biome, cfg: DrillConfig) -> SimState {
         points_reached: 0,
         prev_dist: 0.0,
         timer: 0.0,
+        phase_timer: 0.0,
         next_event_time: 0.8,
         enemy_aegis_timer: 0.0,
         target_close_only: false,
@@ -240,6 +269,7 @@ pub fn setup_drill_sim(seed: u64, biome: Biome, cfg: DrillConfig) -> SimState {
                     sim.mages[1].max_hp_mult = 1.0 / MAGE_MAX_HP;
                     sim.mages[1].name = "Target Dummy".to_string();
                     drill.target_close_only = true;
+                    spawn_movement_barrier_dome(&mut sim, tx, ty);
                 }
                 2 => {
                     sim.round_duration = 40.0;
@@ -247,6 +277,7 @@ pub fn setup_drill_sim(seed: u64, biome: Biome, cfg: DrillConfig) -> SimState {
                     sim.mages[1].max_hp_mult = 1.0 / MAGE_MAX_HP;
                     sim.mages[1].name = "Relay Target".to_string();
                     drill.target_close_only = true;
+                    spawn_movement_barrier_dome(&mut sim, tx, ty);
                 }
                 _ => {
                     sim.round_duration = 35.0;
@@ -336,6 +367,7 @@ pub fn tick_drill_state(sim: &mut SimState) {
         return;
     };
     d.timer += FIXED_DT;
+    d.phase_timer += FIXED_DT;
     if d.enemy_aegis_timer > 0.0 {
         d.enemy_aegis_timer = (d.enemy_aegis_timer - FIXED_DT).max(0.0);
     }
@@ -352,6 +384,17 @@ pub fn tick_drill_state(sim: &mut SimState) {
 
     match d.cfg.kind {
         DrillKind::Movement => {
+            if d.target_close_only && sim.mages[1].alive {
+                // Keep visible 110px BarrierDome synced to mannequin so NN perceives the close-range boundary
+                if let Some(z) = sim.zones.iter_mut().find(|z| z.is_barrier && z.owner == 1) {
+                    z.x = sim.mages[1].x;
+                    z.y = sim.mages[1].y;
+                    z.life = 45.0;
+                    z.barrier_hp = z.barrier_hp.max(700.0);
+                } else {
+                    spawn_movement_barrier_dome(sim, sim.mages[1].x, sim.mages[1].y);
+                }
+            }
             if sim.mages[0].alive && sim.mages[1].alive {
                 let dx = sim.mages[1].x - sim.mages[0].x;
                 let dy = sim.mages[1].y - sim.mages[0].y;
@@ -363,18 +406,21 @@ pub fn tick_drill_state(sim: &mut SimState) {
 
                 // Instant contact capture (<= 55 px) for Movement T1 and T2 waypoints
                 if d.target_close_only && cur_dist <= 55.0 {
+                    let speed_bonus = ((12.0 - d.phase_timer).max(0.0) * 0.12).min(1.2);
                     if d.cfg.tier == 1 {
                         sim.mages[1].hp = 0.0;
                         sim.mages[1].alive = false;
                         sim.mages[0].kills += 1;
                         d.points_reached += 1;
-                        d.drill_reward_acc += 4.0;
+                        d.drill_reward_acc += 4.0 + speed_bonus;
+                        sim.zones.retain(|z| !(z.is_barrier && z.owner == 1));
                         sim.round_over = true;
                         sim.winner_team = Some(sim.mages[0].team);
                     } else if d.cfg.tier == 2 {
                         d.points_reached += 1;
                         d.phase += 1;
-                        d.drill_reward_acc += 2.2;
+                        d.drill_reward_acc += 2.2 + speed_bonus;
+                        d.phase_timer = 0.0;
                         if d.phase == 1 {
                             // 2nd distant relay waypoint (opposite side)
                             let (nx, ny) = find_valid_stand_pos(
@@ -384,6 +430,7 @@ pub fn tick_drill_state(sim: &mut SimState) {
                             );
                             place_mage_clean(sim, 1, nx, ny, !d.cfg.mirror_right);
                             sim.mages[1].hp = 1.0;
+                            spawn_movement_barrier_dome(sim, nx, ny);
                         } else {
                             // 3rd waypoint: live 180 HP combat target!
                             let (nx, ny) = find_valid_stand_pos(
@@ -396,6 +443,7 @@ pub fn tick_drill_state(sim: &mut SimState) {
                             sim.mages[1].hp = 180.0;
                             sim.mages[1].name = "Relay Fighter".to_string();
                             d.target_close_only = false;
+                            sim.zones.retain(|z| !(z.is_barrier && z.owner == 1));
                         }
                         let ndx = sim.mages[1].x - sim.mages[0].x;
                         let ndy = sim.mages[1].y - sim.mages[0].y;
@@ -404,15 +452,18 @@ pub fn tick_drill_state(sim: &mut SimState) {
                 }
             } else if d.cfg.tier == 2 && d.target_close_only && sim.mages[0].alive && !sim.mages[1].alive {
                 // Close-range kill (<= 110px) on T2 relay waypoint: advance relay instead of ending early!
+                let speed_bonus = ((12.0 - d.phase_timer).max(0.0) * 0.12).min(1.2);
                 d.points_reached += 1;
                 d.phase += 1;
-                d.drill_reward_acc += 2.2;
+                d.drill_reward_acc += 2.2 + speed_bonus;
+                d.phase_timer = 0.0;
                 sim.round_over = false;
                 sim.winner_team = None;
                 if d.phase == 1 {
                     let (nx, ny) = find_valid_stand_pos(sim, mirror_x(760.0, d.cfg.mirror_right), true);
                     place_mage_clean(sim, 1, nx, ny, !d.cfg.mirror_right);
                     sim.mages[1].hp = 1.0;
+                    spawn_movement_barrier_dome(sim, nx, ny);
                 } else {
                     let (nx, ny) = find_valid_stand_pos(sim, mirror_x(2260.0, d.cfg.mirror_right), false);
                     place_mage_clean(sim, 1, nx, ny, d.cfg.mirror_right);
@@ -420,6 +471,7 @@ pub fn tick_drill_state(sim: &mut SimState) {
                     sim.mages[1].hp = 180.0;
                     sim.mages[1].name = "Relay Fighter".to_string();
                     d.target_close_only = false;
+                    sim.zones.retain(|z| !(z.is_barrier && z.owner == 1));
                 }
                 let ndx = sim.mages[1].x - sim.mages[0].x;
                 let ndy = sim.mages[1].y - sim.mages[0].y;

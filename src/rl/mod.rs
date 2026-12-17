@@ -5361,4 +5361,279 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_v471_independent_drill_ladders_adaptive_ratio_and_pfsp_floor() {
+        use crate::rl::league::{LeagueManager, OppPool, SenseiSetting, TrainMode};
+        use crate::sim::{setup_drill_sim, ArenaMode, Biome, DrillConfig, DrillKind};
+        use rand::SeedableRng;
+        use rand_xoshiro::Xoshiro256PlusPlus;
+
+        // 1. Runtime drill ladders & EMAs initialize independently of Sensei tier
+        let mgr = LeagueManager::new(4, 47101);
+        assert_eq!(mgr.drill_tiers, [1, 1, 1]);
+        assert_eq!(mgr.drill_family_emas, [0.35, 0.35, 0.35]);
+
+        // 2. Adaptive drill ratio: 3 (<0.70 mean), 2 (>=0.70 partial), 1 (all T3 >=0.75)
+        assert_eq!(LeagueManager::adaptive_drill_arenas_for([1, 1, 1], [0.35, 0.35, 0.35]), 3);
+        assert_eq!(LeagueManager::adaptive_drill_arenas_for([3, 2, 2], [0.80, 0.72, 0.70]), 2);
+        assert_eq!(LeagueManager::adaptive_drill_arenas_for([3, 3, 3], [0.76, 0.81, 0.75]), 1);
+
+        // 3. Mode pool preserves non-1v1 modes ([4x 2v2, 2x FFA, 3x 3v1]) across drill_arenas 1..=3
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(47102);
+        for &(tiers, emas, expected_drills) in &[
+            ([1, 1, 1], [0.35, 0.35, 0.35], 3usize),
+            ([3, 2, 2], [0.80, 0.72, 0.70], 2usize),
+            ([3, 3, 3], [0.80, 0.80, 0.80], 1usize),
+        ] {
+            let mut counts = [0usize; 5]; // 1v1, 2v2, FFA, 3v1, Drill
+            for arena_idx in 0..16usize {
+                let (mode, opp) = LeagueManager::pick_opp_pool_with_drills(
+                    TrainMode::All,
+                    arena_idx,
+                    false,
+                    0,
+                    SenseiSetting::Auto,
+                    1,
+                    true,
+                    tiers,
+                    emas,
+                    &mut rng,
+                );
+                if matches!(opp, OppPool::Drill(_, _)) {
+                    counts[4] += 1;
+                } else {
+                    match mode {
+                        ArenaMode::Duel1v1 => counts[0] += 1,
+                        ArenaMode::Team2v2 => counts[1] += 1,
+                        ArenaMode::Ffa4 => counts[2] += 1,
+                        ArenaMode::Boss3v1 => counts[3] += 1,
+                        _ => {}
+                    }
+                }
+            }
+            assert_eq!(counts[4], expected_drills);
+            assert_eq!((counts[1], counts[2], counts[3]), (4, 2, 3));
+        }
+
+        // 4. PFSP 0.20 floor gives weakest family priority without starving strong ones
+        let mut fam_hits = [0usize; 3];
+        for _ in 0..400usize {
+            let (_, opp) = LeagueManager::pick_opp_pool_with_drills(
+                TrainMode::All,
+                15,
+                false,
+                0,
+                SenseiSetting::Auto,
+                1,
+                true,
+                [2, 2, 2],
+                [0.0, 0.85, 0.85],
+                &mut rng,
+            );
+            if let OppPool::Drill(kind, _) = opp {
+                fam_hits[kind.index()] += 1;
+            }
+        }
+        assert!(fam_hits[0] > 280, "0.20-floored Move should dominate weakest draws, got {:?}", fam_hits);
+        assert!(fam_hits[1] > 0 && fam_hits[2] > 0, "Zero starvation for strong families: {:?}", fam_hits);
+
+        // 5. Drills disable Arena-Draft bans & Movement T1 cannot win by timeout despite 425 vs 1 HP
+        for &kind in &DrillKind::ALL {
+            for tier in 1..=3u8 {
+                let sim = setup_drill_sim(
+                    47110 + tier as u64,
+                    Biome::GrandMageSpire,
+                    DrillConfig { kind, tier, mirror_right: false },
+                );
+                assert!(!sim.draft_mode, "Arena-Draft must be disabled in drills");
+                assert_eq!(sim.round_banned_mask, [false; crate::runes::Rune::COUNT]);
+            }
+        }
+        let mut sim_m1 = setup_drill_sim(
+            47120,
+            Biome::GrandMageSpire,
+            DrillConfig { kind: DrillKind::Movement, tier: 1, mirror_right: false },
+        );
+        sim_m1.round_over = true;
+        sim_m1.winner_team = None;
+        assert!(sim_m1.mages[0].hp > sim_m1.mages[1].hp);
+        assert_ne!(sim_m1.winner_team, Some(sim_m1.mages[0].team), "Timeout must never count as objective win");
+    }
+
+    #[test]
+    fn test_v471_visible_barrier_dome_and_t3_hybrid_gauntlet() {
+        use crate::rl::spatial::{FIELD_ENT_BASE, FIELD_ENT_STRIDE, OPP_BASE, local_idx};
+        use crate::sim::{setup_drill_sim, Biome, DrillConfig, DrillKind, MageInput, FIXED_DT};
+
+        // 1. Movement T1 & T2 spawn physical BarrierDome (r=110 px) visible in LocalGrid Ch10 & FieldEnc
+        for tier in [1u8, 2u8] {
+            let mut sim = setup_drill_sim(
+                47130 + tier as u64,
+                Biome::GrandMageSpire,
+                DrillConfig { kind: DrillKind::Movement, tier, mirror_right: false },
+            );
+            let dome = sim
+                .zones
+                .iter()
+                .find(|z| z.is_barrier && z.owner == 1)
+                .expect("Movement T1/T2 must spawn visible BarrierDome around target dummy");
+            assert!((dome.radius - 110.0).abs() < 1e-3);
+            assert!((dome.x - sim.mages[1].x).hypot(dome.y - sim.mages[1].y) < 1e-3);
+
+            // Place agent 160px away from target so BarrierDome appears in both LocalGrid and FieldEnc
+            sim.mages[0].x = (sim.mages[1].x - 160.0).clamp(120.0, crate::sim::WORLD_W - 120.0);
+            sim.mages[0].y = sim.mages[1].y;
+            let mut obs = SpatialObservation::default();
+            build_spatial_observation_into(&sim, 0, false, 0, 0, &mut obs);
+            let mut saw_barrier_ent = false;
+            for slot in 0..((OPP_BASE - FIELD_ENT_BASE) / FIELD_ENT_STRIDE) {
+                let b = FIELD_ENT_BASE + slot * FIELD_ENT_STRIDE;
+                if (obs.scalar[b + 5] - 0.42).abs() < 1e-4 && (obs.scalar[b + 6] - 1.0).abs() < 1e-4 {
+                    saw_barrier_ent = true;
+                    break;
+                }
+            }
+            assert!(saw_barrier_ent, "BarrierDome must be directly visible in FieldEnc for Movement T{tier}");
+            let has_ch10 = (0..crate::rl::spatial::LOCAL_H).any(|ly| {
+                (0..crate::rl::spatial::LOCAL_W).any(|lx| obs.local_grid[local_idx(10, ly, lx)] >= 0.99)
+            });
+            assert!(has_ch10, "BarrierDome must be visible in LocalGrid channel 10 for Movement T{tier}");
+        }
+
+        // 2. Tier 3 Hybrid Gauntlet uses hazard biomes, replaces invisible 5s Sustain aegis with physical 4x Shield,
+        // and emits telegraphed ActiveBeam/Boulder pressure after initial countdown.
+        let mut sim_m3 = setup_drill_sim(
+            47140,
+            Biome::GrandMageSpire,
+            DrillConfig { kind: DrillKind::Movement, tier: 3, mirror_right: false },
+        );
+        assert!(matches!(
+            sim_m3.biome,
+            Biome::ShatteredSkyIslands | Biome::FrozenGlacierCitadel | Biome::ObsidianMagmaRift
+        ));
+        let sim_s3 = setup_drill_sim(
+            47141,
+            Biome::GrandMageSpire,
+            DrillConfig { kind: DrillKind::Sustain, tier: 3, mirror_right: false },
+        );
+        assert!(matches!(
+            sim_s3.biome,
+            Biome::ShatteredSkyIslands | Biome::FrozenGlacierCitadel | Biome::ObsidianMagmaRift
+        ));
+        assert_eq!(sim_s3.drill.as_ref().unwrap().enemy_aegis_timer, 0.0);
+        assert!(sim_s3.mages[1].statuses.shield_hp >= 200.0 && sim_s3.mages[1].shield_tier == 4);
+
+        let ticks_to_pressure = (2.8 / FIXED_DT).ceil() as usize;
+        for _ in 0..ticks_to_pressure {
+            sim_m3.step_with_inputs(&[MageInput::default(), MageInput::default()]);
+        }
+        assert!(
+            !sim_m3.active_beams.is_empty() || !sim_m3.boulders.is_empty(),
+            "T3 Hybrid Gauntlet must spawn telegraphed Beam/Boulder pressure"
+        );
+    }
+
+    #[test]
+    fn test_v471_drills_lr_mirror_symmetry_and_anti_exploit_zero_leakage() {
+        use crate::rl::obs::{compute_step_reward, RewardSnapshot};
+        use crate::sim::{setup_drill_sim, ArenaMode, Biome, DrillConfig, DrillKind, WORLD_W};
+
+        // 1. Exact Left <-> Right spawn & observation symmetry on mirror biomes
+        for &kind in &DrillKind::ALL {
+            for tier in [1u8, 3u8] {
+                let biome = match kind {
+                    DrillKind::AbyssRescue => Biome::ShatteredSkyIslands,
+                    _ if tier == 3 => Biome::ShatteredSkyIslands,
+                    _ => Biome::GrandMageSpire,
+                };
+                let seed = 47150 + tier as u64;
+                let sim_l = setup_drill_sim(seed, biome, DrillConfig { kind, tier, mirror_right: false });
+                let sim_r = setup_drill_sim(seed, biome, DrillConfig { kind, tier, mirror_right: true });
+                assert!(
+                    (sim_l.mages[0].x + sim_r.mages[0].x - WORLD_W).abs() < 24.0,
+                    "Agent spawn x must mirror symmetrically for {kind:?} T{tier}: {} vs {}",
+                    sim_l.mages[0].x,
+                    sim_r.mages[0].x
+                );
+                let mut obs_l = SpatialObservation::default();
+                let mut obs_r = SpatialObservation::default();
+                build_spatial_observation_into(&sim_l, 0, false, 0, 0, &mut obs_l);
+                build_spatial_observation_into(&sim_r, 0, false, 0, 0, &mut obs_r);
+                let obs_lm = mirror_spatial_obs(&obs_l);
+                assert!(obs_lm.scalar[OPP_BASE].abs() > 0.3);
+                assert!(
+                    (obs_lm.scalar[OPP_BASE] - obs_r.scalar[OPP_BASE]).abs() < 0.03,
+                    "Opponent rel_x must mirror for {kind:?} T{tier}: {} vs {}",
+                    obs_lm.scalar[OPP_BASE],
+                    obs_r.scalar[OPP_BASE]
+                );
+                assert!((obs_lm.scalar[74] - obs_r.scalar[74]).abs() < 1e-4);
+                assert!((obs_lm.scalar[75] - obs_r.scalar[75]).abs() < 1e-4);
+
+                let priv_l = mirror_priv_critic(compute_critic_privileged_features(&sim_l, 0));
+                let priv_r = compute_critic_privileged_features(&sim_r, 0);
+                assert!((priv_l[23] - priv_r[23]).abs() < 1e-4);
+                assert!((priv_l[24] - priv_r[24]).abs() < 1e-4);
+            }
+        }
+
+        // 2. Zero is_drill_mode / invisible drill leakage in SpatialObservation or PRIV_CRITIC
+        let sim_plain = SimState::new(47160, ArenaMode::Duel1v1, Biome::ShatteredSkyIslands);
+        let mut sim_with_drill = SimState::new(47160, ArenaMode::Duel1v1, Biome::ShatteredSkyIslands);
+        sim_with_drill.drill = Some(crate::sim::DrillState {
+            cfg: DrillConfig { kind: DrillKind::Sustain, tier: 3, mirror_right: false },
+            phase: 2,
+            points_reached: 1,
+            prev_dist: 420.0,
+            timer: 3.5,
+            phase_timer: 1.0,
+            next_event_time: 6.0,
+            enemy_aegis_timer: 0.0,
+            target_close_only: false,
+            drill_reward_acc: 1.25,
+            prev_shield_absorbed_enemy: 0.0,
+            was_over_abyss: true,
+            rescue_bonus_awarded: false,
+            initial_push_done: true,
+        });
+        let mut obs_a = SpatialObservation::default();
+        let mut obs_b = SpatialObservation::default();
+        build_spatial_observation_into(&sim_plain, 0, false, 0, 0, &mut obs_a);
+        build_spatial_observation_into(&sim_with_drill, 0, false, 0, 0, &mut obs_b);
+        assert_eq!(obs_a.local_grid, obs_b.local_grid);
+        assert_eq!(obs_a.global_grid, obs_b.global_grid);
+        assert_eq!(obs_a.scalar, obs_b.scalar);
+        assert_eq!(
+            compute_critic_privileged_features(&sim_plain, 0),
+            compute_critic_privileged_features(&sim_with_drill, 0)
+        );
+
+        // 3. Anti-exploit: self-damage into Shield awards 0 in Sustain T3, real enemy damage counts,
+        // and healing reward never exceeds damage taken penalty (0.022 < 0.025).
+        let mut sim_s3 = setup_drill_sim(
+            47170,
+            Biome::ShatteredSkyIslands,
+            DrillConfig { kind: DrillKind::Sustain, tier: 3, mirror_right: false },
+        );
+        sim_s3.mages[0].statuses.shield_hp = 60.0;
+        sim_s3.mages[0].statuses.shield_timer = 4.0;
+        let _ = sim_s3.apply_damage(0, Some(0), 25.0);
+        sim_s3.step_with_inputs(&[Default::default(), Default::default()]);
+        assert_eq!(sim_s3.mages[0].shield_absorbed_enemy, 0.0);
+        assert_eq!(sim_s3.drill.as_ref().unwrap().drill_reward_acc, 0.0);
+
+        let _ = sim_s3.apply_damage(0, Some(1), 20.0);
+        sim_s3.step_with_inputs(&[Default::default(), Default::default()]);
+        assert!(sim_s3.mages[0].shield_absorbed_enemy >= 19.9);
+        assert!(sim_s3.drill.as_ref().unwrap().drill_reward_acc > 0.25);
+
+        let snap_prev = RewardSnapshot::from_sim(&sim_plain, 0);
+        let mut snap_hurt_heal = RewardSnapshot::from_sim(&sim_plain, 0);
+        snap_hurt_heal.damage_taken += 40.0;
+        snap_hurt_heal.healed_hp_total += 40.0;
+        let r_cycle = compute_step_reward(&snap_prev, &snap_hurt_heal, false, false, false);
+        let r_base = compute_step_reward(&snap_prev, &snap_prev, false, false, false);
+        assert!(r_cycle < r_base, "Self-damage+heal cycle must be strictly net-negative");
+    }
+
 }

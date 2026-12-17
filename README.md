@@ -1,10 +1,14 @@
-# RuneForge (v4.7.0)
+# RuneForge (v4.7.1)
 
 **RuneForge** is a high-performance 2D Deep RL elemental mage combat arena built from scratch in **100% stable Rust**. Mages weave custom **2–16 rune** spells **live during combat from all 88 physical runes** in a single focused weaving buffer, aim with **direct bounded 2D cursor control**, cancel spells instantaneously with tactical `CLEAR`, pour continuous PIC/FLIP-lite fluids rendered via **Screen-Space Metaball Iso-Surfaces**, hide behind stealth `Smoke` screens, shatter platforms into **real material `TerrainChunk`s**, fight across a **10-Tier Sensei Ladder (`T1 Novice` → `T10 Sovereign`)**, and render inside a **Dark Arcane** custom `wgpu` WGSL pipeline with ornate SDF crystal staves and 58 procedural rune glyphs.
 
 ---
 
-## Highlights (v2.0.0 – v4.7.0)
+## Highlights (v2.0.0 – v4.7.1)
+
+- **v4.7.1 Combat Drills R&D Sprint (`Drill-Exp 0..14`, `100% v51` Compatible, `127/127` Tests, `0` Warnings, `0` `unsafe`)**:
+  - **15 Isolated A/B Experiments (`Exp 1, 3, 5, 11, 12` Accepted; see [RL_V471_DRILLS_RESEARCH_REPORT.md](file:///mnt/storage/My/Projects/Researches/runeforge/RL_V471_DRILLS_RESEARCH_REPORT.md))**: Decoupled 3-family drill auto-ladders (`drill_tiers: [u8; 3]`, zero Arena-Draft bans during drills), visible `110 px` `BarrierDome` on `Movement T1/T2` + speed bonus, adaptive `1..3/16` drill ratio + `0.20`-floored PFSP, `Tier 3 Hybrid Gauntlet` (`Sky/Glacier/Magma` + physical `4× Shield` on `Sustain T3`), and objective drill timeout truthfulness (`winner_team == None` never faked by dummy HP diff).
+  - **Verified `10m vs 10m` Head-to-Head Duel (`v4.7.1` vs `v4.7.0` `bbbc880`)**: `1,283 vs 1,015` updates (`38,440 vs 30,415 agent_st/s` e2e), **`SenseiWR_50 = 46.0% vs 26.0%`** (`+20.0 pp`, `T9 80% / T10 60%`), **`DraftWR_14 = 42.9% vs 14.3%`**, **`DrillBench_18 = 33.3% vs 27.8%`** (`Move 33.3% vs 16.7%`), **`Mean Dmg = 218.3 vs 143.9`** (`+51.7%`), `aim_err = 1.0° vs 4.5°/7.3°`, `Warp_Casts = 11 vs 0`, `42-match --arena = 50.0%` (`164.7 vs 121.2 Dmg`); `models/autosave_latest.rfv2` & `v441_legend` `--arena` 100% compatible, `GUI_EXIT = 124`.
 
 - **v4.7.0 `v51` Engine & Observation R&D Optimization Sprint (`12/12` Isolated Experiments, `100% v51` Compatible, `124/124` Tests, `0` Warnings, `0` `unsafe`)**:
   - **Zero-Alloc Rollout, `O(1)` Terrain Queries & Branchless SIMD Pooling (see [OPTIMIZATION_V47_REPORT.md](file:///mnt/storage/My/Projects/Researches/runeforge/OPTIMIZATION_V47_REPORT.md))**: Accepted 5 isolated optimizations (`Opt-Exp 1, 4, 5, 9, 12`) preserving bit-exact `src/bench/golden_trace.rs` (`0` bytes diff) and frozen `models/*.rfv2` checkpoints: `RolloutScratch` + zero-clone policy indexing + in-place GAE (`src/rl/league.rs`); `ElementalFields::has_dense_smoke` gate + 12B `FieldCand` partial Top-17 `select_nth_unstable_by` (`src/sim/fields.rs`, `src/rl/spatial.rs`); `O(1)` self-verifying `col_max_solid_gy` cache for `has_abyss_below` & axis-aligned SIMD/integer fast-paths in `raycast_dda` (`src/sim/terrain.rs`); and branchless `wide::f32x8` `pool_spatial_features` (**`4.4×` faster**, `0.0150 → 0.0034 ms/step`) + `u128` `buf_mask` in `compute_live_action_mask` (`src/rl/spatial.rs`).
@@ -210,14 +214,14 @@ cargo run --release -- --eval pro_v3
 ./target/release/runeforge --migrate-v45 models/autosave_latest.rfv2 models/legend_v370_migrated.rfv2
 ./target/release/runeforge --migrate-v44 models/legend_v341_82d.rfv2 models/legend_v350_migrated.rfv2
 
-# Run all 104 unit, Golden-Trace & GPU WGSL validation tests
+# Run all 127 unit, Golden-Trace & GPU WGSL validation tests
 RUSTFLAGS="-C target-cpu=native" cargo test --release
 
 # Build with native AVX2/FMA/AVX-512 optimizations & run benchmarks
 ./scripts/build_native.sh
 ```
 
-See **[/mnt/storage/My/Projects/Researches/INDEX.md](file:///mnt/storage/My/Projects/Researches/INDEX.md)** for the shared R&D knowledge base across `RuneForge` and `elementa-rl`, **[OPTIMIZATION_V47_REPORT.md](file:///mnt/storage/My/Projects/Researches/runeforge/OPTIMIZATION_V47_REPORT.md)** for the `v4.7.0` `v51` optimization sprint (`Opt-Exp 0..12`), **[OPTIMIZATION_v34_REPORT.md](file:///mnt/storage/My/Projects/Researches/runeforge/OPTIMIZATION_v34_REPORT.md)** for the `v3.4.0` optimization sprint (`Opt-Exp 0..10`), **[RL_ARCHITECTURE_RESEARCH.md](file:///mnt/storage/My/Projects/Researches/runeforge/RL_ARCHITECTURE_RESEARCH.md)** for the `v3.3.0` (`Exp 0–9y`) Deep RL architecture R&D report, **[AGENTS.md](AGENTS.md)** for contributor & agent invariants / optimization schemas, **[RESEARCH_EXPERIMENTS.md](file:///mnt/storage/My/Projects/Researches/runeforge/RESEARCH_EXPERIMENTS.md)** for the `v2.2.0` throughput R&D report, and **[BENCHMARKS.md](BENCHMARKS.md)** for hardware & compiler benchmark tables.
+See **[/mnt/storage/My/Projects/Researches/INDEX.md](file:///mnt/storage/My/Projects/Researches/INDEX.md)** for the shared R&D knowledge base across `RuneForge` and `elementa-rl`, **[RL_V471_DRILLS_RESEARCH_REPORT.md](file:///mnt/storage/My/Projects/Researches/runeforge/RL_V471_DRILLS_RESEARCH_REPORT.md)** for the `v4.7.1` Combat Drills R&D sprint (`Drill-Exp 0..14`), **[OPTIMIZATION_V47_REPORT.md](file:///mnt/storage/My/Projects/Researches/runeforge/OPTIMIZATION_V47_REPORT.md)** for the `v4.7.0` `v51` optimization sprint (`Opt-Exp 0..12`), **[OPTIMIZATION_v34_REPORT.md](file:///mnt/storage/My/Projects/Researches/runeforge/OPTIMIZATION_v34_REPORT.md)** for the `v3.4.0` optimization sprint (`Opt-Exp 0..10`), **[RL_ARCHITECTURE_RESEARCH.md](file:///mnt/storage/My/Projects/Researches/runeforge/RL_ARCHITECTURE_RESEARCH.md)** for the `v3.3.0` (`Exp 0–9y`) Deep RL architecture R&D report, **[AGENTS.md](AGENTS.md)** for contributor & agent invariants / optimization schemas, **[RESEARCH_EXPERIMENTS.md](file:///mnt/storage/My/Projects/Researches/runeforge/RESEARCH_EXPERIMENTS.md)** for the `v2.2.0` throughput R&D report, and **[BENCHMARKS.md](BENCHMARKS.md)** for hardware & compiler benchmark tables.
 
 ## License
 MIT License — see [LICENSE](LICENSE).

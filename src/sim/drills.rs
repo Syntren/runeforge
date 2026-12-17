@@ -203,7 +203,9 @@ pub fn setup_drill_sim(seed: u64, biome: Biome, cfg: DrillConfig) -> SimState {
         _ => biome,
     };
     let mut sim = SimState::new(seed, ArenaMode::Duel1v1, actual_biome);
+    sim.draft_mode = false;
     sim.round_banned_mask = [false; Rune::COUNT];
+    sim.draft_active_count = Rune::COUNT as u8;
 
     let mut drill = DrillState {
         cfg,

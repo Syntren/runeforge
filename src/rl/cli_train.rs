@@ -425,11 +425,17 @@ pub fn run_cli_training(cfg: CliTrainConfig) -> Result<(), String> {
         league.total_rounds_played
     );
     println!(
-        "  Drill Rounds     : {:.1}% (Move {} | Sustain {} | Abyss {})",
+        "  Drill Rounds     : {:.1}% (Move {} T{}/{:.0}% | Sustain {} T{}/{:.0}% | Abyss {} T{}/{:.0}%)",
         pct(drill_total, league.total_rounds_played),
         league.drill_rounds_by_kind[0],
+        league.drill_tiers[0],
+        league.drill_family_emas[0] * 100.0,
         league.drill_rounds_by_kind[1],
+        league.drill_tiers[1],
+        league.drill_family_emas[1] * 100.0,
         league.drill_rounds_by_kind[2],
+        league.drill_tiers[2],
+        league.drill_family_emas[2] * 100.0,
     );
     println!(
         "  Tactical / POP   : Heal {} | Shield {} | Warp {} | POP {} (total live casts: {})",

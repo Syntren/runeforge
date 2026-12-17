@@ -661,7 +661,11 @@ impl SimState {
     }
 
     /// Enables symmetric Arena-Draft for the current round (identical banned mask for all mages).
+    /// Disabled automatically in drill rounds so tactical runes (Shield/Heal/Warp/Cleanse) are never banned.
     pub fn enable_arena_draft(&mut self, rng: &mut impl Rng) {
+        if self.drill.is_some() {
+            return;
+        }
         let (banned, active) = Self::generate_draft_pool(rng);
         self.draft_mode = true;
         self.round_banned_mask = banned;

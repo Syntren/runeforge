@@ -3015,6 +3015,9 @@ pub struct LeagueManager {
     pub draft_rounds_played: u64,
     pub drills_enabled: bool,
     pub drill_rounds_by_kind: [u64; 3],
+    pub drill_tiers: [u8; 3],
+    pub drill_family_emas: [f32; 3],
+    pub drill_family_games: [u32; 3],
     pub total_rounds_played: u64,
     pub total_pops: u64,
     pub total_live_spell_len: u64,
@@ -3077,6 +3080,7 @@ struct ArenaRolloutScratch {
     rounds_by_biome: [u64; 7],
     draft_rounds: u64,
     drill_rounds_by_kind: [u64; 3],
+    drill_events: Vec<(usize, u8, bool)>,
     total_rounds: u64,
     pops: u64,
     env_steps: u64,
@@ -3123,6 +3127,7 @@ impl ArenaRolloutScratch {
             rounds_by_biome: [0; 7],
             draft_rounds: 0,
             drill_rounds_by_kind: [0; 3],
+            drill_events: Vec::with_capacity(8),
             total_rounds: 0,
             pops: 0,
             env_steps: 0,
@@ -3153,6 +3158,7 @@ impl ArenaRolloutScratch {
         self.rounds_by_biome = [0; 7];
         self.draft_rounds = 0;
         self.drill_rounds_by_kind = [0; 3];
+        self.drill_events.clear();
         self.total_rounds = 0;
         self.pops = 0;
         self.env_steps = 0;
@@ -3243,6 +3249,9 @@ impl LeagueManager {
             draft_rounds_played: 0,
             drills_enabled: true,
             drill_rounds_by_kind: [0; 3],
+            drill_tiers: [1; 3],
+            drill_family_emas: [0.35; 3],
+            drill_family_games: [0; 3],
             total_rounds_played: 0,
             total_pops: 0,
             total_live_spell_len: 0,
@@ -4245,6 +4254,9 @@ impl LeagueManager {
                 self.active_checkpoint_name = fname;
                 self.global_lr = sp.agent.rl_cfg.lr;
                 self.global_entropy_coef = sp.agent.rl_cfg.entropy_coef;
+                self.drill_tiers = [1; 3];
+                self.drill_family_emas = [0.35; 3];
+                self.drill_family_games = [0; 3];
                 self.persistent_envs.clear();
                 Ok(sp.meta)
             }
@@ -4282,6 +4294,9 @@ impl LeagueManager {
                 self.global_entropy_coef = lp.global_entropy_coef;
                 self.last_sensei_winrate = lp.last_sensei_winrate;
                 self.active_checkpoint_name = fname;
+                self.drill_tiers = [1; 3];
+                self.drill_family_emas = [0.35; 3];
+                self.drill_family_games = [0; 3];
                 self.persistent_envs.clear();
                 Ok(lp.meta)
             }
@@ -4572,6 +4587,7 @@ impl LeagueManager {
         (ser_a.my_wins >= ser_b.my_wins, tot_da, tot_db, tot_wa, tot_wb)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn pick_opp_pool(
         tmode: TrainMode,
         arena_idx: usize,
@@ -4582,15 +4598,33 @@ impl LeagueManager {
         drills_enabled: bool,
         rng: &mut Xoshiro256PlusPlus,
     ) -> (ArenaMode, OppPool) {
+        Self::pick_opp_pool_with_drills(
+            tmode,
+            arena_idx,
+            has_hof,
+            hof_len,
+            sensei_setting,
+            sensei_tier,
+            drills_enabled,
+            [1; 3],
+            rng,
+        )
+    }
+
+    pub(crate) fn pick_opp_pool_with_drills(
+        tmode: TrainMode,
+        arena_idx: usize,
+        has_hof: bool,
+        hof_len: usize,
+        sensei_setting: SenseiSetting,
+        sensei_tier: u8,
+        drills_enabled: bool,
+        drill_tiers: [u8; 3],
+        rng: &mut Xoshiro256PlusPlus,
+    ) -> (ArenaMode, OppPool) {
         let pick_drill = |r: &mut Xoshiro256PlusPlus| -> OppPool {
             let kind = crate::sim::DrillKind::ALL[r.gen_range(0..3)];
-            let max_tier: u8 = if sensei_tier <= 2 {
-                1
-            } else if sensei_tier <= 5 {
-                2
-            } else {
-                3
-            };
+            let max_tier = drill_tiers[kind.index()].clamp(1, 3);
             let tier = if max_tier > 1 && r.gen_bool(0.20) {
                 r.gen_range(1..max_tier)
             } else {
@@ -4817,6 +4851,7 @@ impl LeagueManager {
         let max_len = self.curriculum_max_runes();
         let tmode = self.train_mode;
         let drills_enabled = self.drills_enabled;
+        let drill_tiers = self.drill_tiers;
         let sensei_setting = self.sensei_setting;
         let sensei_tier = self.sensei_tier;
 
@@ -4851,7 +4886,7 @@ impl LeagueManager {
                 let ids = Self::pfsp_pick_fighter_ids(pop, &pfsp_agents_snap, &mut local_rng);
                 let biome = Biome::ALL[a % Biome::ALL.len()];
                 let drills_enabled = self.drills_enabled;
-                let (mode, mut opp) = Self::pick_opp_pool(
+                let (mode, mut opp) = Self::pick_opp_pool_with_drills(
                     tmode,
                     a,
                     has_hof,
@@ -4859,6 +4894,7 @@ impl LeagueManager {
                     sensei_setting,
                     sensei_tier,
                     drills_enabled,
+                    drill_tiers,
                     &mut local_rng,
                 );
                 if matches!(opp, OppPool::HallOfFame(_)) && has_hof {
@@ -5310,8 +5346,9 @@ impl LeagueManager {
                                 OppPool::LiveSelfPlay => {
                                     st.elo_events.push((env.ids[0], Some(env.ids[1]), None, 0.0, team0_won, handicap, k_fac));
                                 }
-                                OppPool::Drill(kind, _) => {
+                                OppPool::Drill(kind, tier) => {
                                     st.drill_rounds_by_kind[kind.index()] += 1;
+                                    st.drill_events.push((kind.index(), tier, team0_won));
                                 }
                             }
                         }
@@ -5335,7 +5372,7 @@ impl LeagueManager {
                         let next_b = (cur_b + 1 + env.rng.gen_range(0..(Biome::ALL.len() - 1))) % Biome::ALL.len();
                         let next_biome = Biome::ALL[next_b];
                         let next_ids = Self::pfsp_pick_fighter_ids(pop, &pfsp_agents_snap, &mut env.rng);
-                        let (next_mode, mut next_opp) = Self::pick_opp_pool(
+                        let (next_mode, mut next_opp) = Self::pick_opp_pool_with_drills(
                             tmode,
                             arena_idx,
                             has_hof,
@@ -5343,6 +5380,7 @@ impl LeagueManager {
                             sensei_setting,
                             sensei_tier,
                             drills_enabled,
+                            drill_tiers,
                             &mut env.rng,
                         );
                         if matches!(next_opp, OppPool::HallOfFame(_)) && has_hof {
@@ -5442,6 +5480,26 @@ impl LeagueManager {
             self.draft_rounds_played += st.draft_rounds;
             for dk in 0..3 {
                 self.drill_rounds_by_kind[dk] += st.drill_rounds_by_kind[dk];
+            }
+            for (fam, tier, won) in st.drill_events.drain(..) {
+                let cur_t = self.drill_tiers[fam].clamp(1, 3);
+                if tier == cur_t {
+                    self.drill_family_games[fam] = self.drill_family_games[fam].saturating_add(1);
+                    let s = if won { 1.0_f32 } else { 0.0_f32 };
+                    self.drill_family_emas[fam] = 0.88 * self.drill_family_emas[fam] + 0.12 * s;
+                    if cur_t < 3 && self.drill_family_games[fam] >= 10 && self.drill_family_emas[fam] >= 0.75 {
+                        let prom_wr = self.drill_family_emas[fam] * 100.0;
+                        self.drill_tiers[fam] = cur_t + 1;
+                        self.drill_family_emas[fam] = 0.35;
+                        self.drill_family_games[fam] = 0;
+                        println!(
+                            "[DrillLadder] Promoted {} drill to T{} (EMA WR {:.1}%)",
+                            crate::sim::DrillKind::ALL[fam].short_name(),
+                            self.drill_tiers[fam],
+                            prom_wr
+                        );
+                    }
+                }
             }
             self.total_rounds_played += st.total_rounds;
             self.total_pops += st.pops;

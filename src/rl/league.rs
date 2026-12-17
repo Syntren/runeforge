@@ -4634,7 +4634,13 @@ impl LeagueManager {
         rng: &mut Xoshiro256PlusPlus,
     ) -> (ArenaMode, OppPool) {
         let pick_drill = |r: &mut Xoshiro256PlusPlus| -> OppPool {
-            let fam_idx = Self::pfsp_sample_idx(&drill_family_emas, None, r).min(2);
+            // Exp 12: Floor effective EMA at 0.20 in PFSP so near-0% failure spikes cannot monopolize all drills
+            let capped_emas = [
+                drill_family_emas[0].max(0.20),
+                drill_family_emas[1].max(0.20),
+                drill_family_emas[2].max(0.20),
+            ];
+            let fam_idx = Self::pfsp_sample_idx(&capped_emas, None, r).min(2);
             let kind = crate::sim::DrillKind::ALL[fam_idx];
             let max_tier = drill_tiers[kind.index()].clamp(1, 3);
             let tier = if max_tier > 1 && r.gen_bool(0.20) {
@@ -5353,6 +5359,9 @@ impl LeagueManager {
                             let dmg1 = env.sim.mages[1].damage_dealt;
                             let team0_won = if let Some(wt) = env.sim.winner_team {
                                 wt == env.sim.mages[0].team
+                            } else if matches!(env.opp, OppPool::Drill(_, _)) {
+                                // Exp 12: Drill timeout is an objective failure (prevents 425-vs-1 HP dummy fake promotions)
+                                false
                             } else {
                                 (hp0 - hp1) + (dmg0 - dmg1) * 0.5 > 0.0
                             };

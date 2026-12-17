@@ -137,7 +137,7 @@ RuneForge **v2.0.0** introduced a significantly richer neural and perceptual pip
 
 ## 7. RuneForge v2.2.0 Real `--train` End-to-End Throughput (4-Agent League + `faer` + `minGRU(128)` + `ACTION_REPEAT=4`)
 
-See **[RESEARCH_EXPERIMENTS.md](RESEARCH_EXPERIMENTS.md)** for the full 16-experiment R&D log (8 Speed + 8 Architecture/RL experiments).
+See **[RESEARCH_EXPERIMENTS.md](file:///mnt/storage/My/Projects/Researches/runeforge/RESEARCH_EXPERIMENTS.md)** for the full 16-experiment R&D log (8 Speed + 8 Architecture/RL experiments).
 
 | Metric (`--train --mode all --envs 16`, 4 active agents) | v2.1.0 Baseline | v2.2.0 Final | Speedup |
 | :--- | ---: | ---: | ---: |
@@ -237,7 +237,7 @@ Measured on the same Intel Core i7-1165G7 (`RUSTFLAGS='-C target-cpu=native' car
 
 ## 13. RuneForge v3.3.0 Benchmarks (`Exp 9y`: Structured `2×2` Conv + DeepSets + Polar Aim + Asymmetric HL-Gauss + Auto-Ladder)
 
-See **[RL_ARCHITECTURE_RESEARCH.md](RL_ARCHITECTURE_RESEARCH.md)** for the complete `Exp 0 – Exp 9y` R&D report and **[AGENTS.md](AGENTS.md)** for architecture schemas and `v3.4.0` optimization targets.
+See **[RL_ARCHITECTURE_RESEARCH.md](file:///mnt/storage/My/Projects/Researches/runeforge/RL_ARCHITECTURE_RESEARCH.md)** for the complete `Exp 0 – Exp 9y` R&D report and **[AGENTS.md](AGENTS.md)** for architecture schemas and `v3.4.0` optimization targets.
 
 Measured on the same Intel Core i7-1165G7 (`RUSTFLAGS="-C target-cpu=native"` AVX2/FMA/AVX-512, commit `6a999b8`, `61/61` unit & GPU WGSL tests passing, `0` warnings):
 
@@ -277,7 +277,7 @@ Measured on the same Intel Core i7-1165G7 (`RUSTFLAGS="-C target-cpu=native"` AV
 
 ## 14. RuneForge v3.4.0 Benchmarks & Optimization Sprint (`MaxRunes = 16`, 45 Runes / `ManaFont`, `Opt-Exp 0..10`)
 
-See **[OPTIMIZATION_v34_REPORT.md](OPTIMIZATION_v34_REPORT.md)** for the full `Opt-Exp 0..10` A/B sprint table and Golden-Trace verification. Measured on the same Intel Core i7-1165G7 (`RUSTFLAGS="-C target-cpu=native"`, `65/65` unit + GPU WGSL + Golden-Trace tests passing, `0` warnings):
+See **[OPTIMIZATION_v34_REPORT.md](file:///mnt/storage/My/Projects/Researches/runeforge/OPTIMIZATION_v34_REPORT.md)** for the full `Opt-Exp 0..10` A/B sprint table and Golden-Trace verification. Measured on the same Intel Core i7-1165G7 (`RUSTFLAGS="-C target-cpu=native"`, `65/65` unit + GPU WGSL + Golden-Trace tests passing, `0` warnings):
 
 ### 14.1 Phase 1 Baseline (`Opt-Exp 0`, `8b66148`) vs Optimized Final (`Opt-Exp 10`, `3c23a04`) — `--bench --runs 5` (`seed = 42`)
 
@@ -492,7 +492,7 @@ Measured via `./target/release/runeforge --bench --runs 5` after accepting `Rune
 | **Parallel_Rollout_Bo3** (2,000 steps) | 75.24 ms / 213.67 ms | 149.97 ms / 153.76 ms | 13,336 steps/s (`0.0750 ms/step`) |
 | **PPO_Update_v2** (8,192 trans) | 278.57 ms / 285.37 ms | 369.93 ms / 385.72 ms | 369.93 ms/update |
 
-Real 10-minute `--train --fresh --mode all --profile-train` throughput on `v4.4.0`: **33,842 agent_steps/s e2e** (**36,815 active**), **1,086 updates / 6.26M env steps** (`1d 5h` simulated combat), **0 NaN**, lifting 10-minute `SenseiWR_50` from **34.0% → 56.0%** (`+22.0 pp`), `DraftWR_14` from **21.4% → 35.7%** (`+14.3 pp`), and winning direct 42-match `--arena` **52.4% (22/42)** with **+47.1%** damage advantage (`217.4` vs `147.8`). See `RL_V44_RESEARCH_REPORT.md` for all 9 isolated A/B experiments.
+Real 10-minute `--train --fresh --mode all --profile-train` throughput on `v4.4.0`: **33,842 agent_steps/s e2e** (**36,815 active**), **1,086 updates / 6.26M env steps** (`1d 5h` simulated combat), **0 NaN**, lifting 10-minute `SenseiWR_50` from **34.0% → 56.0%** (`+22.0 pp`), `DraftWR_14` from **21.4% → 35.7%** (`+14.3 pp`), and winning direct 42-match `--arena` **52.4% (22/42)** with **+47.1%** damage advantage (`217.4` vs `147.8`). See [RL_V44_RESEARCH_REPORT.md](file:///mnt/storage/My/Projects/Researches/runeforge/RL_V44_RESEARCH_REPORT.md) for all 9 isolated A/B experiments.
 
 ---
 
@@ -509,3 +509,23 @@ Measured on the target workstation (`RUSTFLAGS="-C target-cpu=native"`, `rustc 1
 | **4-Min Fresh `--train --mode all`** | **10,001 arena_st/s / 31,255 agent_st/s** | 389 updates, `10h 25m` sim, T1→T2 promoted (`75%` WR), `LeagueActiveRunes 39/88` |
 | **Cross-Version `--arena` (`v51 vs v50`)** | **0.74 s** (42 paired-seed matches) | Direct duel vs frozen `v50` (`models/autosave_latest.rfv2`) via `v50_compat.rs` |
 | **Release Test Suite** | **123 / 123 passed** (`5.85 s`) | `0` compiler warnings, `0` `unsafe` blocks, exact `f64` FD gradients & L↔R symmetry |
+
+---
+
+## RuneForge v4.7.0 (`v51` Engine & Observation R&D Optimization Sprint, `Opt-Exp 0..12`)
+
+Measured on Intel Core i7-1165G7 (`RUSTFLAGS="-C target-cpu=native"`, `rustc 1.100.0`, cooled `43–45°C`), keeping 100% bit-exact `v51` physics/rewards/PPO schemas and zero edits to `src/bench/golden_trace.rs` or `models/*.rfv2`. Full 12-experiment log in **[OPTIMIZATION_V47_REPORT.md](file:///mnt/storage/My/Projects/Researches/runeforge/OPTIMIZATION_V47_REPORT.md)**:
+
+| Benchmark / Metric | `Opt-Exp 0` (v4.6.0 / v51) | `Opt-Exp Final` (v4.7.0 / v51) | Speedup / Change |
+| :--- | :---: | :---: | :--- |
+| **`Arena_Chaos_4M`** (`4,000` ticks) | `146.11 ms` (`27,377 steps/s`) | **`121.75 ms` (`32,854 steps/s`)** | **`+20.0%` throughput** (`-16.7%` latency) |
+| **`Elemental_Stress`** (`3,000` ticks) | `138.99 ms` (`21,585 steps/s`) | `138.90 ms` (`21,598 steps/s`) | Stable (`-0.1%`) |
+| **`Parallel_Rollout_Bo3`** (`2,000` steps) | `100.36 ms` (`19,929 steps/s`) | **`84.51 ms` (`23,666 steps/s`)** | **`+18.8%` throughput** (`-15.8%` latency) |
+| **`spatial_encoder_fwd`** (`pool_spatial_features`) | `0.0150 ms/step` | **`0.0034 ms/step`** | **`4.4×` faster** (`-77.3%`, branchless `f32x8`) |
+| **`spatial_grid_build`** | `0.0634 ms/step` | **`0.0518 ms/step`** | **`-18.3%`** (`O(1)` abyss cache, `raycast_dda`, Top-K) |
+| **`gru_and_heads_fwd`** | `0.1084 ms/step` | **`0.0960 ms/step`** | **`-11.4%`** (faster pooled input + SIMD) |
+| **Per-Phase Sum (`run_phase_profile_v2`)** | `0.2653 ms/step` | **`0.2295 ms/step`** | **`-13.5%`** across all 7 phases |
+| **Steady-State `60u` `--train --bc-steps 0`** | `31.12 s` (`34,672` E2E / `36,883` active) | **`27.96 s` (`38,600` E2E / `39,146` active)** | **`+11.3%` E2E** (`obs -16.4%`, `fwd -10.4%`, `sim -9.5%`) |
+| **Full E2E `150u` `--train --bc-steps 6000`** | `83.49 s` (`32,311` E2E / `35,350` active) | **`74.17 s` (`36,373` E2E / `36,810` active)** | **`-11.2%` elapsed** (`+12.6%` E2E, `obs -12.7%`) |
+| **Cross-Version `--arena` (`v51 vs v50`)** | `0.74 s` (v4.5 baseline) | **`0.67 s`** (42 matches vs `v441` legend) | `v50_compat.rs` 100% preserved |
+| **Release Test Suite & GUI Smoke** | `124 / 124` | **`124 / 124 passed`** (`0` warnings, `0` `unsafe`) | Clean GUI exit `124` (`timeout 4`) |

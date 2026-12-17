@@ -3019,6 +3019,143 @@ pub struct LeagueManager {
     pub pfsp_wr_hof: Vec<Vec<f32>>,
     pub name_gen: UniqueNameGen,
     pub rng: Xoshiro256PlusPlus,
+    rollout_scratch: RolloutScratch,
+}
+
+#[derive(Debug)]
+struct ArenaRolloutScratch {
+    slot_trajs: [Vec<TransitionV2>; 4],
+    slot_aids: [Vec<usize>; 4],
+    obs: [SpatialObservation; 4],
+    privs: [[f32; PRIV_CRITIC_DIM]; 4],
+    masks: [LiveActionMask; 4],
+    snaps: [RewardSnapshot; 4],
+    inputs: [MageInput; 4],
+    h_prev: [[f32; GRU_DIM_V2]; 4],
+    h_prev_critic: [[f32; CRITIC_DIM_V2]; 4],
+    sampled: [Option<SampledStepV2>; 4],
+    was_alive: [bool; 4],
+    is_live_pol: [bool; 4],
+    elo_events: Vec<(usize, Option<usize>, Option<usize>, f32, bool, f32, f32)>,
+    weave_counts: [u32; 6],
+    rune_usage: [u32; Rune::COUNT],
+    spell_len_sum: u64,
+    spell_casts: u64,
+    mage_weaves: [u32; 4],
+    sensei_games: usize,
+    sensei_wins: usize,
+    rounds_by_mode: [u64; 4],
+    rounds_by_biome: [u64; 7],
+    draft_rounds: u64,
+    drill_rounds_by_kind: [u64; 3],
+    total_rounds: u64,
+    pops: u64,
+    env_steps: u64,
+    agent_steps: u64,
+    sim_ms: f64,
+    obs_ms: f64,
+    fwd_ms: f64,
+}
+
+impl ArenaRolloutScratch {
+    fn with_capacity(decision_steps: usize) -> Self {
+        Self {
+            slot_trajs: [
+                Vec::with_capacity(decision_steps),
+                Vec::with_capacity(decision_steps),
+                Vec::with_capacity(decision_steps),
+                Vec::with_capacity(decision_steps),
+            ],
+            slot_aids: [
+                Vec::with_capacity(decision_steps),
+                Vec::with_capacity(decision_steps),
+                Vec::with_capacity(decision_steps),
+                Vec::with_capacity(decision_steps),
+            ],
+            obs: std::array::from_fn(|_| SpatialObservation::default()),
+            privs: [[0.0; PRIV_CRITIC_DIM]; 4],
+            masks: [LiveActionMask::default(); 4],
+            snaps: [RewardSnapshot::default(); 4],
+            inputs: [MageInput::default(); 4],
+            h_prev: [[0.0; GRU_DIM_V2]; 4],
+            h_prev_critic: [[0.0; CRITIC_DIM_V2]; 4],
+            sampled: [None, None, None, None],
+            was_alive: [false; 4],
+            is_live_pol: [false; 4],
+            elo_events: Vec::with_capacity(16),
+            weave_counts: [0; 6],
+            rune_usage: [0; Rune::COUNT],
+            spell_len_sum: 0,
+            spell_casts: 0,
+            mage_weaves: [0; 4],
+            sensei_games: 0,
+            sensei_wins: 0,
+            rounds_by_mode: [0; 4],
+            rounds_by_biome: [0; 7],
+            draft_rounds: 0,
+            drill_rounds_by_kind: [0; 3],
+            total_rounds: 0,
+            pops: 0,
+            env_steps: 0,
+            agent_steps: 0,
+            sim_ms: 0.0,
+            obs_ms: 0.0,
+            fwd_ms: 0.0,
+        }
+    }
+
+    fn reset(&mut self) {
+        for s in 0..4 {
+            self.slot_trajs[s].clear();
+            self.slot_aids[s].clear();
+            self.sampled[s] = None;
+            self.was_alive[s] = false;
+            self.is_live_pol[s] = false;
+        }
+        self.elo_events.clear();
+        self.weave_counts = [0; 6];
+        self.rune_usage = [0; Rune::COUNT];
+        self.spell_len_sum = 0;
+        self.spell_casts = 0;
+        self.mage_weaves = [0; 4];
+        self.sensei_games = 0;
+        self.sensei_wins = 0;
+        self.rounds_by_mode = [0; 4];
+        self.rounds_by_biome = [0; 7];
+        self.draft_rounds = 0;
+        self.drill_rounds_by_kind = [0; 3];
+        self.total_rounds = 0;
+        self.pops = 0;
+        self.env_steps = 0;
+        self.agent_steps = 0;
+        self.sim_ms = 0.0;
+        self.obs_ms = 0.0;
+        self.fwd_ms = 0.0;
+    }
+}
+
+#[derive(Debug, Default)]
+struct PolGatherScratch {
+    priv_v: Vec<[f32; PRIV_CRITIC_DIM]>,
+    ha_v: Vec<[f32; GRU_DIM_V2]>,
+    hc_v: Vec<[f32; CRITIC_DIM_V2]>,
+    mask_v: Vec<LiveActionMask>,
+    steps: Vec<SampledStepV2>,
+}
+
+#[derive(Debug, Default)]
+struct RolloutScratch {
+    arena_states: Vec<ArenaRolloutScratch>,
+    pol_rngs: Vec<Xoshiro256PlusPlus>,
+    by_pol: Vec<Vec<(usize, usize)>>,
+    pol_scratches: Vec<PolGatherScratch>,
+    per_agent: Vec<Vec<TransitionV2>>,
+}
+
+impl Clone for RolloutScratch {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
 }
 
 impl LeagueManager {
@@ -3108,6 +3245,7 @@ impl LeagueManager {
             pfsp_wr_hof: vec![Vec::new(); pop],
             name_gen,
             rng,
+            rollout_scratch: RolloutScratch::default(),
         }
     }
 
@@ -4608,10 +4746,10 @@ impl LeagueManager {
         let sensei_setting = self.sensei_setting;
         let sensei_tier = self.sensei_tier;
 
-        let hof_policies: Vec<(f32, SpatialGRUActorCritic)> = self
+        let hof_policies: Vec<(f32, &SpatialGRUActorCritic)> = self
             .hall_of_fame
             .iter()
-            .filter_map(|e| e.policy.as_ref().map(|p| (e.elo, p.clone())))
+            .filter_map(|e| e.policy.as_ref().map(|p| (e.elo, p)))
             .collect();
         let has_hof = !hof_policies.is_empty();
         if self.pfsp_wr_agents.len() != pop {
@@ -4704,112 +4842,12 @@ impl LeagueManager {
             }
         }
 
-        let policies: Vec<SpatialGRUActorCritic> =
-            self.agents.iter().map(|a| a.policy.clone()).collect();
+        let policies: Vec<&SpatialGRUActorCritic> = self.agents.iter().map(|a| &a.policy).collect();
         let agent_gammas: Vec<f32> = self.agents.iter().map(|a| a.rl_cfg.gamma).collect();
         let agent_lambdas: Vec<f32> = self.agents.iter().map(|a| a.rl_cfg.gae_lambda).collect();
 
         let decision_steps = (steps_per_arena / ACTION_REPEAT).max(16);
         let n_envs = self.persistent_envs.len();
-
-        struct ArenaScratch {
-            slot_trajs: [Vec<(usize, TransitionV2)>; 4],
-            obs: [SpatialObservation; 4],
-            privs: [[f32; PRIV_CRITIC_DIM]; 4],
-            masks: [LiveActionMask; 4],
-            snaps: [RewardSnapshot; 4],
-            inputs: [MageInput; 4],
-            h_prev: [[f32; GRU_DIM_V2]; 4],
-            h_prev_critic: [[f32; CRITIC_DIM_V2]; 4],
-            sampled: [Option<SampledStepV2>; 4],
-            was_alive: [bool; 4],
-            is_live_pol: [bool; 4],
-            elo_events: Vec<(usize, Option<usize>, Option<usize>, f32, bool, f32, f32)>,
-            weave_counts: [u32; 6],
-            rune_usage: [u32; Rune::COUNT],
-            spell_len_sum: u64,
-            spell_casts: u64,
-            mage_weaves: [u32; 4],
-            sensei_games: usize,
-            sensei_wins: usize,
-            rounds_by_mode: [u64; 4],
-            rounds_by_biome: [u64; 7],
-            draft_rounds: u64,
-            drill_rounds_by_kind: [u64; 3],
-            total_rounds: u64,
-            pops: u64,
-            env_steps: u64,
-            agent_steps: u64,
-            sim_ms: f64,
-            obs_ms: f64,
-            fwd_ms: f64,
-        }
-
-        let mut arena_states: Vec<ArenaScratch> = (0..n_envs)
-            .map(|_| ArenaScratch {
-                slot_trajs: [
-                    Vec::with_capacity(decision_steps),
-                    Vec::with_capacity(decision_steps),
-                    Vec::with_capacity(decision_steps),
-                    Vec::with_capacity(decision_steps),
-                ],
-                obs: std::array::from_fn(|_| SpatialObservation::default()),
-                privs: [[0.0; PRIV_CRITIC_DIM]; 4],
-                masks: [LiveActionMask::default(); 4],
-                snaps: [RewardSnapshot::default(); 4],
-                inputs: [MageInput::default(); 4],
-                h_prev: [[0.0; GRU_DIM_V2]; 4],
-                h_prev_critic: [[0.0; CRITIC_DIM_V2]; 4],
-                sampled: [None, None, None, None],
-                was_alive: [false; 4],
-                is_live_pol: [false; 4],
-                elo_events: Vec::new(),
-                weave_counts: [0; 6],
-                rune_usage: [0; Rune::COUNT],
-                spell_len_sum: 0,
-                spell_casts: 0,
-                mage_weaves: [0; 4],
-                sensei_games: 0,
-                sensei_wins: 0,
-                rounds_by_mode: [0; 4],
-                rounds_by_biome: [0; 7],
-                draft_rounds: 0,
-                drill_rounds_by_kind: [0; 3],
-                total_rounds: 0,
-                pops: 0,
-                env_steps: 0,
-                agent_steps: 0,
-                sim_ms: 0.0,
-                obs_ms: 0.0,
-                fwd_ms: 0.0,
-            })
-            .collect();
-
-        struct ArenaResult {
-            mode: ArenaMode,
-            opp: OppPool,
-            ids: [usize; 4],
-            transitions: Vec<(usize, TransitionV2)>,
-            elo_events: Vec<(usize, Option<usize>, Option<usize>, f32, bool, f32, f32)>,
-            weave_counts: [u32; 6],
-            rune_usage: [u32; Rune::COUNT],
-            spell_len_sum: u64,
-            spell_casts: u64,
-            mage_weaves: [u32; 4],
-            sensei_games: usize,
-            sensei_wins: usize,
-            rounds_by_mode: [u64; 4],
-            rounds_by_biome: [u64; 7],
-            draft_rounds: u64,
-            drill_rounds_by_kind: [u64; 3],
-            total_rounds: u64,
-            pops: u64,
-            env_steps: u64,
-            agent_steps: u64,
-            sim_ms: f64,
-            obs_ms: f64,
-            fwd_ms: f64,
-        }
 
         let is_ext_opp_fn = |mode: ArenaMode, opp: OppPool, slot: usize| -> bool {
             match mode {
@@ -4821,28 +4859,41 @@ impl LeagueManager {
             }
         };
 
-        #[derive(Default)]
-        struct PolGatherScratch {
-            priv_v: Vec<[f32; PRIV_CRITIC_DIM]>,
-            ha_v: Vec<[f32; GRU_DIM_V2]>,
-            hc_v: Vec<[f32; CRITIC_DIM_V2]>,
-            mask_v: Vec<LiveActionMask>,
-            steps: Vec<SampledStepV2>,
+        let mut scratch = std::mem::take(&mut self.rollout_scratch);
+        if scratch.arena_states.len() != n_envs {
+            scratch.arena_states = (0..n_envs)
+                .map(|_| ArenaRolloutScratch::with_capacity(decision_steps))
+                .collect();
+        } else {
+            for st in &mut scratch.arena_states {
+                st.reset();
+            }
         }
-
-        let mut pol_rngs: Vec<Xoshiro256PlusPlus> = (0..pop)
-            .map(|_| Xoshiro256PlusPlus::seed_from_u64(self.rng.gen()))
-            .collect();
-        let mut by_pol: Vec<Vec<(usize, usize)>> = vec![Vec::with_capacity(n_envs * 2); pop];
-        let mut pol_scratches: Vec<PolGatherScratch> = (0..pop)
-            .map(|_| PolGatherScratch {
-                priv_v: Vec::with_capacity(n_envs * 2),
-                ha_v: Vec::with_capacity(n_envs * 2),
-                hc_v: Vec::with_capacity(n_envs * 2),
-                mask_v: Vec::with_capacity(n_envs * 2),
-                steps: Vec::with_capacity(n_envs * 2),
-            })
-            .collect();
+        scratch.pol_rngs.resize_with(pop, || Xoshiro256PlusPlus::seed_from_u64(0));
+        for r in &mut scratch.pol_rngs {
+            *r = Xoshiro256PlusPlus::seed_from_u64(self.rng.gen());
+        }
+        if scratch.by_pol.len() != pop {
+            scratch.by_pol = vec![Vec::with_capacity(n_envs * 2); pop];
+        }
+        if scratch.pol_scratches.len() != pop {
+            scratch.pol_scratches = (0..pop)
+                .map(|_| PolGatherScratch {
+                    priv_v: Vec::with_capacity(n_envs * 2),
+                    ha_v: Vec::with_capacity(n_envs * 2),
+                    hc_v: Vec::with_capacity(n_envs * 2),
+                    mask_v: Vec::with_capacity(n_envs * 2),
+                    steps: Vec::with_capacity(n_envs * 2),
+                })
+                .collect();
+        }
+        if scratch.per_agent.len() != pop {
+            scratch.per_agent = vec![Vec::with_capacity(decision_steps * n_envs * 2); pop];
+        } else {
+            for batch in &mut scratch.per_agent {
+                batch.clear();
+            }
+        }
         let mut batch_fwd_sum_ms = 0.0_f64;
 
         let t_rollout_wall = std::time::Instant::now();
@@ -4850,7 +4901,7 @@ impl LeagueManager {
             // Phase 1: Parallel Observation + Mask + External Opponent evaluation across 16 arenas
             self.persistent_envs
                 .par_iter_mut()
-                .zip(arena_states.par_iter_mut())
+                .zip(scratch.arena_states.par_iter_mut())
                 .for_each(|(env, st)| {
                     let n_slots = env.sim.mages.len().min(4);
                     for slot in 0..4 {
@@ -4939,27 +4990,27 @@ impl LeagueManager {
                 });
 
             // Phase 2: Gather live observations per Policy ID & run batched faer GEMM in parallel across all 4 policies
-            for list in &mut by_pol {
+            for list in &mut scratch.by_pol {
                 list.clear();
             }
             for ai in 0..n_envs {
-                let st = &arena_states[ai];
+                let st = &scratch.arena_states[ai];
                 let env = &self.persistent_envs[ai];
                 let n_slots = env.sim.mages.len().min(4);
                 for slot in 0..n_slots {
                     if st.is_live_pol[slot] {
-                        by_pol[env.ids[slot]].push((ai, slot));
+                        scratch.by_pol[env.ids[slot]].push((ai, slot));
                     }
                 }
             }
 
             let env_ref = &self.persistent_envs;
-            let state_ref = &arena_states;
+            let state_ref = &scratch.arena_states;
             let pol_outputs: Vec<(usize, f64)> = policies
                 .par_iter()
-                .zip(pol_rngs.par_iter_mut())
-                .zip(by_pol.par_iter())
-                .zip(pol_scratches.par_iter_mut())
+                .zip(scratch.pol_rngs.par_iter_mut())
+                .zip(scratch.by_pol.par_iter())
+                .zip(scratch.pol_scratches.par_iter_mut())
                 .enumerate()
                 .map(|(pid, (((pol, rng), jobs), gs))| {
                     if jobs.is_empty() {
@@ -5021,9 +5072,13 @@ impl LeagueManager {
 
             for (pid, ms) in pol_outputs {
                 batch_fwd_sum_ms += ms;
-                for ((ai, slot), step) in by_pol[pid].iter().copied().zip(pol_scratches[pid].steps.drain(..)) {
+                for ((ai, slot), step) in scratch.by_pol[pid]
+                    .iter()
+                    .copied()
+                    .zip(scratch.pol_scratches[pid].steps.drain(..))
+                {
                     let env = &mut self.persistent_envs[ai];
-                    let st = &mut arena_states[ai];
+                    let st = &mut scratch.arena_states[ai];
                     env.h[slot] = step.h_actor;
                     env.h_critic[slot] = step.h_critic;
                     st.inputs[slot] = step
@@ -5037,7 +5092,7 @@ impl LeagueManager {
             let is_last_step = step_i + 1 == decision_steps;
             self.persistent_envs
                 .par_iter_mut()
-                .zip(arena_states.par_iter_mut())
+                .zip(scratch.arena_states.par_iter_mut())
                 .enumerate()
                 .for_each(|(arena_idx, (env, st))| {
                     let n_slots = env.sim.mages.len().min(4);
@@ -5109,35 +5164,33 @@ impl LeagueManager {
                             - (cur.damage_taken - st.snaps[slot].damage_taken))
                             / 50.0)
                             .clamp(-1.5, 1.5);
-                        st.slot_trajs[slot].push((
-                            env.ids[slot],
-                            TransitionV2 {
-                                spatial_pool: step.spatial_pool,
-                                scalar: st.obs[slot].scalar,
-                                rune_buf_ids: st.obs[slot].rune_buf_ids,
-                                rune_state: st.obs[slot].rune_state,
-                                priv_critic: st.privs[slot],
-                                h_prev: st.h_prev[slot],
-                                h_prev_critic: st.h_prev_critic[slot],
-                                mask: st.masks[slot],
-                                action: step.action,
-                                log_prob: step.log_prob,
-                                value: step.value,
-                                reward,
-                                done: terminated,
-                                terminated,
-                                truncated,
-                                bootstrap_value,
-                                aim_active: step.aim_active,
-                                aim_mode: step.aim_mode,
-                                aim_ang_bin: step.aim_ang_bin,
-                                aim_dist_bin: step.aim_dist_bin,
-                                advantage: 0.0,
-                                ret: 0.0,
-                                precomputed_gae: false,
-                                step_dmg_signal,
-                            },
-                        ));
+                        st.slot_aids[slot].push(env.ids[slot]);
+                        st.slot_trajs[slot].push(TransitionV2 {
+                            spatial_pool: step.spatial_pool,
+                            scalar: st.obs[slot].scalar,
+                            rune_buf_ids: st.obs[slot].rune_buf_ids,
+                            rune_state: st.obs[slot].rune_state,
+                            priv_critic: st.privs[slot],
+                            h_prev: st.h_prev[slot],
+                            h_prev_critic: st.h_prev_critic[slot],
+                            mask: st.masks[slot],
+                            action: step.action,
+                            log_prob: step.log_prob,
+                            value: step.value,
+                            reward,
+                            done: terminated,
+                            terminated,
+                            truncated,
+                            bootstrap_value,
+                            aim_active: step.aim_active,
+                            aim_mode: step.aim_mode,
+                            aim_ang_bin: step.aim_ang_bin,
+                            aim_dist_bin: step.aim_dist_bin,
+                            advantage: 0.0,
+                            ret: 0.0,
+                            precomputed_gae: false,
+                            step_dmg_signal,
+                        });
                     }
 
                     if round_ended {
@@ -5258,68 +5311,36 @@ impl LeagueManager {
                 });
         }
 
-        // Exact GAE separately per `(env, slot)` BEFORE merging across arenas or agents!
-        let results: Vec<ArenaResult> = self
-            .persistent_envs
-            .par_iter()
-            .zip(arena_states.into_par_iter())
-            .map(|(env, mut st)| {
-                let mut transitions = Vec::with_capacity(decision_steps * 4);
-                for slot in 0..4 {
-                    let traj = &mut st.slot_trajs[slot];
-                    if traj.is_empty() {
-                        continue;
-                    }
-                    let mut seg_start = 0usize;
-                    while seg_start < traj.len() {
-                        let aid = traj[seg_start].0;
-                        let mut seg_end = seg_start + 1;
-                        while seg_end < traj.len()
-                            && traj[seg_end].0 == aid
-                            && !traj[seg_end - 1].1.terminated
-                            && !traj[seg_end - 1].1.truncated
-                        {
-                            seg_end += 1;
-                        }
-                        let mut seg_buf: Vec<TransitionV2> =
-                            traj[seg_start..seg_end].iter().map(|(_, t)| t.clone()).collect();
-                        compute_gae_segment(&mut seg_buf, agent_gammas[aid], agent_lambdas[aid]);
-                        for t in seg_buf {
-                            transitions.push((aid, t));
-                        }
-                        seg_start = seg_end;
-                    }
+        // Exact GAE in-place separately per `(env, slot)` BEFORE merging across arenas or agents!
+        scratch.arena_states.par_iter_mut().for_each(|st| {
+            for slot in 0..4 {
+                let traj = &mut st.slot_trajs[slot];
+                let aids = &st.slot_aids[slot];
+                if traj.is_empty() {
+                    continue;
                 }
-                ArenaResult {
-                    mode: env.mode,
-                    opp: env.opp,
-                    ids: env.ids,
-                    transitions,
-                    elo_events: st.elo_events,
-                    weave_counts: st.weave_counts,
-                    rune_usage: st.rune_usage,
-                    spell_len_sum: st.spell_len_sum,
-                    spell_casts: st.spell_casts,
-                    mage_weaves: st.mage_weaves,
-                    sensei_games: st.sensei_games,
-                    sensei_wins: st.sensei_wins,
-                    rounds_by_mode: st.rounds_by_mode,
-                    rounds_by_biome: st.rounds_by_biome,
-                    draft_rounds: st.draft_rounds,
-                    drill_rounds_by_kind: st.drill_rounds_by_kind,
-                    total_rounds: st.total_rounds,
-                    pops: st.pops,
-                    env_steps: st.env_steps,
-                    agent_steps: st.agent_steps,
-                    sim_ms: st.sim_ms,
-                    obs_ms: st.obs_ms,
-                    fwd_ms: st.fwd_ms,
+                let mut seg_start = 0usize;
+                while seg_start < traj.len() {
+                    let aid = aids[seg_start];
+                    let mut seg_end = seg_start + 1;
+                    while seg_end < traj.len()
+                        && aids[seg_end] == aid
+                        && !traj[seg_end - 1].terminated
+                        && !traj[seg_end - 1].truncated
+                    {
+                        seg_end += 1;
+                    }
+                    compute_gae_segment(
+                        &mut traj[seg_start..seg_end],
+                        agent_gammas[aid],
+                        agent_lambdas[aid],
+                    );
+                    seg_start = seg_end;
                 }
-            })
-            .collect();
+            }
+        });
 
         let rollout_wall_ms = t_rollout_wall.elapsed().as_secs_f64() * 1000.0;
-        let mut per_agent: Vec<Vec<TransitionV2>> = vec![Vec::new(); pop];
         let mut reward_sum = 0.0_f32;
         let mut reward_cnt = 0usize;
         let mut sensei_games = 0usize;
@@ -5327,41 +5348,43 @@ impl LeagueManager {
         let (mut sum_sim_ms, mut sum_obs_ms, mut sum_fwd_ms) = (0.0_f64, 0.0_f64, batch_fwd_sum_ms);
         let (mut round_arena_steps, mut round_agent_steps) = (0u64, 0u64);
 
-        for res in results {
-            let _ = (res.mode, res.opp);
-            self.total_env_steps += res.env_steps;
-            self.total_sim_ticks += res.env_steps;
-            round_arena_steps += res.env_steps;
-            round_agent_steps += res.agent_steps;
-            sum_sim_ms += res.sim_ms;
-            sum_obs_ms += res.obs_ms;
-            sum_fwd_ms += res.fwd_ms;
-            sensei_games += res.sensei_games;
-            sensei_wins += res.sensei_wins;
+        for (arena_idx, st) in scratch.arena_states.iter_mut().enumerate() {
+            let env_ids = self.persistent_envs[arena_idx].ids;
+            self.total_env_steps += st.env_steps;
+            self.total_sim_ticks += st.env_steps;
+            round_arena_steps += st.env_steps;
+            round_agent_steps += st.agent_steps;
+            sum_sim_ms += st.sim_ms;
+            sum_obs_ms += st.obs_ms;
+            sum_fwd_ms += st.fwd_ms;
+            sensei_games += st.sensei_games;
+            sensei_wins += st.sensei_wins;
             for k in 0..4 {
-                self.rounds_played_by_mode[k] += res.rounds_by_mode[k];
+                self.rounds_played_by_mode[k] += st.rounds_by_mode[k];
             }
             for k in 0..7 {
-                self.rounds_played_by_biome[k] += res.rounds_by_biome[k];
+                self.rounds_played_by_biome[k] += st.rounds_by_biome[k];
             }
-            self.draft_rounds_played += res.draft_rounds;
-            for dk in 0..3 { self.drill_rounds_by_kind[dk] += res.drill_rounds_by_kind[dk]; }
-            self.total_rounds_played += res.total_rounds;
-            self.total_pops += res.pops;
+            self.draft_rounds_played += st.draft_rounds;
+            for dk in 0..3 {
+                self.drill_rounds_by_kind[dk] += st.drill_rounds_by_kind[dk];
+            }
+            self.total_rounds_played += st.total_rounds;
+            self.total_pops += st.pops;
             for k in 0..6 {
-                self.weave_totals[k] += res.weave_counts[k];
+                self.weave_totals[k] += st.weave_counts[k];
             }
             for k in 0..Rune::COUNT {
-                self.rune_usage_totals[k] += res.rune_usage[k];
+                self.rune_usage_totals[k] += st.rune_usage[k];
             }
-            self.total_live_spell_len += res.spell_len_sum;
-            self.total_live_casts += res.spell_casts;
+            self.total_live_spell_len += st.spell_len_sum;
+            self.total_live_casts += st.spell_casts;
             for s in 0..4 {
-                self.agents[res.ids[s]].total_weaves += res.mage_weaves[s];
+                self.agents[env_ids[s]].total_weaves += st.mage_weaves[s];
             }
 
             // Apply all real match Elo & PFSP winrate matrix updates (Live Self-Play, vs Sensei, vs Hall of Fame!)
-            for (a_id, opt_b, opt_hof, ext_elo, a_won, handicap, k_fac) in res.elo_events {
+            for (a_id, opt_b, opt_hof, ext_elo, a_won, handicap, k_fac) in st.elo_events.drain(..) {
                 self.pfsp_record_result(a_id, opt_b, opt_hof, a_won);
                 self.agents[a_id].matches += 1;
                 if a_won {
@@ -5389,10 +5412,12 @@ impl LeagueManager {
                 }
             }
 
-            for (aid, tr) in res.transitions {
-                reward_sum += tr.reward;
-                reward_cnt += 1;
-                per_agent[aid].push(tr);
+            for slot in 0..4 {
+                for (aid, tr) in st.slot_aids[slot].drain(..).zip(st.slot_trajs[slot].drain(..)) {
+                    reward_sum += tr.reward;
+                    reward_cnt += 1;
+                    scratch.per_agent[aid].push(tr);
+                }
             }
         }
 
@@ -5406,18 +5431,21 @@ impl LeagueManager {
         let ppo_results: Vec<Option<PpoStats>> = self
             .agents
             .par_iter_mut()
-            .zip(per_agent.into_par_iter())
+            .zip(scratch.per_agent.par_iter_mut())
             .map(|(ag, batch)| {
-                if batch.len() >= 16 {
+                let res = if batch.len() >= 16 {
                     let mut cfg = ag.rl_cfg.clone();
                     cfg.epochs = 2;
                     cfg.minibatch_size = 512;
-                    Some(ag.policy.ppo_update_faer(&batch, &cfg))
+                    Some(ag.policy.ppo_update_faer(batch, &cfg))
                 } else {
                     None
-                }
+                };
+                batch.clear();
+                res
             })
             .collect();
+        self.rollout_scratch = scratch;
         for st in ppo_results.into_iter().flatten() {
             pl_sum += st.policy_loss;
             vl_sum += st.value_loss;

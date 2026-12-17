@@ -1,5 +1,10 @@
 # AGENTS.md — RuneForge Contributor & AI Coding Agent Guide
 
+## 0. Shared R&D Knowledge Base
+
+> [!IMPORTANT]
+> Before starting any optimization or RL architecture experiment, read **[/mnt/storage/My/Projects/Researches/INDEX.md](file:///mnt/storage/My/Projects/Researches/INDEX.md)** first (`Proven Wins` & `Rejected Pitfalls` across `RuneForge` and `elementa-rl`). Save all new experimental/optimization reports into `/mnt/storage/My/Projects/Researches/runeforge/` and update `INDEX.md`.
+
 ## 1. Repository Architecture
 
 | Module / Path | Responsibility |
@@ -88,7 +93,7 @@ RUSTFLAGS="-C target-cpu=native" cargo build --release
 
 ## 5. v3.4.0 Engine Performance Profile (`Opt-Exp 0 → Opt-Exp 10`)
 
-Observed on `i7-1165G7` (`research/v3.4-arcane-opt`, commit `3c23a04`, see [OPTIMIZATION_v34_REPORT.md](OPTIMIZATION_v34_REPORT.md)):
+Observed on `i7-1165G7` (`research/v3.4-arcane-opt`, commit `3c23a04`, see [OPTIMIZATION_v34_REPORT.md](file:///mnt/storage/My/Projects/Researches/runeforge/OPTIMIZATION_v34_REPORT.md)):
 
 ### Real `--train --profile-train` (`60` steady-state upd / `150` e2e upd / `723` upd 5-min, `envs = 16`)
 | Stage | `Opt-Exp 0` (150u) | `Opt-Exp 10` (150u) | 60-Upd Steady-State / Opts Applied |
@@ -276,3 +281,17 @@ Measured on `feat/v4.6-dark-arcane-visual-polish` (`124/124` release unit/golden
   - `RUSTFLAGS="-C target-cpu=native" cargo test --release`: `124/124` passing in `5.58 s` (incl. `test_v460_headless_zero_visual_events_and_spellcraft_vfx`, `wgsl_shaders_and_bind_group_layouts_validate_on_gpu`, and both `golden_trace` parity tests), `0` warnings, `0` `unsafe`.
   - `--bench --runs 5`: `Arena_Chaos_4M = 126.81 ms` (`31,544 steps/s`), `Elemental_Stress = 142.33 ms` (`21,077 steps/s`), `Parallel_Rollout_Bo3 = 187.66 ms` (`10,658 steps/s`), `PPO_Update_v2 = 367.27 ms`.
   - 1-min `--train --fresh --bc-steps 0 --minutes 1 --mode all --profile-train --save /tmp/v460_verify.rfv2`: `101` updates (`581,254` env steps), **`10,267 arena_steps/s | 32,084 agent_steps/s`** active (`9,663 / 30,197` e2e), `0 NaN`; GUI smoke test `GUI_EXIT = 124`.
+
+## v4.7.0 `v51` Engine & Observation R&D Optimization Sprint (`Opt-Exp 0..12`, `100% v51` Compatible)
+
+Measured on `opt/v4.7-v51-engine-opt` (`124/124` release unit/golden/WGSL tests passing, `0` warnings, `0` `unsafe`, `src/bench/golden_trace.rs` 0 bytes changed, all `models/*.rfv2` SHA-256 unchanged; full sprint table in [OPTIMIZATION_V47_REPORT.md](file:///mnt/storage/My/Projects/Researches/runeforge/OPTIMIZATION_V47_REPORT.md)):
+
+- **`Opt-Exp 1` (`src/rl/league.rs`)**: Reusable `RolloutScratch` + zero-clone policy indexing + in-place `compute_gae_segment` directly on `slot_trajs` (`-7.9%` `60u` E2E elapsed: `31.12 → 28.65 s`, `+8.63%` E2E `agent_st/s`).
+- **`Opt-Exp 4` (`src/sim/fields.rs`, `src/rl/spatial.rs`)**: `ElementalFields::has_dense_smoke` fast-gate in `is_smoke_occluded` + cached per-mage occlusion + 12B `FieldCand` partial Top-17 `select_nth_unstable_by` (tie-break sort `<=17` & deferred `[f32; 10]`) + Top-12 `PROJ`.
+- **`Opt-Exp 5` (`src/sim/terrain.rs`)**: `O(1)` self-verifying `col_max_solid_gy: [i16; GRID_W]` cache for `has_abyss_below` (checking `cells[mgy * GRID_W + gx] != Empty` against direct test mutations).
+- **`Opt-Exp 9` (`src/rl/spatial.rs`)**: Branchless `wide::f32x8` (`CmpGt::blend`) `pool_2x2_plane_avg`/`pool_2x2_plane_signed_max` (`w = 16`, **`4.4×` faster `spatial_encoder_fwd`**: `0.0150 → 0.0034 ms/step`, `-11.4%` `gru_and_heads_fwd`) + `u128` `buf_mask` replacing `88× .contains()` in `compute_live_action_mask`.
+- **`Opt-Exp 12` (`src/sim/terrain.rs`)**: Axis-aligned fast paths in `raycast_dda` (contiguous slice `.position`/`.rposition` for `dy == 0.0`, integer column scan for `dx == 0.0`, unsigned bounds checks; `-18.3%` `spatial_grid_build` vs baseline).
+- **Apples-to-Apples (`Opt-Exp Final` vs `Opt-Exp 0`)**:
+  - `--bench --runs 5`: `Arena_Chaos_4M = 146.11 → 121.75 ms` (`32,854 steps/s`, **`+20.0%`**), `Parallel_Rollout_Bo3 = 100.36 → 84.51 ms` (`23,666 steps/s`, **`+18.8%`**), `Elemental_Stress = 138.90 ms`, 7-phase sum `0.2653 → 0.2295 ms/step` (`-13.5%`).
+  - `60u` (`bc-steps 0`): `31.12 → 27.96 s` (`38,600` E2E / `39,146` active `agent_st/s`, **`+11.3%` E2E**, `obs -16.4%`, `fwd -10.4%`, `sim -9.5%`).
+  - `150u` (`bc-steps 6000`): `83.49 → 74.17 s` (`36,373` E2E / `36,810` active `agent_st/s`, **`+12.6%` E2E**, `obs -12.7%`, `--eval 1.40 s`, `--arena v51 vs v50 0.67 s`, `GUI_EXIT = 124`).

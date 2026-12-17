@@ -109,6 +109,7 @@ pub struct ElementalFields {
     pub cell_flags: Vec<u8>,
     pub active_fidxs: Vec<u16>,
     pub dense_reset: bool,
+    pub has_dense_smoke: bool,
     pub spawn_scratch: Vec<Particle>,
     pub step_seq: u32,
 }
@@ -149,6 +150,7 @@ impl ElementalFields {
             cell_flags: vec![0u8; n],
             active_fidxs: Vec::with_capacity(4096),
             dense_reset: false,
+            has_dense_smoke: false,
             spawn_scratch: Vec::with_capacity(256),
             step_seq: 0,
         }
@@ -310,7 +312,11 @@ impl ElementalFields {
         if kind == ParticleKind::Smoke {
             let (fx, fy) = Self::field_coords(x, y);
             let fidx = fy * FIELD_W + fx;
-            self.smoke_density[fidx] = self.smoke_density[fidx].saturating_add(1);
+            let d = self.smoke_density[fidx].saturating_add(1);
+            self.smoke_density[fidx] = d;
+            if d >= 2 {
+                self.has_dense_smoke = true;
+            }
             if !self.dense_reset && (self.cell_flags[fidx] & 0x80) == 0 {
                 self.cell_flags[fidx] |= 0x80;
                 self.active_fidxs.push(fidx as u16);
@@ -483,6 +489,7 @@ impl ElementalFields {
             self.fluid_vy.fill([0.0; 4]);
             self.cell_flags.fill(0);
             self.dense_reset = false;
+            self.has_dense_smoke = false;
         } else if !self.active_fidxs.is_empty() {
             for &fidx_u16 in &self.active_fidxs {
                 let fidx = fidx_u16 as usize;
@@ -498,6 +505,9 @@ impl ElementalFields {
                 self.cell_flags[fidx] = 0;
             }
             self.active_fidxs.clear();
+            self.has_dense_smoke = false;
+        } else {
+            self.has_dense_smoke = false;
         }
         self.spawn_scratch.clear();
         self.oil_explosions.clear();
@@ -549,7 +559,11 @@ impl ElementalFields {
                         self.blue_fire_density[fidx] = self.blue_fire_density[fidx].saturating_add(1);
                     }
                     ParticleKind::Smoke => {
-                        self.smoke_density[fidx] = self.smoke_density[fidx].saturating_add(1);
+                        let d = self.smoke_density[fidx].saturating_add(1);
+                        self.smoke_density[fidx] = d;
+                        if d >= 2 {
+                            self.has_dense_smoke = true;
+                        }
                     }
                     ParticleKind::IceShard => self.cell_flags[fidx] |= F_ICE,
                     _ => {}
@@ -623,7 +637,11 @@ impl ElementalFields {
                             self.cell_flags[fidx] = cf | F_TRACKED;
                             self.active_fidxs.push(fidx as u16);
                         }
-                        self.smoke_density[fidx] = self.smoke_density[fidx].saturating_add(1);
+                        let d = self.smoke_density[fidx].saturating_add(1);
+                        self.smoke_density[fidx] = d;
+                        if d >= 2 {
+                            self.has_dense_smoke = true;
+                        }
                     }
                     ParticleKind::IceShard => {
                         let cf = self.cell_flags[fidx];

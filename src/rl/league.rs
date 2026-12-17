@@ -4587,6 +4587,15 @@ impl LeagueManager {
         (ser_a.my_wins >= ser_b.my_wins, tot_da, tot_db, tot_wa, tot_wb)
     }
 
+    pub(crate) fn adaptive_drill_arenas_for(drill_tiers: [u8; 3], drill_family_emas: [f32; 3]) -> usize {
+        if drill_tiers.iter().all(|&t| t >= 3) && drill_family_emas.iter().all(|&w| w >= 0.75) {
+            1
+        } else {
+            let mean_wr = (drill_family_emas[0] + drill_family_emas[1] + drill_family_emas[2]) / 3.0;
+            if mean_wr < 0.70 { 3 } else { 2 }
+        }
+    }
+
     #[allow(dead_code)]
     pub(crate) fn pick_opp_pool(
         tmode: TrainMode,
@@ -4607,6 +4616,7 @@ impl LeagueManager {
             sensei_tier,
             drills_enabled,
             [1; 3],
+            [0.35; 3],
             rng,
         )
     }
@@ -4620,10 +4630,12 @@ impl LeagueManager {
         sensei_tier: u8,
         drills_enabled: bool,
         drill_tiers: [u8; 3],
+        drill_family_emas: [f32; 3],
         rng: &mut Xoshiro256PlusPlus,
     ) -> (ArenaMode, OppPool) {
         let pick_drill = |r: &mut Xoshiro256PlusPlus| -> OppPool {
-            let kind = crate::sim::DrillKind::ALL[r.gen_range(0..3)];
+            let fam_idx = Self::pfsp_sample_idx(&drill_family_emas, None, r).min(2);
+            let kind = crate::sim::DrillKind::ALL[fam_idx];
             let max_tier = drill_tiers[kind.index()].clamp(1, 3);
             let tier = if max_tier > 1 && r.gen_bool(0.20) {
                 r.gen_range(1..max_tier)
@@ -4658,25 +4670,41 @@ impl LeagueManager {
         };
         match tmode {
             TrainMode::All => {
-                // v4.5.0 16 persistent arenas:
-                // drills_enabled: 5x 1v1 (31.25%), 4x 2v2 (25%), 2x FFA (12.5%), 3x 3v1 (18.75%), 2x Drills (12.5%)
-                if drills_enabled && (arena_idx % 16) >= 14 {
+                // v4.7.1 Adaptive Drill Ratio (1/16, 2/16, or 3/16 from 1v1 pool, keeping 4x 2v2, 2x FFA, 3x 3v1):
+                let drill_arenas = if drills_enabled {
+                    Self::adaptive_drill_arenas_for(drill_tiers, drill_family_emas)
+                } else {
+                    0
+                };
+                let a16 = arena_idx % 16;
+                if drills_enabled && a16 >= 16 - drill_arenas {
                     return (ArenaMode::Duel1v1, pick_drill(rng));
                 }
-                let m = if drills_enabled {
-                    match arena_idx % 16 {
+                let m = match drill_arenas {
+                    3 => match a16 {
+                        0..=3 => ArenaMode::Duel1v1,
+                        4..=7 => ArenaMode::Team2v2,
+                        8..=9 => ArenaMode::Ffa4,
+                        _ => ArenaMode::Boss3v1,
+                    },
+                    2 => match a16 {
                         0..=4 => ArenaMode::Duel1v1,
                         5..=8 => ArenaMode::Team2v2,
                         9..=10 => ArenaMode::Ffa4,
                         _ => ArenaMode::Boss3v1,
-                    }
-                } else {
-                    match arena_idx % 16 {
+                    },
+                    1 => match a16 {
+                        0..=5 => ArenaMode::Duel1v1,
+                        6..=9 => ArenaMode::Team2v2,
+                        10..=11 => ArenaMode::Ffa4,
+                        _ => ArenaMode::Boss3v1,
+                    },
+                    _ => match a16 {
                         0..=5 => ArenaMode::Duel1v1,
                         6..=9 => ArenaMode::Team2v2,
                         10..=12 => ArenaMode::Ffa4,
                         _ => ArenaMode::Boss3v1,
-                    }
+                    },
                 };
                 let roll: f32 = rng.gen();
                 let o = if m == ArenaMode::Ffa4 {
@@ -4852,6 +4880,7 @@ impl LeagueManager {
         let tmode = self.train_mode;
         let drills_enabled = self.drills_enabled;
         let drill_tiers = self.drill_tiers;
+        let drill_family_emas = self.drill_family_emas;
         let sensei_setting = self.sensei_setting;
         let sensei_tier = self.sensei_tier;
 
@@ -4895,6 +4924,7 @@ impl LeagueManager {
                     sensei_tier,
                     drills_enabled,
                     drill_tiers,
+                    drill_family_emas,
                     &mut local_rng,
                 );
                 if matches!(opp, OppPool::HallOfFame(_)) && has_hof {
@@ -5381,6 +5411,7 @@ impl LeagueManager {
                             sensei_tier,
                             drills_enabled,
                             drill_tiers,
+                            drill_family_emas,
                             &mut env.rng,
                         );
                         if matches!(next_opp, OppPool::HallOfFame(_)) && has_hof {

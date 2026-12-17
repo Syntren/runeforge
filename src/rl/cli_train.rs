@@ -424,9 +424,11 @@ pub fn run_cli_training(cfg: CliTrainConfig) -> Result<(), String> {
         league.draft_rounds_played,
         league.total_rounds_played
     );
+    let drill_arenas = LeagueManager::adaptive_drill_arenas_for(league.drill_tiers, league.drill_family_emas);
     println!(
-        "  Drill Rounds     : {:.1}% (Move {} T{}/{:.0}% | Sustain {} T{}/{:.0}% | Abyss {} T{}/{:.0}%)",
+        "  Drill Rounds     : {:.1}% [{}/16] (Move {} T{}/{:.0}% | Sustain {} T{}/{:.0}% | Abyss {} T{}/{:.0}%)",
         pct(drill_total, league.total_rounds_played),
+        drill_arenas,
         league.drill_rounds_by_kind[0],
         league.drill_tiers[0],
         league.drill_family_emas[0] * 100.0,

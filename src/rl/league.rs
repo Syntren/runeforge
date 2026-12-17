@@ -3299,7 +3299,14 @@ fn compute_guided_exploration_hint(
     mask: &LiveActionMask,
 ) -> GuidedHint {
     let mut hint = GuidedHint::default();
-    if slot >= env.sim.mages.len() || !env.sim.mages[slot].alive {
+    // Exp 9: Drill-Only Guided Rollouts — 100% pure on-policy self-play on all 13/16 live combat arenas!
+    // Guided exploration runs ONLY on the 3/16 drill arenas (slot 0) to break Zero-Support Collapse
+    // without injecting off-policy variance into live combat Elo/aiming/combo representations.
+    if slot != 0
+        || !matches!(env.opp, OppPool::Drill(..))
+        || slot >= env.sim.mages.len()
+        || !env.sim.mages[slot].alive
+    {
         return hint;
     }
 

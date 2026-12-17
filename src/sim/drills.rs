@@ -228,6 +228,21 @@ pub fn setup_drill_sim(seed: u64, biome: Biome, cfg: DrillConfig) -> SimState {
                 Biome::FrozenGlacierCitadel
             }
         }
+        _ if tier == 3 => {
+            // Exp 11 Hybrid Gauntlet T3: combine pursuit/sustain with hazard arenas (Sky/Glacier/Magma)
+            if matches!(
+                biome,
+                Biome::ShatteredSkyIslands | Biome::FrozenGlacierCitadel | Biome::ObsidianMagmaRift
+            ) {
+                biome
+            } else {
+                match seed % 3 {
+                    0 => Biome::ShatteredSkyIslands,
+                    1 => Biome::FrozenGlacierCitadel,
+                    _ => Biome::ObsidianMagmaRift,
+                }
+            }
+        }
         _ => biome,
     };
     let mut sim = SimState::new(seed, ArenaMode::Duel1v1, actual_biome);
@@ -280,11 +295,12 @@ pub fn setup_drill_sim(seed: u64, biome: Biome, cfg: DrillConfig) -> SimState {
                     spawn_movement_barrier_dome(&mut sim, tx, ty);
                 }
                 _ => {
-                    sim.round_duration = 35.0;
+                    sim.round_duration = 45.0;
                     sim.mages[1].max_hp_mult = 260.0 / MAGE_MAX_HP;
                     sim.mages[1].hp = 260.0;
-                    sim.mages[1].name = "Kiter Sensei".to_string();
+                    sim.mages[1].name = "Gauntlet Kiter Sensei".to_string();
                     drill.target_close_only = false;
+                    drill.next_event_time = 2.6;
                 }
             }
         }
@@ -315,8 +331,12 @@ pub fn setup_drill_sim(seed: u64, biome: Biome, cfg: DrillConfig) -> SimState {
                 }
                 _ => {
                     sim.round_duration = 50.0;
-                    drill.enemy_aegis_timer = 5.0;
-                    sim.mages[1].name = "Aegis Burst Sensei".to_string();
+                    // Exp 11: Replace invisible 5s immunity with visible physical 4x Shield + gauntlets
+                    sim.mages[1].statuses.shield_hp = 220.0;
+                    sim.mages[1].statuses.shield_timer = 5.5;
+                    sim.mages[1].shield_tier = 4;
+                    drill.next_event_time = 2.6;
+                    sim.mages[1].name = "Gauntlet Aegis Sensei".to_string();
                 }
             }
         }
@@ -358,6 +378,60 @@ pub fn setup_drill_sim(seed: u64, biome: Biome, cfg: DrillConfig) -> SimState {
     sim
 }
 
+/// Spawns alternating telegraphed `ActiveBeam` or falling volcanic `Boulder` pressure toward `mages[0]`.
+fn spawn_telegraphed_drill_pressure(sim: &mut SimState, phase: u8) {
+    let m0x = sim.mages[0].x;
+    let m0y = sim.mages[0].y;
+    let m1x = sim.mages[1].x;
+    let m1y = sim.mages[1].y;
+    if phase % 2 == 0 {
+        let dx = m0x - m1x;
+        let dy = m0y - m1y;
+        let len = (dx * dx + dy * dy).sqrt().max(1.0);
+        if let Ok(compiled) = crate::runes::compile_spell(&[Rune::Beam, Rune::Fire]) {
+            if let Some(seg) = compiled.segments.first() {
+                sim.spawn_active_beam(
+                    1,
+                    seg,
+                    &compiled.segments[1..],
+                    m1x,
+                    m1y,
+                    dx / len,
+                    dy / len,
+                    1.15,
+                    [1.0, 0.45, 0.2],
+                    0,
+                    BEAM_TELEGRAPH_TIME * 2.5,
+                );
+            }
+        }
+    } else {
+        sim.boulders.push(Boulder {
+            x: m0x.clamp(80.0, WORLD_W - 80.0),
+            y: (m0y - 340.0).max(60.0),
+            vx: (sim.mages[0].vx * 0.25).clamp(-140.0, 140.0),
+            vy: 140.0,
+            half_w: 24.0,
+            half_h: 24.0,
+            radius: 26.0,
+            mass: 3.5,
+            material: Material::Stone,
+            angle: 0.0,
+            ang_vel: 1.5,
+            hp: 90.0,
+            max_hp: 90.0,
+            life: 4.5,
+            on_ground_time: 0.0,
+            owner: 1,
+            is_magma: true,
+            is_ice: false,
+            is_hurled: true,
+            portal_tp_cd: 0.0,
+            tier: 2,
+        });
+    }
+}
+
 /// Called once per physics tick (`FIXED_DT`) inside `SimState::step_with_inputs` when `sim.drill.is_some()`.
 pub fn tick_drill_state(sim: &mut SimState) {
     if sim.round_over || sim.mages.len() < 2 {
@@ -372,8 +446,8 @@ pub fn tick_drill_state(sim: &mut SimState) {
         d.enemy_aegis_timer = (d.enemy_aegis_timer - FIXED_DT).max(0.0);
     }
 
-    // Track enemy-only shield absorption bonus in Sustain (strictly 0.0 for self-damage!)
-    if d.cfg.kind == DrillKind::Sustain {
+    // Track enemy-only shield absorption bonus in Sustain and T3 Hybrid Gauntlet (strictly 0.0 for self-damage!)
+    if d.cfg.kind == DrillKind::Sustain || d.cfg.tier == 3 {
         let cur_abs = sim.mages[0].shield_absorbed_enemy;
         let d_abs = (cur_abs - d.prev_shield_absorbed_enemy).max(0.0);
         if d_abs > 0.0 {
@@ -393,6 +467,19 @@ pub fn tick_drill_state(sim: &mut SimState) {
                     z.barrier_hp = z.barrier_hp.max(700.0);
                 } else {
                     spawn_movement_barrier_dome(sim, sim.mages[1].x, sim.mages[1].y);
+                }
+            }
+            if sim.mages[0].alive && d.cfg.tier == 3 {
+                if sim.terrain.has_abyss_below(sim.mages[0].x, sim.mages[0].y) {
+                    d.was_over_abyss = true;
+                } else if d.was_over_abyss && sim.mages[0].grounded && !d.rescue_bonus_awarded {
+                    d.rescue_bonus_awarded = true;
+                    d.drill_reward_acc += 1.5;
+                }
+                if sim.mages[1].alive && d.timer >= d.next_event_time {
+                    spawn_telegraphed_drill_pressure(sim, d.phase);
+                    d.phase = d.phase.wrapping_add(1);
+                    d.next_event_time = d.timer + 4.6;
                 }
             }
             if sim.mages[0].alive && sim.mages[1].alive {
@@ -488,61 +575,14 @@ pub fn tick_drill_state(sim: &mut SimState) {
                     sim.winner_team = Some(sim.mages[0].team);
                 } else if d.timer >= d.next_event_time {
                     // Launch telegraphed Beam or falling Meteor/Boulder toward agent
-                    let m0x = sim.mages[0].x;
-                    let m0y = sim.mages[0].y;
-                    let m1x = sim.mages[1].x;
-                    let m1y = sim.mages[1].y;
-                    if d.phase % 2 == 0 {
-                        // Telegraphed ActiveBeam aimed at mage 0
-                        let dx = m0x - m1x;
-                        let dy = m0y - m1y;
-                        let len = (dx * dx + dy * dy).sqrt().max(1.0);
-                        if let Ok(compiled) = crate::runes::compile_spell(&[Rune::Beam, Rune::Fire]) {
-                        if let Some(seg) = compiled.segments.first() {
-                            sim.spawn_active_beam(
-                                1,
-                                seg,
-                                &compiled.segments[1..],
-                                m1x,
-                                m1y,
-                                dx / len,
-                                dy / len,
-                                1.15,
-                                [1.0, 0.45, 0.2],
-                                0,
-                                BEAM_TELEGRAPH_TIME * 2.5,
-                            );
-                        }
-                        }
-                    } else {
-                        // Telegraphed falling Meteor / TerrainChunk above mage 0
-                        sim.boulders.push(Boulder {
-                            x: m0x.clamp(80.0, WORLD_W - 80.0),
-                            y: (m0y - 340.0).max(60.0),
-                            vx: (sim.mages[0].vx * 0.25).clamp(-140.0, 140.0),
-                            vy: 140.0,
-                            half_w: 24.0,
-                            half_h: 24.0,
-                            radius: 26.0,
-                            mass: 3.5,
-                            material: Material::Stone,
-                            angle: 0.0,
-                            ang_vel: 1.5,
-                            hp: 90.0,
-                            max_hp: 90.0,
-                            life: 4.5,
-                            on_ground_time: 0.0,
-                            owner: 1,
-                            is_magma: true,
-                            is_ice: false,
-                            is_hurled: true,
-                            portal_tp_cd: 0.0,
-                            tier: 2,
-                        });
-                    }
+                    spawn_telegraphed_drill_pressure(sim, d.phase);
                     d.phase = d.phase.wrapping_add(1);
                     d.next_event_time = d.timer + 1.35;
                 }
+            } else if d.cfg.tier == 3 && sim.mages[0].alive && sim.mages[1].alive && d.timer >= d.next_event_time {
+                spawn_telegraphed_drill_pressure(sim, d.phase);
+                d.phase = d.phase.wrapping_add(1);
+                d.next_event_time = d.timer + 4.6;
             }
         }
         DrillKind::AbyssRescue => {

@@ -381,10 +381,9 @@ pub fn compute_step_reward(
         if prev.has_debuff
             && !curr.has_debuff
             && curr.cleanse_cd > prev.cleanse_cd + 0.5
-            && d_taken <= 0.01
             && (prev.recent_enemy_hit_6s || prev.in_sustain_drill)
         {
-            r += 0.22;
+            r += 0.24;
         }
         // 3) Warp: credits escaping over-abyss ONLY after enemy knockback/hit <=3s or Abyss drill (0.0 on voluntary cliff-jump farming!)
         if prev.over_abyss

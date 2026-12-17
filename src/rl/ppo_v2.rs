@@ -3473,6 +3473,14 @@ pub struct ForwardOutV2 {
     pub h_actor: [f32; GRU_DIM_V2],
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GuidedHint {
+    pub rune_act: Option<u8>,
+    pub move_dir: Option<u8>,
+    pub jump: Option<u8>,
+    pub aim_target: Option<(f32, f32)>,
+}
+
 #[derive(Debug, Clone)]
 pub struct SampledStepV2 {
     pub action: SingleHandAction,
@@ -4022,6 +4030,7 @@ impl SpatialGRUActorCritic {
         h_critic_prevs: &[[f32; CRITIC_DIM_V2]],
         masks: &[LiveActionMask],
         buf_runes: &[&[crate::runes::Rune]],
+        guided: Option<&[GuidedHint]>,
         rng: &mut R,
         mut emit: impl FnMut(usize, SampleStepEmit<'_>),
     ) {
@@ -4092,9 +4101,19 @@ impl SpatialGRUActorCritic {
                     .unwrap();
                 let p_rune = softmax_masked_47(lr_arr, &masks[s].rune);
 
-                let move_dir = sample_cat(&p_move, rng) as u8;
-                let jump = sample_cat(&p_jump, rng) as u8;
-                let rune_act = sample_cat(&p_rune, rng) as u8;
+                let hint = guided.and_then(|g| g.get(s).copied()).unwrap_or_default();
+                let move_dir = hint
+                    .move_dir
+                    .map(|v| v.min(2))
+                    .unwrap_or_else(|| sample_cat(&p_move, rng) as u8);
+                let jump = hint
+                    .jump
+                    .map(|v| v.min(1))
+                    .unwrap_or_else(|| sample_cat(&p_jump, rng) as u8);
+                let rune_act = match hint.rune_act {
+                    Some(ra) if (ra as usize) < RUNE_ACTION_COUNT && masks[s].rune[ra as usize] => ra,
+                    _ => sample_cat(&p_rune, rng) as u8,
+                };
                 let aim_active = is_directional_cast(rune_act, buf_runes[s]);
 
                 let ctx_pre: &[f32; AIM_HIDDEN_DIM] = actor_ws.aim_ctx_pre
@@ -4102,7 +4121,24 @@ impl SpatialGRUActorCritic {
                     .try_into()
                     .unwrap();
                 let (aim_mode, aim_ang_bin, aim_dist_bin, aim_lp, aim_dx, aim_dy) =
-                    self.sample_discrete_aim(&obs[s].scalar, ctx_pre, rune_act, rng);
+                    if let (true, Some((tx, ty))) = (aim_active, hint.aim_target) {
+                        let (tm, ta, td) = encode_discrete_polar_aim_target(&obs[s].scalar, tx, ty);
+                        let (ml, rl, el, dl) = self.eval_aim_conditioned(ctx_pre, rune_act);
+                        let pm = softmax2(ml);
+                        let pd = softmax_fixed::<N_DIST_BINS>(&dl);
+                        let ang_p = if tm == 0 {
+                            softmax_fixed::<N_REL_ANG_BINS>(&rl)[(ta as usize).min(N_REL_ANG_BINS - 1)]
+                        } else {
+                            softmax_fixed::<N_EGO_ANG_BINS>(&el)[(ta as usize).min(N_EGO_ANG_BINS - 1)]
+                        };
+                        let alp = pm[(tm as usize).min(1)].max(1e-8).ln()
+                            + ang_p.max(1e-8).ln()
+                            + pd[(td as usize).min(N_DIST_BINS - 1)].max(1e-8).ln();
+                        let (adx, ady) = decode_discrete_polar_aim(&obs[s].scalar, tm, ta, td);
+                        (tm, ta, td, alp, adx, ady)
+                    } else {
+                        self.sample_discrete_aim(&obs[s].scalar, ctx_pre, rune_act, rng)
+                    };
 
                 let mut lp = p_move[move_dir as usize].max(1e-8).ln()
                     + p_jump[jump as usize].max(1e-8).ln()
@@ -4175,6 +4211,48 @@ impl SpatialGRUActorCritic {
             h_critic_prevs,
             masks,
             buf_runes,
+            None,
+            rng,
+            |_, e| {
+                let mut sp = [0.0_f32; SPATIAL_POOL_DIM];
+                sp.copy_from_slice(e.spatial_pool);
+                out_steps.push(SampledStepV2 {
+                    action: e.action,
+                    log_prob: e.log_prob,
+                    value: e.value,
+                    h_actor: e.h_actor,
+                    h_critic: e.h_critic,
+                    spatial_pool: sp,
+                    aim_active: e.aim_active,
+                    aim_mode: e.aim_mode,
+                    aim_ang_bin: e.aim_ang_bin,
+                    aim_dist_bin: e.aim_dist_bin,
+                });
+            },
+        );
+    }
+
+    pub fn sample_actions_batch_priv_guided<R: Rng>(
+        &self,
+        obs: &[&SpatialObservation],
+        priv_critics: &[[f32; PRIV_CRITIC_DIM]],
+        h_actor_prevs: &[[f32; GRU_DIM_V2]],
+        h_critic_prevs: &[[f32; CRITIC_DIM_V2]],
+        masks: &[LiveActionMask],
+        buf_runes: &[&[crate::runes::Rune]],
+        guided: &[GuidedHint],
+        rng: &mut R,
+        out_steps: &mut Vec<SampledStepV2>,
+    ) {
+        out_steps.clear();
+        self.sample_actions_batch_core(
+            obs,
+            priv_critics,
+            h_actor_prevs,
+            h_critic_prevs,
+            masks,
+            buf_runes,
+            Some(guided),
             rng,
             |_, e| {
                 let mut sp = [0.0_f32; SPATIAL_POOL_DIM];
@@ -4280,6 +4358,7 @@ impl SpatialGRUActorCritic {
             &h_crits,
             masks,
             &empty_buf,
+            None,
             rng,
             |b, e| {
                 acts[b] = e.action;

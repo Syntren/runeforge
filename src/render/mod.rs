@@ -5701,7 +5701,7 @@ impl ApplicationHandler for RuneForgeApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gpu.is_none() {
             let attrs = Window::default_attributes()
-                .with_title("RuneForge v4.7.0 — v51 Engine Optimization & Dark Arcane Visuals")
+                .with_title("RuneForge v4.7.1 — Combat Drills R&D & Dark Arcane Visuals")
                 .with_inner_size(LogicalSize::new(1440.0, 860.0));
             let window = Arc::new(
                 event_loop

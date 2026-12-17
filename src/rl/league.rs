@@ -269,13 +269,19 @@ pub struct EvalReport {
     pub t2_tel: TierTelemetry,
     pub total_warp_casts: u32,
     pub total_manip_casts: u32,
+    pub combat_heal_casts: u32,
+    pub combat_shield_casts: u32,
+    pub combat_cleanse_casts: u32,
     pub league_active_runes_count: usize,
     pub league_top_3: Vec<(String, Vec<(Rune, u32, f32)>)>,
     pub drill_wr_18: f32,
     pub drill_family_wrs: [f32; 3],
+    pub drill_tier_wins: [[u8; 3]; 3],
+    pub drill_loss_reasons: [u32; 3], // [Timeout, Died, Void]
     pub drill_heal_casts: u32,
     pub drill_shield_casts: u32,
     pub drill_warp_casts: u32,
+    pub drill_cleanse_casts: u32,
 }
 
 impl EvalReport {
@@ -306,18 +312,41 @@ impl EvalReport {
             self.tier_wrs[9] * 100.0,
         );
         println!(
+            "  Combat Tactical (50m): Heal={} | Shield={} | Warp={} | Cleanse={}",
+            self.combat_heal_casts,
+            self.combat_shield_casts,
+            self.total_warp_casts,
+            self.combat_cleanse_casts,
+        );
+        println!(
             "  DraftWR_14       : {:.1}% (14m, 7 biomes × L/R vs T5/T8)",
             self.draft_wr_14 * 100.0,
         );
         println!(
-            "  DrillBench_18    : {:.1}% (Move {:.1}% | Sustain {:.1}% | Abyss {:.1}% | Heal:{} Shield:{} Warp:{})",
+            "  DrillBench_18    : {:.1}% (Move {:.1}% | Sustain {:.1}% | Abyss {:.1}% | M[{}/2,{}/2,{}/2] S[{}/2,{}/2,{}/2] A[{}/2,{}/2,{}/2])",
             self.drill_wr_18 * 100.0,
             self.drill_family_wrs[0] * 100.0,
             self.drill_family_wrs[1] * 100.0,
             self.drill_family_wrs[2] * 100.0,
+            self.drill_tier_wins[0][0],
+            self.drill_tier_wins[0][1],
+            self.drill_tier_wins[0][2],
+            self.drill_tier_wins[1][0],
+            self.drill_tier_wins[1][1],
+            self.drill_tier_wins[1][2],
+            self.drill_tier_wins[2][0],
+            self.drill_tier_wins[2][1],
+            self.drill_tier_wins[2][2],
+        );
+        println!(
+            "  Drill Details    : Heal:{} Shield:{} Warp:{} Cleanse:{} | Loss: Timeout={} Died={} Void={}",
             self.drill_heal_casts,
             self.drill_shield_casts,
             self.drill_warp_casts,
+            self.drill_cleanse_casts,
+            self.drill_loss_reasons[0],
+            self.drill_loss_reasons[1],
+            self.drill_loss_reasons[2],
         );
         println!(
             "  Left / Right WR  : Left {:.1}% | Right {:.1}%",
@@ -2986,6 +3015,9 @@ pub struct LeagueManager {
     pub draft_rounds_played: u64,
     pub drills_enabled: bool,
     pub drill_rounds_by_kind: [u64; 3],
+    pub drill_tiers: [u8; 3],
+    pub drill_family_emas: [f32; 3],
+    pub drill_family_games: [u32; 3],
     pub total_rounds_played: u64,
     pub total_pops: u64,
     pub total_live_spell_len: u64,
@@ -3048,6 +3080,7 @@ struct ArenaRolloutScratch {
     rounds_by_biome: [u64; 7],
     draft_rounds: u64,
     drill_rounds_by_kind: [u64; 3],
+    drill_events: Vec<(usize, u8, bool)>,
     total_rounds: u64,
     pops: u64,
     env_steps: u64,
@@ -3094,6 +3127,7 @@ impl ArenaRolloutScratch {
             rounds_by_biome: [0; 7],
             draft_rounds: 0,
             drill_rounds_by_kind: [0; 3],
+            drill_events: Vec::with_capacity(8),
             total_rounds: 0,
             pops: 0,
             env_steps: 0,
@@ -3124,6 +3158,7 @@ impl ArenaRolloutScratch {
         self.rounds_by_biome = [0; 7];
         self.draft_rounds = 0;
         self.drill_rounds_by_kind = [0; 3];
+        self.drill_events.clear();
         self.total_rounds = 0;
         self.pops = 0;
         self.env_steps = 0;
@@ -3214,6 +3249,9 @@ impl LeagueManager {
             draft_rounds_played: 0,
             drills_enabled: true,
             drill_rounds_by_kind: [0; 3],
+            drill_tiers: [1; 3],
+            drill_family_emas: [0.35; 3],
+            drill_family_games: [0; 3],
             total_rounds_played: 0,
             total_pops: 0,
             total_live_spell_len: 0,
@@ -3541,6 +3579,9 @@ impl LeagueManager {
             off_hits: u32,
             warp_casts: u32,
             manip_casts: u32,
+            heal_casts: u32,
+            shield_casts: u32,
+            cleanse_casts: u32,
         }
 
         let results: Vec<MatchEvalRes> = tasks
@@ -3564,6 +3605,9 @@ impl LeagueManager {
                 let mut ang_err_cnt = 0u32;
                 let mut warp_casts = 0u32;
                 let mut manip_casts = 0u32;
+                let mut heal_casts = 0u32;
+                let mut shield_casts = 0u32;
+                let mut cleanse_casts = 0u32;
                 let mut ag_slen = 0u64;
                 let mut ag_scasts = 0u64;
 
@@ -3590,6 +3634,15 @@ impl LeagueManager {
                             }
                             if buf.contains(&Rune::Warp) {
                                 warp_casts += 1;
+                            }
+                            if buf.contains(&Rune::Heal) {
+                                heal_casts += 1;
+                            }
+                            if buf.contains(&Rune::Shield) {
+                                shield_casts += 1;
+                            }
+                            if buf.contains(&Rune::Cleanse) {
+                                cleanse_casts += 1;
                             }
                             if buf.iter().any(|r| matches!(r, Rune::Gather | Rune::Hurl | Rune::Transmute | Rune::Redirect)) {
                                 manip_casts += 1;
@@ -3648,6 +3701,9 @@ impl LeagueManager {
                     off_hits: sim.mages[0].offensive_hits,
                     warp_casts,
                     manip_casts,
+                    heal_casts,
+                    shield_casts,
+                    cleanse_casts,
                 }
             })
             .collect();
@@ -3667,6 +3723,7 @@ impl LeagueManager {
         let mut ohit_by_t = [0u32; 10];
         let mut warp_by_t = [0u32; 10];
         let mut manip_by_t = [0u32; 10];
+        let (mut combat_heal_casts, mut combat_shield_casts, mut combat_cleanse_casts) = (0u32, 0u32, 0u32);
 
         for r in results {
             let ti = r.ti.min(9);
@@ -3691,6 +3748,9 @@ impl LeagueManager {
             ohit_by_t[ti] += r.off_hits;
             warp_by_t[ti] += r.warp_casts;
             manip_by_t[ti] += r.manip_casts;
+            combat_heal_casts += r.heal_casts;
+            combat_shield_casts += r.shield_casts;
+            combat_cleanse_casts += r.cleanse_casts;
         }
         let mk_tel = |ti: usize| -> TierTelemetry {
             TierTelemetry {
@@ -3787,12 +3847,14 @@ impl LeagueManager {
             .sum();
 
         // v4.5.0 DrillBench_18: 18 deterministic drill matches (3 families x 3 tiers x Left/Right)
-        let drill_results: Vec<(usize, usize, u32, u32, u32)> = (0..18usize)
+        // Tuple: (fam_idx, tier_idx, won, loss_reason_opt[0=Timeout,1=Died,2=Void], heals, shields, warps, cleanses)
+        let drill_results: Vec<(usize, usize, usize, Option<usize>, u32, u32, u32, u32)> = (0..18usize)
             .into_par_iter()
             .map(|di| {
                 let fam_idx = di / 6;
                 let kind = crate::sim::DrillKind::ALL[fam_idx];
                 let tier = ((di % 6) / 2 + 1) as u8;
+                let tier_idx = (tier as usize).saturating_sub(1).min(2);
                 let mirror_right = (di % 2) == 1;
                 let biome = Biome::ALL[di % Biome::ALL.len()];
                 let seed = 0xD411_4500_u64 + (di as u64) * 71;
@@ -3805,6 +3867,7 @@ impl LeagueManager {
                 let mut heals = 0u32;
                 let mut shields = 0u32;
                 let mut warps = 0u32;
+                let mut cleanses = 0u32;
                 let opp_tier = match (kind, tier) {
                     (crate::sim::DrillKind::Movement, _) => SenseiTier::T2Apprentice,
                     (crate::sim::DrillKind::Sustain, 2) => SenseiTier::T4Battlemage,
@@ -3822,14 +3885,11 @@ impl LeagueManager {
                     let (act0, hn) = policy.act_eval(&obs, &h, &mask0, &mut rng);
                     h = hn;
                     if act0.rune_act == 1 && mask0.rune[1] {
-                        for &r in &sim.mages[0].rune_buf.runes {
-                            match r {
-                                Rune::Heal => heals += 1,
-                                Rune::Shield => shields += 1,
-                                Rune::Warp => warps += 1,
-                                _ => {}
-                            }
-                        }
+                        let buf = &sim.mages[0].rune_buf.runes;
+                        if buf.contains(&Rune::Heal) { heals += 1; }
+                        if buf.contains(&Rune::Shield) { shields += 1; }
+                        if buf.contains(&Rune::Warp) { warps += 1; }
+                        if buf.contains(&Rune::Cleanse) { cleanses += 1; }
                     }
                     let act1 = crate::sim::drill_opponent_action(&sim, 1)
                         .unwrap_or_else(|| sensei_action_tier(&sim, 1, opp_tier));
@@ -3849,18 +3909,35 @@ impl LeagueManager {
                     }
                 }
                 let won = if sim.winner_team == Some(sim.mages[0].team) { 1usize } else { 0usize };
-                (fam_idx, won, heals, shields, warps)
+                let loss_reason = if won == 1 {
+                    None
+                } else if !sim.mages[0].alive && sim.mages[0].void_ko_remaining_hp > 0.0 {
+                    Some(2usize) // Void
+                } else if !sim.mages[0].alive {
+                    Some(1usize) // Died
+                } else {
+                    Some(0usize) // Timeout
+                };
+                (fam_idx, tier_idx, won, loss_reason, heals, shields, warps, cleanses)
             })
             .collect();
         let mut drill_fam_wins = [0usize; 3];
+        let mut drill_tier_wins = [[0u8; 3]; 3];
+        let mut drill_loss_reasons = [0u32; 3];
         let mut drill_heal_casts = 0u32;
         let mut drill_shield_casts = 0u32;
         let mut drill_warp_casts = 0u32;
-        for (fi, w, hc, sc, wc) in drill_results {
+        let mut drill_cleanse_casts = 0u32;
+        for (fi, ti, w, loss_r, hc, sc, wc, cc) in drill_results {
             drill_fam_wins[fi] += w;
+            drill_tier_wins[fi][ti] = drill_tier_wins[fi][ti].saturating_add(w as u8);
+            if let Some(lr) = loss_r {
+                drill_loss_reasons[lr] += 1;
+            }
             drill_heal_casts += hc;
             drill_shield_casts += sc;
             drill_warp_casts += wc;
+            drill_cleanse_casts += cc;
         }
         let drill_total_wins: usize = drill_fam_wins.iter().sum();
 
@@ -3883,6 +3960,9 @@ impl LeagueManager {
             t2_tel: mk_tel(1),
             total_warp_casts: warp_by_t.iter().sum(),
             total_manip_casts: manip_by_t.iter().sum(),
+            combat_heal_casts,
+            combat_shield_casts,
+            combat_cleanse_casts,
             league_active_runes_count: agent_active_runes_count,
             league_top_3: Vec::new(),
             drill_wr_18: drill_total_wins as f32 / 18.0,
@@ -3891,9 +3971,12 @@ impl LeagueManager {
                 drill_fam_wins[1] as f32 / 6.0,
                 drill_fam_wins[2] as f32 / 6.0,
             ],
+            drill_tier_wins,
+            drill_loss_reasons,
             drill_heal_casts,
             drill_shield_casts,
             drill_warp_casts,
+            drill_cleanse_casts,
         }
     }
 
@@ -4171,6 +4254,9 @@ impl LeagueManager {
                 self.active_checkpoint_name = fname;
                 self.global_lr = sp.agent.rl_cfg.lr;
                 self.global_entropy_coef = sp.agent.rl_cfg.entropy_coef;
+                self.drill_tiers = [1; 3];
+                self.drill_family_emas = [0.35; 3];
+                self.drill_family_games = [0; 3];
                 self.persistent_envs.clear();
                 Ok(sp.meta)
             }
@@ -4208,6 +4294,9 @@ impl LeagueManager {
                 self.global_entropy_coef = lp.global_entropy_coef;
                 self.last_sensei_winrate = lp.last_sensei_winrate;
                 self.active_checkpoint_name = fname;
+                self.drill_tiers = [1; 3];
+                self.drill_family_emas = [0.35; 3];
+                self.drill_family_games = [0; 3];
                 self.persistent_envs.clear();
                 Ok(lp.meta)
             }
@@ -4498,6 +4587,16 @@ impl LeagueManager {
         (ser_a.my_wins >= ser_b.my_wins, tot_da, tot_db, tot_wa, tot_wb)
     }
 
+    pub(crate) fn adaptive_drill_arenas_for(drill_tiers: [u8; 3], drill_family_emas: [f32; 3]) -> usize {
+        if drill_tiers.iter().all(|&t| t >= 3) && drill_family_emas.iter().all(|&w| w >= 0.75) {
+            1
+        } else {
+            let mean_wr = (drill_family_emas[0] + drill_family_emas[1] + drill_family_emas[2]) / 3.0;
+            if mean_wr < 0.70 { 3 } else { 2 }
+        }
+    }
+
+    #[allow(dead_code)]
     pub(crate) fn pick_opp_pool(
         tmode: TrainMode,
         arena_idx: usize,
@@ -4508,15 +4607,42 @@ impl LeagueManager {
         drills_enabled: bool,
         rng: &mut Xoshiro256PlusPlus,
     ) -> (ArenaMode, OppPool) {
+        Self::pick_opp_pool_with_drills(
+            tmode,
+            arena_idx,
+            has_hof,
+            hof_len,
+            sensei_setting,
+            sensei_tier,
+            drills_enabled,
+            [1; 3],
+            [0.35; 3],
+            rng,
+        )
+    }
+
+    pub(crate) fn pick_opp_pool_with_drills(
+        tmode: TrainMode,
+        arena_idx: usize,
+        has_hof: bool,
+        hof_len: usize,
+        sensei_setting: SenseiSetting,
+        sensei_tier: u8,
+        drills_enabled: bool,
+        drill_tiers: [u8; 3],
+        drill_family_emas: [f32; 3],
+        rng: &mut Xoshiro256PlusPlus,
+    ) -> (ArenaMode, OppPool) {
         let pick_drill = |r: &mut Xoshiro256PlusPlus| -> OppPool {
-            let kind = crate::sim::DrillKind::ALL[r.gen_range(0..3)];
-            let max_tier: u8 = if sensei_tier <= 2 {
-                1
-            } else if sensei_tier <= 5 {
-                2
-            } else {
-                3
-            };
+            // Exp 12: Floor effective EMA at 0.20 in PFSP so near-0% failure spikes cannot monopolize all drills
+            let capped_emas = [
+                drill_family_emas[0].max(0.20),
+                drill_family_emas[1].max(0.20),
+                drill_family_emas[2].max(0.20),
+            ];
+            let fam_idx = Self::pfsp_sample_idx(&capped_emas, None, r).min(2);
+            let kind = crate::sim::DrillKind::ALL[fam_idx];
+            let max_tier = drill_tiers[kind.index()].clamp(1, 3);
             let tier = if max_tier > 1 && r.gen_bool(0.20) {
                 r.gen_range(1..max_tier)
             } else {
@@ -4550,25 +4676,41 @@ impl LeagueManager {
         };
         match tmode {
             TrainMode::All => {
-                // v4.5.0 16 persistent arenas:
-                // drills_enabled: 5x 1v1 (31.25%), 4x 2v2 (25%), 2x FFA (12.5%), 3x 3v1 (18.75%), 2x Drills (12.5%)
-                if drills_enabled && (arena_idx % 16) >= 14 {
+                // v4.7.1 Adaptive Drill Ratio (1/16, 2/16, or 3/16 from 1v1 pool, keeping 4x 2v2, 2x FFA, 3x 3v1):
+                let drill_arenas = if drills_enabled {
+                    Self::adaptive_drill_arenas_for(drill_tiers, drill_family_emas)
+                } else {
+                    0
+                };
+                let a16 = arena_idx % 16;
+                if drills_enabled && a16 >= 16 - drill_arenas {
                     return (ArenaMode::Duel1v1, pick_drill(rng));
                 }
-                let m = if drills_enabled {
-                    match arena_idx % 16 {
+                let m = match drill_arenas {
+                    3 => match a16 {
+                        0..=3 => ArenaMode::Duel1v1,
+                        4..=7 => ArenaMode::Team2v2,
+                        8..=9 => ArenaMode::Ffa4,
+                        _ => ArenaMode::Boss3v1,
+                    },
+                    2 => match a16 {
                         0..=4 => ArenaMode::Duel1v1,
                         5..=8 => ArenaMode::Team2v2,
                         9..=10 => ArenaMode::Ffa4,
                         _ => ArenaMode::Boss3v1,
-                    }
-                } else {
-                    match arena_idx % 16 {
+                    },
+                    1 => match a16 {
+                        0..=5 => ArenaMode::Duel1v1,
+                        6..=9 => ArenaMode::Team2v2,
+                        10..=11 => ArenaMode::Ffa4,
+                        _ => ArenaMode::Boss3v1,
+                    },
+                    _ => match a16 {
                         0..=5 => ArenaMode::Duel1v1,
                         6..=9 => ArenaMode::Team2v2,
                         10..=12 => ArenaMode::Ffa4,
                         _ => ArenaMode::Boss3v1,
-                    }
+                    },
                 };
                 let roll: f32 = rng.gen();
                 let o = if m == ArenaMode::Ffa4 {
@@ -4743,6 +4885,8 @@ impl LeagueManager {
         let max_len = self.curriculum_max_runes();
         let tmode = self.train_mode;
         let drills_enabled = self.drills_enabled;
+        let drill_tiers = self.drill_tiers;
+        let drill_family_emas = self.drill_family_emas;
         let sensei_setting = self.sensei_setting;
         let sensei_tier = self.sensei_tier;
 
@@ -4777,7 +4921,7 @@ impl LeagueManager {
                 let ids = Self::pfsp_pick_fighter_ids(pop, &pfsp_agents_snap, &mut local_rng);
                 let biome = Biome::ALL[a % Biome::ALL.len()];
                 let drills_enabled = self.drills_enabled;
-                let (mode, mut opp) = Self::pick_opp_pool(
+                let (mode, mut opp) = Self::pick_opp_pool_with_drills(
                     tmode,
                     a,
                     has_hof,
@@ -4785,6 +4929,8 @@ impl LeagueManager {
                     sensei_setting,
                     sensei_tier,
                     drills_enabled,
+                    drill_tiers,
+                    drill_family_emas,
                     &mut local_rng,
                 );
                 if matches!(opp, OppPool::HallOfFame(_)) && has_hof {
@@ -5213,6 +5359,9 @@ impl LeagueManager {
                             let dmg1 = env.sim.mages[1].damage_dealt;
                             let team0_won = if let Some(wt) = env.sim.winner_team {
                                 wt == env.sim.mages[0].team
+                            } else if matches!(env.opp, OppPool::Drill(_, _)) {
+                                // Exp 12: Drill timeout is an objective failure (prevents 425-vs-1 HP dummy fake promotions)
+                                false
                             } else {
                                 (hp0 - hp1) + (dmg0 - dmg1) * 0.5 > 0.0
                             };
@@ -5236,8 +5385,9 @@ impl LeagueManager {
                                 OppPool::LiveSelfPlay => {
                                     st.elo_events.push((env.ids[0], Some(env.ids[1]), None, 0.0, team0_won, handicap, k_fac));
                                 }
-                                OppPool::Drill(kind, _) => {
+                                OppPool::Drill(kind, tier) => {
                                     st.drill_rounds_by_kind[kind.index()] += 1;
+                                    st.drill_events.push((kind.index(), tier, team0_won));
                                 }
                             }
                         }
@@ -5261,7 +5411,7 @@ impl LeagueManager {
                         let next_b = (cur_b + 1 + env.rng.gen_range(0..(Biome::ALL.len() - 1))) % Biome::ALL.len();
                         let next_biome = Biome::ALL[next_b];
                         let next_ids = Self::pfsp_pick_fighter_ids(pop, &pfsp_agents_snap, &mut env.rng);
-                        let (next_mode, mut next_opp) = Self::pick_opp_pool(
+                        let (next_mode, mut next_opp) = Self::pick_opp_pool_with_drills(
                             tmode,
                             arena_idx,
                             has_hof,
@@ -5269,6 +5419,8 @@ impl LeagueManager {
                             sensei_setting,
                             sensei_tier,
                             drills_enabled,
+                            drill_tiers,
+                            drill_family_emas,
                             &mut env.rng,
                         );
                         if matches!(next_opp, OppPool::HallOfFame(_)) && has_hof {
@@ -5368,6 +5520,26 @@ impl LeagueManager {
             self.draft_rounds_played += st.draft_rounds;
             for dk in 0..3 {
                 self.drill_rounds_by_kind[dk] += st.drill_rounds_by_kind[dk];
+            }
+            for (fam, tier, won) in st.drill_events.drain(..) {
+                let cur_t = self.drill_tiers[fam].clamp(1, 3);
+                if tier == cur_t {
+                    self.drill_family_games[fam] = self.drill_family_games[fam].saturating_add(1);
+                    let s = if won { 1.0_f32 } else { 0.0_f32 };
+                    self.drill_family_emas[fam] = 0.88 * self.drill_family_emas[fam] + 0.12 * s;
+                    if cur_t < 3 && self.drill_family_games[fam] >= 10 && self.drill_family_emas[fam] >= 0.75 {
+                        let prom_wr = self.drill_family_emas[fam] * 100.0;
+                        self.drill_tiers[fam] = cur_t + 1;
+                        self.drill_family_emas[fam] = 0.35;
+                        self.drill_family_games[fam] = 0;
+                        println!(
+                            "[DrillLadder] Promoted {} drill to T{} (EMA WR {:.1}%)",
+                            crate::sim::DrillKind::ALL[fam].short_name(),
+                            self.drill_tiers[fam],
+                            prom_wr
+                        );
+                    }
+                }
             }
             self.total_rounds_played += st.total_rounds;
             self.total_pops += st.pops;

@@ -8,7 +8,7 @@
 use crate::rl::obs::SingleHandAction;
 use crate::runes::Rune;
 use crate::sim::{
-    ArenaMode, Biome, Boulder, MageInput, Material, SimState,
+    ArenaMode, Biome, Boulder, MageInput, Material, SimState, SpellZone,
     BEAM_TELEGRAPH_TIME, CELL_SIZE, FIXED_DT, GRID_H, GRID_W,
     MAGE_MAX_HP, MAGE_RADIUS, WORLD_W,
 };
@@ -99,6 +99,7 @@ pub struct DrillState {
     pub points_reached: u8,
     pub prev_dist: f32,
     pub timer: f32,
+    pub phase_timer: f32,
     pub next_event_time: f32,
     pub enemy_aegis_timer: f32,
     pub target_close_only: bool,
@@ -164,6 +165,33 @@ fn mirror_x(x: f32, mirror_right: bool) -> f32 {
     }
 }
 
+fn spawn_movement_barrier_dome(sim: &mut SimState, x: f32, y: f32) {
+    sim.zones.retain(|z| !(z.is_barrier && z.owner == 1));
+    if let Ok(comp) = crate::runes::compile_spell(&[Rune::Zone, Rune::Shield]) {
+        if let Some(seg) = comp.segments.first() {
+            sim.zones.push(SpellZone {
+                owner: 1,
+                x,
+                y,
+                radius: 110.0,
+                life: 45.0,
+                max_life: 45.0,
+                tick_timer: 0.45,
+                segment: seg.clone(),
+                tail_segments: Vec::new(),
+                color: [0.35, 0.88, 1.0],
+                cast_seq: 0,
+                is_leyline: false,
+                is_barrier: true,
+                barrier_hp: 900.0,
+                barrier_max_hp: 900.0,
+                tier: 4,
+                dispel_resist: true,
+            });
+        }
+    }
+}
+
 fn place_mage_clean(sim: &mut SimState, mage_id: usize, x: f32, y: f32, facing_right: bool) {
     if let Some(m) = sim.mages.get_mut(mage_id) {
         m.x = x;
@@ -200,10 +228,27 @@ pub fn setup_drill_sim(seed: u64, biome: Biome, cfg: DrillConfig) -> SimState {
                 Biome::FrozenGlacierCitadel
             }
         }
+        _ if tier == 3 => {
+            // Exp 11 Hybrid Gauntlet T3: combine pursuit/sustain with hazard arenas (Sky/Glacier/Magma)
+            if matches!(
+                biome,
+                Biome::ShatteredSkyIslands | Biome::FrozenGlacierCitadel | Biome::ObsidianMagmaRift
+            ) {
+                biome
+            } else {
+                match seed % 3 {
+                    0 => Biome::ShatteredSkyIslands,
+                    1 => Biome::FrozenGlacierCitadel,
+                    _ => Biome::ObsidianMagmaRift,
+                }
+            }
+        }
         _ => biome,
     };
     let mut sim = SimState::new(seed, ArenaMode::Duel1v1, actual_biome);
+    sim.draft_mode = false;
     sim.round_banned_mask = [false; Rune::COUNT];
+    sim.draft_active_count = Rune::COUNT as u8;
 
     let mut drill = DrillState {
         cfg,
@@ -211,6 +256,7 @@ pub fn setup_drill_sim(seed: u64, biome: Biome, cfg: DrillConfig) -> SimState {
         points_reached: 0,
         prev_dist: 0.0,
         timer: 0.0,
+        phase_timer: 0.0,
         next_event_time: 0.8,
         enemy_aegis_timer: 0.0,
         target_close_only: false,
@@ -238,6 +284,7 @@ pub fn setup_drill_sim(seed: u64, biome: Biome, cfg: DrillConfig) -> SimState {
                     sim.mages[1].max_hp_mult = 1.0 / MAGE_MAX_HP;
                     sim.mages[1].name = "Target Dummy".to_string();
                     drill.target_close_only = true;
+                    spawn_movement_barrier_dome(&mut sim, tx, ty);
                 }
                 2 => {
                     sim.round_duration = 40.0;
@@ -245,13 +292,15 @@ pub fn setup_drill_sim(seed: u64, biome: Biome, cfg: DrillConfig) -> SimState {
                     sim.mages[1].max_hp_mult = 1.0 / MAGE_MAX_HP;
                     sim.mages[1].name = "Relay Target".to_string();
                     drill.target_close_only = true;
+                    spawn_movement_barrier_dome(&mut sim, tx, ty);
                 }
                 _ => {
-                    sim.round_duration = 35.0;
+                    sim.round_duration = 45.0;
                     sim.mages[1].max_hp_mult = 260.0 / MAGE_MAX_HP;
                     sim.mages[1].hp = 260.0;
-                    sim.mages[1].name = "Kiter Sensei".to_string();
+                    sim.mages[1].name = "Gauntlet Kiter Sensei".to_string();
                     drill.target_close_only = false;
+                    drill.next_event_time = 2.6;
                 }
             }
         }
@@ -282,8 +331,12 @@ pub fn setup_drill_sim(seed: u64, biome: Biome, cfg: DrillConfig) -> SimState {
                 }
                 _ => {
                     sim.round_duration = 50.0;
-                    drill.enemy_aegis_timer = 5.0;
-                    sim.mages[1].name = "Aegis Burst Sensei".to_string();
+                    // Exp 11: Replace invisible 5s immunity with visible physical 4x Shield + gauntlets
+                    sim.mages[1].statuses.shield_hp = 220.0;
+                    sim.mages[1].statuses.shield_timer = 5.5;
+                    sim.mages[1].shield_tier = 4;
+                    drill.next_event_time = 2.6;
+                    sim.mages[1].name = "Gauntlet Aegis Sensei".to_string();
                 }
             }
         }
@@ -325,6 +378,60 @@ pub fn setup_drill_sim(seed: u64, biome: Biome, cfg: DrillConfig) -> SimState {
     sim
 }
 
+/// Spawns alternating telegraphed `ActiveBeam` or falling volcanic `Boulder` pressure toward `mages[0]`.
+fn spawn_telegraphed_drill_pressure(sim: &mut SimState, phase: u8) {
+    let m0x = sim.mages[0].x;
+    let m0y = sim.mages[0].y;
+    let m1x = sim.mages[1].x;
+    let m1y = sim.mages[1].y;
+    if phase % 2 == 0 {
+        let dx = m0x - m1x;
+        let dy = m0y - m1y;
+        let len = (dx * dx + dy * dy).sqrt().max(1.0);
+        if let Ok(compiled) = crate::runes::compile_spell(&[Rune::Beam, Rune::Fire]) {
+            if let Some(seg) = compiled.segments.first() {
+                sim.spawn_active_beam(
+                    1,
+                    seg,
+                    &compiled.segments[1..],
+                    m1x,
+                    m1y,
+                    dx / len,
+                    dy / len,
+                    1.15,
+                    [1.0, 0.45, 0.2],
+                    0,
+                    BEAM_TELEGRAPH_TIME * 2.5,
+                );
+            }
+        }
+    } else {
+        sim.boulders.push(Boulder {
+            x: m0x.clamp(80.0, WORLD_W - 80.0),
+            y: (m0y - 340.0).max(60.0),
+            vx: (sim.mages[0].vx * 0.25).clamp(-140.0, 140.0),
+            vy: 140.0,
+            half_w: 24.0,
+            half_h: 24.0,
+            radius: 26.0,
+            mass: 3.5,
+            material: Material::Stone,
+            angle: 0.0,
+            ang_vel: 1.5,
+            hp: 90.0,
+            max_hp: 90.0,
+            life: 4.5,
+            on_ground_time: 0.0,
+            owner: 1,
+            is_magma: true,
+            is_ice: false,
+            is_hurled: true,
+            portal_tp_cd: 0.0,
+            tier: 2,
+        });
+    }
+}
+
 /// Called once per physics tick (`FIXED_DT`) inside `SimState::step_with_inputs` when `sim.drill.is_some()`.
 pub fn tick_drill_state(sim: &mut SimState) {
     if sim.round_over || sim.mages.len() < 2 {
@@ -334,12 +441,13 @@ pub fn tick_drill_state(sim: &mut SimState) {
         return;
     };
     d.timer += FIXED_DT;
+    d.phase_timer += FIXED_DT;
     if d.enemy_aegis_timer > 0.0 {
         d.enemy_aegis_timer = (d.enemy_aegis_timer - FIXED_DT).max(0.0);
     }
 
-    // Track enemy-only shield absorption bonus in Sustain (strictly 0.0 for self-damage!)
-    if d.cfg.kind == DrillKind::Sustain {
+    // Track enemy-only shield absorption bonus in Sustain and T3 Hybrid Gauntlet (strictly 0.0 for self-damage!)
+    if d.cfg.kind == DrillKind::Sustain || d.cfg.tier == 3 {
         let cur_abs = sim.mages[0].shield_absorbed_enemy;
         let d_abs = (cur_abs - d.prev_shield_absorbed_enemy).max(0.0);
         if d_abs > 0.0 {
@@ -350,6 +458,30 @@ pub fn tick_drill_state(sim: &mut SimState) {
 
     match d.cfg.kind {
         DrillKind::Movement => {
+            if d.target_close_only && sim.mages[1].alive {
+                // Keep visible 110px BarrierDome synced to mannequin so NN perceives the close-range boundary
+                if let Some(z) = sim.zones.iter_mut().find(|z| z.is_barrier && z.owner == 1) {
+                    z.x = sim.mages[1].x;
+                    z.y = sim.mages[1].y;
+                    z.life = 45.0;
+                    z.barrier_hp = z.barrier_hp.max(700.0);
+                } else {
+                    spawn_movement_barrier_dome(sim, sim.mages[1].x, sim.mages[1].y);
+                }
+            }
+            if sim.mages[0].alive && d.cfg.tier == 3 {
+                if sim.terrain.has_abyss_below(sim.mages[0].x, sim.mages[0].y) {
+                    d.was_over_abyss = true;
+                } else if d.was_over_abyss && sim.mages[0].grounded && !d.rescue_bonus_awarded {
+                    d.rescue_bonus_awarded = true;
+                    d.drill_reward_acc += 1.5;
+                }
+                if sim.mages[1].alive && d.timer >= d.next_event_time {
+                    spawn_telegraphed_drill_pressure(sim, d.phase);
+                    d.phase = d.phase.wrapping_add(1);
+                    d.next_event_time = d.timer + 4.6;
+                }
+            }
             if sim.mages[0].alive && sim.mages[1].alive {
                 let dx = sim.mages[1].x - sim.mages[0].x;
                 let dy = sim.mages[1].y - sim.mages[0].y;
@@ -361,18 +493,21 @@ pub fn tick_drill_state(sim: &mut SimState) {
 
                 // Instant contact capture (<= 55 px) for Movement T1 and T2 waypoints
                 if d.target_close_only && cur_dist <= 55.0 {
+                    let speed_bonus = ((12.0 - d.phase_timer).max(0.0) * 0.12).min(1.2);
                     if d.cfg.tier == 1 {
                         sim.mages[1].hp = 0.0;
                         sim.mages[1].alive = false;
                         sim.mages[0].kills += 1;
                         d.points_reached += 1;
-                        d.drill_reward_acc += 4.0;
+                        d.drill_reward_acc += 4.0 + speed_bonus;
+                        sim.zones.retain(|z| !(z.is_barrier && z.owner == 1));
                         sim.round_over = true;
                         sim.winner_team = Some(sim.mages[0].team);
                     } else if d.cfg.tier == 2 {
                         d.points_reached += 1;
                         d.phase += 1;
-                        d.drill_reward_acc += 2.2;
+                        d.drill_reward_acc += 2.2 + speed_bonus;
+                        d.phase_timer = 0.0;
                         if d.phase == 1 {
                             // 2nd distant relay waypoint (opposite side)
                             let (nx, ny) = find_valid_stand_pos(
@@ -382,6 +517,7 @@ pub fn tick_drill_state(sim: &mut SimState) {
                             );
                             place_mage_clean(sim, 1, nx, ny, !d.cfg.mirror_right);
                             sim.mages[1].hp = 1.0;
+                            spawn_movement_barrier_dome(sim, nx, ny);
                         } else {
                             // 3rd waypoint: live 180 HP combat target!
                             let (nx, ny) = find_valid_stand_pos(
@@ -394,6 +530,7 @@ pub fn tick_drill_state(sim: &mut SimState) {
                             sim.mages[1].hp = 180.0;
                             sim.mages[1].name = "Relay Fighter".to_string();
                             d.target_close_only = false;
+                            sim.zones.retain(|z| !(z.is_barrier && z.owner == 1));
                         }
                         let ndx = sim.mages[1].x - sim.mages[0].x;
                         let ndy = sim.mages[1].y - sim.mages[0].y;
@@ -402,15 +539,18 @@ pub fn tick_drill_state(sim: &mut SimState) {
                 }
             } else if d.cfg.tier == 2 && d.target_close_only && sim.mages[0].alive && !sim.mages[1].alive {
                 // Close-range kill (<= 110px) on T2 relay waypoint: advance relay instead of ending early!
+                let speed_bonus = ((12.0 - d.phase_timer).max(0.0) * 0.12).min(1.2);
                 d.points_reached += 1;
                 d.phase += 1;
-                d.drill_reward_acc += 2.2;
+                d.drill_reward_acc += 2.2 + speed_bonus;
+                d.phase_timer = 0.0;
                 sim.round_over = false;
                 sim.winner_team = None;
                 if d.phase == 1 {
                     let (nx, ny) = find_valid_stand_pos(sim, mirror_x(760.0, d.cfg.mirror_right), true);
                     place_mage_clean(sim, 1, nx, ny, !d.cfg.mirror_right);
                     sim.mages[1].hp = 1.0;
+                    spawn_movement_barrier_dome(sim, nx, ny);
                 } else {
                     let (nx, ny) = find_valid_stand_pos(sim, mirror_x(2260.0, d.cfg.mirror_right), false);
                     place_mage_clean(sim, 1, nx, ny, d.cfg.mirror_right);
@@ -418,6 +558,7 @@ pub fn tick_drill_state(sim: &mut SimState) {
                     sim.mages[1].hp = 180.0;
                     sim.mages[1].name = "Relay Fighter".to_string();
                     d.target_close_only = false;
+                    sim.zones.retain(|z| !(z.is_barrier && z.owner == 1));
                 }
                 let ndx = sim.mages[1].x - sim.mages[0].x;
                 let ndy = sim.mages[1].y - sim.mages[0].y;
@@ -434,61 +575,14 @@ pub fn tick_drill_state(sim: &mut SimState) {
                     sim.winner_team = Some(sim.mages[0].team);
                 } else if d.timer >= d.next_event_time {
                     // Launch telegraphed Beam or falling Meteor/Boulder toward agent
-                    let m0x = sim.mages[0].x;
-                    let m0y = sim.mages[0].y;
-                    let m1x = sim.mages[1].x;
-                    let m1y = sim.mages[1].y;
-                    if d.phase % 2 == 0 {
-                        // Telegraphed ActiveBeam aimed at mage 0
-                        let dx = m0x - m1x;
-                        let dy = m0y - m1y;
-                        let len = (dx * dx + dy * dy).sqrt().max(1.0);
-                        if let Ok(compiled) = crate::runes::compile_spell(&[Rune::Beam, Rune::Fire]) {
-                        if let Some(seg) = compiled.segments.first() {
-                            sim.spawn_active_beam(
-                                1,
-                                seg,
-                                &compiled.segments[1..],
-                                m1x,
-                                m1y,
-                                dx / len,
-                                dy / len,
-                                1.15,
-                                [1.0, 0.45, 0.2],
-                                0,
-                                BEAM_TELEGRAPH_TIME * 2.5,
-                            );
-                        }
-                        }
-                    } else {
-                        // Telegraphed falling Meteor / TerrainChunk above mage 0
-                        sim.boulders.push(Boulder {
-                            x: m0x.clamp(80.0, WORLD_W - 80.0),
-                            y: (m0y - 340.0).max(60.0),
-                            vx: (sim.mages[0].vx * 0.25).clamp(-140.0, 140.0),
-                            vy: 140.0,
-                            half_w: 24.0,
-                            half_h: 24.0,
-                            radius: 26.0,
-                            mass: 3.5,
-                            material: Material::Stone,
-                            angle: 0.0,
-                            ang_vel: 1.5,
-                            hp: 90.0,
-                            max_hp: 90.0,
-                            life: 4.5,
-                            on_ground_time: 0.0,
-                            owner: 1,
-                            is_magma: true,
-                            is_ice: false,
-                            is_hurled: true,
-                            portal_tp_cd: 0.0,
-                            tier: 2,
-                        });
-                    }
+                    spawn_telegraphed_drill_pressure(sim, d.phase);
                     d.phase = d.phase.wrapping_add(1);
                     d.next_event_time = d.timer + 1.35;
                 }
+            } else if d.cfg.tier == 3 && sim.mages[0].alive && sim.mages[1].alive && d.timer >= d.next_event_time {
+                spawn_telegraphed_drill_pressure(sim, d.phase);
+                d.phase = d.phase.wrapping_add(1);
+                d.next_event_time = d.timer + 4.6;
             }
         }
         DrillKind::AbyssRescue => {

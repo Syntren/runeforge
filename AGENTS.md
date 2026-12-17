@@ -295,3 +295,19 @@ Measured on `opt/v4.7-v51-engine-opt` (`124/124` release unit/golden/WGSL tests 
   - `--bench --runs 5`: `Arena_Chaos_4M = 146.11 → 121.75 ms` (`32,854 steps/s`, **`+20.0%`**), `Parallel_Rollout_Bo3 = 100.36 → 84.51 ms` (`23,666 steps/s`, **`+18.8%`**), `Elemental_Stress = 138.90 ms`, 7-phase sum `0.2653 → 0.2295 ms/step` (`-13.5%`).
   - `60u` (`bc-steps 0`): `31.12 → 27.96 s` (`38,600` E2E / `39,146` active `agent_st/s`, **`+11.3%` E2E**, `obs -16.4%`, `fwd -10.4%`, `sim -9.5%`).
   - `150u` (`bc-steps 6000`): `83.49 → 74.17 s` (`36,373` E2E / `36,810` active `agent_st/s`, **`+12.6%` E2E**, `obs -12.7%`, `--eval 1.40 s`, `--arena v51 vs v50 0.67 s`, `GUI_EXIT = 124`).
+
+---
+
+## v4.7.1 Combat Drills R&D Sprint (`Drill-Exp 0..14`, `100% v51` Compatible)
+
+Measured on `research/v4.7.1-drills-rd` (`127/127` release unit/golden/WGSL tests passing, `0` warnings, `0` `unsafe`, `src/bench/golden_trace.rs` `0` bytes changed, all `models/*.rfv2` SHA-256 unchanged; full sprint report in [RL_V471_DRILLS_RESEARCH_REPORT.md](file:///mnt/storage/My/Projects/Researches/runeforge/RL_V471_DRILLS_RESEARCH_REPORT.md)):
+
+- **Accepted Drill Upgrades (`Exp 1, 3, 5, 11, 12`, `0%` obs/network leakage)**:
+  - **Independent 3-Family Auto-Ladders & Zero Draft Bans (`Exp 1`, `src/sim/drills.rs`, `src/rl/league.rs`)**: Runtime-only `drill_tiers: [u8; 3]` & `drill_family_emas: [f32; 3]` promote independently (`>= 10` rounds & `>= 75%` EMA) with `20%` anti-forgetting lower-tier replay while keeping `v51` checkpoints intact; drills force `draft_mode = false` (all `88` runes unbanned).
+  - **Honest Visible `BarrierDome` Geometry (`Exp 3`, `src/sim/drills.rs`)**: `Movement T1/T2` spawn a visible physical `110 px` `BarrierDome` synced onto the mannequin (`LocalGrid Ch10` + `FieldEnc 0.42`) without changing global PvP `BarrierDome` balance, plus a fast-capture speed bonus.
+  - **Adaptive Drill Ratio (`1..3/16`) & PFSP (`Exp 5, 12`, `src/rl/league.rs`)**: `adaptive_drill_arenas_for` scales drill share between `3/16` (`mean EMA < 70%`), `2/16` (partial), and `1/16` (`all T3 >= 75%`) strictly from `1v1` slots, paired with `0.20`-floored PFSP (`p ∝ (1 - wr)^2`).
+  - **Tier 3 Hybrid Gauntlet (`Exp 11`, `src/sim/drills.rs`)**: Unifies `T3` onto hazard arenas (`Sky`/`Glacier`/`Magma`) with periodic `4.6s` telegraphed `ActiveBeam`/`Boulder` pressure and replaces `Sustain T3`'s `5s` invisible immunity with a physical `4× Shield` (`220 HP`, `shield_tier = 4`).
+  - **Objective Drill Timeout Truthfulness (`Exp 12`, `src/rl/league.rs`)**: `OppPool::Drill` timeouts (`winner_team == None`) evaluate as `false` rather than `(hp0 - hp1)` (`425 vs 1 HP` dummy), eliminating false `Movement` promotions.
+- **Verified `10m vs 10m` Duel (`v4.7.1` vs `v4.7.0` `bbbc880`, `--bc-steps 8000 --bc-epochs 10 --mode all`)**:
+  - **`v4.7.1` vs `v4.7.0` (`--eval` under identical `v4.7.1` binary)**: `1,283 vs 1,015` updates (`38,440 vs 30,415 agent_st/s` e2e), **`SenseiWR_50 = 46.0% vs 26.0%`** (`+20.0 pp`, `T9 80% / T10 60%`), **`DraftWR_14 = 42.9% vs 14.3%`** (`+28.6 pp`), **`DrillBench_18 = 33.3% vs 27.8%`** (`Move 33.3% vs 16.7%`, `Void 1 vs 2`), **`Mean Dmg = 218.3 vs 143.9`** (`+51.7%`), **`aim_err = 1.0° vs 4.5°/7.3°`**, **`Warp_Casts = 11 vs 0`**, `42-match --arena = 50.0% (21/42)` with `Mean Dmg = 164.7 vs 121.2` (`+35.9%`).
+  - **Compatibility**: `--eval models/autosave_latest.rfv2` (`SenseiWR_50 = 62.0%`), cross-version `v51 vs v50` `--arena` (`1.12 s`), `--bench --runs 5` (`Arena_Chaos_4M = 123.70 ms`), `GUI_EXIT = 124`.

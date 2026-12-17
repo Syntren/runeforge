@@ -5324,18 +5324,28 @@ mod tests {
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(45300);
         let v51_pol = ArenaPolicy::Current(Box::new(SpatialGRUActorCritic::new(&mut rng)));
 
-        for v50_path in ["models/autosave_latest.rfv2", "models/v440_86d_84wr_champion.rfv2"] {
+        let mut tested_v50 = false;
+        for v50_path in [
+            "models/v440_86d_84wr_champion.rfv2",
+            "models/v441_129d_94wr_legend.rfv2",
+            "models/autosave_latest.rfv2",
+        ] {
             if Path::new(v50_path).is_file() {
                 let (v50_pol, label) = load_arena_policy_any_version(Path::new(v50_path))
                     .expect("Must load v50 checkpoint via v50_compat");
+                if !matches!(v50_pol, ArenaPolicy::LegacyV50(_)) {
+                    continue;
+                }
                 assert!(!label.is_empty(), "Expected non-empty v50 compat label");
                 assert!(matches!(v50_pol, ArenaPolicy::LegacyV50(_)));
                 let rep = evaluate_arena_1v1(&v51_pol, "v51-test", &v50_pol, &label, crate::runes::MAX_SPELL_RUNES);
                 assert_eq!(rep.matches, 42);
                 assert!(rep.a_wins + rep.b_wins <= rep.matches);
+                tested_v50 = true;
                 break;
             }
         }
+        assert!(tested_v50, "Expected at least one v50 checkpoint on disk for cross-version arena");
 
         for v49_path in ["models/v430_17d_champion.rfv2", "models/v420_baseline.rfv2"] {
             if Path::new(v49_path).is_file() {

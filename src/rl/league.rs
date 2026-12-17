@@ -3364,16 +3364,16 @@ fn compute_guided_exploration_hint(
         && me.statuses.cleanse_cd <= 0.0
         && me.mana >= 18.0;
     let is_drill = matches!(env.opp, OppPool::Drill(..));
-    let heal_thresh = if is_drill { 0.62 } else { 0.52 };
+    let heal_thresh = if is_drill { 0.62 } else { 0.50 };
     let heal_crisis = me.hp < me.max_hp() * heal_thresh && me.heal_cd <= 0.0 && me.mana >= 24.0;
 
     let (target_rune, init_p, aim_override) = if abyss_crisis {
         let safe_dx = (WORLD_W * 0.5 - me.x).clamp(-360.0, 360.0);
         (Some((Rune::Warp, act_warp)), 0.35_f64, Some((safe_dx, -260.0_f32)))
     } else if shield_crisis {
-        (Some((Rune::Shield, act_shield)), 0.26_f64, None)
+        (Some((Rune::Shield, act_shield)), 0.24_f64, None)
     } else if cleanse_crisis {
-        (Some((Rune::Cleanse, act_cleanse)), 0.24_f64, None)
+        (Some((Rune::Cleanse, act_cleanse)), 0.22_f64, None)
     } else if heal_crisis {
         (Some((Rune::Heal, act_heal)), 0.20_f64, None)
     } else {

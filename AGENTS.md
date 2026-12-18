@@ -298,6 +298,16 @@ Measured on `opt/v4.7-v51-engine-opt` (`124/124` release unit/golden/WGSL tests 
 
 ---
 
+## v4.7.2 Tactical Mastery R&D Sprint (`Exp 0..9`, `100% v51` Compatible)
+
+Measured on `research/v4.7.2-tactical-mastery` (`128/128` release unit/golden/WGSL tests passing, `0` warnings, `0` `unsafe`, `src/bench/golden_trace.rs` `0` bytes changed, all `models/*.rfv2` SHA-256 unchanged; full sprint report in [RL_V472_TACTICAL_MASTERY_REPORT.md](file:///mnt/storage/My/Projects/Researches/runeforge/RL_V472_TACTICAL_MASTERY_REPORT.md)):
+- **Drill-Only Combo-Aware Guided Rollouts (`src/rl/ppo_v2.rs`, `src/rl/league.rs`)**: Exploration-only hints (`Self → Heal/Shield/Cleanse/Warp → CAST` and BFS navigation) active strictly on `3/16` drill arenas (`slot == 0 && matches!(env.opp, OppPool::Drill(..))`), recomputing exact current-policy `old_log_prob` so PPO remains 100% on-policy (`ratio = 1.0`, zero supervised loss). All `13/16` live combat arenas and all `--eval`/`--arena` paths are 100% unguided.
+- **Geodesic BFS Potential Shaping (`src/sim/drills.rs`)**: Strictly telescopic 32px BFS distance field (+15% sub-cell smooth tie-breaker) initialized at tick 0 in `setup_drill_sim` for `Movement` drills.
+- **Anti-Exploit Live-Combat Tactical Credit (`src/rl/obs.rs`)**: `shield_absorbed_enemy` (`0.035/hp`, cap `0.45`, `0.0` on `self_dmg`), `Cleanse` (`+0.24` gated by `recent_enemy_hit_6s || in_sustain_drill`), `Warp` abyss rescue (`+0.25` gated by `recent_enemy_hit_3s || in_abyss_drill`).
+- **Verified Dual `10m vs 10m` Duels (`v4.7.2` vs `v4.7.1` `07c82c1`)**:
+  - `--fresh`: `SenseiWR_50 = 54.0% vs 36.0%` (`+18.0 pp`), `DraftWR_14 = 57.1% vs 35.7%`, `Combat Tactical = 50 vs 22` (`H:15 S:3 W:16 C:16`), `42-match --arena = 61.9% (26/42)`, `Elo = 1004.2 vs 934.7`.
+  - `--resume`: `SenseiWR_50 = 74.0% vs 72.0%` (`T10 60% vs 0%`), `DrillBench_18 = 55.6% vs 44.4%` (`Move 33.3% vs 0.0%`), `CLEAR = 0.00/m vs 2.80–4.20/m`, `42-match --arena = 47.6%` (`Mean Dmg 198.9 vs 191.6`), `34,142 vs 34,071 agent_st/s`.
+
 ## v4.7.1 Combat Drills R&D Sprint (`Drill-Exp 0..14`, `100% v51` Compatible)
 
 Measured on `research/v4.7.1-drills-rd` (`127/127` release unit/golden/WGSL tests passing, `0` warnings, `0` `unsafe`, `src/bench/golden_trace.rs` `0` bytes changed, all `models/*.rfv2` SHA-256 unchanged; full sprint report in [RL_V471_DRILLS_RESEARCH_REPORT.md](file:///mnt/storage/My/Projects/Researches/runeforge/RL_V471_DRILLS_RESEARCH_REPORT.md)):

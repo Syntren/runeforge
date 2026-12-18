@@ -108,6 +108,91 @@ pub struct DrillState {
     pub was_over_abyss: bool,
     pub rescue_bonus_awarded: bool,
     pub initial_push_done: bool,
+    pub geo_field: Option<Vec<u16>>,
+    pub geo_tx: f32,
+    pub geo_ty: f32,
+}
+
+const DRILL_GEO_W: usize = 100;
+const DRILL_GEO_H: usize = 56;
+const DRILL_GEO_CELL: f32 = 32.0;
+
+fn compute_drill_geo_field(sim: &SimState, tx: f32, ty: f32) -> Vec<u16> {
+    let n = DRILL_GEO_W * DRILL_GEO_H;
+    let mut passable = vec![true; n];
+    for cy in 0..DRILL_GEO_H {
+        let gy0 = cy * 8;
+        let gy1 = (gy0 + 8).min(crate::sim::GRID_H);
+        for cx in 0..DRILL_GEO_W {
+            let gx0 = cx * 8;
+            let gx1 = (gx0 + 8).min(crate::sim::GRID_W);
+            let mut solid_cnt = 0u32;
+            for gy in gy0..gy1 {
+                let row = gy * crate::sim::GRID_W;
+                for gx in gx0..gx1 {
+                    let mat = sim.terrain.cells[row + gx];
+                    if mat != crate::sim::Material::Empty && mat != crate::sim::Material::Briar {
+                        solid_cnt += 1;
+                    }
+                }
+            }
+            if solid_cnt >= 16 {
+                passable[cy * DRILL_GEO_W + cx] = false;
+            }
+        }
+    }
+    let tcx = ((tx / DRILL_GEO_CELL) as usize).min(DRILL_GEO_W - 1);
+    let tcy = ((ty / DRILL_GEO_CELL) as usize).min(DRILL_GEO_H - 1);
+    let mut dist = vec![u16::MAX; n];
+    let start_idx = tcy * DRILL_GEO_W + tcx;
+    passable[start_idx] = true;
+    dist[start_idx] = 0;
+    let mut queue: Vec<(u8, u8)> = Vec::with_capacity(n);
+    queue.push((tcx as u8, tcy as u8));
+    let mut head = 0usize;
+    while head < queue.len() {
+        let (x, y) = queue[head];
+        head += 1;
+        let xu = x as usize;
+        let yu = y as usize;
+        let next_d = dist[yu * DRILL_GEO_W + xu].saturating_add(1);
+        for (dx, dy) in [(-1isize, 0isize), (1, 0), (0, -1), (0, 1)] {
+            let nx = xu as isize + dx;
+            let ny = yu as isize + dy;
+            if nx >= 0 && nx < DRILL_GEO_W as isize && ny >= 0 && ny < DRILL_GEO_H as isize {
+                let nidx = (ny as usize) * DRILL_GEO_W + (nx as usize);
+                if passable[nidx] && dist[nidx] == u16::MAX {
+                    dist[nidx] = next_d;
+                    queue.push((nx as u8, ny as u8));
+                }
+            }
+        }
+    }
+    dist
+}
+
+fn sample_drill_geo_px(field: &[u16], x: f32, y: f32, fallback_dist: f32) -> f32 {
+    let cx = ((x / DRILL_GEO_CELL) as usize).min(DRILL_GEO_W - 1);
+    let cy = ((y / DRILL_GEO_CELL) as usize).min(DRILL_GEO_H - 1);
+    let mut best = field[cy * DRILL_GEO_W + cx];
+    if best == u16::MAX {
+        for (dx, dy) in [(-1isize, 0isize), (1, 0), (0, -1), (0, 1)] {
+            let nx = cx as isize + dx;
+            let ny = cy as isize + dy;
+            if nx >= 0 && nx < DRILL_GEO_W as isize && ny >= 0 && ny < DRILL_GEO_H as isize {
+                let v = field[(ny as usize) * DRILL_GEO_W + (nx as usize)];
+                if v < best {
+                    best = v;
+                }
+            }
+        }
+    }
+    if best == u16::MAX {
+        fallback_dist
+    } else {
+        // Strictly telescopic geodesic distance + 15% smooth sub-cell Euclidean tie-breaker
+        (best as f32) * DRILL_GEO_CELL * 0.85 + fallback_dist * 0.15
+    }
 }
 
 /// Finds a standable `(x, y)` near `target_x` above solid ground (never inside solid, never over void).
@@ -265,6 +350,9 @@ pub fn setup_drill_sim(seed: u64, biome: Biome, cfg: DrillConfig) -> SimState {
         was_over_abyss: false,
         rescue_bonus_awarded: false,
         initial_push_done: false,
+        geo_field: None,
+        geo_tx: 0.0,
+        geo_ty: 0.0,
     };
 
     match cfg.kind {
@@ -374,6 +462,16 @@ pub fn setup_drill_sim(seed: u64, biome: Biome, cfg: DrillConfig) -> SimState {
     let dx = sim.mages[1].x - sim.mages[0].x;
     let dy = sim.mages[1].y - sim.mages[0].y;
     drill.prev_dist = (dx * dx + dy * dy).sqrt();
+    if cfg.kind == DrillKind::Movement && sim.mages.len() >= 2 {
+        let tx = sim.mages[1].x;
+        let ty = sim.mages[1].y;
+        let gf = compute_drill_geo_field(&sim, tx, ty);
+        let init_geo = sample_drill_geo_px(&gf, sim.mages[0].x, sim.mages[0].y, drill.prev_dist);
+        drill.prev_dist = init_geo;
+        drill.geo_field = Some(gf);
+        drill.geo_tx = tx;
+        drill.geo_ty = ty;
+    }
     sim.drill = Some(drill);
     sim
 }
@@ -483,13 +581,31 @@ pub fn tick_drill_state(sim: &mut SimState) {
                 }
             }
             if sim.mages[0].alive && sim.mages[1].alive {
-                let dx = sim.mages[1].x - sim.mages[0].x;
-                let dy = sim.mages[1].y - sim.mages[0].y;
+                let tx = sim.mages[1].x;
+                let ty = sim.mages[1].y;
+                let dx = tx - sim.mages[0].x;
+                let dy = ty - sim.mages[0].y;
                 let cur_dist = (dx * dx + dy * dy).sqrt();
-                // Strictly telescopic potential shaping (impossible to farm back-and-forth!)
-                let shaped = ((d.prev_dist - cur_dist) * 0.008).clamp(-0.15, 0.15);
+                let need_geo = d.geo_field.is_none()
+                    || (tx - d.geo_tx).abs() > 64.0
+                    || (ty - d.geo_ty).abs() > 64.0;
+                if need_geo {
+                    let gf = compute_drill_geo_field(sim, tx, ty);
+                    let init_geo = sample_drill_geo_px(&gf, sim.mages[0].x, sim.mages[0].y, cur_dist);
+                    d.prev_dist = init_geo;
+                    d.geo_field = Some(gf);
+                    d.geo_tx = tx;
+                    d.geo_ty = ty;
+                }
+                let cur_geo = d
+                    .geo_field
+                    .as_deref()
+                    .map(|gf| sample_drill_geo_px(gf, sim.mages[0].x, sim.mages[0].y, cur_dist))
+                    .unwrap_or(cur_dist);
+                // Strictly telescopic geodesic potential shaping (rewards routing around walls/overhangs!)
+                let shaped = ((d.prev_dist - cur_geo) * 0.008).clamp(-0.15, 0.15);
                 d.drill_reward_acc += shaped;
-                d.prev_dist = cur_dist;
+                d.prev_dist = cur_geo;
 
                 // Instant contact capture (<= 55 px) for Movement T1 and T2 waypoints
                 if d.target_close_only && cur_dist <= 55.0 {

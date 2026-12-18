@@ -10,7 +10,7 @@ use crate::rl::checkpoint::{
     CHECKPOINT_VERSION_V3,
 };
 use crate::rl::ppo_v2::{
-    compute_gae_segment, BcSampleV2, Bo3SeriesState, SampledStepV2, SpatialGRUActorCritic,
+    compute_gae_segment, BcSampleV2, Bo3SeriesState, GuidedHint, SampledStepV2, SpatialGRUActorCritic,
     TransitionV2, CHECKPOINT_VERSION_V2, CRITIC_DIM_V2, GRU_DIM_V2,
 };
 use crate::rl::spatial::{
@@ -2965,6 +2965,9 @@ pub struct PersistentTrainEnv {
     pub round_clear_counts: [u8; 4],
     pub rng: Xoshiro256PlusPlus,
     pub round_ticks: usize,
+    pub geo_field: Option<Vec<u16>>,
+    pub geo_tx: f32,
+    pub geo_ty: f32,
 }
 
 impl std::fmt::Debug for PersistentTrainEnv {
@@ -2993,6 +2996,9 @@ impl Clone for PersistentTrainEnv {
             round_clear_counts: [0; 4],
             rng: self.rng.clone(),
             round_ticks: 0,
+            geo_field: None,
+            geo_tx: 0.0,
+            geo_ty: 0.0,
         }
     }
 }
@@ -3061,6 +3067,7 @@ struct ArenaRolloutScratch {
     obs: [SpatialObservation; 4],
     privs: [[f32; PRIV_CRITIC_DIM]; 4],
     masks: [LiveActionMask; 4],
+    guided: [GuidedHint; 4],
     snaps: [RewardSnapshot; 4],
     inputs: [MageInput; 4],
     h_prev: [[f32; GRU_DIM_V2]; 4],
@@ -3108,6 +3115,7 @@ impl ArenaRolloutScratch {
             obs: std::array::from_fn(|_| SpatialObservation::default()),
             privs: [[0.0; PRIV_CRITIC_DIM]; 4],
             masks: [LiveActionMask::default(); 4],
+            guided: [GuidedHint::default(); 4],
             snaps: [RewardSnapshot::default(); 4],
             inputs: [MageInput::default(); 4],
             h_prev: [[0.0; GRU_DIM_V2]; 4],
@@ -3175,6 +3183,7 @@ struct PolGatherScratch {
     ha_v: Vec<[f32; GRU_DIM_V2]>,
     hc_v: Vec<[f32; CRITIC_DIM_V2]>,
     mask_v: Vec<LiveActionMask>,
+    guided_v: Vec<GuidedHint>,
     steps: Vec<SampledStepV2>,
 }
 
@@ -3191,6 +3200,210 @@ impl Clone for RolloutScratch {
     fn clone(&self) -> Self {
         Self::default()
     }
+}
+
+
+const EXP5_GEO_W: usize = 100;
+const EXP5_GEO_H: usize = 56;
+const EXP5_GEO_CELL: f32 = 32.0;
+
+fn compute_geodesic_field_32(sim: &SimState, tx: f32, ty: f32) -> Vec<u16> {
+    let n = EXP5_GEO_W * EXP5_GEO_H;
+    let mut passable = vec![true; n];
+    for cy in 0..EXP5_GEO_H {
+        let gy0 = cy * 8;
+        let gy1 = (gy0 + 8).min(crate::sim::GRID_H);
+        for cx in 0..EXP5_GEO_W {
+            let gx0 = cx * 8;
+            let gx1 = (gx0 + 8).min(crate::sim::GRID_W);
+            let mut solid_cnt = 0u32;
+            for gy in gy0..gy1 {
+                let row = gy * crate::sim::GRID_W;
+                for gx in gx0..gx1 {
+                    let mat = sim.terrain.cells[row + gx];
+                    if mat != crate::sim::Material::Empty && mat != crate::sim::Material::Briar {
+                        solid_cnt += 1;
+                    }
+                }
+            }
+            if solid_cnt >= 16 {
+                passable[cy * EXP5_GEO_W + cx] = false;
+            }
+        }
+    }
+    let tcx = ((tx / EXP5_GEO_CELL) as usize).min(EXP5_GEO_W - 1);
+    let tcy = ((ty / EXP5_GEO_CELL) as usize).min(EXP5_GEO_H - 1);
+    let mut dist = vec![u16::MAX; n];
+    let start_idx = tcy * EXP5_GEO_W + tcx;
+    passable[start_idx] = true;
+    dist[start_idx] = 0;
+    let mut queue: Vec<(u8, u8)> = Vec::with_capacity(n);
+    queue.push((tcx as u8, tcy as u8));
+    let mut head = 0usize;
+    while head < queue.len() {
+        let (x, y) = queue[head];
+        head += 1;
+        let xu = x as usize;
+        let yu = y as usize;
+        let next_d = dist[yu * EXP5_GEO_W + xu].saturating_add(1);
+        let nbrs: [(isize, isize); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
+        for (dx, dy) in nbrs {
+            let nx = xu as isize + dx;
+            let ny = yu as isize + dy;
+            if nx >= 0 && nx < EXP5_GEO_W as isize && ny >= 0 && ny < EXP5_GEO_H as isize {
+                let nidx = (ny as usize) * EXP5_GEO_W + (nx as usize);
+                if passable[nidx] && dist[nidx] == u16::MAX {
+                    dist[nidx] = next_d;
+                    queue.push((nx as u8, ny as u8));
+                }
+            }
+        }
+    }
+    dist
+}
+
+fn bfs_nav_step(field: &[u16], x: f32, y: f32, on_ground: bool, vy: f32) -> Option<(u8, u8)> {
+    let cx = ((x / EXP5_GEO_CELL) as usize).min(EXP5_GEO_W - 1);
+    let cy = ((y / EXP5_GEO_CELL) as usize).min(EXP5_GEO_H - 1);
+    let mut best_d = field[cy * EXP5_GEO_W + cx];
+    let mut best_dx = 0isize;
+    let mut best_dy = 0isize;
+    for dy in -2isize..=2 {
+        for dx in -2isize..=2 {
+            if dx == 0 && dy == 0 {
+                continue;
+            }
+            let nx = cx as isize + dx;
+            let ny = cy as isize + dy;
+            if nx >= 0 && nx < EXP5_GEO_W as isize && ny >= 0 && ny < EXP5_GEO_H as isize {
+                let d = field[(ny as usize) * EXP5_GEO_W + (nx as usize)];
+                if d < best_d {
+                    best_d = d;
+                    best_dx = dx;
+                    best_dy = dy;
+                }
+            }
+        }
+    }
+    if best_dx == 0 && best_dy == 0 {
+        return None;
+    }
+    let move_dir = if best_dx < 0 { 0u8 } else if best_dx > 0 { 2u8 } else { 1u8 };
+    let jump = if best_dy < 0 && (on_ground || vy >= -20.0) { 1u8 } else { 0u8 };
+    Some((move_dir, jump))
+}
+
+fn compute_guided_exploration_hint(
+    env: &mut PersistentTrainEnv,
+    slot: usize,
+    mask: &LiveActionMask,
+) -> GuidedHint {
+    let mut hint = GuidedHint::default();
+    // Exp 9: Drill-Only Guided Rollouts — 100% pure on-policy self-play on all 13/16 live combat arenas!
+    // Guided exploration runs ONLY on the 3/16 drill arenas (slot 0) to break Zero-Support Collapse
+    // without injecting off-policy variance into live combat Elo/aiming/combo representations.
+    if slot != 0
+        || !matches!(env.opp, OppPool::Drill(..))
+        || slot >= env.sim.mages.len()
+        || !env.sim.mages[slot].alive
+    {
+        return hint;
+    }
+
+    if slot == 0 && matches!(env.opp, OppPool::Drill(crate::sim::DrillKind::Movement, _)) {
+        if env.sim.mages.len() >= 2 && env.sim.mages[1].alive {
+            let tx = env.sim.mages[1].x;
+            let ty = env.sim.mages[1].y;
+            let me = &env.sim.mages[0];
+            let dist = ((tx - me.x).powi(2) + (ty - me.y).powi(2)).sqrt();
+            if dist > 150.0 {
+                let need_recompute = env.geo_field.is_none()
+                    || (tx - env.geo_tx).abs() > 64.0
+                    || (ty - env.geo_ty).abs() > 64.0;
+                if need_recompute {
+                    env.geo_field = Some(compute_geodesic_field_32(&env.sim, tx, ty));
+                    env.geo_tx = tx;
+                    env.geo_ty = ty;
+                }
+                if env.rng.gen_bool(0.45) {
+                    if let Some(ref field) = env.geo_field {
+                        if let Some((md, jp)) = bfs_nav_step(field, me.x, me.y, me.grounded, me.vy) {
+                            hint.move_dir = Some(md);
+                            hint.jump = Some(jp);
+                        }
+                    }
+                }
+            }
+        }
+        return hint;
+    }
+
+    let me = &env.sim.mages[slot];
+    let buf = &me.rune_buf.runes;
+    let act_self = 3 + Rune::SelfCast as u8;
+    let act_heal = 3 + Rune::Heal as u8;
+    let act_shield = 3 + Rune::Shield as u8;
+    let act_cleanse = 3 + Rune::Cleanse as u8;
+    let act_warp = 3 + Rune::Warp as u8;
+
+    let over_abyss = env.sim.terrain.has_abyss_below(me.x, me.y);
+    let abyss_crisis = over_abyss && !me.grounded && (me.vy > 20.0 || me.y > 700.0);
+
+    let incoming_threat = env.sim.active_beams.iter().any(|bm| bm.owner != slot)
+        || env.sim.boulders.iter().any(|b| {
+            b.owner != slot
+                && (b.x - me.x).powi(2) + (b.y - me.y).powi(2) < 240.0 * 240.0
+        })
+        || env.sim.projectiles.iter().any(|p| {
+            if p.owner == slot {
+                return false;
+            }
+            let dx = me.x - p.x;
+            let dy = me.y - p.y;
+            let d2 = dx * dx + dy * dy;
+            d2 < 280.0 * 280.0 && (dx * p.vx + dy * p.vy) > 0.0
+        });
+    let shield_crisis = incoming_threat
+        && me.statuses.shield_hp < 15.0
+        && me.statuses.shield_cd <= 0.0
+        && me.mana >= 20.0;
+    let cleanse_crisis = me.statuses.has_any_debuff()
+        && me.statuses.cleanse_cd <= 0.0
+        && me.mana >= 18.0;
+    let is_drill = matches!(env.opp, OppPool::Drill(..));
+    let heal_thresh = if is_drill { 0.62 } else { 0.50 };
+    let heal_crisis = me.hp < me.max_hp() * heal_thresh && me.heal_cd <= 0.0 && me.mana >= 24.0;
+
+    let (target_rune, init_p, aim_override) = if abyss_crisis {
+        let safe_dx = (WORLD_W * 0.5 - me.x).clamp(-360.0, 360.0);
+        (Some((Rune::Warp, act_warp)), 0.35_f64, Some((safe_dx, -260.0_f32)))
+    } else if shield_crisis {
+        (Some((Rune::Shield, act_shield)), 0.24_f64, None)
+    } else if cleanse_crisis {
+        (Some((Rune::Cleanse, act_cleanse)), 0.22_f64, None)
+    } else if heal_crisis {
+        (Some((Rune::Heal, act_heal)), 0.20_f64, None)
+    } else {
+        (None, 0.0, None)
+    };
+
+    if let Some((rune_enum, rune_act_id)) = target_rune {
+        if buf.is_empty() {
+            if mask.rune[act_self as usize] && mask.rune[rune_act_id as usize] && env.rng.gen_bool(init_p) {
+                hint.rune_act = Some(act_self);
+            }
+        } else if buf.len() == 1 && buf[0] == Rune::SelfCast {
+            if mask.rune[rune_act_id as usize] && env.rng.gen_bool(0.80) {
+                hint.rune_act = Some(rune_act_id);
+            }
+        } else if buf.contains(&rune_enum) {
+            if mask.rune[1] && env.rng.gen_bool(0.90) {
+                hint.rune_act = Some(1);
+                hint.aim_target = aim_override;
+            }
+        }
+    }
+    hint
 }
 
 impl LeagueManager {
@@ -4972,6 +5185,9 @@ impl LeagueManager {
                     round_clear_counts: [0; 4],
                     rng: local_rng,
                     round_ticks: 0,
+                    geo_field: None,
+                    geo_tx: 0.0,
+                    geo_ty: 0.0,
                 });
             }
             self.persistent_train_mode = tmode;
@@ -5029,6 +5245,7 @@ impl LeagueManager {
                     ha_v: Vec::with_capacity(n_envs * 2),
                     hc_v: Vec::with_capacity(n_envs * 2),
                     mask_v: Vec::with_capacity(n_envs * 2),
+                    guided_v: Vec::with_capacity(n_envs * 2),
                     steps: Vec::with_capacity(n_envs * 2),
                 })
                 .collect();
@@ -5130,6 +5347,7 @@ impl LeagueManager {
                         build_spatial_observation_cached(&env.sim, slot, false, 0, 0, &cached_global, &mut st.obs[slot]);
                         st.privs[slot] = compute_critic_privileged_features(&env.sim, slot);
                         st.masks[slot] = compute_live_action_mask(&env.sim, slot);
+                        st.guided[slot] = compute_guided_exploration_hint(env, slot, &st.masks[slot]);
                         st.obs_ms += to.elapsed().as_secs_f64() * 1000.0;
                         st.is_live_pol[slot] = true;
                     }
@@ -5169,12 +5387,14 @@ impl LeagueManager {
                     gs.ha_v.clear();
                     gs.hc_v.clear();
                     gs.mask_v.clear();
+                    gs.guided_v.clear();
                     for &(ai, slot) in jobs {
                         let st = &state_ref[ai];
                         gs.priv_v.push(st.privs[slot]);
                         gs.ha_v.push(st.h_prev[slot]);
                         gs.hc_v.push(st.h_prev_critic[slot]);
                         gs.mask_v.push(st.masks[slot]);
+                        gs.guided_v.push(st.guided[slot]);
                     }
                     if m <= 64 {
                         let (a0, s0) = jobs[0];
@@ -5184,13 +5404,14 @@ impl LeagueManager {
                             obs_arr[i] = &state_ref[ai].obs[slot];
                             buf_arr[i] = env_ref[ai].sim.mages[slot].rune_buf.runes.as_slice();
                         }
-                        pol.sample_actions_batch_priv(
+                        pol.sample_actions_batch_priv_guided(
                             &obs_arr[..m],
                             &gs.priv_v,
                             &gs.ha_v,
                             &gs.hc_v,
                             &gs.mask_v,
                             &buf_arr[..m],
+                            &gs.guided_v,
                             rng,
                             &mut gs.steps,
                         );
@@ -5201,13 +5422,14 @@ impl LeagueManager {
                             obs_refs.push(&state_ref[ai].obs[slot]);
                             buf_v.push(env_ref[ai].sim.mages[slot].rune_buf.runes.as_slice());
                         }
-                        pol.sample_actions_batch_priv(
+                        pol.sample_actions_batch_priv_guided(
                             &obs_refs,
                             &gs.priv_v,
                             &gs.ha_v,
                             &gs.hc_v,
                             &gs.mask_v,
                             &buf_v,
+                            &gs.guided_v,
                             rng,
                             &mut gs.steps,
                         );
@@ -5459,6 +5681,7 @@ impl LeagueManager {
                         env.round_rune_counts = [[0; crate::rl::spatial::RUNE_VOCAB_SIZE]; 4];
                         env.round_clear_counts = [0; 4];
                         env.round_ticks = 0;
+                        env.geo_field = None;
                     }
                 });
         }

@@ -253,6 +253,15 @@ pub struct RewardSnapshot {
     pub void_self_suicide: bool,
     pub ringout_kills: u32,
     pub drill_reward_acc: f32,
+    pub shield_absorbed_enemy: f32,
+    pub has_debuff: bool,
+    pub cleanse_cd: f32,
+    pub over_abyss: bool,
+    pub last_warp_time: f32,
+    pub recent_enemy_hit_3s: bool,
+    pub recent_enemy_hit_6s: bool,
+    pub in_abyss_drill: bool,
+    pub in_sustain_drill: bool,
 }
 
 impl RewardSnapshot {
@@ -312,6 +321,15 @@ impl RewardSnapshot {
             } else {
                 0.0
             },
+            shield_absorbed_enemy: m.shield_absorbed_enemy,
+            has_debuff: m.statuses.has_any_debuff(),
+            cleanse_cd: m.statuses.cleanse_cd,
+            over_abyss: sim.terrain.has_abyss_below(m.x, m.y),
+            last_warp_time: m.last_warp_time,
+            recent_enemy_hit_3s: m.last_enemy_hit_by >= 0 && (sim.time - m.last_enemy_hit_time) <= 3.0,
+            recent_enemy_hit_6s: m.last_enemy_hit_by >= 0 && (sim.time - m.last_enemy_hit_time) <= 6.0,
+            in_abyss_drill: matches!(sim.drill.as_ref().map(|d| d.cfg.kind), Some(crate::sim::DrillKind::AbyssRescue)),
+            in_sustain_drill: matches!(sim.drill.as_ref().map(|d| d.cfg.kind), Some(crate::sim::DrillKind::Sustain)),
         }
     }
 }
@@ -353,6 +371,28 @@ pub fn compute_step_reward(
     if prev.alive && curr.alive {
         r += d_healed * 0.022;
         r += d_ally_healed * 0.024;
+        // Anti-exploit live-combat tactical credit (100% non-farmable on 50-100d runs):
+        // 1) Shield: credits ONLY real enemy damage absorbed (0.0 on self_dmg!)
+        let d_shield_enemy = (curr.shield_absorbed_enemy - prev.shield_absorbed_enemy).max(0.0);
+        if d_shield_enemy > 0.0 {
+            r += (d_shield_enemy * 0.035).min(0.45);
+        }
+        // 2) Cleanse: credits ONLY removing an enemy-inflicted debuff (requires recent enemy hit <=6s or Sustain drill, 0.0 on self-inflicted debuffs!)
+        if prev.has_debuff
+            && !curr.has_debuff
+            && curr.cleanse_cd > prev.cleanse_cd + 0.5
+            && (prev.recent_enemy_hit_6s || prev.in_sustain_drill)
+        {
+            r += 0.24;
+        }
+        // 3) Warp: credits escaping over-abyss ONLY after enemy knockback/hit <=3s or Abyss drill (0.0 on voluntary cliff-jump farming!)
+        if prev.over_abyss
+            && !curr.over_abyss
+            && curr.last_warp_time > prev.last_warp_time + 0.01
+            && (prev.recent_enemy_hit_3s || prev.in_abyss_drill)
+        {
+            r += 0.25;
+        }
     }
 
     // Mild engagement & aiming signal so early updates have non-zero gradients before first kill

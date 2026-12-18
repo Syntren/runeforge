@@ -5595,6 +5595,9 @@ mod tests {
             was_over_abyss: true,
             rescue_bonus_awarded: false,
             initial_push_done: true,
+            geo_field: None,
+            geo_tx: 0.0,
+            geo_ty: 0.0,
         });
         let mut obs_a = SpatialObservation::default();
         let mut obs_b = SpatialObservation::default();
@@ -5634,6 +5637,97 @@ mod tests {
         let r_cycle = compute_step_reward(&snap_prev, &snap_hurt_heal, false, false, false);
         let r_base = compute_step_reward(&snap_prev, &snap_prev, false, false, false);
         assert!(r_cycle < r_base, "Self-damage+heal cycle must be strictly net-negative");
+    }
+
+    #[test]
+    fn test_v472_anti_farm_tactical_credit_geodesic_and_sterile_guided_rollouts() {
+        use crate::sim::{setup_drill_sim, DrillConfig, DrillKind, ArenaMode, Biome, SimState};
+        use crate::rl::obs::{compute_step_reward, RewardSnapshot};
+        use crate::rl::ppo_v2::{GuidedHint, SpatialGRUActorCritic, GRU_DIM_V2, CRITIC_DIM_V2};
+        use crate::rl::spatial::{SpatialObservation, build_spatial_observation_into};
+        use rand::SeedableRng;
+        use rand_xoshiro::Xoshiro256PlusPlus;
+
+        // 1. Anti-farm Warp: voluntary cliff jump (no recent enemy hit, not abyss drill) => 0.0 bonus
+        let sim = SimState::new(47201, ArenaMode::Duel1v1, Biome::ShatteredSkyIslands);
+        let mut prev = RewardSnapshot::from_sim(&sim, 0);
+        prev.over_abyss = true;
+        prev.recent_enemy_hit_3s = false;
+        prev.in_abyss_drill = false;
+        let mut curr = prev.clone();
+        curr.over_abyss = false;
+        curr.last_warp_time = prev.last_warp_time + 1.0;
+        let r_base = compute_step_reward(&prev, &prev, false, false, false);
+        let r_farm_warp = compute_step_reward(&prev, &curr, false, false, false);
+        assert!((r_farm_warp - r_base).abs() < 1e-5, "Voluntary cliff-jump Warp must give 0.0 bonus");
+
+        // Real enemy-knockback Warp rescue => +0.25 bonus
+        prev.recent_enemy_hit_3s = true;
+        let r_real_warp = compute_step_reward(&prev, &curr, false, false, false);
+        assert!((r_real_warp - r_base - 0.25).abs() < 1e-4, "Enemy-knockback Warp rescue should credit +0.25");
+
+        // 2. Anti-farm Cleanse: self-inflicted debuff (no recent enemy hit, not sustain drill) => 0.0 bonus
+        let mut prev_c = RewardSnapshot::from_sim(&sim, 0);
+        prev_c.has_debuff = true;
+        prev_c.recent_enemy_hit_6s = false;
+        prev_c.in_sustain_drill = false;
+        let mut curr_c = prev_c.clone();
+        curr_c.has_debuff = false;
+        curr_c.cleanse_cd = prev_c.cleanse_cd + 4.0;
+        let r_farm_cleanse = compute_step_reward(&prev_c, &curr_c, false, false, false);
+        assert!((r_farm_cleanse - r_base).abs() < 1e-5, "Self-inflicted debuff Cleanse must give 0.0 bonus");
+
+        // Real enemy-inflicted debuff Cleanse (even during active DoT tick) => +0.24 bonus
+        prev_c.recent_enemy_hit_6s = true;
+        let r_real_cleanse = compute_step_reward(&prev_c, &curr_c, false, false, false);
+        assert!((r_real_cleanse - r_base - 0.24).abs() < 1e-4, "Enemy-inflicted Cleanse should credit +0.24");
+
+        // 3. Anti-farm Shield: enemy damage absorbed => positive, capped at 0.45; self_dmg => 0.0
+        let prev_s = RewardSnapshot::from_sim(&sim, 0);
+        let mut curr_s = prev_s.clone();
+        curr_s.shield_absorbed_enemy = prev_s.shield_absorbed_enemy + 10.0;
+        let r_shield = compute_step_reward(&prev_s, &curr_s, false, false, false);
+        assert!((r_shield - r_base - 0.35).abs() < 1e-4, "Enemy shield absorb should credit 0.035/hp");
+
+        // 4. Geodesic BFS potential in Movement drill is initialized at tick 0 and strictly telescopic
+        let mut sim_m = setup_drill_sim(
+            47202,
+            Biome::GrandMageSpire,
+            DrillConfig { kind: DrillKind::Movement, tier: 1, mirror_right: false },
+        );
+        assert!(sim_m.drill.as_ref().unwrap().geo_field.is_some(), "Geodesic field must initialize at tick 0");
+        let orig_x = sim_m.mages[0].x;
+        let orig_y = sim_m.mages[0].y;
+        let tx = sim_m.mages[1].x;
+        let step_dx = (tx - orig_x).signum() * 64.0;
+        sim_m.mages[0].x = orig_x + step_dx;
+        sim_m.step_with_inputs(&[Default::default(), Default::default()]);
+        let r_after_fwd = sim_m.drill.as_ref().unwrap().drill_reward_acc;
+        sim_m.mages[0].x = orig_x;
+        sim_m.mages[0].y = orig_y;
+        sim_m.step_with_inputs(&[Default::default(), Default::default()]);
+        let r_after_back = sim_m.drill.as_ref().unwrap().drill_reward_acc;
+        assert!(r_after_back.abs() < 0.20, "Geodesic round-trip must be telescopic (no back-and-forth farm), got fwd={} back={}", r_after_fwd, r_after_back);
+
+        // 5. Sterility: GuidedHint::default() produces identical sampling to unguided rollout path
+        let mut rng_net = Xoshiro256PlusPlus::seed_from_u64(47203);
+        let net = SpatialGRUActorCritic::new(&mut rng_net);
+        let mut obs = SpatialObservation::default();
+        build_spatial_observation_into(&sim, 0, false, 0, 0, &mut obs);
+        let priv_c = compute_critic_privileged_features(&sim, 0);
+        let mask = compute_live_action_mask(&sim, 0);
+        let ha = [0.0_f32; GRU_DIM_V2];
+        let hc = [0.0_f32; CRITIC_DIM_V2];
+        let mut rng_a = Xoshiro256PlusPlus::seed_from_u64(47204);
+        let mut rng_b = Xoshiro256PlusPlus::seed_from_u64(47204);
+        let mut out_plain = Vec::new();
+        let mut out_guided_none = Vec::new();
+        net.sample_actions_batch_priv(&[&obs], &[priv_c], &[ha], &[hc], &[mask], &[&[]], &mut rng_a, &mut out_plain);
+        net.sample_actions_batch_priv_guided(&[&obs], &[priv_c], &[ha], &[hc], &[mask], &[&[]], &[GuidedHint::default()], &mut rng_b, &mut out_guided_none);
+        assert_eq!(out_plain[0].action.rune_act, out_guided_none[0].action.rune_act);
+        assert_eq!(out_plain[0].action.move_dir, out_guided_none[0].action.move_dir);
+        assert!((out_plain[0].log_prob - out_guided_none[0].log_prob).abs() < 1e-6);
+        let _ = PRIV_CRITIC_DIM;
     }
 
 }

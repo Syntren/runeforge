@@ -362,7 +362,7 @@ pub fn compute_step_reward(
     r += (d_kills as f32) * kill_bonus;
     r += (d_ringouts as f32) * 2.5;
     r += (d_reflects as f32) * 0.35;
-    r += (d_weaves as f32) * 0.025;
+    r += (d_weaves as f32) * 0.005; // v4.7.3: reduced from 0.025 to prevent 9-10 rune modifier bloat on long horizons
     r += (d_manip as f32) * 0.05;
     r += (d_crystals as f32) * 0.60;
     r += curr.drill_reward_acc - prev.drill_reward_acc;
@@ -483,7 +483,9 @@ pub fn apply_cast_rune_novelty(
             }
         }
     }
-    bonus
+    // v4.7.3: Cap per-cast novelty at 2 new runes (+0.34) so crisp 2-4 rune spells get full diversity credit
+    // while 8-12 rune pure-modifier dumps cannot farm +1.70 free reward without dealing damage!
+    bonus.min(0.34)
 }
 
 pub const PRIV_CRITIC_DIM: usize = 26; // Exp 8: +8 (opp CD frac/mean/max, draft active/ban_frac, opp abyss L/R, own CD frac)

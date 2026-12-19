@@ -652,7 +652,7 @@ pub fn tick_drill_state(sim: &mut SimState) {
         let cur_abs = sim.mages[0].shield_absorbed_enemy;
         let d_abs = (cur_abs - d.prev_shield_absorbed_enemy).max(0.0);
         if d_abs > 0.0 {
-            d.drill_reward_acc += d_abs * 0.015;
+            d.drill_reward_acc += d_abs * 0.035;
         }
         d.prev_shield_absorbed_enemy = cur_abs;
     }

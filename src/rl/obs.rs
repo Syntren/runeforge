@@ -262,6 +262,7 @@ pub struct RewardSnapshot {
     pub recent_enemy_hit_6s: bool,
     pub in_abyss_drill: bool,
     pub in_sustain_drill: bool,
+    pub buf_len: u8,
 }
 
 impl RewardSnapshot {
@@ -330,6 +331,7 @@ impl RewardSnapshot {
             recent_enemy_hit_6s: m.last_enemy_hit_by >= 0 && (sim.time - m.last_enemy_hit_time) <= 6.0,
             in_abyss_drill: matches!(sim.drill.as_ref().map(|d| d.cfg.kind), Some(crate::sim::DrillKind::AbyssRescue)),
             in_sustain_drill: matches!(sim.drill.as_ref().map(|d| d.cfg.kind), Some(crate::sim::DrillKind::Sustain)),
+            buf_len: m.rune_buf.runes.len().min(255) as u8,
         }
     }
 }
@@ -362,8 +364,10 @@ pub fn compute_step_reward(
     r += (d_kills as f32) * kill_bonus;
     r += (d_ringouts as f32) * 2.5;
     r += (d_reflects as f32) * 0.35;
-    r += (d_weaves as f32) * 0.005; // v4.7.3: reduced from 0.025 to prevent 9-10 rune modifier bloat on long horizons
-    r += (d_manip as f32) * 0.05;
+    if prev.buf_len < 4 {
+        r += (d_weaves as f32) * 0.025;
+    }
+    r += (d_manip as f32) * 0.020;
     r += (d_crystals as f32) * 0.60;
     r += curr.drill_reward_acc - prev.drill_reward_acc;
 
@@ -399,6 +403,15 @@ pub fn compute_step_reward(
     if prev.alive && curr.alive {
         // Anti-stalling time pressure + anti-CLEAR-spam penalty
         r -= 0.0035;
+        // v4.7.3 Anti-hoarding holding cost for bloated buffers (len >= 6): zero penalty for crisp 1-5 rune spells
+        // (including 4x Resonance), smooth ramp for len 6..12 to break the 10-16 rune mana-chase attractor!
+        if curr.buf_len > prev.buf_len && prev.buf_len >= 5 {
+            let extra = (prev.buf_len - 5) as f32;
+            r -= (0.050 + 0.090 * extra).min(0.35);
+        }
+        if curr.buf_len >= 5 && !prev.buf_over_max_mana {
+            r -= (((curr.buf_len - 4) as f32) * 0.005).min(0.020);
+        }
         if curr.clear_cd > prev.clear_cd + 0.25 {
             // Deadlock amnesty: 0.0 penalty if buffer became uncastable after Overcharge expired
             if !prev.buf_over_max_mana {
@@ -483,9 +496,8 @@ pub fn apply_cast_rune_novelty(
             }
         }
     }
-    // v4.7.3: Cap per-cast novelty at 2 new runes (+0.34) so crisp 2-4 rune spells get full diversity credit
-    // while 8-12 rune pure-modifier dumps cannot farm +1.70 free reward without dealing damage!
-    bonus.min(0.34)
+    // v4.7.3: Full credit up to 4 unique new runes per cast (+0.68); blocks 10-16 rune modifier novelty farming.
+    bonus.min(0.68)
 }
 
 pub const PRIV_CRITIC_DIM: usize = 26; // Exp 8: +8 (opp CD frac/mean/max, draft active/ban_frac, opp abyss L/R, own CD frac)
@@ -583,4 +595,5 @@ pub fn mirror_priv_critic(mut p: [f32; PRIV_CRITIC_DIM]) -> [f32; PRIV_CRITIC_DI
     p.swap(23, 24);
     p
 }
+
 

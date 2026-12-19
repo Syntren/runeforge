@@ -3058,6 +3058,8 @@ pub struct LeagueManager {
 struct ArenaRolloutScratch {
     slot_trajs: [Vec<TransitionV2>; 4],
     slot_aids: [Vec<usize>; 4],
+    slot_mirror_trajs: [Vec<(usize, usize, TransitionV2)>; 4],
+    mirror_on: [bool; 4],
     obs: [SpatialObservation; 4],
     privs: [[f32; PRIV_CRITIC_DIM]; 4],
     masks: [LiveActionMask; 4],
@@ -3106,6 +3108,13 @@ impl ArenaRolloutScratch {
                 Vec::with_capacity(decision_steps),
                 Vec::with_capacity(decision_steps),
             ],
+            slot_mirror_trajs: [
+                Vec::with_capacity(decision_steps),
+                Vec::with_capacity(decision_steps),
+                Vec::with_capacity(decision_steps),
+                Vec::with_capacity(decision_steps),
+            ],
+            mirror_on: [false; 4],
             obs: std::array::from_fn(|_| SpatialObservation::default()),
             privs: [[0.0; PRIV_CRITIC_DIM]; 4],
             masks: [LiveActionMask::default(); 4],
@@ -3144,6 +3153,8 @@ impl ArenaRolloutScratch {
         for s in 0..4 {
             self.slot_trajs[s].clear();
             self.slot_aids[s].clear();
+            self.slot_mirror_trajs[s].clear();
+            self.mirror_on[s] = false;
             self.sampled[s] = None;
             self.was_alive[s] = false;
             self.is_live_pol[s] = false;
@@ -3188,6 +3199,7 @@ struct RolloutScratch {
     by_pol: Vec<Vec<(usize, usize)>>,
     pol_scratches: Vec<PolGatherScratch>,
     per_agent: Vec<Vec<TransitionV2>>,
+    per_agent_mirror: Vec<Vec<TransitionV2>>,
 }
 
 impl Clone for RolloutScratch {
@@ -3206,9 +3218,9 @@ pub(crate) fn guided_exploration_scale(generation: u32) -> f64 {
     if generation <= 1500 {
         1.0
     } else if generation >= 4500 {
-        0.0
+        0.14
     } else {
-        (4500 - generation) as f64 / 3000.0
+        0.14 + 0.86 * ((4500 - generation) as f64 / 3000.0)
     }
 }
 
@@ -3250,7 +3262,7 @@ pub(crate) fn compute_guided_exploration_hint(
     let incoming_threat = env.sim.active_beams.iter().any(|bm| bm.owner != slot)
         || env.sim.boulders.iter().any(|b| {
             b.owner != slot
-                && (b.x - me.x).powi(2) + (b.y - me.y).powi(2) < 240.0 * 240.0
+                && (b.x - me.x).powi(2) + (b.y - me.y).powi(2) < 340.0 * 340.0
         })
         || env.sim.projectiles.iter().any(|p| {
             if p.owner == slot {
@@ -3259,7 +3271,7 @@ pub(crate) fn compute_guided_exploration_hint(
             let dx = me.x - p.x;
             let dy = me.y - p.y;
             let d2 = dx * dx + dy * dy;
-            d2 < 280.0 * 280.0 && (dx * p.vx + dy * p.vy) > 0.0
+            d2 < 440.0 * 440.0 && (dx * p.vx + dy * p.vy) > 0.0
         });
     let shield_crisis = incoming_threat
         && me.statuses.shield_hp < 15.0
@@ -3274,7 +3286,7 @@ pub(crate) fn compute_guided_exploration_hint(
         let safe_dx = (WORLD_W * 0.5 - me.x).clamp(-360.0, 360.0);
         (Some((Rune::Warp, act_warp)), 0.35_f64 * scale, Some((safe_dx, -260.0_f32)))
     } else if shield_crisis {
-        (Some((Rune::Shield, act_shield)), 0.24_f64 * scale, None)
+        (Some((Rune::Shield, act_shield)), 0.36_f64 * scale, None)
     } else if cleanse_crisis {
         (Some((Rune::Cleanse, act_cleanse)), 0.22_f64 * scale, None)
     } else if heal_crisis {
@@ -4726,7 +4738,7 @@ impl LeagueManager {
         if generation >= 4500 {
             return 1;
         }
-        if n_strong >= 2 || generation >= 1500 {
+        if n_strong >= 2 || generation >= 2200 {
             return 2;
         }
         let mean_wr = (drill_family_emas[0] + drill_family_emas[1] + drill_family_emas[2]) / 3.0;
@@ -4802,9 +4814,9 @@ impl LeagueManager {
         let pick_drill = |r: &mut Xoshiro256PlusPlus| -> OppPool {
             // v4.7.3: Floor effective EMA at 0.30 in PFSP so one struggling family cannot monopolize all drill slots
             let capped_emas = [
-                drill_family_emas[0].max(0.30),
-                drill_family_emas[1].max(0.30),
-                drill_family_emas[2].max(0.30),
+                drill_family_emas[0].max(0.20),
+                drill_family_emas[1].max(0.20),
+                drill_family_emas[2].max(0.20),
             ];
             let fam_idx = Self::pfsp_sample_idx(&capped_emas, None, r).min(2);
             let kind = crate::sim::DrillKind::ALL[fam_idx];
@@ -4885,6 +4897,14 @@ impl LeagueManager {
                     if roll < 0.35 {
                         pick_sensei(rng)
                     } else if roll < 0.60 && has_hof {
+                        OppPool::HallOfFame(rng.gen_range(0..hof_len))
+                    } else {
+                        OppPool::LiveSelfPlay
+                    }
+                } else if m == ArenaMode::Duel1v1 {
+                    if roll < 0.50 {
+                        pick_sensei(rng)
+                    } else if roll < 0.70 && has_hof {
                         OppPool::HallOfFame(rng.gen_range(0..hof_len))
                     } else {
                         OppPool::LiveSelfPlay
@@ -5209,6 +5229,13 @@ impl LeagueManager {
                 batch.clear();
             }
         }
+        if scratch.per_agent_mirror.len() != pop {
+            scratch.per_agent_mirror = vec![Vec::with_capacity(decision_steps * n_envs); pop];
+        } else {
+            for batch in &mut scratch.per_agent_mirror {
+                batch.clear();
+            }
+        }
         let mut batch_fwd_sum_ms = 0.0_f64;
 
         let t_rollout_wall = std::time::Instant::now();
@@ -5217,7 +5244,8 @@ impl LeagueManager {
             self.persistent_envs
                 .par_iter_mut()
                 .zip(scratch.arena_states.par_iter_mut())
-                .for_each(|(env, st)| {
+                .enumerate()
+                .for_each(|(arena_idx, (env, st))| {
                     let n_slots = env.sim.mages.len().min(4);
                     for slot in 0..4 {
                         st.was_alive[slot] = false;
@@ -5301,6 +5329,14 @@ impl LeagueManager {
                         st.masks[slot] = compute_live_action_mask(&env.sim, slot);
                         st.guided[slot] = compute_guided_exploration_hint(env, slot, &st.masks[slot], cur_gen);
                         st.obs_ms += to.elapsed().as_secs_f64() * 1000.0;
+                        let allow_mirror_env = env.sim.drill.is_none()
+                            || matches!(env.sim.drill.as_ref().map(|d| d.cfg.kind), Some(crate::sim::DrillKind::Movement));
+                        if allow_mirror_env
+                            && (arena_idx % 2) == ((cur_gen as usize) % 2)
+                            && env.round_ticks == 0
+                        {
+                            st.mirror_on[slot] = true;
+                        }
                         st.is_live_pol[slot] = true;
                     }
                 });
@@ -5448,6 +5484,21 @@ impl LeagueManager {
                         let won = env.sim.winner_team == Some(env.sim.mages[slot].team);
                         let draw = round_ended && env.sim.winner_team.is_none();
                         let mut reward = compute_step_reward(&st.snaps[slot], &cur, round_ended, won, draw);
+                        if st.snaps[slot].alive && cur.alive {
+                            let d_healed_extra = (cur.healed_hp_total - st.snaps[slot].healed_hp_total).max(0.0);
+                            reward += d_healed_extra * 0.001;
+                            let d_shield_extra = (cur.shield_absorbed_enemy - st.snaps[slot].shield_absorbed_enemy).max(0.0);
+                            if d_shield_extra > 0.0 {
+                                reward += (d_shield_extra * 0.020).min(0.35);
+                            }
+                            if st.snaps[slot].over_abyss
+                                && !cur.over_abyss
+                                && cur.last_warp_time > st.snaps[slot].last_warp_time + 0.01
+                                && (st.snaps[slot].recent_enemy_hit_3s || st.snaps[slot].in_abyss_drill)
+                            {
+                                reward += 0.15;
+                            }
+                        }
                         if cur.total_pops > st.snaps[slot].total_pops {
                             st.pops += (cur.total_pops - st.snaps[slot].total_pops) as u64;
                         }
@@ -5511,6 +5562,47 @@ impl LeagueManager {
                             precomputed_gae: false,
                             step_dmg_signal,
                         });
+                        if st.mirror_on[slot] {
+                            let orig_idx = st.slot_trajs[slot].len() - 1;
+                            let obs_m = crate::rl::mirror_spatial_obs(&st.obs[slot]);
+                            let mut sp_m = [0.0_f32; crate::rl::SPATIAL_POOL_DIM];
+                            crate::rl::pool_spatial_features(&obs_m, &mut sp_m);
+                            let act_m = crate::rl::mirror_action(step.action);
+                            let ang_m = crate::rl::mirror_discrete_polar_bin(step.aim_mode, step.aim_ang_bin);
+                            st.slot_mirror_trajs[slot].push((
+                                orig_idx,
+                                env.ids[slot],
+                                TransitionV2 {
+                                    spatial_pool: sp_m,
+                                    scalar: obs_m.scalar,
+                                    rune_buf_ids: obs_m.rune_buf_ids,
+                                    rune_state: obs_m.rune_state,
+                                    priv_critic: mirror_priv_critic(st.privs[slot]),
+                                    h_prev: [0.0_f32; GRU_DIM_V2],
+                                    h_prev_critic: [0.0_f32; CRITIC_DIM_V2],
+                                    mask: st.masks[slot],
+                                    action: act_m,
+                                    log_prob: step.log_prob,
+                                    value: step.value,
+                                    reward,
+                                    done: terminated,
+                                    terminated,
+                                    truncated,
+                                    bootstrap_value,
+                                    aim_active: step.aim_active,
+                                    aim_mode: step.aim_mode,
+                                    aim_ang_bin: ang_m,
+                                    aim_dist_bin: step.aim_dist_bin,
+                                    advantage: 0.0,
+                                    ret: 0.0,
+                                    precomputed_gae: true,
+                                    step_dmg_signal,
+                                },
+                            ));
+                            if terminated || truncated {
+                                st.mirror_on[slot] = false;
+                            }
+                        }
                     }
 
                     if round_ended {
@@ -5664,6 +5756,19 @@ impl LeagueManager {
                     );
                     seg_start = seg_end;
                 }
+                let mtraj = &mut st.slot_mirror_trajs[slot];
+                if !mtraj.is_empty() {
+                    for (orig_idx, _maid, tr_m) in mtraj.iter_mut() {
+                        tr_m.advantage = traj[*orig_idx].advantage;
+                        tr_m.ret = traj[*orig_idx].ret;
+                        tr_m.precomputed_gae = true;
+                    }
+                    if let Some((_, _, last_m)) = mtraj.last_mut() {
+                        if !last_m.done {
+                            last_m.truncated = true;
+                        }
+                    }
+                }
             }
         });
 
@@ -5765,6 +5870,9 @@ impl LeagueManager {
                     reward_cnt += 1;
                     scratch.per_agent[aid].push(tr);
                 }
+                for (_orig_idx, maid, tr_m) in st.slot_mirror_trajs[slot].drain(..) {
+                    scratch.per_agent_mirror[maid].push(tr_m);
+                }
             }
         }
 
@@ -5779,13 +5887,19 @@ impl LeagueManager {
             .agents
             .par_iter_mut()
             .zip(scratch.per_agent.par_iter_mut())
-            .map(|(ag, batch)| {
+            .zip(scratch.per_agent_mirror.par_iter_mut())
+            .map(|((ag, batch), mirr_batch)| {
                 let res = if batch.len() >= 16 {
+                    if !mirr_batch.is_empty() {
+                        ag.policy.recompute_mirrored_segments(mirr_batch);
+                        batch.extend(mirr_batch.drain(..));
+                    }
                     let mut cfg = ag.rl_cfg.clone();
                     cfg.epochs = 2;
                     cfg.minibatch_size = 512;
-                    Some(ag.policy.ppo_update_faer(batch, &cfg))
+                    Some(ag.policy.ppo_update_faer_hierarchical(batch, &cfg))
                 } else {
+                    mirr_batch.clear();
                     None
                 };
                 batch.clear();
@@ -6596,3 +6710,4 @@ mod v390_resonance_tests {
         assert!(has_15plus_res_ult, "T9-T10 Sensei must include 15-16 rune Resonance ultimates");
     }
 }
+

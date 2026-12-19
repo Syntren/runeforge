@@ -5730,4 +5730,304 @@ mod tests {
         let _ = PRIV_CRITIC_DIM;
     }
 
+
+    #[test]
+    fn test_v473_gravity_safe_geodesic_bfs_vault_and_symmetric_spawn() {
+        use crate::rl::league::LeagueManager;
+        use crate::sim::drills::{find_valid_stand_pos, setup_drill_sim, DrillConfig, DrillKind};
+        use crate::sim::{Biome, SimState, WORLD_W};
+
+        // 1. AlchemicalVault Movement drill initializes gravity-safe geodesic field with finite reachable cells
+        let sim_vault = setup_drill_sim(
+            47301,
+            Biome::AlchemicalVault,
+            DrillConfig { kind: DrillKind::Movement, tier: 1, mirror_right: false },
+        );
+        let drill_v = sim_vault.drill.as_ref().expect("AlchemicalVault drill active");
+        let geo_v = drill_v.geo_field.as_ref().expect("geo_field initialized on AlchemicalVault");
+        assert!(
+            geo_v.iter().any(|&d| d < u16::MAX && d > 0),
+            "AlchemicalVault geodesic BFS must have finite reachable cells"
+        );
+
+        // 2. Gravity-safe BFS never assigns finite cost to deep open abyss cells on SkyIsles
+        let sim_sky = setup_drill_sim(
+            47302,
+            Biome::ShatteredSkyIslands,
+            DrillConfig { kind: DrillKind::Movement, tier: 1, mirror_right: false },
+        );
+        let geo_s = sim_sky.drill.as_ref().unwrap().geo_field.as_ref().unwrap();
+        let mut checked_abyss = 0usize;
+        let mut abyss_blocked = 0usize;
+        let geo_w = 50usize;
+        let geo_h = 28usize;
+        let cell = 32.0_f32;
+        for gy in (geo_h - 4)..geo_h {
+            for gx in 0..geo_w {
+                let cx = (gx as f32 + 0.5) * cell;
+                let cy = (gy as f32 + 0.5) * cell;
+                if sim_sky.terrain.has_abyss_below(cx, cy) && !sim_sky.terrain.is_solid_world(cx, cy) {
+                    checked_abyss += 1;
+                    if geo_s[gy * geo_w + gx] == u16::MAX {
+                        abyss_blocked += 1;
+                    }
+                }
+            }
+        }
+        assert!(checked_abyss > 0, "SkyIsles must contain deep open abyss cells");
+        assert!(abyss_blocked >= 10, "Gravity-safe BFS must block deep open abyss cells (got {}/{})", abyss_blocked, checked_abyss);
+
+        // 3. Symmetric Left <-> Right stand position & swap_spawn_sides
+        let mut sim_sym = SimState::new(47303, crate::sim::ArenaMode::Duel1v1, Biome::GrandMageSpire);
+        let (lx, ly) = find_valid_stand_pos(&sim_sym, 360.0, false);
+        let (rx, ry) = find_valid_stand_pos(&sim_sym, WORLD_W - 360.0, false);
+        assert!(
+            ((lx + rx) - WORLD_W).abs() <= 48.0,
+            "Left/Right stand positions should be mirror-symmetric: lx={} rx={}",
+            lx, rx
+        );
+        assert!(
+            (ly - ry).abs() <= 48.0,
+            "Left/Right stand Y should match on symmetric biome: ly={} ry={}",
+            ly, ry
+        );
+
+        let (x0_before, x1_before) = (sim_sym.mages[0].x, sim_sym.mages[1].x);
+        LeagueManager::swap_spawn_sides(&mut sim_sym);
+        assert!((sim_sym.mages[0].x - x1_before).abs() < 1e-3);
+        assert!((sim_sym.mages[1].x - x0_before).abs() < 1e-3);
+    }
+
+    #[test]
+    fn test_v473_guided_rollouts_gen_schedule_no_move_override_and_shield_440px() {
+        use crate::rl::league::{
+            compute_guided_exploration_hint, guided_exploration_scale, OppPool,
+            PersistentTrainEnv,
+        };
+                use crate::rl::ppo_v2::{CRITIC_DIM_V2, GRU_DIM_V2};
+        use crate::rl::spatial::RUNE_VOCAB_SIZE;
+        use crate::runes::Rune;
+        use crate::sim::drills::{setup_drill_sim, DrillConfig, DrillKind};
+        use crate::sim::{Biome, MageInput};
+        use rand::SeedableRng;
+        use rand_xoshiro::Xoshiro256PlusPlus;
+
+        // 1. Generation-tied --resume-safe schedule
+        assert!((guided_exploration_scale(0) - 1.0).abs() < 1e-9);
+        assert!((guided_exploration_scale(1500) - 1.0).abs() < 1e-9);
+        let mid = guided_exploration_scale(3000);
+        assert!(mid > 0.14 && mid < 1.0, "mid-gen scale must interpolate smoothly, got {}", mid);
+        assert!((guided_exploration_scale(4500) - 0.14).abs() < 1e-9);
+        assert!((guided_exploration_scale(9000) - 0.14).abs() < 1e-9);
+
+        // 2. Movement drill never gets guided movement/rune overrides
+        let sim_m = setup_drill_sim(
+            47311,
+            Biome::GrandMageSpire,
+            DrillConfig { kind: DrillKind::Movement, tier: 1, mirror_right: false },
+        );
+        let mut penv = PersistentTrainEnv {
+            sim: sim_m,
+            mode: crate::sim::ArenaMode::Duel1v1,
+            opp: OppPool::Drill(DrillKind::Movement, 1),
+            ids: [0, 1, 0, 1],
+            h: [[0.0; GRU_DIM_V2]; 4],
+            h_critic: [[0.0; CRITIC_DIM_V2]; 4],
+            round_rune_counts: [[0; RUNE_VOCAB_SIZE]; 4],
+            round_clear_counts: [0; 4],
+            rng: Xoshiro256PlusPlus::seed_from_u64(47310),
+            round_ticks: 0,
+        };
+        let mask_m = compute_live_action_mask(&penv.sim, 0);
+        let hint_m = compute_guided_exploration_hint(&mut penv, 0, &mask_m, 100);
+        assert_eq!(hint_m.rune_act, None, "Movement drill must never receive guided rune overrides");
+        assert_eq!(hint_m.move_dir, None, "Movement drill must never receive guided movement overrides");
+
+        // 3. Widened 440px Shield threat window triggers Shield at 380px (and never emits guided CLEAR = 2)
+        penv.sim = setup_drill_sim(
+            47312,
+            Biome::GrandMageSpire,
+            DrillConfig { kind: DrillKind::Sustain, tier: 1, mirror_right: false },
+        );
+        penv.opp = OppPool::Drill(DrillKind::Sustain, 1);
+        penv.sim.mages[1].mana = penv.sim.mages[1].max_mana();
+        penv.sim.mages[1].rune_buf.runes.clear();
+        penv.sim.mages[1].rune_buf.runes.push(Rune::Bolt);
+        penv.sim.mages[1].rune_buf.runes.push(Rune::Fire);
+        let mut cast_in = MageInput::default();
+        cast_in.rune_action = 1;
+        cast_in.aim_target_x = penv.sim.mages[0].x;
+        cast_in.aim_target_y = penv.sim.mages[0].y;
+        for _ in 0..90 {
+            penv.sim.step_with_inputs(&[MageInput::default(), cast_in]);
+            if !penv.sim.projectiles.is_empty() {
+                break;
+            }
+        }
+        assert!(!penv.sim.projectiles.is_empty(), "Enemy Bolt must spawn a projectile");
+
+        penv.sim.mages[0].hp = penv.sim.mages[0].max_hp();
+        penv.sim.mages[0].mana = penv.sim.mages[0].max_mana();
+        penv.sim.mages[0].statuses.shield_hp = 0.0;
+        penv.sim.mages[0].statuses.shield_cd = 0.0;
+        penv.sim.mages[0].rune_buf.runes.clear();
+        penv.sim.mages[0].rune_buf.runes.push(Rune::SelfCast);
+        let mx = penv.sim.mages[0].x;
+        let my = penv.sim.mages[0].y;
+        penv.sim.projectiles[0].owner = 1;
+        penv.sim.projectiles[0].x = mx + 380.0;
+        penv.sim.projectiles[0].y = my;
+        penv.sim.projectiles[0].vx = -420.0;
+        penv.sim.projectiles[0].vy = 0.0;
+
+        let mask_s = compute_live_action_mask(&penv.sim, 0);
+        let mut saw_shield = false;
+        for _ in 0..80 {
+            let h = compute_guided_exploration_hint(&mut penv, 0, &mask_s, 100);
+            assert_ne!(h.rune_act, Some(2), "Guided rollout must never emit CLEAR (act 2)");
+            if h.rune_act == Some(3 + Rune::Shield as u8) {
+                saw_shield = true;
+            }
+        }
+        assert!(saw_shield, "Widened 440px Shield threat window must trigger Shield hint at 380px");
+    }
+
+    #[test]
+    fn test_v473_convex_sunk_weave_wall_and_deadlock_holding_amnesty() {
+        use crate::rl::obs::{apply_cast_rune_novelty, compute_step_reward, RewardSnapshot};
+        use crate::rl::spatial::{RUNE_BUF_SLOTS, RUNE_VOCAB_SIZE};
+        use crate::sim::{Biome, SimState};
+
+        let sim = SimState::new(47320, crate::sim::ArenaMode::Duel1v1, Biome::GrandMageSpire);
+        let base = RewardSnapshot::from_sim(&sim, 0);
+
+        // 1. 1..5 runes (prev.buf_len 0..=4 -> curr.buf_len 1..=5): ZERO sunk-weave penalty
+        for prev_len in 0u8..=4u8 {
+            let mut p = base.clone();
+            p.buf_len = prev_len;
+            let mut c = p.clone();
+            c.buf_len = prev_len + 1;
+            let r_step = compute_step_reward(&p, &c, false, false, false);
+            let r_noop = compute_step_reward(&p, &p, false, false, false);
+            if prev_len < 4 {
+                assert!(
+                    (r_step - r_noop).abs() < 1e-5,
+                    "Weaving rune {} must have 0 sunk-weave penalty",
+                    prev_len + 1
+                );
+            } else {
+                // prev_len == 4 -> curr_len == 5 incurs only -0.005 holding cost, 0.0 sunk-weave
+                assert!(
+                    (r_step - (r_noop - 0.005)).abs() < 1e-5,
+                    "5th rune must have 0.0 sunk-weave and -0.005 hold"
+                );
+            }
+        }
+
+        // 2. Convex wall on 6+ runes: 6th=-0.050, 7th=-0.140, 11th+ capped at -0.350 (plus holding)
+        let mut p5 = base.clone();
+        p5.buf_len = 5;
+        let r5_hold = compute_step_reward(&p5, &p5, false, false, false);
+        let mut c6 = p5.clone();
+        c6.buf_len = 6;
+        let diff6 = compute_step_reward(&p5, &c6, false, false, false) - r5_hold;
+        assert!((diff6 - (-0.055)).abs() < 1e-5, "6th rune diff expected -0.055, got {}", diff6);
+
+        let mut p6 = base.clone();
+        p6.buf_len = 6;
+        let mut c7 = p6.clone();
+        c7.buf_len = 7;
+        let diff7 = compute_step_reward(&p6, &c7, false, false, false)
+            - compute_step_reward(&p6, &p6, false, false, false);
+        assert!((diff7 - (-0.145)).abs() < 1e-5, "7th rune diff expected -0.145, got {}", diff7);
+
+        let mut p10 = base.clone();
+        p10.buf_len = 10;
+        let mut c11 = p10.clone();
+        c11.buf_len = 11;
+        let diff11 = compute_step_reward(&p10, &c11, false, false, false)
+            - compute_step_reward(&p10, &p10, false, false, false);
+        assert!((diff11 - (-0.350)).abs() < 1e-5, "11th rune sunk-weave must cap at -0.350, got {}", diff11);
+
+        // 3. Deadlock holding amnesty: buf_over_max_mana => 0.0 holding penalty
+        let mut p_lock = base.clone();
+        p_lock.buf_len = 8;
+        p_lock.buf_over_max_mana = true;
+        let r_lock = compute_step_reward(&p_lock, &p_lock, false, false, false);
+        let r_empty = compute_step_reward(&base, &base, false, false, false);
+        assert!((r_lock - r_empty).abs() < 1e-5, "Deadlocked buffer must incur 0.0 holding cost");
+
+        // 4. Cast rune novelty capped at 0.68 (4 unique new runes)
+        let mut counts = [0u8; RUNE_VOCAB_SIZE];
+        let mut buf6 = [0u8; RUNE_BUF_SLOTS];
+        for i in 0..6 {
+            buf6[i] = (i + 1) as u8;
+        }
+        let nov = apply_cast_rune_novelty(&mut counts, true, &buf6);
+        assert!((nov - 0.68).abs() < 1e-5, "Novelty must cap at 0.68, got {}", nov);
+    }
+
+    #[test]
+    fn test_v473_mingru_h0_mirror_recompute_and_adaptive_drill_antilock() {
+        use crate::rl::league::LeagueManager;
+        use crate::rl::obs::compute_critic_privileged_features;
+        use crate::rl::ppo_v2::{SpatialGRUActorCritic, TransitionV2, CRITIC_DIM_V2, GRU_DIM_V2};
+        use crate::rl::{pool_spatial_features, SPATIAL_POOL_DIM};
+        use crate::sim::{Biome, SimState};
+        use rand::SeedableRng;
+        use rand_xoshiro::Xoshiro256PlusPlus;
+
+        // 1. minGRU mirror recompute strictly resets h_prev = 0 at segment starts (idx 0 and post-done)
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(47330);
+        let net = SpatialGRUActorCritic::new(&mut rng);
+        let sim = SimState::new(47331, crate::sim::ArenaMode::Duel1v1, Biome::GrandMageSpire);
+        let mut obs = SpatialObservation::default();
+        build_spatial_observation_into(&sim, 0, false, 0, 0, &mut obs);
+        let mut sp = [0.0_f32; SPATIAL_POOL_DIM];
+        pool_spatial_features(&obs, &mut sp);
+        let priv_c = compute_critic_privileged_features(&sim, 0);
+        let mask = compute_live_action_mask(&sim, 0);
+
+        let make_tr = |done: bool| TransitionV2 {
+            spatial_pool: sp,
+            scalar: obs.scalar,
+            rune_buf_ids: obs.rune_buf_ids,
+            rune_state: obs.rune_state,
+            priv_critic: priv_c,
+            h_prev: [9.9_f32; GRU_DIM_V2],
+            h_prev_critic: [9.9_f32; CRITIC_DIM_V2],
+            mask,
+            action: Default::default(),
+            log_prob: 0.0,
+            value: 0.0,
+            reward: 0.0,
+            done,
+            terminated: done,
+            truncated: false,
+            bootstrap_value: 0.0,
+            aim_active: false,
+            aim_mode: 0,
+            aim_ang_bin: 0,
+            aim_dist_bin: 0,
+            advantage: 0.5,
+            ret: 0.5,
+            precomputed_gae: true,
+            step_dmg_signal: 0.0,
+        };
+        let mut seg = vec![make_tr(false), make_tr(true), make_tr(false)];
+        net.recompute_mirrored_segments(&mut seg);
+        assert!(seg[0].h_prev.iter().all(|&x| x == 0.0), "Step 0 must start strictly from h=0");
+        assert!(seg[0].h_prev_critic.iter().all(|&x| x == 0.0), "Step 0 critic must start strictly from h=0");
+        assert!(seg[1].h_prev.iter().any(|&x| x != 0.0), "Step 1 must carry propagated minGRU state");
+        assert!(seg[2].h_prev.iter().all(|&x| x == 0.0), "Post-done segment must reset strictly to h=0");
+        assert!(seg.iter().all(|t| t.log_prob.is_finite() && t.value.is_finite()));
+
+        // 2. Anti-lock adaptive drill ratio tied to saved generation
+        assert_eq!(LeagueManager::adaptive_drill_arenas_for_gen([1, 1, 1], [0.10, 0.15, 0.20], 500), 3);
+        assert_eq!(LeagueManager::adaptive_drill_arenas_for_gen([1, 2, 2], [0.10, 0.70, 0.70], 500), 2);
+        assert_eq!(LeagueManager::adaptive_drill_arenas_for_gen([1, 2, 2], [0.10, 0.20, 0.20], 2200), 2);
+        assert_eq!(LeagueManager::adaptive_drill_arenas_for_gen([1, 2, 2], [0.10, 0.20, 0.20], 4500), 1);
+        assert_eq!(LeagueManager::adaptive_drill_arenas_for_gen([3, 3, 3], [0.80, 0.80, 0.80], 100), 1);
+    }
+
 }

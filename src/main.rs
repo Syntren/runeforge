@@ -14,7 +14,7 @@ use std::path::PathBuf;
 #[command(
     name = "runeforge",
     version,
-    about = "RuneForge v4.7.2: Tactical Mastery R&D Sprint + Brain v51"
+    about = "RuneForge v4.7.3: Long-Horizon Fix R&D Sprint + Brain v51"
 )]
 struct Cli {
     /// Migrate a v46 checkpoint to v47 (POP/Unweave + 4 perception channels) preserving all weights, AdamW & SimTime

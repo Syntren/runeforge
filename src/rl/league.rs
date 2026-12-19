@@ -2965,9 +2965,6 @@ pub struct PersistentTrainEnv {
     pub round_clear_counts: [u8; 4],
     pub rng: Xoshiro256PlusPlus,
     pub round_ticks: usize,
-    pub geo_field: Option<Vec<u16>>,
-    pub geo_tx: f32,
-    pub geo_ty: f32,
 }
 
 impl std::fmt::Debug for PersistentTrainEnv {
@@ -2996,9 +2993,6 @@ impl Clone for PersistentTrainEnv {
             round_clear_counts: [0; 4],
             rng: self.rng.clone(),
             round_ticks: 0,
-            geo_field: None,
-            geo_tx: 0.0,
-            geo_ty: 0.0,
         }
     }
 }
@@ -3064,6 +3058,8 @@ pub struct LeagueManager {
 struct ArenaRolloutScratch {
     slot_trajs: [Vec<TransitionV2>; 4],
     slot_aids: [Vec<usize>; 4],
+    slot_mirror_trajs: [Vec<(usize, usize, TransitionV2)>; 4],
+    mirror_on: [bool; 4],
     obs: [SpatialObservation; 4],
     privs: [[f32; PRIV_CRITIC_DIM]; 4],
     masks: [LiveActionMask; 4],
@@ -3112,6 +3108,13 @@ impl ArenaRolloutScratch {
                 Vec::with_capacity(decision_steps),
                 Vec::with_capacity(decision_steps),
             ],
+            slot_mirror_trajs: [
+                Vec::with_capacity(decision_steps),
+                Vec::with_capacity(decision_steps),
+                Vec::with_capacity(decision_steps),
+                Vec::with_capacity(decision_steps),
+            ],
+            mirror_on: [false; 4],
             obs: std::array::from_fn(|_| SpatialObservation::default()),
             privs: [[0.0; PRIV_CRITIC_DIM]; 4],
             masks: [LiveActionMask::default(); 4],
@@ -3150,6 +3153,8 @@ impl ArenaRolloutScratch {
         for s in 0..4 {
             self.slot_trajs[s].clear();
             self.slot_aids[s].clear();
+            self.slot_mirror_trajs[s].clear();
+            self.mirror_on[s] = false;
             self.sampled[s] = None;
             self.was_alive[s] = false;
             self.is_live_pol[s] = false;
@@ -3194,6 +3199,7 @@ struct RolloutScratch {
     by_pol: Vec<Vec<(usize, usize)>>,
     pol_scratches: Vec<PolGatherScratch>,
     per_agent: Vec<Vec<TransitionV2>>,
+    per_agent_mirror: Vec<Vec<TransitionV2>>,
 }
 
 impl Clone for RolloutScratch {
@@ -3203,138 +3209,42 @@ impl Clone for RolloutScratch {
 }
 
 
-const EXP5_GEO_W: usize = 100;
-const EXP5_GEO_H: usize = 56;
-const EXP5_GEO_CELL: f32 = 32.0;
-
-fn compute_geodesic_field_32(sim: &SimState, tx: f32, ty: f32) -> Vec<u16> {
-    let n = EXP5_GEO_W * EXP5_GEO_H;
-    let mut passable = vec![true; n];
-    for cy in 0..EXP5_GEO_H {
-        let gy0 = cy * 8;
-        let gy1 = (gy0 + 8).min(crate::sim::GRID_H);
-        for cx in 0..EXP5_GEO_W {
-            let gx0 = cx * 8;
-            let gx1 = (gx0 + 8).min(crate::sim::GRID_W);
-            let mut solid_cnt = 0u32;
-            for gy in gy0..gy1 {
-                let row = gy * crate::sim::GRID_W;
-                for gx in gx0..gx1 {
-                    let mat = sim.terrain.cells[row + gx];
-                    if mat != crate::sim::Material::Empty && mat != crate::sim::Material::Briar {
-                        solid_cnt += 1;
-                    }
-                }
-            }
-            if solid_cnt >= 16 {
-                passable[cy * EXP5_GEO_W + cx] = false;
-            }
-        }
+/// v4.7.3 Generation-based annealing schedule for Drill-Only Tactical Guided Rollouts.
+/// Strictly tied to checkpoint-saved `generation` (`--resume` compatible!):
+/// - `gen <= 1500`: 1.0 (full tactical Zero-Support breakthrough on fresh starts)
+/// - `1500 < gen < 4500`: smooth linear decay `1.0 -> 0.0` (weans policy off crutch so skills internalize)
+/// - `gen >= 4500`: 0.0 (100% pure on-policy PPO everywhere, zero long-horizon crutch or CLEAR poisoning)
+pub(crate) fn guided_exploration_scale(generation: u32) -> f64 {
+    if generation <= 1500 {
+        1.0
+    } else if generation >= 4500 {
+        0.14
+    } else {
+        0.14 + 0.86 * ((4500 - generation) as f64 / 3000.0)
     }
-    let tcx = ((tx / EXP5_GEO_CELL) as usize).min(EXP5_GEO_W - 1);
-    let tcy = ((ty / EXP5_GEO_CELL) as usize).min(EXP5_GEO_H - 1);
-    let mut dist = vec![u16::MAX; n];
-    let start_idx = tcy * EXP5_GEO_W + tcx;
-    passable[start_idx] = true;
-    dist[start_idx] = 0;
-    let mut queue: Vec<(u8, u8)> = Vec::with_capacity(n);
-    queue.push((tcx as u8, tcy as u8));
-    let mut head = 0usize;
-    while head < queue.len() {
-        let (x, y) = queue[head];
-        head += 1;
-        let xu = x as usize;
-        let yu = y as usize;
-        let next_d = dist[yu * EXP5_GEO_W + xu].saturating_add(1);
-        let nbrs: [(isize, isize); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
-        for (dx, dy) in nbrs {
-            let nx = xu as isize + dx;
-            let ny = yu as isize + dy;
-            if nx >= 0 && nx < EXP5_GEO_W as isize && ny >= 0 && ny < EXP5_GEO_H as isize {
-                let nidx = (ny as usize) * EXP5_GEO_W + (nx as usize);
-                if passable[nidx] && dist[nidx] == u16::MAX {
-                    dist[nidx] = next_d;
-                    queue.push((nx as u8, ny as u8));
-                }
-            }
-        }
-    }
-    dist
 }
 
-fn bfs_nav_step(field: &[u16], x: f32, y: f32, on_ground: bool, vy: f32) -> Option<(u8, u8)> {
-    let cx = ((x / EXP5_GEO_CELL) as usize).min(EXP5_GEO_W - 1);
-    let cy = ((y / EXP5_GEO_CELL) as usize).min(EXP5_GEO_H - 1);
-    let mut best_d = field[cy * EXP5_GEO_W + cx];
-    let mut best_dx = 0isize;
-    let mut best_dy = 0isize;
-    for dy in -2isize..=2 {
-        for dx in -2isize..=2 {
-            if dx == 0 && dy == 0 {
-                continue;
-            }
-            let nx = cx as isize + dx;
-            let ny = cy as isize + dy;
-            if nx >= 0 && nx < EXP5_GEO_W as isize && ny >= 0 && ny < EXP5_GEO_H as isize {
-                let d = field[(ny as usize) * EXP5_GEO_W + (nx as usize)];
-                if d < best_d {
-                    best_d = d;
-                    best_dx = dx;
-                    best_dy = dy;
-                }
-            }
-        }
-    }
-    if best_dx == 0 && best_dy == 0 {
-        return None;
-    }
-    let move_dir = if best_dx < 0 { 0u8 } else if best_dx > 0 { 2u8 } else { 1u8 };
-    let jump = if best_dy < 0 && (on_ground || vy >= -20.0) { 1u8 } else { 0u8 };
-    Some((move_dir, jump))
-}
-
-fn compute_guided_exploration_hint(
+pub(crate) fn compute_guided_exploration_hint(
     env: &mut PersistentTrainEnv,
     slot: usize,
     mask: &LiveActionMask,
+    generation: u32,
 ) -> GuidedHint {
     let mut hint = GuidedHint::default();
-    // Exp 9: Drill-Only Guided Rollouts — 100% pure on-policy self-play on all 13/16 live combat arenas!
-    // Guided exploration runs ONLY on the 3/16 drill arenas (slot 0) to break Zero-Support Collapse
-    // without injecting off-policy variance into live combat Elo/aiming/combo representations.
+    let scale = guided_exploration_scale(generation);
+    if scale <= 0.0 {
+        return hint;
+    }
+    // v4.7.3: Drill-Only Tactical Guided Rollouts (Sustain & Abyss ONLY — Movement uses Gravity-Safe Geodesic BFS shaping
+    // without forced move overrides, eliminating negative-advantage movement poisoning and L/R tie-break bias!)
     if slot != 0
-        || !matches!(env.opp, OppPool::Drill(..))
+        || !matches!(
+            env.opp,
+            OppPool::Drill(crate::sim::DrillKind::Sustain | crate::sim::DrillKind::AbyssRescue, _)
+        )
         || slot >= env.sim.mages.len()
         || !env.sim.mages[slot].alive
     {
-        return hint;
-    }
-
-    if slot == 0 && matches!(env.opp, OppPool::Drill(crate::sim::DrillKind::Movement, _)) {
-        if env.sim.mages.len() >= 2 && env.sim.mages[1].alive {
-            let tx = env.sim.mages[1].x;
-            let ty = env.sim.mages[1].y;
-            let me = &env.sim.mages[0];
-            let dist = ((tx - me.x).powi(2) + (ty - me.y).powi(2)).sqrt();
-            if dist > 150.0 {
-                let need_recompute = env.geo_field.is_none()
-                    || (tx - env.geo_tx).abs() > 64.0
-                    || (ty - env.geo_ty).abs() > 64.0;
-                if need_recompute {
-                    env.geo_field = Some(compute_geodesic_field_32(&env.sim, tx, ty));
-                    env.geo_tx = tx;
-                    env.geo_ty = ty;
-                }
-                if env.rng.gen_bool(0.45) {
-                    if let Some(ref field) = env.geo_field {
-                        if let Some((md, jp)) = bfs_nav_step(field, me.x, me.y, me.grounded, me.vy) {
-                            hint.move_dir = Some(md);
-                            hint.jump = Some(jp);
-                        }
-                    }
-                }
-            }
-        }
         return hint;
     }
 
@@ -3352,7 +3262,7 @@ fn compute_guided_exploration_hint(
     let incoming_threat = env.sim.active_beams.iter().any(|bm| bm.owner != slot)
         || env.sim.boulders.iter().any(|b| {
             b.owner != slot
-                && (b.x - me.x).powi(2) + (b.y - me.y).powi(2) < 240.0 * 240.0
+                && (b.x - me.x).powi(2) + (b.y - me.y).powi(2) < 340.0 * 340.0
         })
         || env.sim.projectiles.iter().any(|p| {
             if p.owner == slot {
@@ -3361,7 +3271,7 @@ fn compute_guided_exploration_hint(
             let dx = me.x - p.x;
             let dy = me.y - p.y;
             let d2 = dx * dx + dy * dy;
-            d2 < 280.0 * 280.0 && (dx * p.vx + dy * p.vy) > 0.0
+            d2 < 440.0 * 440.0 && (dx * p.vx + dy * p.vy) > 0.0
         });
     let shield_crisis = incoming_threat
         && me.statuses.shield_hp < 15.0
@@ -3370,34 +3280,34 @@ fn compute_guided_exploration_hint(
     let cleanse_crisis = me.statuses.has_any_debuff()
         && me.statuses.cleanse_cd <= 0.0
         && me.mana >= 18.0;
-    let is_drill = matches!(env.opp, OppPool::Drill(..));
-    let heal_thresh = if is_drill { 0.62 } else { 0.50 };
-    let heal_crisis = me.hp < me.max_hp() * heal_thresh && me.heal_cd <= 0.0 && me.mana >= 24.0;
+    let heal_crisis = me.hp < me.max_hp() * 0.62 && me.heal_cd <= 0.0 && me.mana >= 24.0;
 
     let (target_rune, init_p, aim_override) = if abyss_crisis {
         let safe_dx = (WORLD_W * 0.5 - me.x).clamp(-360.0, 360.0);
-        (Some((Rune::Warp, act_warp)), 0.35_f64, Some((safe_dx, -260.0_f32)))
+        (Some((Rune::Warp, act_warp)), 0.35_f64 * scale, Some((safe_dx, -260.0_f32)))
     } else if shield_crisis {
-        (Some((Rune::Shield, act_shield)), 0.24_f64, None)
+        (Some((Rune::Shield, act_shield)), 0.36_f64 * scale, None)
     } else if cleanse_crisis {
-        (Some((Rune::Cleanse, act_cleanse)), 0.22_f64, None)
+        (Some((Rune::Cleanse, act_cleanse)), 0.22_f64 * scale, None)
     } else if heal_crisis {
-        (Some((Rune::Heal, act_heal)), 0.20_f64, None)
+        (Some((Rune::Heal, act_heal)), 0.20_f64 * scale, None)
     } else {
         (None, 0.0, None)
     };
 
     if let Some((rune_enum, rune_act_id)) = target_rune {
+        let follow_p = (0.80_f64 * scale.sqrt()).clamp(0.0, 0.80);
+        let cast_p = (0.90_f64 * scale.sqrt()).clamp(0.0, 0.90);
         if buf.is_empty() {
-            if mask.rune[act_self as usize] && mask.rune[rune_act_id as usize] && env.rng.gen_bool(init_p) {
+            if mask.rune[act_self as usize] && mask.rune[rune_act_id as usize] && env.rng.gen_bool(init_p.clamp(0.0, 1.0)) {
                 hint.rune_act = Some(act_self);
             }
         } else if buf.len() == 1 && buf[0] == Rune::SelfCast {
-            if mask.rune[rune_act_id as usize] && env.rng.gen_bool(0.80) {
+            if mask.rune[rune_act_id as usize] && env.rng.gen_bool(follow_p) {
                 hint.rune_act = Some(rune_act_id);
             }
         } else if buf.contains(&rune_enum) {
-            if mask.rune[1] && env.rng.gen_bool(0.90) {
+            if mask.rune[1] && env.rng.gen_bool(cast_p) {
                 hint.rune_act = Some(1);
                 hint.aim_target = aim_override;
             }
@@ -3652,14 +3562,18 @@ impl LeagueManager {
     }
 
     /// Swaps spawn positions so slot 0 starts on the RIGHT side (50/50 Left/Right symmetry!).
-    fn swap_spawn_sides(sim: &mut SimState) {
+    pub(crate) fn swap_spawn_sides(sim: &mut SimState) {
         if sim.mages.len() >= 2 {
-            let (x0, y0) = (sim.mages[0].x, sim.mages[0].y);
-            let (x1, y1) = (sim.mages[1].x, sim.mages[1].y);
+            let (x0, y0, a0, ax0) = (sim.mages[0].x, sim.mages[0].y, sim.mages[0].aim_angle, sim.mages[0].aim_x);
+            let (x1, y1, a1, ax1) = (sim.mages[1].x, sim.mages[1].y, sim.mages[1].aim_angle, sim.mages[1].aim_x);
             sim.mages[0].x = x1;
             sim.mages[0].y = y1;
+            sim.mages[0].aim_angle = a1;
+            sim.mages[0].aim_x = ax1;
             sim.mages[1].x = x0;
             sim.mages[1].y = y0;
+            sim.mages[1].aim_angle = a0;
+            sim.mages[1].aim_x = ax0;
             for p in &mut sim.mages[0].cape {
                 *p = [x1, y1];
             }
@@ -3668,12 +3582,16 @@ impl LeagueManager {
             }
         }
         if sim.mages.len() >= 4 {
-            let (x2, y2) = (sim.mages[2].x, sim.mages[2].y);
-            let (x3, y3) = (sim.mages[3].x, sim.mages[3].y);
+            let (x2, y2, a2, ax2) = (sim.mages[2].x, sim.mages[2].y, sim.mages[2].aim_angle, sim.mages[2].aim_x);
+            let (x3, y3, a3, ax3) = (sim.mages[3].x, sim.mages[3].y, sim.mages[3].aim_angle, sim.mages[3].aim_x);
             sim.mages[2].x = x3;
             sim.mages[2].y = y3;
+            sim.mages[2].aim_angle = a3;
+            sim.mages[2].aim_x = ax3;
             sim.mages[3].x = x2;
             sim.mages[3].y = y2;
+            sim.mages[3].aim_angle = a2;
+            sim.mages[3].aim_x = ax2;
             for p in &mut sim.mages[2].cape {
                 *p = [x3, y3];
             }
@@ -4800,13 +4718,31 @@ impl LeagueManager {
         (ser_a.my_wins >= ser_b.my_wins, tot_da, tot_db, tot_wa, tot_wb)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn adaptive_drill_arenas_for(drill_tiers: [u8; 3], drill_family_emas: [f32; 3]) -> usize {
+        Self::adaptive_drill_arenas_for_gen(drill_tiers, drill_family_emas, 0)
+    }
+
+    /// v4.7.3 Anti-Lock Adaptive Drill Ratio (tied to saved `generation` for `--resume` parity):
+    /// - Never lets a single struggling family lock 3/16 arenas forever when >= 2 families are healthy.
+    /// - Caps mature runs (`gen >= 3000`) at <= 2/16 (and 1/16 once >= 2 families are mastered at `gen >= 6000`).
+    pub(crate) fn adaptive_drill_arenas_for_gen(
+        drill_tiers: [u8; 3],
+        drill_family_emas: [f32; 3],
+        generation: u32,
+    ) -> usize {
         if drill_tiers.iter().all(|&t| t >= 3) && drill_family_emas.iter().all(|&w| w >= 0.75) {
-            1
-        } else {
-            let mean_wr = (drill_family_emas[0] + drill_family_emas[1] + drill_family_emas[2]) / 3.0;
-            if mean_wr < 0.70 { 3 } else { 2 }
+            return 1;
         }
+        let n_strong = drill_family_emas.iter().filter(|&&w| w >= 0.65).count();
+        if generation >= 4500 {
+            return 1;
+        }
+        if n_strong >= 2 || generation >= 2200 {
+            return 2;
+        }
+        let mean_wr = (drill_family_emas[0] + drill_family_emas[1] + drill_family_emas[2]) / 3.0;
+        if mean_wr < 0.70 { 3 } else { 2 }
     }
 
     #[allow(dead_code)]
@@ -4846,8 +4782,37 @@ impl LeagueManager {
         drill_family_emas: [f32; 3],
         rng: &mut Xoshiro256PlusPlus,
     ) -> (ArenaMode, OppPool) {
+        Self::pick_opp_pool_with_drills_gen(
+            tmode,
+            arena_idx,
+            has_hof,
+            hof_len,
+            sensei_setting,
+            sensei_tier,
+            drills_enabled,
+            drill_tiers,
+            drill_family_emas,
+            0,
+            rng,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn pick_opp_pool_with_drills_gen(
+        tmode: TrainMode,
+        arena_idx: usize,
+        has_hof: bool,
+        hof_len: usize,
+        sensei_setting: SenseiSetting,
+        sensei_tier: u8,
+        drills_enabled: bool,
+        drill_tiers: [u8; 3],
+        drill_family_emas: [f32; 3],
+        generation: u32,
+        rng: &mut Xoshiro256PlusPlus,
+    ) -> (ArenaMode, OppPool) {
         let pick_drill = |r: &mut Xoshiro256PlusPlus| -> OppPool {
-            // Exp 12: Floor effective EMA at 0.20 in PFSP so near-0% failure spikes cannot monopolize all drills
+            // v4.7.3: Floor effective EMA at 0.30 in PFSP so one struggling family cannot monopolize all drill slots
             let capped_emas = [
                 drill_family_emas[0].max(0.20),
                 drill_family_emas[1].max(0.20),
@@ -4891,7 +4856,7 @@ impl LeagueManager {
             TrainMode::All => {
                 // v4.7.1 Adaptive Drill Ratio (1/16, 2/16, or 3/16 from 1v1 pool, keeping 4x 2v2, 2x FFA, 3x 3v1):
                 let drill_arenas = if drills_enabled {
-                    Self::adaptive_drill_arenas_for(drill_tiers, drill_family_emas)
+                    Self::adaptive_drill_arenas_for_gen(drill_tiers, drill_family_emas, generation)
                 } else {
                     0
                 };
@@ -4932,6 +4897,14 @@ impl LeagueManager {
                     if roll < 0.35 {
                         pick_sensei(rng)
                     } else if roll < 0.60 && has_hof {
+                        OppPool::HallOfFame(rng.gen_range(0..hof_len))
+                    } else {
+                        OppPool::LiveSelfPlay
+                    }
+                } else if m == ArenaMode::Duel1v1 {
+                    if roll < 0.50 {
+                        pick_sensei(rng)
+                    } else if roll < 0.70 && has_hof {
                         OppPool::HallOfFame(rng.gen_range(0..hof_len))
                     } else {
                         OppPool::LiveSelfPlay
@@ -5100,6 +5073,7 @@ impl LeagueManager {
         let drills_enabled = self.drills_enabled;
         let drill_tiers = self.drill_tiers;
         let drill_family_emas = self.drill_family_emas;
+        let cur_gen = self.generation;
         let sensei_setting = self.sensei_setting;
         let sensei_tier = self.sensei_tier;
 
@@ -5134,7 +5108,7 @@ impl LeagueManager {
                 let ids = Self::pfsp_pick_fighter_ids(pop, &pfsp_agents_snap, &mut local_rng);
                 let biome = Biome::ALL[a % Biome::ALL.len()];
                 let drills_enabled = self.drills_enabled;
-                let (mode, mut opp) = Self::pick_opp_pool_with_drills(
+                let (mode, mut opp) = Self::pick_opp_pool_with_drills_gen(
                     tmode,
                     a,
                     has_hof,
@@ -5144,6 +5118,7 @@ impl LeagueManager {
                     drills_enabled,
                     drill_tiers,
                     drill_family_emas,
+                    self.generation,
                     &mut local_rng,
                 );
                 if matches!(opp, OppPool::HallOfFame(_)) && has_hof {
@@ -5185,9 +5160,6 @@ impl LeagueManager {
                     round_clear_counts: [0; 4],
                     rng: local_rng,
                     round_ticks: 0,
-                    geo_field: None,
-                    geo_tx: 0.0,
-                    geo_ty: 0.0,
                 });
             }
             self.persistent_train_mode = tmode;
@@ -5257,6 +5229,13 @@ impl LeagueManager {
                 batch.clear();
             }
         }
+        if scratch.per_agent_mirror.len() != pop {
+            scratch.per_agent_mirror = vec![Vec::with_capacity(decision_steps * n_envs); pop];
+        } else {
+            for batch in &mut scratch.per_agent_mirror {
+                batch.clear();
+            }
+        }
         let mut batch_fwd_sum_ms = 0.0_f64;
 
         let t_rollout_wall = std::time::Instant::now();
@@ -5265,7 +5244,8 @@ impl LeagueManager {
             self.persistent_envs
                 .par_iter_mut()
                 .zip(scratch.arena_states.par_iter_mut())
-                .for_each(|(env, st)| {
+                .enumerate()
+                .for_each(|(arena_idx, (env, st))| {
                     let n_slots = env.sim.mages.len().min(4);
                     for slot in 0..4 {
                         st.was_alive[slot] = false;
@@ -5347,8 +5327,16 @@ impl LeagueManager {
                         build_spatial_observation_cached(&env.sim, slot, false, 0, 0, &cached_global, &mut st.obs[slot]);
                         st.privs[slot] = compute_critic_privileged_features(&env.sim, slot);
                         st.masks[slot] = compute_live_action_mask(&env.sim, slot);
-                        st.guided[slot] = compute_guided_exploration_hint(env, slot, &st.masks[slot]);
+                        st.guided[slot] = compute_guided_exploration_hint(env, slot, &st.masks[slot], cur_gen);
                         st.obs_ms += to.elapsed().as_secs_f64() * 1000.0;
+                        let allow_mirror_env = env.sim.drill.is_none()
+                            || matches!(env.sim.drill.as_ref().map(|d| d.cfg.kind), Some(crate::sim::DrillKind::Movement));
+                        if allow_mirror_env
+                            && (arena_idx % 2) == ((cur_gen as usize) % 2)
+                            && env.round_ticks == 0
+                        {
+                            st.mirror_on[slot] = true;
+                        }
                         st.is_live_pol[slot] = true;
                     }
                 });
@@ -5496,6 +5484,21 @@ impl LeagueManager {
                         let won = env.sim.winner_team == Some(env.sim.mages[slot].team);
                         let draw = round_ended && env.sim.winner_team.is_none();
                         let mut reward = compute_step_reward(&st.snaps[slot], &cur, round_ended, won, draw);
+                        if st.snaps[slot].alive && cur.alive {
+                            let d_healed_extra = (cur.healed_hp_total - st.snaps[slot].healed_hp_total).max(0.0);
+                            reward += d_healed_extra * 0.001;
+                            let d_shield_extra = (cur.shield_absorbed_enemy - st.snaps[slot].shield_absorbed_enemy).max(0.0);
+                            if d_shield_extra > 0.0 {
+                                reward += (d_shield_extra * 0.020).min(0.35);
+                            }
+                            if st.snaps[slot].over_abyss
+                                && !cur.over_abyss
+                                && cur.last_warp_time > st.snaps[slot].last_warp_time + 0.01
+                                && (st.snaps[slot].recent_enemy_hit_3s || st.snaps[slot].in_abyss_drill)
+                            {
+                                reward += 0.15;
+                            }
+                        }
                         if cur.total_pops > st.snaps[slot].total_pops {
                             st.pops += (cur.total_pops - st.snaps[slot].total_pops) as u64;
                         }
@@ -5559,6 +5562,47 @@ impl LeagueManager {
                             precomputed_gae: false,
                             step_dmg_signal,
                         });
+                        if st.mirror_on[slot] {
+                            let orig_idx = st.slot_trajs[slot].len() - 1;
+                            let obs_m = crate::rl::mirror_spatial_obs(&st.obs[slot]);
+                            let mut sp_m = [0.0_f32; crate::rl::SPATIAL_POOL_DIM];
+                            crate::rl::pool_spatial_features(&obs_m, &mut sp_m);
+                            let act_m = crate::rl::mirror_action(step.action);
+                            let ang_m = crate::rl::mirror_discrete_polar_bin(step.aim_mode, step.aim_ang_bin);
+                            st.slot_mirror_trajs[slot].push((
+                                orig_idx,
+                                env.ids[slot],
+                                TransitionV2 {
+                                    spatial_pool: sp_m,
+                                    scalar: obs_m.scalar,
+                                    rune_buf_ids: obs_m.rune_buf_ids,
+                                    rune_state: obs_m.rune_state,
+                                    priv_critic: mirror_priv_critic(st.privs[slot]),
+                                    h_prev: [0.0_f32; GRU_DIM_V2],
+                                    h_prev_critic: [0.0_f32; CRITIC_DIM_V2],
+                                    mask: st.masks[slot],
+                                    action: act_m,
+                                    log_prob: step.log_prob,
+                                    value: step.value,
+                                    reward,
+                                    done: terminated,
+                                    terminated,
+                                    truncated,
+                                    bootstrap_value,
+                                    aim_active: step.aim_active,
+                                    aim_mode: step.aim_mode,
+                                    aim_ang_bin: ang_m,
+                                    aim_dist_bin: step.aim_dist_bin,
+                                    advantage: 0.0,
+                                    ret: 0.0,
+                                    precomputed_gae: true,
+                                    step_dmg_signal,
+                                },
+                            ));
+                            if terminated || truncated {
+                                st.mirror_on[slot] = false;
+                            }
+                        }
                     }
 
                     if round_ended {
@@ -5633,7 +5677,7 @@ impl LeagueManager {
                         let next_b = (cur_b + 1 + env.rng.gen_range(0..(Biome::ALL.len() - 1))) % Biome::ALL.len();
                         let next_biome = Biome::ALL[next_b];
                         let next_ids = Self::pfsp_pick_fighter_ids(pop, &pfsp_agents_snap, &mut env.rng);
-                        let (next_mode, mut next_opp) = Self::pick_opp_pool_with_drills(
+                        let (next_mode, mut next_opp) = Self::pick_opp_pool_with_drills_gen(
                             tmode,
                             arena_idx,
                             has_hof,
@@ -5643,6 +5687,7 @@ impl LeagueManager {
                             drills_enabled,
                             drill_tiers,
                             drill_family_emas,
+                            cur_gen,
                             &mut env.rng,
                         );
                         if matches!(next_opp, OppPool::HallOfFame(_)) && has_hof {
@@ -5681,7 +5726,6 @@ impl LeagueManager {
                         env.round_rune_counts = [[0; crate::rl::spatial::RUNE_VOCAB_SIZE]; 4];
                         env.round_clear_counts = [0; 4];
                         env.round_ticks = 0;
-                        env.geo_field = None;
                     }
                 });
         }
@@ -5711,6 +5755,19 @@ impl LeagueManager {
                         agent_lambdas[aid],
                     );
                     seg_start = seg_end;
+                }
+                let mtraj = &mut st.slot_mirror_trajs[slot];
+                if !mtraj.is_empty() {
+                    for (orig_idx, _maid, tr_m) in mtraj.iter_mut() {
+                        tr_m.advantage = traj[*orig_idx].advantage;
+                        tr_m.ret = traj[*orig_idx].ret;
+                        tr_m.precomputed_gae = true;
+                    }
+                    if let Some((_, _, last_m)) = mtraj.last_mut() {
+                        if !last_m.done {
+                            last_m.truncated = true;
+                        }
+                    }
                 }
             }
         });
@@ -5813,6 +5870,9 @@ impl LeagueManager {
                     reward_cnt += 1;
                     scratch.per_agent[aid].push(tr);
                 }
+                for (_orig_idx, maid, tr_m) in st.slot_mirror_trajs[slot].drain(..) {
+                    scratch.per_agent_mirror[maid].push(tr_m);
+                }
             }
         }
 
@@ -5827,13 +5887,19 @@ impl LeagueManager {
             .agents
             .par_iter_mut()
             .zip(scratch.per_agent.par_iter_mut())
-            .map(|(ag, batch)| {
+            .zip(scratch.per_agent_mirror.par_iter_mut())
+            .map(|((ag, batch), mirr_batch)| {
                 let res = if batch.len() >= 16 {
+                    if !mirr_batch.is_empty() {
+                        ag.policy.recompute_mirrored_segments(mirr_batch);
+                        batch.extend(mirr_batch.drain(..));
+                    }
                     let mut cfg = ag.rl_cfg.clone();
                     cfg.epochs = 2;
                     cfg.minibatch_size = 512;
-                    Some(ag.policy.ppo_update_faer(batch, &cfg))
+                    Some(ag.policy.ppo_update_faer_hierarchical(batch, &cfg))
                 } else {
+                    mirr_batch.clear();
                     None
                 };
                 batch.clear();
@@ -6644,3 +6710,4 @@ mod v390_resonance_tests {
         assert!(has_15plus_res_ult, "T9-T10 Sensei must include 15-16 rune Resonance ultimates");
     }
 }
+

@@ -117,9 +117,14 @@ const DRILL_GEO_W: usize = 100;
 const DRILL_GEO_H: usize = 56;
 const DRILL_GEO_CELL: f32 = 32.0;
 
-fn compute_drill_geo_field(sim: &SimState, tx: f32, ty: f32) -> Vec<u16> {
+/// v4.7.3 Gravity-Safe Weighted Geodesic BFS (32px coarse grid):
+/// - Grounded / jump-height cells (solid floor within <= 6 cells below): step cost 1.
+/// - High air above solid ground: step cost 2 (prefers grounded platform paths).
+/// - Interior jumpable island gap (solid ground within <= 5 cells on BOTH Left and Right, above void cutoff): step cost 3.
+/// - Outer cliffs / open void / deep pits below `void_level_y - 160px`: IMPASSABLE (`u16::MAX`), never pulling mages into the abyss!
+pub(crate) fn compute_drill_geo_field(sim: &SimState, tx: f32, ty: f32) -> Vec<u16> {
     let n = DRILL_GEO_W * DRILL_GEO_H;
-    let mut passable = vec![true; n];
+    let mut is_solid = vec![false; n];
     for cy in 0..DRILL_GEO_H {
         let gy0 = cy * 8;
         let gy1 = (gy0 + 8).min(crate::sim::GRID_H);
@@ -136,34 +141,129 @@ fn compute_drill_geo_field(sim: &SimState, tx: f32, ty: f32) -> Vec<u16> {
                     }
                 }
             }
-            if solid_cnt >= 16 {
-                passable[cy * DRILL_GEO_W + cx] = false;
+            // Threshold 28/64 (44%) avoids falsely sealing narrow doorways (e.g. AlchemicalVault) while blocking real walls/ceilings
+            if solid_cnt >= 28 {
+                is_solid[cy * DRILL_GEO_W + cx] = true;
             }
         }
     }
+    // Vertical distance (in 32px cells) to nearest solid floor directly below each cell (`u8::MAX` = open abyss below!)
+    let mut dist_to_floor = vec![u8::MAX; n];
+    for cx in 0..DRILL_GEO_W {
+        let mut d = u8::MAX;
+        for cy in (0..DRILL_GEO_H).rev() {
+            let idx = cy * DRILL_GEO_W + cx;
+            if is_solid[idx] {
+                d = 0;
+            } else if d < u8::MAX {
+                d = d.saturating_add(1);
+            }
+            dist_to_floor[idx] = d;
+        }
+    }
+
+    // Per-cell traversal cost: 0 = impassable, 1 = grounded/jump-height, 2 = high air over floor, 3 = interior bridgeable gap
+    let void_cutoff_cy = (((sim.void_level_y - 160.0).max(0.0)) / DRILL_GEO_CELL) as usize;
+    let mut cell_cost = vec![0u8; n];
+    for cy in 0..DRILL_GEO_H {
+        if cy >= void_cutoff_cy {
+            continue;
+        }
+        for cx in 0..DRILL_GEO_W {
+            let idx = cy * DRILL_GEO_W + cx;
+            if is_solid[idx] {
+                continue;
+            }
+            let df = dist_to_floor[idx];
+            if df <= 6 {
+                cell_cost[idx] = 1;
+            } else if df < u8::MAX {
+                cell_cost[idx] = 2;
+            } else {
+                // Over open abyss: allow ONLY interior jumpable gaps (solid floor within <= 5 cells on BOTH Left and Right)
+                let y_hi = (cy + 6).min(DRILL_GEO_H - 1);
+                let mut left_ok = false;
+                for dx in 1..=5usize {
+                    if cx >= dx {
+                        let lx = cx - dx;
+                        for ny in cy..=y_hi {
+                            if dist_to_floor[ny * DRILL_GEO_W + lx] <= 2 {
+                                left_ok = true;
+                                break;
+                            }
+                        }
+                        if left_ok {
+                            break;
+                        }
+                    }
+                }
+                if left_ok {
+                    let mut right_ok = false;
+                    for dx in 1..=5usize {
+                        if cx + dx < DRILL_GEO_W {
+                            let rx = cx + dx;
+                            for ny in cy..=y_hi {
+                                if dist_to_floor[ny * DRILL_GEO_W + rx] <= 2 {
+                                    right_ok = true;
+                                    break;
+                                }
+                            }
+                            if right_ok {
+                                break;
+                            }
+                        }
+                    }
+                    if right_ok {
+                        cell_cost[idx] = 3;
+                    }
+                }
+            }
+        }
+    }
+
     let tcx = ((tx / DRILL_GEO_CELL) as usize).min(DRILL_GEO_W - 1);
     let tcy = ((ty / DRILL_GEO_CELL) as usize).min(DRILL_GEO_H - 1);
     let mut dist = vec![u16::MAX; n];
     let start_idx = tcy * DRILL_GEO_W + tcx;
-    passable[start_idx] = true;
+    cell_cost[start_idx] = 1;
     dist[start_idx] = 0;
-    let mut queue: Vec<(u8, u8)> = Vec::with_capacity(n);
-    queue.push((tcx as u8, tcy as u8));
-    let mut head = 0usize;
-    while head < queue.len() {
-        let (x, y) = queue[head];
-        head += 1;
+
+    // O(W*H) 4-bucket Dial's algorithm for integer edge weights {1, 2, 3}
+    let mut buckets: [Vec<(u8, u8)>; 4] = [
+        Vec::with_capacity(256),
+        Vec::with_capacity(256),
+        Vec::with_capacity(256),
+        Vec::with_capacity(256),
+    ];
+    buckets[0].push((tcx as u8, tcy as u8));
+    let mut cur_d = 0usize;
+    let mut remaining = 1usize;
+    while remaining > 0 {
+        while buckets[cur_d & 3].is_empty() {
+            cur_d += 1;
+        }
+        let (x, y) = buckets[cur_d & 3].pop().unwrap();
+        remaining -= 1;
         let xu = x as usize;
         let yu = y as usize;
-        let next_d = dist[yu * DRILL_GEO_W + xu].saturating_add(1);
+        let idx = yu * DRILL_GEO_W + xu;
+        if dist[idx] as usize != cur_d {
+            continue;
+        }
         for (dx, dy) in [(-1isize, 0isize), (1, 0), (0, -1), (0, 1)] {
             let nx = xu as isize + dx;
             let ny = yu as isize + dy;
             if nx >= 0 && nx < DRILL_GEO_W as isize && ny >= 0 && ny < DRILL_GEO_H as isize {
                 let nidx = (ny as usize) * DRILL_GEO_W + (nx as usize);
-                if passable[nidx] && dist[nidx] == u16::MAX {
-                    dist[nidx] = next_d;
-                    queue.push((nx as u8, ny as u8));
+                let step_c = cell_cost[nidx];
+                if step_c == 0 {
+                    continue;
+                }
+                let nd = (cur_d + step_c as usize).min(u16::MAX as usize - 1) as u16;
+                if nd < dist[nidx] {
+                    dist[nidx] = nd;
+                    buckets[(nd as usize) & 3].push((nx as u8, ny as u8));
+                    remaining += 1;
                 }
             }
         }
@@ -200,9 +300,12 @@ fn sample_drill_geo_px(field: &[u16], x: f32, y: f32, fallback_dist: f32) -> f32
 /// mirrors `find_valid_stand_pos(terrain, x, prefer_high)` accurately on symmetric biomes.
 pub fn find_valid_stand_pos(sim: &SimState, target_x: f32, prefer_high: bool) -> (f32, f32) {
     let base_x = target_x.clamp(120.0, WORLD_W - 120.0);
+    let right_half = base_x > WORLD_W * 0.5;
     for dx_step in 0..=28 {
         let offsets: &[f32] = if dx_step == 0 {
             &[0.0]
+        } else if right_half {
+            &[(dx_step as f32) * 24.0, -(dx_step as f32) * 24.0]
         } else {
             &[-(dx_step as f32) * 24.0, (dx_step as f32) * 24.0]
         };
@@ -549,7 +652,7 @@ pub fn tick_drill_state(sim: &mut SimState) {
         let cur_abs = sim.mages[0].shield_absorbed_enemy;
         let d_abs = (cur_abs - d.prev_shield_absorbed_enemy).max(0.0);
         if d_abs > 0.0 {
-            d.drill_reward_acc += d_abs * 0.015;
+            d.drill_reward_acc += d_abs * 0.035;
         }
         d.prev_shield_absorbed_enemy = cur_abs;
     }
@@ -602,8 +705,15 @@ pub fn tick_drill_state(sim: &mut SimState) {
                     .as_deref()
                     .map(|gf| sample_drill_geo_px(gf, sim.mages[0].x, sim.mages[0].y, cur_dist))
                     .unwrap_or(cur_dist);
-                // Strictly telescopic geodesic potential shaping (rewards routing around walls/overhangs!)
-                let shaped = ((d.prev_dist - cur_geo) * 0.008).clamp(-0.15, 0.15);
+                // Strictly telescopic gravity-safe geodesic potential shaping (never rewards stepping out over open abyss!)
+                let mut shaped = ((d.prev_dist - cur_geo) * 0.008).clamp(-0.15, 0.15);
+                if shaped > 0.0 && sim.terrain.has_abyss_below(sim.mages[0].x, sim.mages[0].y) {
+                    let cx = ((sim.mages[0].x / DRILL_GEO_CELL) as usize).min(DRILL_GEO_W - 1);
+                    let cy = ((sim.mages[0].y / DRILL_GEO_CELL) as usize).min(DRILL_GEO_H - 1);
+                    if d.geo_field.as_deref().map(|gf| gf[cy * DRILL_GEO_W + cx] == u16::MAX).unwrap_or(false) {
+                        shaped = 0.0;
+                    }
+                }
                 d.drill_reward_acc += shaped;
                 d.prev_dist = cur_geo;
 

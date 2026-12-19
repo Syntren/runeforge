@@ -4614,7 +4614,89 @@ impl SpatialGRUActorCritic {
     }
 
     /// Full-minibatch `faer` BLAS-level GEMM PPO update with `T-BPTT = 32` across 2-layer `minGRU`.
+    /// v4.7.3 minGRU-Safe Online Mirror Augmentation state recomputer.
+    /// Recomputes exact mirrored `h_prev`, `h_prev_critic`, `log_prob`, and `value` sequentially from `h = 0`
+    /// on full episode-start mirrored segments so `minGRU` hidden channels are never corrupted by unmirrored `h_init`
+    /// and PPO Epoch-0 importance ratio is exactly 1.0.
+    pub(crate) fn recompute_mirrored_segments(&self, batch: &mut [TransitionV2]) {
+        let mut h_a = [0.0_f32; GRU_DIM_V2];
+        let mut h_c = [0.0_f32; CRITIC_DIM_V2];
+        for tr in batch.iter_mut() {
+            tr.h_prev = h_a;
+            tr.h_prev_critic = h_c;
+            let fwd = self.forward_actor_from_pooled(
+                &tr.spatial_pool,
+                &tr.scalar,
+                &tr.rune_buf_ids,
+                &tr.rune_state,
+                &h_a,
+            );
+            let p_move = softmax3(fwd.logits_move, &[true; 3]);
+            let p_jump = softmax2(fwd.logits_jump);
+            let p_rune = softmax_masked_47(&fwd.logits_rune, &tr.mask.rune);
+            let mut lp = p_move[(tr.action.move_dir as usize).min(2)].max(1e-8).ln()
+                + p_jump[(tr.action.jump as usize).min(1)].max(1e-8).ln()
+                + p_rune[(tr.action.rune_act as usize).min(RUNE_ACTION_COUNT - 1)]
+                    .max(1e-8)
+                    .ln();
+            if tr.aim_active {
+                let (ml, rl, el, dl) = self.eval_aim_conditioned(&fwd.aim_ctx_pre, tr.action.rune_act);
+                let pm = softmax2(ml);
+                let pd = softmax_fixed::<N_DIST_BINS>(&dl);
+                let ang_p = if tr.aim_mode == 0 {
+                    softmax_fixed::<N_REL_ANG_BINS>(&rl)[(tr.aim_ang_bin as usize).min(N_REL_ANG_BINS - 1)]
+                } else {
+                    softmax_fixed::<N_EGO_ANG_BINS>(&el)[(tr.aim_ang_bin as usize).min(N_EGO_ANG_BINS - 1)]
+                };
+                lp += pm[(tr.aim_mode as usize).min(1)].max(1e-8).ln()
+                    + ang_p.max(1e-8).ln()
+                    + pd[(tr.aim_dist_bin as usize).min(N_DIST_BINS - 1)].max(1e-8).ln();
+            }
+            tr.log_prob = lp;
+            let (val, next_hc) = INFER_SCRATCH.with(|cell| {
+                let mut sc = cell.borrow_mut();
+                let privs = [tr.priv_critic];
+                sc.critic_ws.forward_batch(
+                    &self.critic,
+                    &tr.spatial_pool,
+                    &tr.scalar,
+                    std::slice::from_ref(&tr.rune_buf_ids),
+                    &tr.rune_state,
+                    &privs,
+                    &h_c,
+                    None,
+                    1,
+                );
+                let probs = softmax_value_bins(&sc.critic_ws.val_raw[..N_VALUE_BINS]);
+                let mut nhc = [0.0_f32; CRITIC_DIM_V2];
+                nhc.copy_from_slice(&sc.critic_ws.h_new[..CRITIC_DIM_V2]);
+                (hl_gauss_expected_value(&probs), nhc)
+            });
+            tr.value = val;
+            if tr.done || tr.truncated {
+                h_a = [0.0_f32; GRU_DIM_V2];
+                h_c = [0.0_f32; CRITIC_DIM_V2];
+            } else {
+                h_a = fwd.h_actor;
+                h_c = next_hc;
+            }
+        }
+    }
+
     pub fn ppo_update_faer(&mut self, batch: &[TransitionV2], cfg: &RlConfig) -> PpoStats {
+        self.ppo_update_faer_impl(batch, cfg, false)
+    }
+
+    pub fn ppo_update_faer_hierarchical(&mut self, batch: &[TransitionV2], cfg: &RlConfig) -> PpoStats {
+        self.ppo_update_faer_impl(batch, cfg, true)
+    }
+
+    fn ppo_update_faer_impl(
+        &mut self,
+        batch: &[TransitionV2],
+        cfg: &RlConfig,
+        hierarchical_rune_entropy: bool,
+    ) -> PpoStats {
         let n = batch.len();
         if n == 0 {
             return PpoStats::default();
@@ -5017,6 +5099,7 @@ impl SpatialGRUActorCritic {
                         } else {
                             -(cfg.entropy_coef * (n_valid_rune as f32).ln() * inv_ln_rune) / count
                         };
+                        let ent_w_ctrl = -cfg.entropy_coef / count;
 
                         cat_logit_grad_slice(
                             &p_move,
@@ -5034,7 +5117,9 @@ impl SpatialGRUActorCritic {
                         );
                         let dr = &mut a_ws.d_rune[s * RUNE_ACTION_COUNT..(s + 1) * RUNE_ACTION_COUNT];
                         cat_logit_grad_slice(&p_rune, tr.action.rune_act as usize, d_lp, 0.0, dr);
-                        if ent_w_rune_s != 0.0 {
+                        if hierarchical_rune_entropy {
+                            add_hierarchical_control_entropy_grad(&p_rune, &tr.mask.rune, ent_w_ctrl, dr);
+                        } else if ent_w_rune_s != 0.0 {
                             add_conditional_entropy_grad(&p_rune, &tr.mask.rune, 0, Some(2), ent_w_rune_s, dr);
                         }
                         let n_valid_w = (3..3 + crate::runes::Rune::COUNT).filter(|&i| tr.mask.rune[i]).count();
@@ -5811,7 +5896,62 @@ fn cat_logit_grad_slice(probs: &[f32], chosen: usize, d_lp: f32, ent_w: f32, out
     }
 }
 
-/// Adds conditional entropy gradient `-ent_w * ∂H(q)/∂z` restricted to masked slots in `[start..47] \ skip`.
+/// v4.7.3 Binary `{CAST (1), WEAVE_GROUP ([3..91))}` Control Entropy.
+/// Active ONLY when both `CAST` (`mask[1]`) and at least one weave rune are valid:
+/// - Eliminates the `P(WEAVE) * ln(88)` flat-entropy bias that suppressed `CAST`.
+/// - Excludes `WAIT (0)`, `CLEAR (2)`, and `POP (91)` so low-mana uncastable states (`mask[1] == false`)
+///   receive ZERO entropy push toward weaving (preventing the 16-rune mana-chase spiral!).
+#[inline]
+pub(crate) fn add_hierarchical_control_entropy_grad(
+    probs: &[f32; RUNE_ACTION_COUNT],
+    mask: &[bool; RUNE_ACTION_COUNT],
+    ent_w: f32,
+    out: &mut [f32],
+) {
+    if ent_w == 0.0 || !mask[1] {
+        return;
+    }
+    let end = (3 + crate::runes::Rune::COUNT).min(RUNE_ACTION_COUNT);
+    let g_cast = probs[1];
+    let mut g_weave = 0.0_f32;
+    let mut has_weave = false;
+    for i in 3..end {
+        if mask[i] {
+            has_weave = true;
+            g_weave += probs[i];
+        }
+    }
+    if !has_weave {
+        return;
+    }
+    let sum = g_cast + g_weave;
+    if sum <= 1e-6 {
+        return;
+    }
+    let inv_s = 1.0 / sum;
+    let q_cast = g_cast * inv_s;
+    let q_weave = g_weave * inv_s;
+    let mut sum_q_logq = 0.0_f32;
+    if q_cast > 1e-8 {
+        sum_q_logq += q_cast * q_cast.ln();
+    }
+    if q_weave > 1e-8 {
+        sum_q_logq += q_weave * q_weave.ln();
+    }
+    if q_cast > 1e-8 {
+        out[1] += -ent_w * q_cast * (q_cast.ln() - sum_q_logq);
+    }
+    if q_weave > 1e-8 {
+        let weave_scale = -ent_w * (q_weave.ln() - sum_q_logq) * inv_s;
+        for i in 3..end {
+            if mask[i] && probs[i] > 1e-8 {
+                out[i] += weave_scale * probs[i];
+            }
+        }
+    }
+}
+
+/// Adds conditional entropy gradient `-ent_w * ∂H(q)/∂z` restricted to masked slots in `[start..91) \ skip`.
 #[inline]
 fn add_conditional_entropy_grad(
     probs: &[f32; RUNE_ACTION_COUNT],
@@ -7018,5 +7158,6 @@ impl From<V48SpatialGRUActorCritic> for SpatialGRUActorCritic {
         }
     }
 }
+
 
 
